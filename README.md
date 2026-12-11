@@ -77,3 +77,7 @@ ZLOCM_LOG=trace tools/run.sh IMAGE python script.py    # log every HIP call
 
 zlocm follows the structure of [ZLUDA](https://github.com/vosen/ZLUDA) (Apache-2.0 / MIT): generated bindings,
 entry points emitted from them, and math libraries replaced rather than translated.
+
+## License
+
+zlocm is licensed under the [Apache License 2.0](LICENSE). Code taken from ZLUDA keeps its notice.
