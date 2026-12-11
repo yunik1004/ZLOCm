@@ -1,0 +1,90 @@
+//! AMD GPU architectures as data: each source architecture is a [`Profile`] row, so adding one is adding a row
+//! (plus its decoder tables once the TableGen-generated decoder lands).
+
+pub mod gfx12;
+pub mod gfx9;
+
+/// Instruction-encoding family; each has its own decoder namespace in LLVM's AMDGPU TableGen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// GFX9 encodings (gfx950).
+    Gfx9,
+    /// GFX12 encodings (gfx1250).
+    Gfx12,
+}
+
+/// Matrix instructions the architecture provides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixIsa {
+    Mfma,
+    Wmma,
+}
+
+/// What a source architecture is, as the translator and the fake device report need it. Every value was checked
+/// against ROCm 7.2.4's compiler: wave size from code object metadata, the LDS limit from
+/// the compiler's error, the matrix ISA from which builtins compile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    /// Target name as it appears in code objects, e.g. `gfx950`.
+    pub name: &'static str,
+    /// `EF_AMDGPU_MACH`: the low byte of a code object's ELF `e_flags`.
+    pub elf_mach: u8,
+    pub family: Family,
+    /// Wavefront size of compiled code.
+    pub wave_size: u32,
+    /// LDS bytes one workgroup may allocate.
+    pub lds_per_workgroup: u32,
+    pub matrix: MatrixIsa,
+    /// The fake device this profile reports by default.
+    pub device: DeviceInfo,
+}
+
+/// Properties the fake device reports through `hipGetDeviceProperties`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub marketing_name: &'static str,
+    /// `gcnArchName`, with target features.
+    pub gcn_arch_name: &'static str,
+    /// `None` where it is not known yet.
+    pub compute_units: Option<u32>,
+}
+
+pub const PROFILES: &[Profile] = &[
+    Profile {
+        name: "gfx950",
+        elf_mach: 0x4f,
+        family: Family::Gfx9,
+        wave_size: 64,
+        lds_per_workgroup: 160 * 1024,
+        matrix: MatrixIsa::Mfma,
+        device: DeviceInfo {
+            marketing_name: "AMD Instinct MI355X",
+            gcn_arch_name: "gfx950:sramecc+:xnack-",
+            compute_units: Some(256),
+        },
+    },
+    Profile {
+        name: "gfx1250",
+        elf_mach: 0x49,
+        family: Family::Gfx12,
+        wave_size: 32,
+        lds_per_workgroup: 320 * 1024,
+        matrix: MatrixIsa::Wmma,
+        device: DeviceInfo { marketing_name: "AMD Instinct MI455X", gcn_arch_name: "gfx1250", compute_units: None },
+    },
+];
+
+/// The profile of `name`; target features after a `:` are ignored (`gfx950:sramecc+` finds `gfx950`).
+pub fn profile(name: &str) -> Option<&'static Profile> {
+    let base = name.split(':').next().unwrap_or(name);
+    PROFILES.iter().find(|p| p.name == base)
+}
+
+/// The profile of an `EF_AMDGPU_MACH` value.
+pub fn profile_by_mach(mach: u8) -> Option<&'static Profile> {
+    PROFILES.iter().find(|p| p.elf_mach == mach)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-isa/lib.rs"]
+mod tests;

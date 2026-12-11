@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# All of zlocm's tests. Without arguments: formatting, lints, unit tests, the CUDA tests (which pass trivially on a
+# machine without an NVIDIA GPU), the kernel tests again as gfx1250 and the export check. With --image IMAGE: also
+# the torch tests, the hipblaslt_ext C++ test (compiled with the image's clang against its headers) and the hipLink
+# test (bitcode linked by the image's comgr) in that ROCm image (needs Docker with the NVIDIA container toolkit).
+# The trap test, which faults the GPU, runs only with ZLOCM_FAULT_TESTS=1: on a GPU no other work uses.
+# usage: tools/test.sh [--image IMAGE]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+image=
+[[ ${1:-} == --image ]] && image=${2:?--image needs an image}
+step() { printf '\n== %s\n' "$*"; }
+step fmt; cargo fmt --check
+step clippy; cargo clippy -q --all-targets -- -D warnings
+step "unit and CUDA tests"
+cargo test -q 2>&1 | { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+step "kernel tests as gfx1250"
+ZLOCM_ARCH=gfx1250 cargo test -q -p zlocm-hip --test kernels --test features --test runtime --test trap 2>&1 |
+  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+ptxc=$(tools/build-ptxcompiler.sh)
+if [[ -n $ptxc ]]; then
+  step "kernel tests with functions compiled apart (nvPTXCompiler)"
+  ZLOCM_PTXCOMPILER=$ptxc ZLOCM_SPLIT_BYTES=0 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test kernels --test features 2>&1 |
+    { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+fi
+step "kernel tests with code cut in pieces of 7 lines"
+ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test kernels --test features --test matrix 2>&1 |
+  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+ZLOCM_ARCH=gfx1250 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test kernels --test features 2>&1 |
+  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+step exports; tests/image/check_exports.sh
+if [[ -n $image ]]; then
+  step "torch smoke in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_smoke.py
+  step "torch ops in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_ops.py
+  step "hipblaslt_ext in $image"; tools/run.sh "$image" bash -c '/opt/rocm/llvm/bin/clang++ -std=c++17 -O1 \
+    -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include /zlocm/tests/image/hipblaslt_ext.cpp -L/opt/rocm/lib -lhipblaslt \
+    -lamdhip64 -Wl,-rpath,/opt/rocm/lib -o /tmp/hipblaslt_ext && /tmp/hipblaslt_ext'
+  for arch in gfx950 gfx1250; do
+    step "hipLink as $arch in $image"; ZLOCM_ARCH=$arch tools/run.sh "$image" bash -c "set -e; cd /tmp
+      for p in kernel device; do /opt/rocm/bin/hipcc -O3 -fgpu-rdc --cuda-device-only -emit-llvm -c \\
+        --offload-arch=$arch -o \$p.bc /zlocm/tests/image/hip_link_\$p.hip; done
+      /opt/rocm/bin/hipcc -O1 -o hip_link /zlocm/tests/image/hip_link.cpp && ./hip_link kernel.bc device.bc"
+  done
+fi
+step "all passed"

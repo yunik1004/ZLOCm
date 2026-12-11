@@ -1,0 +1,13 @@
+[package]
+name = "zlocm-isa"
+description = "AMD GPU architecture profiles and instruction decoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

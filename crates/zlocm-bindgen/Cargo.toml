@@ -1,0 +1,14 @@
+[package]
+name = "zlocm-bindgen"
+description = "Generates zlocm-hip-sys from a ROCm installation's headers (run inside a ROCm image: tools/bindgen.sh)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+
+[lints]
+workspace = true

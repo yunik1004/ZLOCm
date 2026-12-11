@@ -1,0 +1,18 @@
+[package]
+name = "zlocm-hip-macros"
+description = "Emits zlocm's libamdhip64 entry points from the generated HIP declarations (after ZLUDA's cuda_macros)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[lints]
+workspace = true

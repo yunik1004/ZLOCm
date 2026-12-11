@@ -1,0 +1,14 @@
+[package]
+name = "zlocm-ptx"
+description = "Translates AMD GPU kernels to NVIDIA PTX"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zlocm-isa.workspace = true
+zlocm-loader.workspace = true
+
+[lints]
+workspace = true

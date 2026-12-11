@@ -1,0 +1,20 @@
+[package]
+name = "zlocm-tools"
+description = "zlocm command line: kernel translation, coverage and code object extraction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "zlocm"
+path = "src/main.rs"
+
+[dependencies]
+zlocm-loader.workspace = true
+zlocm-isa.workspace = true
+zlocm-ptx = { path = "../zlocm-ptx" }
+zlocm-hip = { path = "../zlocm-hip" }
+
+[lints]
+workspace = true

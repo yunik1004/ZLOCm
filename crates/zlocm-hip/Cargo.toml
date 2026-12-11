@@ -1,0 +1,49 @@
+[package]
+name = "zlocm-hip"
+description = "Drop-in libamdhip64 that runs HIP programs on other GPUs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "amdhip64"
+# Linked into libamdhip64.so.7 by tools/build-hip.sh with the real library's symbol versions.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-isa.workspace = true
+zlocm-loader.workspace = true
+zlocm-ptx = { path = "../zlocm-ptx" }
+libloading = "0.8"
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "cuda"
+path = "../../tests/integration/hip_cuda.rs"
+
+[[test]]
+name = "kernels"
+path = "../../tests/integration/hip_kernels.rs"
+
+[[test]]
+name = "features"
+path = "../../tests/integration/hip_features.rs"
+
+[[test]]
+name = "matrix"
+path = "../../tests/integration/hip_matrix.rs"
+
+[[test]]
+name = "trap"
+path = "../../tests/integration/hip_trap.rs"
+
+[[test]]
+name = "runtime"
+path = "../../tests/integration/hip_runtime.rs"

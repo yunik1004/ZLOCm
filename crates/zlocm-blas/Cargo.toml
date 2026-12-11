@@ -1,0 +1,33 @@
+[package]
+name = "zlocm-blas"
+description = "Drop-in libhipblas and libhipblaslt that run on cuBLAS and cuBLASLt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_blas"
+# Linked twice by tools/build-blas.sh: into libhipblas.so.3 and libhipblaslt.so.1, each exporting exactly its
+# list in zlocm-blas-sys.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-blas-sys = { path = "../zlocm-blas-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+libloading = "0.8"
+
+[dev-dependencies]
+zlocm-cuda = { path = "../zlocm-cuda" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "blas"
+path = "../../tests/integration/blas.rs"
+
+[[test]]
+name = "blaslt"
+path = "../../tests/integration/blaslt.rs"

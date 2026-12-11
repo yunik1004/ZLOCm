@@ -1,0 +1,13 @@
+[package]
+name = "zlocm-cuda"
+description = "The CUDA driver API, loaded at run time from libcuda.so.1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libloading = "0.8"
+
+[lints]
+workspace = true
