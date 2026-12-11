@@ -113,18 +113,26 @@ fn current_context(d: &zlocm_cuda::Driver) -> Result<zlocm_cuda::CUcontext, hipE
     ctx::primary(d, ctx::current())
 }
 
-pub unsafe fn hipGraphCreate(pGraph: *mut hipGraph_t, flags: c_uint) -> hipError_t {
-    if pGraph.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipGraphCreate(pGraph: Option<&mut hipGraph_t>, flags: c_uint) -> hipError_t {
+    let Some(pGraph) = pGraph else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphCreate)(pGraph.cast(), flags));
+    cu!((d.cuGraphCreate)(std::ptr::from_mut(pGraph).cast(), flags));
     hipSuccess
 }
 
 pub unsafe fn hipGraphDestroy(graph: hipGraph_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    // Its nodes' HIP parameters go with it (CUDA may reuse the nodes' addresses).
+    let mut n = 0;
+    cu!((d.cuGraphGetNodes)(graph.cast(), std::ptr::null_mut(), &mut n));
+    let mut nodes = vec![std::ptr::null_mut(); n];
+    cu!((d.cuGraphGetNodes)(graph.cast(), nodes.as_mut_ptr(), &mut n));
     cu!((d.cuGraphDestroy)(graph.cast()));
+    if let Some(m) = SAVED.lock().unwrap().as_mut() {
+        for node in &nodes[..n] {
+            m.remove(&(*node as usize));
+        }
+    }
     hipSuccess
 }
 
@@ -152,9 +160,9 @@ pub unsafe fn hipGraphAddKernelNode(
     graph: hipGraph_t,
     pDependencies: *const hipGraphNode_t,
     numDependencies: usize,
-    pNodeParams: *const hipKernelNodeParams,
+    pNodeParams: Option<&hipKernelNodeParams>,
 ) -> hipError_t {
-    let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let mut k = tri!(KernelNode::new(p));
     let d = tri!(ctx::bind());
     let c = k.cuda();
@@ -165,12 +173,13 @@ pub unsafe fn hipGraphAddKernelNode(
 
 /// The parameters given for the node; for a node HIP did not make (a captured launch), CUDA's dimensions with no
 /// function.
-pub unsafe fn hipGraphKernelNodeGetParams(node: hipGraphNode_t, pNodeParams: *mut hipKernelNodeParams) -> hipError_t {
-    if pNodeParams.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipGraphKernelNodeGetParams(
+    node: hipGraphNode_t,
+    pNodeParams: Option<&mut hipKernelNodeParams>,
+) -> hipError_t {
+    let Some(pNodeParams) = pNodeParams else { return hipErrorInvalidValue };
     if let Some(Saved::Kernel(p)) = saved(node) {
-        unsafe { pNodeParams.write(p) };
+        *pNodeParams = p;
         return hipSuccess;
     }
     let d = tri!(ctx::bind());
@@ -185,12 +194,15 @@ pub unsafe fn hipGraphKernelNodeGetParams(node: hipGraphNode_t, pNodeParams: *mu
         kernelParams: std::ptr::null_mut(),
         sharedMemBytes: c.shared_mem_bytes,
     };
-    unsafe { pNodeParams.write(p) };
+    *pNodeParams = p;
     hipSuccess
 }
 
-pub unsafe fn hipGraphKernelNodeSetParams(node: hipGraphNode_t, pNodeParams: *const hipKernelNodeParams) -> hipError_t {
-    let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipGraphKernelNodeSetParams(
+    node: hipGraphNode_t,
+    pNodeParams: Option<&hipKernelNodeParams>,
+) -> hipError_t {
+    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let mut k = tri!(KernelNode::new(p));
     let d = tri!(ctx::bind());
     let c = k.cuda();
@@ -202,9 +214,9 @@ pub unsafe fn hipGraphKernelNodeSetParams(node: hipGraphNode_t, pNodeParams: *co
 pub unsafe fn hipGraphExecKernelNodeSetParams(
     hGraphExec: hipGraphExec_t,
     node: hipGraphNode_t,
-    pNodeParams: *const hipKernelNodeParams,
+    pNodeParams: Option<&hipKernelNodeParams>,
 ) -> hipError_t {
-    let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let mut k = tri!(KernelNode::new(p));
     let d = tri!(ctx::bind());
     let c = k.cuda();
@@ -243,9 +255,9 @@ pub unsafe fn hipGraphAddMemcpyNode(
     graph: hipGraph_t,
     pDependencies: *const hipGraphNode_t,
     numDependencies: usize,
-    pCopyParams: *const hipMemcpy3DParms,
+    pCopyParams: Option<&hipMemcpy3DParms>,
 ) -> hipError_t {
-    let Some(p) = (unsafe { pCopyParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = pCopyParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let c = tri!(current_context(d));
     cu!((d.cuGraphAddMemcpyNode)(
@@ -271,7 +283,7 @@ pub unsafe fn hipGraphAddMemcpyNode1D(
     kind: hipMemcpyKind,
 ) -> hipError_t {
     let p = copy_1d(dst, src, count, kind);
-    unsafe { hipGraphAddMemcpyNode(pGraphNode, graph, pDependencies, numDependencies, &p) }
+    unsafe { hipGraphAddMemcpyNode(pGraphNode, graph, pDependencies, numDependencies, Some(&p)) }
 }
 
 pub unsafe fn hipGraphAddMemcpyNodeFromSymbol(
@@ -304,13 +316,14 @@ pub unsafe fn hipGraphAddMemcpyNodeToSymbol(
     unsafe { hipGraphAddMemcpyNode1D(pGraphNode, graph, pDependencies, numDependencies, dst, src, count, kind) }
 }
 
-pub unsafe fn hipGraphMemcpyNodeGetParams(node: hipGraphNode_t, pNodeParams: *mut hipMemcpy3DParms) -> hipError_t {
-    if pNodeParams.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipGraphMemcpyNodeGetParams(
+    node: hipGraphNode_t,
+    pNodeParams: Option<&mut hipMemcpy3DParms>,
+) -> hipError_t {
+    let Some(pNodeParams) = pNodeParams else { return hipErrorInvalidValue };
     match saved(node) {
         Some(Saved::Memcpy(p)) => {
-            unsafe { pNodeParams.write(p) };
+            *pNodeParams = p;
             hipSuccess
         }
         // A captured copy: HIP cannot say which of its arguments were arrays.
@@ -318,8 +331,8 @@ pub unsafe fn hipGraphMemcpyNodeGetParams(node: hipGraphNode_t, pNodeParams: *mu
     }
 }
 
-pub unsafe fn hipGraphMemcpyNodeSetParams(node: hipGraphNode_t, pNodeParams: *const hipMemcpy3DParms) -> hipError_t {
-    let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipGraphMemcpyNodeSetParams(node: hipGraphNode_t, pNodeParams: Option<&hipMemcpy3DParms>) -> hipError_t {
+    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuGraphMemcpyNodeSetParams)(node.cast(), &parms_3d(p)));
     save(node, Saved::Memcpy(*p));
@@ -334,7 +347,7 @@ pub unsafe fn hipGraphMemcpyNodeSetParams1D(
     kind: hipMemcpyKind,
 ) -> hipError_t {
     let p = copy_1d(dst, src, count, kind);
-    unsafe { hipGraphMemcpyNodeSetParams(node, &p) }
+    unsafe { hipGraphMemcpyNodeSetParams(node, Some(&p)) }
 }
 
 pub unsafe fn hipGraphMemcpyNodeSetParamsFromSymbol(
@@ -416,10 +429,10 @@ pub unsafe fn hipDrvGraphAddMemcpyNode(
     hGraph: hipGraph_t,
     dependencies: *const hipGraphNode_t,
     numDependencies: usize,
-    copyParams: *const HIP_MEMCPY3D,
+    copyParams: Option<&HIP_MEMCPY3D>,
     _ctx: hipCtx_t,
 ) -> hipError_t {
-    let Some(p) = (unsafe { copyParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = copyParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let c = tri!(current_context(d));
     let copy = super::copy::drv_3d(p);
@@ -438,8 +451,8 @@ pub unsafe fn hipDrvGraphMemcpyNodeGetParams(hNode: hipGraphNode_t, nodeParams: 
     hipSuccess
 }
 
-pub unsafe fn hipDrvGraphMemcpyNodeSetParams(hNode: hipGraphNode_t, nodeParams: *const HIP_MEMCPY3D) -> hipError_t {
-    let Some(p) = (unsafe { nodeParams.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipDrvGraphMemcpyNodeSetParams(hNode: hipGraphNode_t, nodeParams: Option<&HIP_MEMCPY3D>) -> hipError_t {
+    let Some(p) = nodeParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuGraphMemcpyNodeSetParams)(hNode.cast(), &super::copy::drv_3d(p)));
     hipSuccess
@@ -448,10 +461,10 @@ pub unsafe fn hipDrvGraphMemcpyNodeSetParams(hNode: hipGraphNode_t, nodeParams: 
 pub unsafe fn hipDrvGraphExecMemcpyNodeSetParams(
     hGraphExec: hipGraphExec_t,
     hNode: hipGraphNode_t,
-    copyParams: *const HIP_MEMCPY3D,
+    copyParams: Option<&HIP_MEMCPY3D>,
     _ctx: hipCtx_t,
 ) -> hipError_t {
-    let Some(p) = (unsafe { copyParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = copyParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let c = tri!(current_context(d));
     cu!((d.cuGraphExecMemcpyNodeSetParams)(hGraphExec.cast(), hNode.cast(), &super::copy::drv_3d(p), c));
@@ -463,9 +476,9 @@ pub unsafe fn hipGraphAddMemsetNode(
     graph: hipGraph_t,
     pDependencies: *const hipGraphNode_t,
     numDependencies: usize,
-    pMemsetParams: *const hipMemsetParams,
+    pMemsetParams: Option<&hipMemsetParams>,
 ) -> hipError_t {
-    let Some(p) = (unsafe { pMemsetParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = pMemsetParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let c = tri!(current_context(d));
     cu!((d.cuGraphAddMemsetNode)(
@@ -484,7 +497,7 @@ pub unsafe fn hipDrvGraphAddMemsetNode(
     hGraph: hipGraph_t,
     dependencies: *const hipGraphNode_t,
     numDependencies: usize,
-    memsetParams: *const hipMemsetParams,
+    memsetParams: Option<&hipMemsetParams>,
     _ctx: hipCtx_t,
 ) -> hipError_t {
     unsafe { hipGraphAddMemsetNode(phGraphNode, hGraph, dependencies, numDependencies, memsetParams) }
@@ -507,8 +520,8 @@ pub unsafe fn hipGraphMemsetNodeGetParams(node: hipGraphNode_t, pNodeParams: *mu
     hipSuccess
 }
 
-pub unsafe fn hipGraphMemsetNodeSetParams(node: hipGraphNode_t, pNodeParams: *const hipMemsetParams) -> hipError_t {
-    let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipGraphMemsetNodeSetParams(node: hipGraphNode_t, pNodeParams: Option<&hipMemsetParams>) -> hipError_t {
+    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuGraphMemsetNodeSetParams)(node.cast(), &memset_params(p)));
     hipSuccess
@@ -517,9 +530,9 @@ pub unsafe fn hipGraphMemsetNodeSetParams(node: hipGraphNode_t, pNodeParams: *co
 pub unsafe fn hipGraphExecMemsetNodeSetParams(
     hGraphExec: hipGraphExec_t,
     node: hipGraphNode_t,
-    pNodeParams: *const hipMemsetParams,
+    pNodeParams: Option<&hipMemsetParams>,
 ) -> hipError_t {
-    let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let c = tri!(current_context(d));
     cu!((d.cuGraphExecMemsetNodeSetParams)(hGraphExec.cast(), node.cast(), &memset_params(p), c));
@@ -529,7 +542,7 @@ pub unsafe fn hipGraphExecMemsetNodeSetParams(
 pub unsafe fn hipDrvGraphExecMemsetNodeSetParams(
     hGraphExec: hipGraphExec_t,
     hNode: hipGraphNode_t,
-    memsetParams: *const hipMemsetParams,
+    memsetParams: Option<&hipMemsetParams>,
     _ctx: hipCtx_t,
 ) -> hipError_t {
     unsafe { hipGraphExecMemsetNodeSetParams(hGraphExec, hNode, memsetParams) }
@@ -711,18 +724,16 @@ pub unsafe fn hipGraphAddMemAllocNode(
     graph: hipGraph_t,
     pDependencies: *const hipGraphNode_t,
     numDependencies: usize,
-    pNodeParams: *mut hipMemAllocNodeParams,
+    pNodeParams: Option<&mut hipMemAllocNodeParams>,
 ) -> hipError_t {
-    if pNodeParams.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(pNodeParams) = pNodeParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuGraphAddMemAllocNode)(
         pGraphNode.cast(),
         graph.cast(),
         pDependencies.cast(),
         numDependencies,
-        pNodeParams.cast()
+        std::ptr::from_mut(pNodeParams).cast()
     ));
     hipSuccess
 }
@@ -835,9 +846,9 @@ pub unsafe fn hipGraphAddNode(
     unsafe {
         let u = &mut p.__bindgen_anon_1;
         match p.type_ {
-            hipGraphNodeTypeKernel => hipGraphAddKernelNode(n, g, deps, nd, &u.kernel),
-            hipGraphNodeTypeMemcpy => hipGraphAddMemcpyNode(n, g, deps, nd, &u.memcpy.copyParams),
-            hipGraphNodeTypeMemset => hipGraphAddMemsetNode(n, g, deps, nd, &u.memset),
+            hipGraphNodeTypeKernel => hipGraphAddKernelNode(n, g, deps, nd, Some(&u.kernel)),
+            hipGraphNodeTypeMemcpy => hipGraphAddMemcpyNode(n, g, deps, nd, Some(&u.memcpy.copyParams)),
+            hipGraphNodeTypeMemset => hipGraphAddMemsetNode(n, g, deps, nd, Some(&u.memset)),
             hipGraphNodeTypeHost => hipGraphAddHostNode(n, g, deps, nd, &u.host),
             hipGraphNodeTypeGraph => hipGraphAddChildGraphNode(n, g, deps, nd, u.graph.graph),
             hipGraphNodeTypeEmpty => hipGraphAddEmptyNode(n, g, deps, nd),
@@ -849,7 +860,7 @@ pub unsafe fn hipGraphAddNode(
             hipGraphNodeTypeExtSemaphoreWait => {
                 super::hipGraphAddExternalSemaphoresWaitNode(n, g, deps, nd, &u.extSemWait)
             }
-            hipGraphNodeTypeMemAlloc => hipGraphAddMemAllocNode(n, g, deps, nd, &mut u.alloc),
+            hipGraphNodeTypeMemAlloc => hipGraphAddMemAllocNode(n, g, deps, nd, Some(&mut u.alloc)),
             hipGraphNodeTypeMemFree => hipGraphAddMemFreeNode(n, g, deps, nd, u.free.dptr),
             _ => hipErrorInvalidValue,
         }
@@ -862,9 +873,9 @@ pub unsafe fn hipGraphNodeSetParams(node: hipGraphNode_t, nodeParams: *mut hipGr
     unsafe {
         let u = &mut p.__bindgen_anon_1;
         match p.type_ {
-            hipGraphNodeTypeKernel => hipGraphKernelNodeSetParams(node, &u.kernel),
-            hipGraphNodeTypeMemcpy => hipGraphMemcpyNodeSetParams(node, &u.memcpy.copyParams),
-            hipGraphNodeTypeMemset => hipGraphMemsetNodeSetParams(node, &u.memset),
+            hipGraphNodeTypeKernel => hipGraphKernelNodeSetParams(node, Some(&u.kernel)),
+            hipGraphNodeTypeMemcpy => hipGraphMemcpyNodeSetParams(node, Some(&u.memcpy.copyParams)),
+            hipGraphNodeTypeMemset => hipGraphMemsetNodeSetParams(node, Some(&u.memset)),
             hipGraphNodeTypeHost => hipGraphHostNodeSetParams(node, &u.host),
             hipGraphNodeTypeWaitEvent => hipGraphEventWaitNodeSetEvent(node, u.eventWait.event),
             hipGraphNodeTypeEventRecord => hipGraphEventRecordNodeSetEvent(node, u.eventRecord.event),
@@ -888,9 +899,9 @@ pub unsafe fn hipGraphExecNodeSetParams(
     unsafe {
         let u = &mut p.__bindgen_anon_1;
         match p.type_ {
-            hipGraphNodeTypeKernel => hipGraphExecKernelNodeSetParams(e, node, &u.kernel),
+            hipGraphNodeTypeKernel => hipGraphExecKernelNodeSetParams(e, node, Some(&u.kernel)),
             hipGraphNodeTypeMemcpy => hipGraphExecMemcpyNodeSetParams(e, node, &mut u.memcpy.copyParams),
-            hipGraphNodeTypeMemset => hipGraphExecMemsetNodeSetParams(e, node, &u.memset),
+            hipGraphNodeTypeMemset => hipGraphExecMemsetNodeSetParams(e, node, Some(&u.memset)),
             hipGraphNodeTypeHost => hipGraphExecHostNodeSetParams(e, node, &u.host),
             hipGraphNodeTypeGraph => hipGraphExecChildGraphNodeSetParams(e, node, u.graph.graph),
             hipGraphNodeTypeWaitEvent => hipGraphExecEventWaitNodeSetEvent(e, node, u.eventWait.event),
@@ -957,11 +968,9 @@ pub unsafe fn hipGraphGetEdges(
     graph: hipGraph_t,
     from: *mut hipGraphNode_t,
     to: *mut hipGraphNode_t,
-    numEdges: *mut usize,
+    numEdges: Option<&mut usize>,
 ) -> hipError_t {
-    if numEdges.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(numEdges) = numEdges else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuGraphGetEdges)(graph.cast(), from.cast(), to.cast(), numEdges));
     hipSuccess
@@ -1009,10 +1018,8 @@ pub unsafe fn hipGraphNodeFindInClone(
 }
 
 /// CUDA's node types are HIP's but for batch memory operations (CUDA 12, HIP 14).
-pub unsafe fn hipGraphNodeGetType(node: hipGraphNode_t, pType: *mut hipGraphNodeType) -> hipError_t {
-    if pType.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipGraphNodeGetType(node: hipGraphNode_t, pType: Option<&mut hipGraphNodeType>) -> hipError_t {
+    let Some(pType) = pType else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let mut t = 0;
     cu!((d.cuGraphNodeGetType)(node.cast(), &mut t));
@@ -1021,7 +1028,7 @@ pub unsafe fn hipGraphNodeGetType(node: hipGraphNode_t, pType: *mut hipGraphNode
         t if (0..12).contains(&t) => t as hipGraphNodeType,
         _ => hipGraphNodeTypeCount,
     };
-    unsafe { pType.write(t) };
+    *pType = t;
     hipSuccess
 }
 
@@ -1046,7 +1053,7 @@ pub unsafe fn hipGraphNodeGetEnabled(
 }
 
 pub unsafe fn hipGraphInstantiate(
-    pGraphExec: *mut hipGraphExec_t,
+    pGraphExec: Option<&mut hipGraphExec_t>,
     graph: hipGraph_t,
     pErrorNode: *mut hipGraphNode_t,
     pLogBuffer: *mut c_char,
@@ -1062,15 +1069,13 @@ pub unsafe fn hipGraphInstantiate(
 }
 
 pub unsafe fn hipGraphInstantiateWithFlags(
-    pGraphExec: *mut hipGraphExec_t,
+    pGraphExec: Option<&mut hipGraphExec_t>,
     graph: hipGraph_t,
     flags: c_ulonglong,
 ) -> hipError_t {
-    if pGraphExec.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(pGraphExec) = pGraphExec else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphInstantiateWithFlags)(pGraphExec.cast(), graph.cast(), flags));
+    cu!((d.cuGraphInstantiateWithFlags)(std::ptr::from_mut(pGraphExec).cast(), graph.cast(), flags));
     hipSuccess
 }
 
@@ -1152,17 +1157,18 @@ pub unsafe fn hipGraphDebugDotPrint(graph: hipGraph_t, path: *const c_char, flag
 
 /// User objects are CUDA's; `hipUserObjectNoDestructorSync` and `hipGraphUserObjectMove` are CUDA's flags.
 pub unsafe fn hipUserObjectCreate(
-    object_out: *mut hipUserObject_t,
+    object_out: Option<&mut hipUserObject_t>,
     ptr: *mut c_void,
     destroy: hipHostFn_t,
     initialRefcount: c_uint,
     flags: c_uint,
 ) -> hipError_t {
-    if object_out.is_null() || destroy.is_none() {
+    let Some(object_out) = object_out else { return hipErrorInvalidValue };
+    if destroy.is_none() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::bind());
-    cu!((d.cuUserObjectCreate)(object_out.cast(), ptr, destroy, initialRefcount, flags));
+    cu!((d.cuUserObjectCreate)(std::ptr::from_mut(object_out).cast(), ptr, destroy, initialRefcount, flags));
     hipSuccess
 }
 

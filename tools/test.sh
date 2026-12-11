@@ -3,7 +3,8 @@
 # machine without an NVIDIA GPU), the kernel tests again as gfx1250 and the export check. With --image IMAGE: also
 # the torch tests, the hipblaslt_ext C++ test (compiled with the image's clang against its headers) and the hipLink
 # test (bitcode linked by the image's comgr) in that ROCm image (needs Docker with the NVIDIA container toolkit).
-# The trap test, which faults the GPU, runs only with ZLOCM_FAULT_TESTS=1: on a GPU no other work uses.
+# The GPU tests run under compute-sanitizer first (any memory or CUDA API error fails them). The trap test, which
+# faults the GPU, runs only with ZLOCM_FAULT_TESTS=1: on a GPU no other work uses.
 # usage: tools/test.sh [--image IMAGE]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,6 +14,23 @@ image=
 step() { printf '\n== %s\n' "$*"; }
 step fmt; cargo fmt --check
 step clippy; cargo clippy -q --all-targets -- -D warnings
+# The GPU tests first under compute-sanitizer, which fails them on any bad memory access or CUDA API error (an
+# error a test expects is one zlocm returns itself, never one CUDA reports), before anything runs on the GPU bare.
+sanitizer=$(command -v compute-sanitizer || echo /usr/local/cuda/bin/compute-sanitizer)
+if [[ -x $sanitizer ]] && nvidia-smi -L >/dev/null 2>&1; then
+  step "GPU tests under compute-sanitizer"
+  cargo test -q --no-run --message-format=json -p zlocm-hip -p zlocm-blas 2>/dev/null |
+    python3 -c 'import json, sys
+for l in sys.stdin:
+    m = json.loads(l)
+    if m.get("executable") and m["target"]["name"] != "trap":
+        print(m["manifest_path"].rsplit("/", 1)[0], m["executable"])' |
+    while read -r dir exe; do
+      (cd "$dir" && ZLOCM_CACHE=off "$sanitizer" --tool memcheck --error-exitcode 1 --require-cuda-init no --print-limit 5 "$exe" \
+        --test-threads=1 -q 2>&1 | { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+        exit "${PIPESTATUS[0]}")
+    done
+fi
 step "unit and CUDA tests"
 cargo test -q 2>&1 | { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
 step "kernel tests as gfx1250"

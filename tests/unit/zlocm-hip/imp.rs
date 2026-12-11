@@ -15,7 +15,18 @@ fn error_names_come_from_the_headers() {
 #[test]
 fn runtime_version_is_rocm_7_2_4() {
     let mut v = 0;
-    assert_eq!(unsafe { hipRuntimeGetVersion(&mut v) }, hipSuccess);
+    assert_eq!(hipRuntimeGetVersion(Some(&mut v)), hipSuccess);
     assert_eq!((v / 10_000_000, v / 100_000 % 100), (7, 2));
-    assert_eq!(unsafe { hipRuntimeGetVersion(std::ptr::null_mut()) }, hipErrorInvalidValue);
+    assert_eq!(hipRuntimeGetVersion(None), hipErrorInvalidValue);
+}
+
+/// A null output is refused before anything runs (AMD's runtime returns the same).
+#[test]
+fn null_outputs_are_invalid_values() {
+    assert_eq!(hipGetDeviceCount(None), hipErrorInvalidValue);
+    assert_eq!(hipGetDevice(None), hipErrorInvalidValue);
+    assert_eq!(hipDeviceGet(None, 0), hipErrorInvalidValue);
+    assert_eq!(hipDeviceGetAttribute(None, zlocm_hip_sys::hipDeviceAttributeWarpSize, 0), hipErrorInvalidValue);
+    assert_eq!(hipGetDevicePropertiesR0600(None, 0), hipErrorInvalidValue);
+    assert_eq!(hipCtxGetDevice(None), hipErrorInvalidValue);
 }

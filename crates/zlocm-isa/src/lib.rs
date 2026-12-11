@@ -1,5 +1,4 @@
-//! AMD GPU architectures as data: each source architecture is a [`Profile`] row, so adding one is adding a row
-//! (plus its decoder tables once the TableGen-generated decoder lands).
+//! AMD GPU architectures as data: each source architecture is a [`Profile`] row, with its decoder tables.
 
 pub mod gfx12;
 pub mod gfx9;

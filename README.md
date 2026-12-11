@@ -24,9 +24,11 @@ back on host tensor([1., 2., 3.])
 - Every symbol of ROCm 7.2.4's `libamdhip64.so.7`, with its symbol version, is exported (523 of 525; two unused
   helpers are left out).
 - Devices, contexts, memory, streams and events run on CUDA.
-- gfx950 kernels are translated to PTX at their first launch: torch's elementwise ops, reductions, sort, scan,
-  softmax, layer norm and indexing compute the same results as on the CPU; every gfx950 kernel of libtorch_hip
-  translates. Compiled kernels are cached on disk (`~/.cache/zlocm`), so a kernel is compiled once per machine.
+- gfx950 kernels (and gfx1250's, with `ZLOCM_ARCH=gfx1250`) are translated to PTX at their first launch: torch's
+  elementwise ops, reductions, sort, scan, softmax, layer norm and indexing compute the same results as on the CPU;
+  every gfx950 kernel of libtorch_hip translates. Compiled kernels are cached on disk (`~/.cache/zlocm`), so a kernel
+  is compiled once per machine; `zlocm precompile` fills the cache with the large functions kernels share (torch's
+  dtype-casting ones), after which a mixed-dtype op compiles in a second or two.
 - torch's matrix multiplications run on NVIDIA's libraries:
   - through zlocm's hipBLASLt on cuBLASLt: `mm`, `addmm`, `linear` and `bmm` in fp32, fp16 and bf16;
   - through zlocm's hipBLAS on cuBLAS: float64 and complex products, `mv`, `dot`, triangular solves and batched
@@ -62,11 +64,11 @@ ZLOCM_LOG=trace tools/run.sh IMAGE python script.py    # log every HIP call
 | `crates/zlocm-blas-sys` | hipBLAS and hipBLASLt declarations and the real libraries' export lists, generated from ROCm 7.2.4 |
 | `crates/zlocm-bindgen` | the generator, run inside a ROCm image |
 | `crates/zlocm-cuda` | the CUDA driver API, loaded from `libcuda.so.1` at run time |
-| `crates/zlocm-isa` | supported AMD architectures (gfx950, gfx1250) as data; the gfx950 instruction decoder |
+| `crates/zlocm-isa` | supported AMD architectures (gfx950, gfx1250) as data; their instruction decoders |
 | `crates/zlocm-loader` | AMD GPU code objects: fat binaries, offload bundles (plain and zstd-compressed), ELF, kernels and their metadata |
-| `crates/zlocm-ptx` | kernel translation: gfx950 machine code to PTX |
+| `crates/zlocm-ptx` | kernel translation: gfx950 and gfx1250 machine code to PTX |
 | `crates/zlocm-ir`, `zlocm-interp` | IR and CPU reference interpreter (skeletons, not used yet) |
-| `crates/zlocm-tools` | `zlocm` command line: code object extraction, kernel translation, coverage |
+| `crates/zlocm-tools` | `zlocm` command line: code object extraction, kernel translation, coverage, cache filling |
 | `tools/` | build, run, test and generation scripts |
 | `tests/` | all tests: unit (`unit/<crate>/`), integration, image ([tests/README.md](tests/README.md)) |
 | `docs/` | [architecture](docs/ARCHITECTURE.md), [development](docs/DEVELOPMENT.md), [roadmap](docs/ROADMAP.md) |

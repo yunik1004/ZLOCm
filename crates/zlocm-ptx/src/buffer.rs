@@ -125,7 +125,6 @@ pub(super) fn buffer(em: &mut Em, i: &Inst) -> Result<()> {
         let (a, _, ok) = locate(em, i, &res, h, acc.n, size);
         let e = em.exec(h);
         let lds_at = lds.then(|| {
-            em.uses_lds = true;
             let t = em.t();
             em.line(format!(
                 "and.b32 {t}, %s124, 0x3FFFF; add.u32 {t}, {t}, %ldsbase; add.u32 {t}, {t}, {}; mad.lo.u32 {t}, %lane, {}, {t}",

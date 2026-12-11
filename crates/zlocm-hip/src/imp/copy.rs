@@ -16,6 +16,18 @@ pub(crate) fn per_thread(stream: hipStream_t) -> zlocm_cuda::CUstream {
     if stream.is_null() { 2 as zlocm_cuda::CUstream } else { stream.cast() }
 }
 
+/// `f` run on the per-thread stream, which is then waited for: the synchronous `_spt` functions.
+pub(crate) fn sync_per_thread(f: impl FnOnce(zlocm_cuda::CUstream) -> hipError_t) -> hipError_t {
+    let s = per_thread(std::ptr::null_mut());
+    let r = f(s);
+    if r != hipSuccess {
+        return r;
+    }
+    let d = tri!(ctx::bind());
+    cu!((d.cuStreamSynchronize)(s));
+    hipSuccess
+}
+
 /// The CUDA memory type of a HIP one.
 fn cu_memory_type(t: hipMemoryType) -> c_uint {
     match t {
@@ -26,15 +38,49 @@ fn cu_memory_type(t: hipMemoryType) -> c_uint {
     }
 }
 
+/// What CUDA knows of the memory at an address: its memory type (0 for memory CUDA does not know, such as
+/// unregistered host memory), device, whether it is managed, and its device and host addresses.
+#[derive(Default)]
+pub(crate) struct PointerInfo {
+    pub memory_type: c_uint,
+    pub device: c_int,
+    pub managed: c_int,
+    pub device_pointer: CUdeviceptr,
+    pub host_pointer: usize,
+}
+
+/// What CUDA knows of the memory at `p`. `cuPointerGetAttributes` answers for any address, without the error
+/// `cuPointerGetAttribute` returns for memory CUDA does not know.
+pub(crate) fn pointer_info(d: &zlocm_cuda::Driver, p: CUdeviceptr) -> Result<PointerInfo, hipError_t> {
+    let mut i = PointerInfo::default();
+    let mut attrs = [
+        pointer_attr::MEMORY_TYPE,
+        pointer_attr::DEVICE_ORDINAL,
+        pointer_attr::IS_MANAGED,
+        pointer_attr::DEVICE_POINTER,
+        pointer_attr::HOST_POINTER,
+    ];
+    let mut data: [*mut c_void; 5] = [
+        (&raw mut i.memory_type).cast(),
+        (&raw mut i.device).cast(),
+        (&raw mut i.managed).cast(),
+        (&raw mut i.device_pointer).cast(),
+        (&raw mut i.host_pointer).cast(),
+    ];
+    // SAFETY: each data pointer is to a field of the attribute's type.
+    let r = unsafe { (d.cuPointerGetAttributes)(5, attrs.as_mut_ptr(), data.as_mut_ptr(), p) };
+    if r != zlocm_cuda::CUDA_SUCCESS {
+        return Err(ctx::hip(r));
+    }
+    Ok(i)
+}
+
 /// Where a pointer lives, as a copy wants it: (memory type, host pointer, device pointer).
 pub(crate) fn place(p: *const c_void) -> (c_uint, *const c_void, CUdeviceptr) {
     let Ok(d) = ctx::bind() else { return (memory_type::HOST, p, 0) };
-    let mut ty: c_uint = 0;
-    // SAFETY: a plain query; it fails for memory CUDA does not know.
-    if unsafe { (d.cuPointerGetAttribute)((&raw mut ty).cast(), pointer_attr::MEMORY_TYPE, dptr(p)) } == 0 {
-        (memory_type::UNIFIED, p, dptr(p))
-    } else {
-        (memory_type::HOST, p, 0)
+    match pointer_info(d, dptr(p)) {
+        Ok(i) if i.memory_type != 0 => (memory_type::UNIFIED, p, dptr(p)),
+        _ => (memory_type::HOST, p, 0),
     }
 }
 
@@ -109,13 +155,7 @@ pub unsafe fn hipMemcpy2D_spt(
     height: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let r = unsafe { hipMemcpy2DAsync_spt(dst, dpitch, src, spitch, width, height, kind, std::ptr::null_mut()) };
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(per_thread(std::ptr::null_mut())));
-    hipSuccess
+    sync_per_thread(|s| unsafe { hipMemcpy2DAsync_spt(dst, dpitch, src, spitch, width, height, kind, s.cast()) })
 }
 
 pub unsafe fn hipMemcpy2DAsync_spt(
@@ -153,22 +193,22 @@ fn param_2d(p: &hip_Memcpy2D) -> Memcpy2D {
     }
 }
 
-pub unsafe fn hipMemcpyParam2D(pCopy: *const hip_Memcpy2D) -> hipError_t {
-    let Some(p) = (unsafe { pCopy.as_ref() }) else { return hipErrorInvalidValue };
+pub fn hipMemcpyParam2D(pCopy: Option<&hip_Memcpy2D>) -> hipError_t {
+    let Some(p) = pCopy else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy2D_v2)(&param_2d(p)));
     hipSuccess
 }
 
-pub unsafe fn hipMemcpyParam2DAsync(pCopy: *const hip_Memcpy2D, stream: hipStream_t) -> hipError_t {
-    let Some(p) = (unsafe { pCopy.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipMemcpyParam2DAsync(pCopy: Option<&hip_Memcpy2D>, stream: hipStream_t) -> hipError_t {
+    let Some(p) = pCopy else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy2DAsync_v2)(&param_2d(p), stream.cast()));
     hipSuccess
 }
 
-pub unsafe fn hipDrvMemcpy2DUnaligned(pCopy: *const hip_Memcpy2D) -> hipError_t {
-    let Some(p) = (unsafe { pCopy.as_ref() }) else { return hipErrorInvalidValue };
+pub fn hipDrvMemcpy2DUnaligned(pCopy: Option<&hip_Memcpy2D>) -> hipError_t {
+    let Some(p) = pCopy else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy2DUnaligned_v2)(&param_2d(p)));
     hipSuccess
@@ -234,30 +274,12 @@ pub(crate) fn hip_drv_3d(c: &Memcpy3D) -> HIP_MEMCPY3D {
     }
 }
 
-/// The element size of an array, from its descriptor, for converting element positions and widths to bytes.
-fn array_element_bytes(array: hipArray_t) -> usize {
-    let Ok(d) = ctx::bind() else { return 1 };
-    let mut desc = [0u8; 40];
-    // SAFETY: CUDA writes the array's CUDA_ARRAY3D_DESCRIPTOR (width, height, depth, format, channels, flags).
-    if unsafe { (d.cuArray3DGetDescriptor_v2)(desc.as_mut_ptr().cast(), array.cast()) } != 0 {
-        return 1;
-    }
-    let format = u32::from_le_bytes(desc[24..28].try_into().unwrap());
-    let channels = u32::from_le_bytes(desc[28..32].try_into().unwrap()) as usize;
-    let bytes = match format {
-        0x01 | 0x08 => 1,
-        0x02 | 0x09 | 0x10 => 2,
-        _ => 4,
-    };
-    bytes * channels.max(1)
-}
-
 /// The CUDA form of a runtime-style 3D copy (`hipMemcpy3DParms`): positions and widths are in elements for arrays
 /// and bytes for pitched pointers.
 pub(crate) fn parms_3d(p: &hipMemcpy3DParms) -> Memcpy3D {
     let side = |array: hipArray_t, pos: &hipPos, ptr: &hipPitchedPtr| {
         if !array.is_null() {
-            let e = array_element_bytes(array);
+            let e = super::arrays::descriptor(array.cast()).map_or(1, |a| super::arrays::element_bytes(&a));
             (pos.x * e, memory_type::ARRAY, std::ptr::null(), 0, array.cast(), 0, 0, e)
         } else {
             let (t, h, dv) = place(ptr.ptr);
@@ -297,43 +319,37 @@ pub(crate) fn parms_3d(p: &hipMemcpy3DParms) -> Memcpy3D {
     }
 }
 
-pub unsafe fn hipMemcpy3D(p: *const hipMemcpy3DParms) -> hipError_t {
-    let Some(p) = (unsafe { p.as_ref() }) else { return hipErrorInvalidValue };
+pub fn hipMemcpy3D(p: Option<&hipMemcpy3DParms>) -> hipError_t {
+    let Some(p) = p else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy3D_v2)(&parms_3d(p)));
     hipSuccess
 }
 
-pub unsafe fn hipMemcpy3DAsync(p: *const hipMemcpy3DParms, stream: hipStream_t) -> hipError_t {
-    let Some(p) = (unsafe { p.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipMemcpy3DAsync(p: Option<&hipMemcpy3DParms>, stream: hipStream_t) -> hipError_t {
+    let Some(p) = p else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy3DAsync_v2)(&parms_3d(p), stream.cast()));
     hipSuccess
 }
 
-pub unsafe fn hipMemcpy3D_spt(p: *const hipMemcpy3DParms) -> hipError_t {
-    let r = unsafe { hipMemcpy3DAsync(p, per_thread(std::ptr::null_mut()).cast()) };
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(per_thread(std::ptr::null_mut())));
-    hipSuccess
+pub fn hipMemcpy3D_spt(p: Option<&hipMemcpy3DParms>) -> hipError_t {
+    sync_per_thread(|s| unsafe { hipMemcpy3DAsync(p, s.cast()) })
 }
 
-pub unsafe fn hipMemcpy3DAsync_spt(p: *const hipMemcpy3DParms, stream: hipStream_t) -> hipError_t {
+pub unsafe fn hipMemcpy3DAsync_spt(p: Option<&hipMemcpy3DParms>, stream: hipStream_t) -> hipError_t {
     unsafe { hipMemcpy3DAsync(p, per_thread(stream).cast()) }
 }
 
-pub unsafe fn hipDrvMemcpy3D(pCopy: *const HIP_MEMCPY3D) -> hipError_t {
-    let Some(p) = (unsafe { pCopy.as_ref() }) else { return hipErrorInvalidValue };
+pub fn hipDrvMemcpy3D(pCopy: Option<&HIP_MEMCPY3D>) -> hipError_t {
+    let Some(p) = pCopy else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy3D_v2)(&drv_3d(p)));
     hipSuccess
 }
 
-pub unsafe fn hipDrvMemcpy3DAsync(pCopy: *const HIP_MEMCPY3D, stream: hipStream_t) -> hipError_t {
-    let Some(p) = (unsafe { pCopy.as_ref() }) else { return hipErrorInvalidValue };
+pub unsafe fn hipDrvMemcpy3DAsync(pCopy: Option<&HIP_MEMCPY3D>, stream: hipStream_t) -> hipError_t {
+    let Some(p) = pCopy else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemcpy3DAsync_v2)(&drv_3d(p), stream.cast()));
     hipSuccess
@@ -457,14 +473,7 @@ pub unsafe fn hipMemcpyToSymbol_spt(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = unsafe { super::hipMemcpyToSymbolAsync(symbol, src, sizeBytes, offset, kind, s.cast()) };
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| unsafe { super::hipMemcpyToSymbolAsync(symbol, src, sizeBytes, offset, kind, s.cast()) })
 }
 
 pub unsafe fn hipMemcpyFromSymbol_spt(
@@ -474,14 +483,7 @@ pub unsafe fn hipMemcpyFromSymbol_spt(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = unsafe { super::hipMemcpyFromSymbolAsync(dst, symbol, sizeBytes, offset, kind, s.cast()) };
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| unsafe { super::hipMemcpyFromSymbolAsync(dst, symbol, sizeBytes, offset, kind, s.cast()) })
 }
 
 pub unsafe fn hipMemcpyToSymbolAsync_spt(
@@ -628,14 +630,7 @@ pub unsafe fn hipMemset2DAsync(
 }
 
 pub unsafe fn hipMemset2D_spt(dst: *mut c_void, pitch: usize, value: c_int, width: usize, height: usize) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = unsafe { hipMemsetD2D8Async(dst, pitch, value as u8, width, height, s.cast()) };
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| unsafe { hipMemsetD2D8Async(dst, pitch, value as u8, width, height, s.cast()) })
 }
 
 pub unsafe fn hipMemset2DAsync_spt(
@@ -666,7 +661,7 @@ fn fill_3d(p: hipPitchedPtr, value: c_int, e: hipExtent, stream: Option<zlocm_cu
     hipSuccess
 }
 
-pub unsafe fn hipMemset3D(pitchedDevPtr: hipPitchedPtr, value: c_int, extent: hipExtent) -> hipError_t {
+pub fn hipMemset3D(pitchedDevPtr: hipPitchedPtr, value: c_int, extent: hipExtent) -> hipError_t {
     fill_3d(pitchedDevPtr, value, extent, None)
 }
 
@@ -679,7 +674,7 @@ pub unsafe fn hipMemset3DAsync(
     fill_3d(pitchedDevPtr, value, extent, Some(stream.cast()))
 }
 
-pub unsafe fn hipMemset3D_spt(pitchedDevPtr: hipPitchedPtr, value: c_int, extent: hipExtent) -> hipError_t {
+pub fn hipMemset3D_spt(pitchedDevPtr: hipPitchedPtr, value: c_int, extent: hipExtent) -> hipError_t {
     let s = per_thread(std::ptr::null_mut());
     let r = fill_3d(pitchedDevPtr, value, extent, Some(s));
     if r != hipSuccess {
@@ -700,50 +695,51 @@ pub unsafe fn hipMemset3DAsync_spt(
 }
 
 pub unsafe fn hipMemAllocPitch(
-    dptr_out: *mut hipDeviceptr_t,
-    pitch: *mut usize,
+    dptr_out: Option<&mut hipDeviceptr_t>,
+    pitch: Option<&mut usize>,
     widthInBytes: usize,
     height: usize,
     elementSizeBytes: c_uint,
 ) -> hipError_t {
-    if dptr_out.is_null() || pitch.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(dptr_out) = dptr_out else { return hipErrorInvalidValue };
+    let Some(pitch) = pitch else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAllocPitch_v2)(&mut p, pitch, widthInBytes, height, elementSizeBytes));
-    unsafe { dptr_out.write(p as usize as *mut c_void) };
+    *dptr_out = p as usize as *mut c_void;
     hipSuccess
 }
 
-pub unsafe fn hipMallocPitch(ptr: *mut *mut c_void, pitch: *mut usize, width: usize, height: usize) -> hipError_t {
+pub unsafe fn hipMallocPitch(
+    ptr: Option<&mut *mut c_void>,
+    pitch: Option<&mut usize>,
+    width: usize,
+    height: usize,
+) -> hipError_t {
     unsafe { hipMemAllocPitch(ptr, pitch, width, height, 4) }
 }
 
-pub unsafe fn hipMalloc3D(pitchedDevPtr: *mut hipPitchedPtr, extent: hipExtent) -> hipError_t {
-    if pitchedDevPtr.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub fn hipMalloc3D(pitchedDevPtr: Option<&mut hipPitchedPtr>, extent: hipExtent) -> hipError_t {
+    let Some(pitchedDevPtr) = pitchedDevPtr else { return hipErrorInvalidValue };
     let (mut p, mut pitch) = (std::ptr::null_mut(), 0);
-    let r = unsafe { hipMallocPitch(&mut p, &mut pitch, extent.width, extent.height * extent.depth.max(1)) };
+    let r =
+        unsafe { hipMallocPitch(Some(&mut p), Some(&mut pitch), extent.width, extent.height * extent.depth.max(1)) };
     if r != hipSuccess {
         return r;
     }
     let out = hipPitchedPtr { ptr: p, pitch, xsize: extent.width, ysize: extent.height };
-    unsafe { pitchedDevPtr.write(out) };
+    *pitchedDevPtr = out;
     hipSuccess
 }
 
-pub unsafe fn hipMallocManaged(dev_ptr: *mut *mut c_void, size: usize, flags: c_uint) -> hipError_t {
-    if dev_ptr.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipMallocManaged(dev_ptr: Option<&mut *mut c_void>, size: usize, flags: c_uint) -> hipError_t {
+    let Some(dev_ptr) = dev_ptr else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let mut p = 0;
     // hipMemAttachGlobal / Host are CU_MEM_ATTACH_GLOBAL / HOST.
     let flags = if flags == 0 { 1 } else { flags };
     cu!((d.cuMemAllocManaged)(&mut p, size, flags));
-    unsafe { dev_ptr.write(p as usize as *mut c_void) };
+    *dev_ptr = p as usize as *mut c_void;
     hipSuccess
 }
 
@@ -865,10 +861,8 @@ pub unsafe fn hipMemGetAddressRange(pbase: *mut hipDeviceptr_t, psize: *mut usiz
     hipSuccess
 }
 
-pub unsafe fn hipMemPtrGetInfo(ptr: *mut c_void, size: *mut usize) -> hipError_t {
-    if size.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipMemPtrGetInfo(ptr: *mut c_void, size: Option<&mut usize>) -> hipError_t {
+    let Some(size) = size else { return hipErrorInvalidValue };
     unsafe { hipMemGetAddressRange(std::ptr::null_mut(), size, ptr) }
 }
 
@@ -932,11 +926,11 @@ pub unsafe fn hipDrvPointerGetAttributes(
     hipSuccess
 }
 
-pub unsafe fn hipMemAllocHost(ptr: *mut *mut c_void, size: usize) -> hipError_t {
+pub unsafe fn hipMemAllocHost(ptr: Option<&mut *mut c_void>, size: usize) -> hipError_t {
     unsafe { super::hipHostMalloc(ptr, size, 0) }
 }
 
-pub unsafe fn hipHostAlloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> hipError_t {
+pub unsafe fn hipHostAlloc(ptr: Option<&mut *mut c_void>, size: usize, flags: c_uint) -> hipError_t {
     unsafe { super::hipHostMalloc(ptr, size, flags) }
 }
 

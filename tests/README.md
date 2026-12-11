@@ -11,3 +11,8 @@ All of zlocm's tests, run by `tools/test.sh` (`--image IMAGE` adds the image tes
 
 A new unit test file goes to `unit/<crate>/` at the module's path under `src/` (`src/imp/mod.rs` → `imp.rs`),
 with the `#[path]` declaration at the end of the module.
+
+On a machine with an NVIDIA GPU, `tools/test.sh` first runs every GPU test (bar `hip_trap.rs`) under
+`compute-sanitizer --tool memcheck`, and fails on any bad memory access or CUDA API error. So a test of an error
+checks one zlocm returns itself (`assert_eq!(..., hipErrorInvalidValue)`), and zlocm's own code asks CUDA only
+questions it answers without an error (`cuPointerGetAttributes`, not `cuPointerGetAttribute`, to tell host memory).

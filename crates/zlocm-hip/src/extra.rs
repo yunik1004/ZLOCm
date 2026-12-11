@@ -11,26 +11,22 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::Mutex;
 use zlocm_hip_sys::*;
 
-/// What hipcc-compiled binaries registered: their fat binaries and, per kernel, host stub and device name.
+/// What hipcc-compiled binaries registered: per kernel, host stub and device name; per variable, its shadow.
 #[derive(Default)]
 pub struct Registry {
-    /// `__CudaFatBinaryWrapper` of each registered binary, as the address hipcc passed.
-    pub fat_binaries: Vec<usize>,
     /// (modules handle, host stub, device function name).
     pub functions: Vec<(usize, usize, String)>,
     /// (modules handle, host shadow variable, device variable name).
     pub vars: Vec<(usize, usize, String)>,
 }
 
-pub static REGISTRY: Mutex<Registry> =
-    Mutex::new(Registry { fat_binaries: Vec::new(), functions: Vec::new(), vars: Vec::new() });
+pub static REGISTRY: Mutex<Registry> = Mutex::new(Registry { functions: Vec::new(), vars: Vec::new() });
 
 /// # Safety
 /// `data` is a `__CudaFatBinaryWrapper` that outlives the program, as hipcc emits it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipRegisterFatBinary(data: *const c_void) -> *mut *mut c_void {
     call("__hipRegisterFatBinary", || {
-        REGISTRY.lock().unwrap().fat_binaries.push(data as usize);
         // The modules handle the binary passes back to __hipRegisterFunction and friends.
         Box::into_raw(Box::new(data as *mut c_void))
     })
@@ -137,9 +133,11 @@ pub unsafe extern "C" fn __hipUnregisterFatBinary(modules: *mut *mut c_void) {
     call("__hipUnregisterFatBinary", || {
         let mut r = REGISTRY.lock().unwrap();
         r.functions.retain(|(m, _, _)| *m != modules as usize);
+        r.vars.retain(|(m, _, _)| *m != modules as usize);
+        drop(r);
+        crate::kernel::Program::forget(modules as usize);
         if !modules.is_null() {
-            let data = unsafe { *Box::from_raw(modules) } as usize;
-            r.fat_binaries.retain(|d| *d != data);
+            drop(unsafe { Box::from_raw(modules) });
         }
     })
 }
@@ -282,7 +280,7 @@ pub struct DevicePropR0000 {
 /// architecture's name (950 for gfx950).
 fn properties_r0000(device: c_int) -> Result<DevicePropR0000, hipError_t> {
     let mut p = hipDeviceProp_tR0600::default();
-    let r = unsafe { crate::imp::hipGetDevicePropertiesR0600(&mut p, device) };
+    let r = crate::imp::hipGetDevicePropertiesR0600(Some(&mut p), device);
     if r != hipSuccess {
         return Err(r);
     }

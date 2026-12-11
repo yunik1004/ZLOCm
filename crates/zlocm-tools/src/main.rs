@@ -136,11 +136,12 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// ptxas's first error for `ptx`, if it rejects it.
-fn ptxas(ptx: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+/// ptxas run with `args` on `ptx` (from its standard input): its first error line, if it rejects it.
+fn run_ptxas(args: &[String], ptx: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use std::process::{Command, Stdio};
     let mut c = Command::new("ptxas")
-        .args(["-arch=sm_86", "-o", "/dev/null", "/dev/stdin"])
+        .args(args)
+        .arg("/dev/stdin")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
@@ -151,7 +152,39 @@ fn ptxas(ptx: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
         return Ok(None);
     }
     let err = String::from_utf8_lossy(&out.stderr);
-    let line = err.lines().find(|l| l.contains("error")).unwrap_or("ptxas failed").to_string();
+    Ok(Some(err.lines().find(|l| l.contains("error")).unwrap_or("ptxas failed").to_string()))
+}
+
+/// A kernel with the name of its file and its code object's image.
+type Job<'a> = (&'a str, std::sync::Arc<zlocm_loader::kernel::Image>, zlocm_loader::kernel::Kernel);
+
+/// Every kernel of `files`.
+fn kernels_of<'a>(files: &[&'a str]) -> Result<Vec<Job<'a>>, Box<dyn std::error::Error>> {
+    let mut jobs = Vec::new();
+    for f in files {
+        for co in objects(Path::new(f))? {
+            let image = std::sync::Arc::new(zlocm_loader::kernel::image(&co.data)?);
+            for k in zlocm_loader::kernel::kernels(&co.data)? {
+                jobs.push((*f, image.clone(), k));
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+/// Threads to work on: `ZLOCM_THREADS`, or one per core.
+fn threads() -> usize {
+    std::env::var("ZLOCM_THREADS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// ptxas's first error for `ptx`, if it rejects it.
+fn ptxas(ptx: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let Some(line) = run_ptxas(&["-arch=sm_86".into(), "-o".into(), "/dev/null".into()], ptx)? else {
+        return Ok(None);
+    };
     // Without the line number, so equal errors count together.
     let line = line.split_once(", line ").map(|(_, r)| r.split_once(';').map_or(r, |x| x.1)).unwrap_or(&line);
     Ok(Some(line.trim().to_string()))
@@ -162,24 +195,13 @@ fn coverage(files: &[&str], assemble: bool) -> Res {
     let verbose = std::env::var_os("ZLOCM_VERBOSE").is_some();
     let start = std::time::Instant::now();
     // Every kernel with its code object's image, translated on all cores.
-    let mut jobs = Vec::new();
-    for f in files {
-        for co in objects(Path::new(f))? {
-            let image = std::sync::Arc::new(zlocm_loader::kernel::image(&co.data)?);
-            for k in zlocm_loader::kernel::kernels(&co.data)? {
-                jobs.push((*f, image.clone(), k));
-            }
-        }
-    }
+    let jobs = kernels_of(files)?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let total = ptxas_budget();
     let budget = (Mutex::new(total), std::sync::Condvar::new());
     // Per kernel: the seconds its translation took, its PTX size and what stopped it (None: translated).
     let results = Mutex::new(Vec::<(f64, usize, String, Option<String>)>::new());
-    let threads = std::env::var("ZLOCM_THREADS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let threads = threads();
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
@@ -262,25 +284,16 @@ fn ptxas_version() -> Result<(u32, u32), Box<dyn std::error::Error>> {
 
 /// `ptx` compiled by `ptxas -c` for `sm_<sm>` to a relocatable cubin.
 fn ptxas_object(ptx: &str, sm: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use std::process::{Command, Stdio};
     let out = std::env::temp_dir().join(format!(
         "zlocm-precompile-{}-{:?}.o",
         std::process::id(),
         std::thread::current().id()
     ));
-    let mut c = Command::new("ptxas")
-        .args([format!("-arch=sm_{sm}"), "-c".into(), "-o".into(), out.display().to_string(), "/dev/stdin".into()])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
-    c.stdin.take().unwrap().write_all(ptx.as_bytes())?;
-    let done = c.wait_with_output()?;
+    let failed = run_ptxas(&[format!("-arch=sm_{sm}"), "-c".into(), "-o".into(), out.display().to_string()], ptx);
     let object = fs::read(&out);
     let _ = fs::remove_file(&out);
-    if !done.status.success() {
-        let err = String::from_utf8_lossy(&done.stderr);
-        return Err(err.lines().find(|l| l.contains("error")).unwrap_or("ptxas failed").to_string().into());
+    if let Some(e) = failed? {
+        return Err(e.into());
     }
     Ok(object?)
 }
@@ -293,25 +306,14 @@ fn precompile(files: &[&str]) -> Res {
     let max_kib: usize = std::env::var("ZLOCM_MAX_KIB").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let start = std::time::Instant::now();
     // The functions, once each by content: translated on all cores.
-    let mut jobs = Vec::new();
-    for f in files {
-        for co in objects(Path::new(f))? {
-            let image = std::sync::Arc::new(zlocm_loader::kernel::image(&co.data)?);
-            for k in zlocm_loader::kernel::kernels(&co.data)? {
-                jobs.push((image.clone(), k));
-            }
-        }
-    }
-    let threads = std::env::var("ZLOCM_THREADS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let jobs = kernels_of(files)?;
+    let threads = threads();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let functions = Mutex::new(BTreeMap::<String, String>::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                while let Some((image, k)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                while let Some((_, image, k)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let Ok(m) = zlocm_ptx::translate(k, image, profile, sm) else { continue };
                     for f in m.parts.into_iter().skip(1) {
                         let key = amdhip64::cache::object_key(&f, sm, version);

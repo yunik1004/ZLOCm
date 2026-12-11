@@ -53,12 +53,15 @@ ZLOCM_LOG=trace tools/run.sh IMAGE python script.py 2>&1 | grep '^zlocm:' | sort
 ## Implement a HIP function
 
 1. Print its generated signature: `tools/sig.py hipFoo`.
-2. Write `pub unsafe fn hipFoo(...)` with exactly that signature in the module of its area under
-   `crates/zlocm-hip/src/imp/` (`device`, `context`, `memory`, `stream`, ...). Use the helpers in `imp/ctx.rs`:
+2. Write `hipFoo(...)` with that signature in the module of its area under `crates/zlocm-hip/src/imp/` (`device`,
+   `context`, `memory`, `stream`, ...). A pointer to one value that must not be null (an output, or a struct read)
+   is taken as `Option<&mut T>` / `Option<&T>` (`entry::FromC` converts it): `let Some(p) = p else { return
+   hipErrorInvalidValue };`, then plain reads and writes. Without raw pointer or handle arguments left, it is a
+   `pub fn`; otherwise `pub unsafe fn`. Use the helpers in `imp/ctx.rs`:
    `ctx::bind()` for the driver with the current device's context made current, `cu!` for a CUDA call whose
    error is returned, `tri!` for a `Result<_, hipError_t>`.
 3. Add the name to the list in `crates/zlocm-hip/src/lib.rs`: `tools/implement.py hipFoo`. The macro fails to
-   compile if the name is not an exported declaration, and if the signatures differ.
+   compile if the name is not an exported declaration, and if the signatures differ (beyond those Options).
 4. Add a test to `tests/integration/hip_cuda.rs`, or to `tests/unit/zlocm-hip/` when no GPU is involved.
 5. A CUDA driver function not yet loaded goes into the `driver!` list in `crates/zlocm-cuda/src/lib.rs`, with
    its exported symbol name (`cuMemAlloc_v2`, not the header's `cuMemAlloc`).
@@ -85,6 +88,12 @@ histogram and the slowest kernels, with their PTX size).
 functions: about 600 MB for libtorch_hip.so, a few minutes of ptxas each), so that no process pays for them. It
 needs as much memory as ptxas does: run it in a memory-capped scope. `ZLOCM_MAX_KIB` leaves out larger functions;
 `ZLOCM_LIST_ONLY=DIR` lists those left to compile and writes their PTX to DIR.
+
+Functions and kernels over 16,000 lines of PTX are cut into pieces (`ZLOCM_RUN_LINES` sets the length). After
+changing the translation, `cargo test -p zlocm-ptx` checks that every test kernel cut in pieces of 7 and 40 lines is
+the uncut code once the pieces are put back, and `tools/test.sh` runs the kernel tests with pieces of 7 lines. Run
+new kernel code on the GPU under `compute-sanitizer --tool memcheck` first (`ZLOCM_CACHE=off`): it reports a bad
+access as an error instead of faulting the GPU.
 
 Debugging a kernel that runs but computes the wrong thing, in `tools/run.sh`:
 

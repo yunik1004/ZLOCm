@@ -6,29 +6,31 @@ use std::ffi::{c_uint, c_void};
 use zlocm_hip_sys::*;
 
 pub unsafe fn hipImportExternalMemory(
-    extMem_out: *mut hipExternalMemory_t,
+    extMem_out: Option<&mut hipExternalMemory_t>,
     memHandleDesc: *const hipExternalMemoryHandleDesc,
 ) -> hipError_t {
-    if extMem_out.is_null() || memHandleDesc.is_null() {
+    let Some(extMem_out) = extMem_out else { return hipErrorInvalidValue };
+    if memHandleDesc.is_null() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::bind());
-    cu!((d.cuImportExternalMemory)(extMem_out.cast(), memHandleDesc.cast()));
+    cu!((d.cuImportExternalMemory)(std::ptr::from_mut(extMem_out).cast(), memHandleDesc.cast()));
     hipSuccess
 }
 
 pub unsafe fn hipExternalMemoryGetMappedBuffer(
-    devPtr: *mut *mut c_void,
+    devPtr: Option<&mut *mut c_void>,
     extMem: hipExternalMemory_t,
     bufferDesc: *const hipExternalMemoryBufferDesc,
 ) -> hipError_t {
-    if devPtr.is_null() || bufferDesc.is_null() {
+    let Some(devPtr) = devPtr else { return hipErrorInvalidValue };
+    if bufferDesc.is_null() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuExternalMemoryGetMappedBuffer)(&mut p, extMem, bufferDesc.cast()));
-    unsafe { devPtr.write(p as usize as *mut c_void) };
+    *devPtr = p as usize as *mut c_void;
     hipSuccess
 }
 
@@ -39,14 +41,15 @@ pub unsafe fn hipDestroyExternalMemory(extMem: hipExternalMemory_t) -> hipError_
 }
 
 pub unsafe fn hipImportExternalSemaphore(
-    extSem_out: *mut hipExternalSemaphore_t,
+    extSem_out: Option<&mut hipExternalSemaphore_t>,
     semHandleDesc: *const hipExternalSemaphoreHandleDesc,
 ) -> hipError_t {
-    if extSem_out.is_null() || semHandleDesc.is_null() {
+    let Some(extSem_out) = extSem_out else { return hipErrorInvalidValue };
+    if semHandleDesc.is_null() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::bind());
-    cu!((d.cuImportExternalSemaphore)(extSem_out.cast(), semHandleDesc.cast()));
+    cu!((d.cuImportExternalSemaphore)(std::ptr::from_mut(extSem_out).cast(), semHandleDesc.cast()));
     hipSuccess
 }
 

@@ -61,29 +61,27 @@ pub unsafe fn hipGetErrorString(e: hipError_t) -> *const c_char {
     unsafe { hipGetErrorName(e) }
 }
 
-pub unsafe fn hipGetLastError() -> hipError_t {
+pub fn hipGetLastError() -> hipError_t {
     crate::entry::take_last_error()
 }
 
 /// The same as `hipGetLastError`: the error of the thread's last failed call, which this resets.
-pub unsafe fn hipExtGetLastError() -> hipError_t {
+pub fn hipExtGetLastError() -> hipError_t {
     crate::entry::take_last_error()
 }
 
-pub unsafe fn hipPeekAtLastError() -> hipError_t {
+pub fn hipPeekAtLastError() -> hipError_t {
     crate::entry::peek_last_error()
 }
 
-pub unsafe fn hipRuntimeGetVersion(v: *mut c_int) -> hipError_t {
-    if v.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { v.write(HIP_VERSION) };
+pub fn hipRuntimeGetVersion(v: Option<&mut c_int>) -> hipError_t {
+    let Some(v) = v else { return hipErrorInvalidValue };
+    *v = HIP_VERSION;
     hipSuccess
 }
 
-pub unsafe fn hipDriverGetVersion(v: *mut c_int) -> hipError_t {
-    unsafe { hipRuntimeGetVersion(v) }
+pub fn hipDriverGetVersion(v: Option<&mut c_int>) -> hipError_t {
+    hipRuntimeGetVersion(v)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uchar, c_uint, c_void};
-use zlocm_cuda::{CUdeviceptr, pointer_attr};
+use zlocm_cuda::CUdeviceptr;
 use zlocm_hip_sys::*;
 
 fn dptr<T>(p: *const T) -> CUdeviceptr {
@@ -43,14 +43,12 @@ pub unsafe fn hipFree(ptr: *mut c_void) -> hipError_t {
     hipSuccess
 }
 
-pub unsafe fn hipMallocAsync(dev_ptr: *mut *mut c_void, size: usize, stream: hipStream_t) -> hipError_t {
-    if dev_ptr.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipMallocAsync(dev_ptr: Option<&mut *mut c_void>, size: usize, stream: hipStream_t) -> hipError_t {
+    let Some(dev_ptr) = dev_ptr else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAllocAsync)(&mut p, size, stream.cast()));
-    unsafe { dev_ptr.write(p as usize as *mut c_void) };
+    *dev_ptr = p as usize as *mut c_void;
     hipSuccess
 }
 
@@ -66,16 +64,14 @@ pub unsafe fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> hipError_t {
     hipSuccess
 }
 
-pub unsafe fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> hipError_t {
-    if ptr.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipHostMalloc(ptr: Option<&mut *mut c_void>, size: usize, flags: c_uint) -> hipError_t {
+    let Some(ptr) = ptr else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuMemHostAlloc)(ptr, size, HOST_ALLOC_DEFAULT | (flags & HOST_ALLOC_WRITE_COMBINED)));
     hipSuccess
 }
 
-pub unsafe fn hipMallocHost(ptr: *mut *mut c_void, size: usize) -> hipError_t {
+pub unsafe fn hipMallocHost(ptr: Option<&mut *mut c_void>, size: usize) -> hipError_t {
     unsafe { hipHostMalloc(ptr, size, 0) }
 }
 
@@ -105,43 +101,41 @@ pub unsafe fn hipHostUnregister(hostPtr: *mut c_void) -> hipError_t {
     hipSuccess
 }
 
-pub unsafe fn hipHostGetDevicePointer(devPtr: *mut *mut c_void, hstPtr: *mut c_void, _flags: c_uint) -> hipError_t {
+pub unsafe fn hipHostGetDevicePointer(
+    devPtr: Option<&mut *mut c_void>,
+    hstPtr: *mut c_void,
+    _flags: c_uint,
+) -> hipError_t {
+    let Some(devPtr) = devPtr else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemHostGetDevicePointer_v2)(&mut p, hstPtr, 0));
-    unsafe { devPtr.write(p as usize as *mut c_void) };
+    *devPtr = p as usize as *mut c_void;
     hipSuccess
 }
 
-pub unsafe fn hipPointerGetAttributes(attributes: *mut hipPointerAttribute_t, ptr: *const c_void) -> hipError_t {
-    if attributes.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipPointerGetAttributes(
+    attributes: Option<&mut hipPointerAttribute_t>,
+    ptr: *const c_void,
+) -> hipError_t {
+    let Some(attributes) = attributes else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    let p = dptr(ptr);
-    let (mut ty, mut device, mut managed): (c_uint, c_int, c_int) = (0, 0, 0);
-    let (mut dev_ptr, mut host_ptr): (*mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let i = tri!(super::copy::pointer_info(d, dptr(ptr)));
     let mut out = hipPointerAttribute_t::default();
     // Memory CUDA does not know is unregistered host memory, which HIP reports without an error.
-    if unsafe { (d.cuPointerGetAttribute)((&raw mut ty).cast(), pointer_attr::MEMORY_TYPE, p) } == 0 {
-        unsafe {
-            (d.cuPointerGetAttribute)((&raw mut device).cast(), pointer_attr::DEVICE_ORDINAL, p);
-            (d.cuPointerGetAttribute)((&raw mut managed).cast(), pointer_attr::IS_MANAGED, p);
-            (d.cuPointerGetAttribute)((&raw mut dev_ptr).cast(), pointer_attr::DEVICE_POINTER, p);
-            (d.cuPointerGetAttribute)((&raw mut host_ptr).cast(), pointer_attr::HOST_POINTER, p);
-        }
-        out.type_ = match (managed, ty) {
+    if i.memory_type != 0 {
+        out.type_ = match (i.managed, i.memory_type) {
             (1, _) => hipMemoryTypeManaged,
             (_, 1) => hipMemoryTypeHost,
             (_, 2) => hipMemoryTypeDevice,
             _ => hipMemoryTypeUnregistered,
         };
-        out.device = device;
-        out.isManaged = managed;
-        out.devicePointer = dev_ptr;
-        out.hostPointer = host_ptr;
+        out.device = i.device;
+        out.isManaged = i.managed;
+        out.devicePointer = i.device_pointer as usize as *mut c_void;
+        out.hostPointer = i.host_pointer as *mut c_void;
     }
-    unsafe { attributes.write(out) };
+    *attributes = out;
     hipSuccess
 }
 

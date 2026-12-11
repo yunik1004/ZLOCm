@@ -1,8 +1,8 @@
 //! After ZLUDA's `cuda_macros`: the generated declarations (`zlocm-hip-sys/src/hip.rs`,
 //! `zlocm-blas-sys/src/blas.rs`) are the single list of entry points. `hip_entry_points!` and
 //! `blas_entry_points!` emit one `extern "C"` definition per function the real library exports (the export lists
-//! beside the declarations): a call into the implementing module for the names listed, an unimplemented stub for
-//! the rest.
+//! beside the declarations): a call into the implementing module for the names listed (each argument converted by
+//! `entry::FromC`, so a pointer may be taken as a reference), an unimplemented stub for the rest.
 //! `hip_error_names!` emits the `hipError_t` name table.
 
 use proc_macro::TokenStream;
@@ -148,7 +148,10 @@ fn entry_points(
                 })
                 .collect();
             let body = if implemented.contains(&name) {
-                quote!(crate::entry::call::<#ret>(#name, || unsafe { #imp::#ident(#(#args),*) }))
+                // Each argument as the implementation takes it (`entry::FromC`).
+                quote!(crate::entry::call::<#ret>(#name, || unsafe {
+                    #imp::#ident(#(crate::entry::FromC::from_c(#args)),*)
+                }))
             } else if unsupported.contains(&name) {
                 assert!(ret.to_string() == "hipError_t", "{name} is listed as unsupported but returns {ret}");
                 quote!({ #(let _ = #args;)* crate::entry::call::<#ret>(#name, || hipErrorNotSupported) })

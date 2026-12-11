@@ -6,36 +6,33 @@ use std::ffi::{c_char, c_int, c_uint};
 use zlocm_cuda::attr;
 use zlocm_hip_sys::*;
 
-pub unsafe fn hipInit(_flags: c_uint) -> hipError_t {
+pub fn hipInit(_flags: c_uint) -> hipError_t {
     tri!(ctx::initialized());
     hipSuccess
 }
 
-pub unsafe fn hipGetDeviceCount(count: *mut c_int) -> hipError_t {
-    if count.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub fn hipGetDeviceCount(count: Option<&mut c_int>) -> hipError_t {
+    let Some(count) = count else { return hipErrorInvalidValue };
     let n = ctx::device_count();
-    unsafe { count.write(n) };
+    *count = n;
     if n == 0 { hipErrorNoDevice } else { hipSuccess }
 }
 
-pub unsafe fn hipSetDevice(deviceId: c_int) -> hipError_t {
+pub fn hipSetDevice(deviceId: c_int) -> hipError_t {
     tri!(ctx::set_current(deviceId));
     hipSuccess
 }
 
-pub unsafe fn hipGetDevice(deviceId: *mut c_int) -> hipError_t {
-    if deviceId.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { deviceId.write(ctx::current()) };
+pub fn hipGetDevice(deviceId: Option<&mut c_int>) -> hipError_t {
+    let Some(deviceId) = deviceId else { return hipErrorInvalidValue };
+    *deviceId = ctx::current();
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGet(device: *mut hipDevice_t, ordinal: c_int) -> hipError_t {
+pub fn hipDeviceGet(device: Option<&mut hipDevice_t>, ordinal: c_int) -> hipError_t {
+    let Some(device) = device else { return hipErrorInvalidValue };
     tri!(ctx::check_device(ordinal));
-    unsafe { device.write(ordinal) };
+    *device = ordinal;
     hipSuccess
 }
 
@@ -62,13 +59,16 @@ pub unsafe fn hipDeviceTotalMem(bytes: *mut usize, device: hipDevice_t) -> hipEr
     hipSuccess
 }
 
-pub unsafe fn hipDeviceSynchronize() -> hipError_t {
+pub fn hipDeviceSynchronize() -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuCtxSynchronize)());
     hipSuccess
 }
 
 pub unsafe fn hipDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, device: hipDevice_t) -> hipError_t {
+    if major.is_null() || minor.is_null() {
+        return hipErrorInvalidValue;
+    }
     let p = tri!(properties(device));
     unsafe {
         major.write(p.major);
@@ -194,18 +194,14 @@ fn arch_version(name: &str) -> (c_int, c_int) {
     (major.parse().unwrap_or(0), rest[..1].parse().unwrap_or(0))
 }
 
-pub unsafe fn hipGetDevicePropertiesR0600(prop: *mut hipDeviceProp_tR0600, deviceId: c_int) -> hipError_t {
-    if prop.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { prop.write(tri!(properties(deviceId))) };
+pub fn hipGetDevicePropertiesR0600(prop: Option<&mut hipDeviceProp_tR0600>, deviceId: c_int) -> hipError_t {
+    let Some(prop) = prop else { return hipErrorInvalidValue };
+    *prop = tri!(properties(deviceId));
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGetAttribute(pi: *mut c_int, attr: hipDeviceAttribute_t, deviceId: c_int) -> hipError_t {
-    if pi.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t, deviceId: c_int) -> hipError_t {
+    let Some(pi) = pi else { return hipErrorInvalidValue };
     let p = tri!(properties(deviceId));
     let v = match attr {
         hipDeviceAttributeEccEnabled => p.ECCEnabled,
@@ -252,7 +248,7 @@ pub unsafe fn hipDeviceGetAttribute(pi: *mut c_int, attr: hipDeviceAttribute_t, 
             return crate::entry::unimplemented(&format!("hipDeviceGetAttribute({attr})"));
         }
     };
-    unsafe { pi.write(v) };
+    *pi = v;
     hipSuccess
 }
 
@@ -260,14 +256,14 @@ pub unsafe fn hipDeviceGetAttribute(pi: *mut c_int, attr: hipDeviceAttribute_t, 
 #[path = "../../../../tests/unit/zlocm-hip/imp/device.rs"]
 mod tests;
 
-pub unsafe fn hipDeviceEnablePeerAccess(peerDeviceId: c_int, flags: c_uint) -> hipError_t {
+pub fn hipDeviceEnablePeerAccess(peerDeviceId: c_int, flags: c_uint) -> hipError_t {
     let d = tri!(ctx::bind());
     let peer = tri!(ctx::primary(d, peerDeviceId));
     cu!((d.cuCtxEnablePeerAccess)(peer, flags));
     hipSuccess
 }
 
-pub unsafe fn hipDeviceDisablePeerAccess(peerDeviceId: c_int) -> hipError_t {
+pub fn hipDeviceDisablePeerAccess(peerDeviceId: c_int) -> hipError_t {
     let d = tri!(ctx::bind());
     let peer = tri!(ctx::primary(d, peerDeviceId));
     cu!((d.cuCtxDisablePeerAccess)(peer));
@@ -275,15 +271,13 @@ pub unsafe fn hipDeviceDisablePeerAccess(peerDeviceId: c_int) -> hipError_t {
 }
 
 /// HIP's peer attributes are CUDA's, numbered from 0 instead of 1.
-pub unsafe fn hipDeviceGetP2PAttribute(
-    value: *mut c_int,
+pub fn hipDeviceGetP2PAttribute(
+    value: Option<&mut c_int>,
     a: hipDeviceP2PAttr,
     srcDevice: c_int,
     dstDevice: c_int,
 ) -> hipError_t {
-    if value.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(value) = value else { return hipErrorInvalidValue };
     let d = tri!(ctx::initialized());
     cu!((d.cuDeviceGetP2PAttribute)(value, a as c_int + 1, srcDevice, dstDevice));
     hipSuccess
@@ -291,15 +285,14 @@ pub unsafe fn hipDeviceGetP2PAttribute(
 
 /// The link between two devices: hop count 1 and link type `HSA_AMD_LINK_INFO_TYPE_PCIE` (0) for any two distinct
 /// devices that can reach each other.
-pub unsafe fn hipExtGetLinkTypeAndHopCount(
+pub fn hipExtGetLinkTypeAndHopCount(
     device1: c_int,
     device2: c_int,
-    linktype: *mut u32,
-    hopcount: *mut u32,
+    linktype: Option<&mut u32>,
+    hopcount: Option<&mut u32>,
 ) -> hipError_t {
-    if linktype.is_null() || hopcount.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(linktype) = linktype else { return hipErrorInvalidValue };
+    let Some(hopcount) = hopcount else { return hipErrorInvalidValue };
     tri!(ctx::check_device(device1));
     tri!(ctx::check_device(device2));
     let mut can = 0;
@@ -310,15 +303,14 @@ pub unsafe fn hipExtGetLinkTypeAndHopCount(
     if device1 == device2 || can == 0 {
         return hipErrorInvalidValue;
     }
-    unsafe {
-        linktype.write(0);
-        hopcount.write(1);
-    }
+    *linktype = 0;
+    *hopcount = 1;
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGetByPCIBusId(device: *mut c_int, pciBusId: *const c_char) -> hipError_t {
-    if device.is_null() || pciBusId.is_null() {
+pub unsafe fn hipDeviceGetByPCIBusId(device: Option<&mut c_int>, pciBusId: *const c_char) -> hipError_t {
+    let Some(device) = device else { return hipErrorInvalidValue };
+    if pciBusId.is_null() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::initialized());
@@ -327,63 +319,55 @@ pub unsafe fn hipDeviceGetByPCIBusId(device: *mut c_int, pciBusId: *const c_char
 }
 
 /// Limit numbers (stack size, printf FIFO, malloc heap) are CUDA's.
-pub unsafe fn hipDeviceSetLimit(limit: hipLimit_t, value: usize) -> hipError_t {
+pub fn hipDeviceSetLimit(limit: hipLimit_t, value: usize) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuCtxSetLimit)(limit as c_int, value));
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGetLimit(pValue: *mut usize, limit: hipLimit_t) -> hipError_t {
-    if pValue.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub fn hipDeviceGetLimit(pValue: Option<&mut usize>, limit: hipLimit_t) -> hipError_t {
+    let Some(pValue) = pValue else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuCtxGetLimit)(pValue, limit as c_int));
     hipSuccess
 }
 
 /// Cache preferences are CUDA's numbers.
-pub unsafe fn hipDeviceSetCacheConfig(cacheConfig: hipFuncCache_t) -> hipError_t {
+pub fn hipDeviceSetCacheConfig(cacheConfig: hipFuncCache_t) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuCtxSetCacheConfig)(cacheConfig as c_int));
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGetCacheConfig(cacheConfig: *mut hipFuncCache_t) -> hipError_t {
-    if cacheConfig.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub fn hipDeviceGetCacheConfig(cacheConfig: Option<&mut hipFuncCache_t>) -> hipError_t {
+    let Some(cacheConfig) = cacheConfig else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuCtxGetCacheConfig)(cacheConfig.cast()));
+    cu!((d.cuCtxGetCacheConfig)(std::ptr::from_mut(cacheConfig).cast()));
     hipSuccess
 }
 
 /// Shared memory banks are 4 bytes wide on every NVIDIA GPU zlocm supports; other widths are accepted and ignored,
 /// as CUDA 12 does.
-pub unsafe fn hipDeviceSetSharedMemConfig(_config: hipSharedMemConfig) -> hipError_t {
+pub fn hipDeviceSetSharedMemConfig(_config: hipSharedMemConfig) -> hipError_t {
     tri!(ctx::bind());
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGetSharedMemConfig(pConfig: *mut hipSharedMemConfig) -> hipError_t {
-    if pConfig.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { pConfig.write(hipSharedMemBankSizeFourByte) };
+pub fn hipDeviceGetSharedMemConfig(pConfig: Option<&mut hipSharedMemConfig>) -> hipError_t {
+    let Some(pConfig) = pConfig else { return hipErrorInvalidValue };
+    *pConfig = hipSharedMemBankSizeFourByte;
     hipSuccess
 }
 
 /// Scheduling flags have CUDA's bits; they set the current device's primary context flags.
-pub unsafe fn hipSetDeviceFlags(flags: c_uint) -> hipError_t {
+pub fn hipSetDeviceFlags(flags: c_uint) -> hipError_t {
     let d = tri!(ctx::initialized());
     cu!((d.cuDevicePrimaryCtxSetFlags_v2)(ctx::current(), flags));
     hipSuccess
 }
 
-pub unsafe fn hipGetDeviceFlags(flags: *mut c_uint) -> hipError_t {
-    if flags.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub fn hipGetDeviceFlags(flags: Option<&mut c_uint>) -> hipError_t {
+    let Some(flags) = flags else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuCtxGetFlags)(flags));
     hipSuccess
@@ -391,18 +375,19 @@ pub unsafe fn hipGetDeviceFlags(flags: *mut c_uint) -> hipError_t {
 
 /// The device closest to the wanted properties: the current one when every device is the same architecture, as
 /// under zlocm, where all devices pretend to be one profile.
-pub unsafe fn hipChooseDeviceR0600(device: *mut c_int, prop: *const hipDeviceProp_tR0600) -> hipError_t {
-    if device.is_null() || prop.is_null() {
+pub unsafe fn hipChooseDeviceR0600(device: Option<&mut c_int>, prop: *const hipDeviceProp_tR0600) -> hipError_t {
+    let Some(device) = device else { return hipErrorInvalidValue };
+    if prop.is_null() {
         return hipErrorInvalidValue;
     }
     tri!(ctx::initialized());
-    unsafe { device.write(ctx::current()) };
+    *device = ctx::current();
     hipSuccess
 }
 
 /// Waits for the current device's work. The primary context stays (zlocm keeps one per device for the life of
 /// the process), so allocations are not freed.
-pub unsafe fn hipDeviceReset() -> hipError_t {
+pub fn hipDeviceReset() -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuCtxSynchronize)());
     hipSuccess
@@ -446,38 +431,36 @@ pub unsafe fn hipDeviceSetGraphMemAttribute(
     hipSuccess
 }
 
-pub unsafe fn hipDeviceGraphMemTrim(device: c_int) -> hipError_t {
+pub fn hipDeviceGraphMemTrim(device: c_int) -> hipError_t {
     tri!(ctx::check_device(device));
     let d = tri!(ctx::bind());
     cu!((d.cuDeviceGraphMemTrim)(device));
     hipSuccess
 }
 
-pub unsafe fn hipProfilerStart() -> hipError_t {
+pub fn hipProfilerStart() -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuProfilerStart)());
     hipSuccess
 }
 
-pub unsafe fn hipProfilerStop() -> hipError_t {
+pub fn hipProfilerStop() -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuProfilerStop)());
     hipSuccess
 }
 
-pub unsafe fn hipDrvGetErrorName(hipError: hipError_t, errorString: *mut *const c_char) -> hipError_t {
-    if errorString.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipDrvGetErrorName(hipError: hipError_t, errorString: Option<&mut *const c_char>) -> hipError_t {
+    let Some(errorString) = errorString else { return hipErrorInvalidValue };
     match super::errors::error_name(hipError) {
         Some(n) => {
-            unsafe { errorString.write(n.as_ptr()) };
+            *errorString = n.as_ptr();
             hipSuccess
         }
         None => hipErrorInvalidValue,
     }
 }
 
-pub unsafe fn hipDrvGetErrorString(hipError: hipError_t, errorString: *mut *const c_char) -> hipError_t {
+pub unsafe fn hipDrvGetErrorString(hipError: hipError_t, errorString: Option<&mut *const c_char>) -> hipError_t {
     unsafe { hipDrvGetErrorName(hipError, errorString) }
 }

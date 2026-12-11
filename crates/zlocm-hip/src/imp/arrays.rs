@@ -2,7 +2,7 @@
 //! and flags are CUDA's. Copies to and from arrays are CUDA 2D copies with an array side; array offsets and widths
 //! are in bytes, as in CUDA's runtime API.
 
-use super::copy::{per_thread, place};
+use super::copy::{per_thread, place, sync_per_thread};
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
 use zlocm_cuda::{CUarray, Memcpy2D, Memcpy3D, memory_type};
@@ -45,7 +45,17 @@ fn channel_desc(f: hipArray_Format, channels: c_uint) -> hipChannelFormatDesc {
     hipChannelFormatDesc { x: b(0), y: b(1), z: b(2), w: b(3), f: kind }
 }
 
-fn descriptor(array: hipArray_const_t) -> Result<HIP_ARRAY3D_DESCRIPTOR, hipError_t> {
+/// Bytes of one element of an array described by `a`: its format's, times its channels.
+pub(crate) fn element_bytes(a: &HIP_ARRAY3D_DESCRIPTOR) -> usize {
+    let bytes = match a.Format {
+        HIP_AD_FORMAT_UNSIGNED_INT8 | HIP_AD_FORMAT_SIGNED_INT8 => 1,
+        HIP_AD_FORMAT_UNSIGNED_INT16 | HIP_AD_FORMAT_SIGNED_INT16 | HIP_AD_FORMAT_HALF => 2,
+        _ => 4,
+    };
+    bytes * a.NumChannels.max(1) as usize
+}
+
+pub(crate) fn descriptor(array: hipArray_const_t) -> Result<HIP_ARRAY3D_DESCRIPTOR, hipError_t> {
     let d = ctx::bind()?;
     let mut desc = HIP_ARRAY3D_DESCRIPTOR::default();
     // SAFETY: CUDA_ARRAY3D_DESCRIPTOR is HIP_ARRAY3D_DESCRIPTOR.
@@ -55,21 +65,29 @@ fn descriptor(array: hipArray_const_t) -> Result<HIP_ARRAY3D_DESCRIPTOR, hipErro
     }
 }
 
-pub unsafe fn hipArrayCreate(pHandle: *mut hipArray_t, pAllocateArray: *const HIP_ARRAY_DESCRIPTOR) -> hipError_t {
-    if pHandle.is_null() || pAllocateArray.is_null() {
+pub unsafe fn hipArrayCreate(
+    pHandle: Option<&mut hipArray_t>,
+    pAllocateArray: *const HIP_ARRAY_DESCRIPTOR,
+) -> hipError_t {
+    let Some(pHandle) = pHandle else { return hipErrorInvalidValue };
+    if pAllocateArray.is_null() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::bind());
-    cu!((d.cuArrayCreate_v2)(pHandle.cast(), pAllocateArray.cast()));
+    cu!((d.cuArrayCreate_v2)(std::ptr::from_mut(pHandle).cast(), pAllocateArray.cast()));
     hipSuccess
 }
 
-pub unsafe fn hipArray3DCreate(array: *mut hipArray_t, pAllocateArray: *const HIP_ARRAY3D_DESCRIPTOR) -> hipError_t {
-    if array.is_null() || pAllocateArray.is_null() {
+pub unsafe fn hipArray3DCreate(
+    array: Option<&mut hipArray_t>,
+    pAllocateArray: *const HIP_ARRAY3D_DESCRIPTOR,
+) -> hipError_t {
+    let Some(array) = array else { return hipErrorInvalidValue };
+    if pAllocateArray.is_null() {
         return hipErrorInvalidValue;
     }
     let d = tri!(ctx::bind());
-    cu!((d.cuArray3DCreate_v2)(array.cast(), pAllocateArray.cast()));
+    cu!((d.cuArray3DCreate_v2)(std::ptr::from_mut(array).cast(), pAllocateArray.cast()));
     hipSuccess
 }
 
@@ -83,20 +101,22 @@ pub unsafe fn hipFreeArray(array: hipArray_t) -> hipError_t {
     unsafe { hipArrayDestroy(array) }
 }
 
-pub unsafe fn hipArrayGetDescriptor(pArrayDescriptor: *mut HIP_ARRAY_DESCRIPTOR, array: hipArray_t) -> hipError_t {
-    if pArrayDescriptor.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipArrayGetDescriptor(
+    pArrayDescriptor: Option<&mut HIP_ARRAY_DESCRIPTOR>,
+    array: hipArray_t,
+) -> hipError_t {
+    let Some(pArrayDescriptor) = pArrayDescriptor else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuArrayGetDescriptor_v2)(pArrayDescriptor.cast(), array.cast()));
+    cu!((d.cuArrayGetDescriptor_v2)(std::ptr::from_mut(pArrayDescriptor).cast(), array.cast()));
     hipSuccess
 }
 
-pub unsafe fn hipArray3DGetDescriptor(pArrayDescriptor: *mut HIP_ARRAY3D_DESCRIPTOR, array: hipArray_t) -> hipError_t {
-    if pArrayDescriptor.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { pArrayDescriptor.write(tri!(descriptor(array))) };
+pub unsafe fn hipArray3DGetDescriptor(
+    pArrayDescriptor: Option<&mut HIP_ARRAY3D_DESCRIPTOR>,
+    array: hipArray_t,
+) -> hipError_t {
+    let Some(pArrayDescriptor) = pArrayDescriptor else { return hipErrorInvalidValue };
+    *pArrayDescriptor = tri!(descriptor(array));
     hipSuccess
 }
 
@@ -121,23 +141,15 @@ pub unsafe fn hipArrayGetInfo(
     hipSuccess
 }
 
-pub unsafe fn hipGetChannelDesc(desc: *mut hipChannelFormatDesc, array: hipArray_const_t) -> hipError_t {
-    if desc.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipGetChannelDesc(desc: Option<&mut hipChannelFormatDesc>, array: hipArray_const_t) -> hipError_t {
+    let Some(desc) = desc else { return hipErrorInvalidValue };
     let a = tri!(descriptor(array));
-    unsafe { desc.write(channel_desc(a.Format, a.NumChannels)) };
+    *desc = channel_desc(a.Format, a.NumChannels);
     hipSuccess
 }
 
 /// The description of `x`, `y`, `z`, `w` bits per channel of kind `f`; computes, so it never fails.
-pub unsafe fn hipCreateChannelDesc(
-    x: c_int,
-    y: c_int,
-    z: c_int,
-    w: c_int,
-    f: hipChannelFormatKind,
-) -> hipChannelFormatDesc {
+pub fn hipCreateChannelDesc(x: c_int, y: c_int, z: c_int, w: c_int, f: hipChannelFormatKind) -> hipChannelFormatDesc {
     hipChannelFormatDesc { x, y, z, w, f }
 }
 
@@ -158,51 +170,54 @@ fn array_3d(
 }
 
 pub unsafe fn hipMallocArray(
-    array: *mut hipArray_t,
-    desc: *const hipChannelFormatDesc,
+    array: Option<&mut hipArray_t>,
+    desc: Option<&hipChannelFormatDesc>,
     width: usize,
     height: usize,
     flags: c_uint,
 ) -> hipError_t {
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(desc) = desc else { return hipErrorInvalidValue };
     let a = tri!(array_3d(desc, hipExtent { width, height, depth: 0 }, flags));
     unsafe { hipArray3DCreate(array, &a) }
 }
 
 pub unsafe fn hipMalloc3DArray(
-    array: *mut hipArray_t,
-    desc: *const hipChannelFormatDesc,
+    array: Option<&mut hipArray_t>,
+    desc: Option<&hipChannelFormatDesc>,
     extent: hipExtent,
     flags: c_uint,
 ) -> hipError_t {
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(desc) = desc else { return hipErrorInvalidValue };
     let a = tri!(array_3d(desc, extent, flags));
     unsafe { hipArray3DCreate(array, &a) }
 }
 
 pub unsafe fn hipMipmappedArrayCreate(
-    pHandle: *mut hipMipmappedArray_t,
-    pMipmappedArrayDesc: *mut HIP_ARRAY3D_DESCRIPTOR,
+    pHandle: Option<&mut hipMipmappedArray_t>,
+    pMipmappedArrayDesc: Option<&mut HIP_ARRAY3D_DESCRIPTOR>,
     numMipmapLevels: c_uint,
 ) -> hipError_t {
-    if pHandle.is_null() || pMipmappedArrayDesc.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(pHandle) = pHandle else { return hipErrorInvalidValue };
+    let Some(pMipmappedArrayDesc) = pMipmappedArrayDesc else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuMipmappedArrayCreate)(pHandle.cast(), pMipmappedArrayDesc.cast(), numMipmapLevels));
+    cu!((d.cuMipmappedArrayCreate)(
+        std::ptr::from_mut(pHandle).cast(),
+        std::ptr::from_mut(pMipmappedArrayDesc).cast(),
+        numMipmapLevels
+    ));
     hipSuccess
 }
 
 pub unsafe fn hipMallocMipmappedArray(
-    mipmappedArray: *mut hipMipmappedArray_t,
-    desc: *const hipChannelFormatDesc,
+    mipmappedArray: Option<&mut hipMipmappedArray_t>,
+    desc: Option<&hipChannelFormatDesc>,
     extent: hipExtent,
     numLevels: c_uint,
     flags: c_uint,
 ) -> hipError_t {
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(desc) = desc else { return hipErrorInvalidValue };
     let mut a = tri!(array_3d(desc, extent, flags));
-    unsafe { hipMipmappedArrayCreate(mipmappedArray, &mut a, numLevels) }
+    unsafe { hipMipmappedArrayCreate(mipmappedArray, Some(&mut a), numLevels) }
 }
 
 pub unsafe fn hipMipmappedArrayDestroy(hMipmappedArray: hipMipmappedArray_t) -> hipError_t {
@@ -216,20 +231,18 @@ pub unsafe fn hipFreeMipmappedArray(mipmappedArray: hipMipmappedArray_t) -> hipE
 }
 
 pub unsafe fn hipMipmappedArrayGetLevel(
-    pLevelArray: *mut hipArray_t,
+    pLevelArray: Option<&mut hipArray_t>,
     hMipMappedArray: hipMipmappedArray_t,
     level: c_uint,
 ) -> hipError_t {
-    if pLevelArray.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(pLevelArray) = pLevelArray else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuMipmappedArrayGetLevel)(pLevelArray.cast(), hMipMappedArray.cast(), level));
+    cu!((d.cuMipmappedArrayGetLevel)(std::ptr::from_mut(pLevelArray).cast(), hMipMappedArray.cast(), level));
     hipSuccess
 }
 
 pub unsafe fn hipGetMipmappedArrayLevel(
-    levelArray: *mut hipArray_t,
+    levelArray: Option<&mut hipArray_t>,
     mipmappedArray: hipMipmappedArray_const_t,
     level: c_uint,
 ) -> hipError_t {
@@ -350,14 +363,7 @@ pub unsafe fn hipMemcpy2DFromArrayAsync(
 
 /// The `_spt` copies run on the per-thread stream and wait for it.
 fn on_per_thread(c: &Memcpy2D) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = run(c, Some(s));
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| run(c, Some(s)))
 }
 
 pub unsafe fn hipMemcpy2DToArray_spt(
@@ -440,11 +446,7 @@ fn copy_linear(
     stream: Option<zlocm_cuda::CUstream>,
 ) -> hipError_t {
     let a = tri!(descriptor(array));
-    let element = match a.Format {
-        HIP_AD_FORMAT_UNSIGNED_INT8 | HIP_AD_FORMAT_SIGNED_INT8 => 1,
-        HIP_AD_FORMAT_UNSIGNED_INT16 | HIP_AD_FORMAT_SIGNED_INT16 | HIP_AD_FORMAT_HALF => 2,
-        _ => 4,
-    } * a.NumChannels.max(1) as usize;
+    let element = element_bytes(&a);
     let row = a.Width * element;
     let (mut x, mut y, mut done) = (x, y, 0);
     while done < count {
@@ -498,14 +500,7 @@ pub unsafe fn hipMemcpyFromArray_spt(
     count: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = copy_linear(src, wOffsetSrc, hOffset, dst, count, false, Some(s));
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| copy_linear(src, wOffsetSrc, hOffset, dst, count, false, Some(s)))
 }
 
 pub unsafe fn hipMemcpyAtoA(
@@ -622,17 +617,15 @@ pub unsafe fn hipGraphicsUnmapResources(
 }
 
 pub unsafe fn hipGraphicsResourceGetMappedPointer(
-    devPtr: *mut *mut c_void,
+    devPtr: Option<&mut *mut c_void>,
     size: *mut usize,
     resource: hipGraphicsResource_t,
 ) -> hipError_t {
-    if devPtr.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(devPtr) = devPtr else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuGraphicsResourceGetMappedPointer_v2)(&mut p, size, resource.cast()));
-    unsafe { devPtr.write(p as usize as *mut c_void) };
+    *devPtr = p as usize as *mut c_void;
     hipSuccess
 }
 
@@ -686,13 +679,7 @@ pub unsafe fn hipMemcpy3DBatchAsync(
             .find(|o| o.type_ == hipMemcpyOperandTypeArray)
             .map(|o| unsafe { o.op.array.array })
             .and_then(|a| descriptor(a).ok())
-            .map(|a| {
-                (match a.Format {
-                    HIP_AD_FORMAT_UNSIGNED_INT8 | HIP_AD_FORMAT_SIGNED_INT8 => 1,
-                    HIP_AD_FORMAT_UNSIGNED_INT16 | HIP_AD_FORMAT_SIGNED_INT16 | HIP_AD_FORMAT_HALF => 2,
-                    _ => 4,
-                }) * a.NumChannels.max(1) as usize
-            })
+            .map(|a| element_bytes(&a))
             .unwrap_or(1);
         let fail = |e: hipError_t| {
             if !failIdx.is_null() {
@@ -740,15 +727,13 @@ pub unsafe fn hipMemcpy3DBatchAsync(
 }
 
 /// The widest 1D texture over linear memory of `desc`'s format: CUDA's limit for the device.
-pub unsafe fn hipDeviceGetTexture1DLinearMaxWidth(
-    max_width: *mut usize,
-    desc: *const hipChannelFormatDesc,
+pub fn hipDeviceGetTexture1DLinearMaxWidth(
+    max_width: Option<&mut usize>,
+    desc: Option<&hipChannelFormatDesc>,
     device: c_int,
 ) -> hipError_t {
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return hipErrorInvalidValue };
-    if max_width.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(max_width) = max_width else { return hipErrorInvalidValue };
+    let Some(desc) = desc else { return hipErrorInvalidValue };
     let (f, channels) = tri!(format(desc));
     tri!(ctx::check_device(device));
     let d = tri!(ctx::bind());

@@ -346,7 +346,7 @@ macro_rules! plain {
     };
 }
 
-/// Batched hipBLAS functions that cuBLAS has only one at a time: `hipblasX(params) [count, arrays, converted]
+/// Batched hipBLAS functions that cuBLAS has only one at a time: `hipblasX(params) [count; arrays; converted]
 /// => cublasY(types) |b| (arguments of batch b)` calls `cublasY` once per batch, in order on the handle's stream.
 /// The arrays of pointers (in device memory) are read first; strided operands are offset in the arguments.
 macro_rules! batched {
@@ -387,7 +387,7 @@ macro_rules! batched {
     };
 }
 
-/// Batched functions on zlocm's own unbatched function: `hipblasX(params) [count, arrays] => hipblasY |b|
+/// Batched functions on zlocm's own unbatched function: `hipblasX(params) [count; arrays] => hipblasY |b|
 /// (arguments of batch b)`.
 macro_rules! batched_own {
     ($(
@@ -421,8 +421,8 @@ macro_rules! batched_own {
     };
 }
 
-/// The CUDA driver functions for zlocm's own copies and scratch memory: batched calls read pointer arrays,
-/// unbatched LAPACK-like calls write them.
+/// The CUDA driver functions zlocm's BLAS libraries use: copies and scratch memory (batched calls read pointer
+/// arrays, unbatched LAPACK-like calls write them), events, and loading and launching their own kernels.
 pub(crate) struct Driver {
     pub(crate) copy: unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> c_int,
     pub(crate) upload: unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int,

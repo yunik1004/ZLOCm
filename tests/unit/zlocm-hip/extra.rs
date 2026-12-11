@@ -38,8 +38,6 @@ fn registered_functions_go_with_their_binary() {
             |r: &Registry| r.functions.iter().any(|(m, h, n)| *m == modules as usize && *h == 0x1234 && n == "kernel");
         assert!(has(&REGISTRY.lock().unwrap()));
         __hipUnregisterFatBinary(modules);
-        let r = REGISTRY.lock().unwrap();
-        assert!(!has(&r));
-        assert!(!r.fat_binaries.contains(&(WRAPPER.as_ptr() as usize)));
+        assert!(!has(&REGISTRY.lock().unwrap()));
     }
 }

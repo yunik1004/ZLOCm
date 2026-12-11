@@ -1,7 +1,8 @@
-//! Kernels: from a host stub or a module function to the gfx950 kernel, its PTX translation loaded into the CUDA
-//! context, and its launch. A program is one code object's kernels; translations are made on first launch and
-//! kept per program, kernel and device. `ZLOCM_DUMP=DIR` writes each code object a launch needed to
-//! `DIR/<hash>.co`, and the PTX of each kernel translated to `DIR/<hash>-<kernel>.ptx`.
+//! Kernels: from a host stub or a module function to the AMD GPU kernel (of the architecture `ZLOCM_ARCH` picks),
+//! its PTX translation loaded into the CUDA context, and its launch. A program is one code object's kernels;
+//! translations are made on first launch and kept per program, kernel and device. `ZLOCM_DUMP=DIR` writes each code
+//! object a launch needed to `DIR/<hash>.co`, and the PTX of each kernel translated to
+//! `DIR/<hash>-<name prefix>-<name hash>.ptx`.
 
 use crate::extra::REGISTRY;
 use crate::imp::ctx;
@@ -51,6 +52,9 @@ pub struct Loaded {
 // SAFETY: CUDA module and function handles may be used from any thread.
 unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
+
+/// The program of each registered fat binary, by its modules handle.
+static FAT_BINARY_PROGRAMS: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
 
 impl Program {
     /// The kernels of the code object for the reported architecture among those in `image` (a code object,
@@ -128,6 +132,8 @@ impl Program {
             }
         };
         if r != zlocm_cuda::CUDA_SUCCESS {
+            // SAFETY: allocated above, and not handed out.
+            unsafe { (d.cuMemFree_v2)(base) };
             return Err(ctx::hip(r));
         }
         loaded.insert(dev, base);
@@ -142,8 +148,7 @@ impl Program {
 
     /// The program of the fat binary registered as `modules` (the handle `__hipRegisterFatBinary` returned).
     pub fn of_fat_binary(modules: usize) -> Result<Arc<Program>, hipError_t> {
-        static CACHE: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
-        if let Some(p) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&modules) {
+        if let Some(p) = FAT_BINARY_PROGRAMS.lock().unwrap().get_or_insert_with(HashMap::new).get(&modules) {
             return Ok(p.clone());
         }
         // SAFETY: `modules` came from __hipRegisterFatBinary, which boxed the wrapper pointer hipcc passed; the
@@ -154,8 +159,16 @@ impl Program {
         }
         let image = unsafe { image_at(wrapper.binary) }?;
         let p = Arc::new(Program::new(image)?);
-        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(modules, p.clone());
+        FAT_BINARY_PROGRAMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(modules, p.clone());
         Ok(p)
+    }
+
+    /// Drops the program of the fat binary registered as `modules`, which is being unregistered (its handle may be
+    /// reused for another).
+    pub fn forget(modules: usize) {
+        if let Some(c) = FAT_BINARY_PROGRAMS.lock().unwrap().as_mut() {
+            c.remove(&modules);
+        }
     }
 
     /// Translates and loads kernel `name` on the current device, once.
@@ -380,8 +393,14 @@ pub fn prepare(
         );
     }
     let threads = block.x as u64 * block.y as u64 * block.z as u64;
-    if threads == 0 || threads > k.max_flat_workgroup_size.max(1024) as u64 || grid.x == 0 || grid.y == 0 || grid.z == 0
-    {
+    // The kernel's own bound (its `amdgpu-flat-work-group-size`), within the device's 1024.
+    let limit = match k.max_flat_workgroup_size {
+        0 => 1024,
+        n => n.min(1024),
+    };
+    // The grid in work-items, which the dispatch packet holds in 32 bits.
+    let items = [grid.x as u64 * block.x as u64, grid.y as u64 * block.y as u64, grid.z as u64 * block.z as u64];
+    if threads == 0 || threads > limit as u64 || items.contains(&0) || items.iter().any(|&n| n > u32::MAX as u64) {
         return Err(hipErrorInvalidConfiguration);
     }
     let mut kernarg = vec![0u8; l.kernarg_bytes as usize];
@@ -391,6 +410,9 @@ pub fn prepare(
     };
     match args {
         Args::Pointers(p) => {
+            if p.is_null() && k.args.iter().any(|a| !a.hidden()) {
+                return Err(hipErrorInvalidValue);
+            }
             for (i, a) in k.args.iter().filter(|a| !a.hidden()).enumerate() {
                 // SAFETY: HIP's contract: `args[i]` points at explicit argument `i`, of the kernel's size for it.
                 let src = unsafe { *p.add(i) } as *const u8;
@@ -449,7 +471,7 @@ pub fn prepare(
     for (o, v) in [(4, block.x), (6, block.y), (8, block.z)] {
         packet[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
     }
-    for (o, v) in [(12, grid.x * block.x), (16, grid.y * block.y), (20, grid.z * block.z), (28, lds)] {
+    for (o, v) in [(12, items[0] as u32), (16, items[1] as u32), (20, items[2] as u32), (28, lds)] {
         packet[o..o + 4].copy_from_slice(&v.to_le_bytes());
     }
     l.allow_shared(d, lds)?;
@@ -513,8 +535,8 @@ impl Loaded {
         Ok(n)
     }
 
-    /// The workgroup size (a whole number of waves, at most `limit` when that is not 0) that keeps the most
-    /// work-items resident, preferring the larger on ties; and the grid that fills the device with it.
+    /// The grid that fills the device, and the workgroup size (a whole number of waves, at most `limit` when that is
+    /// not 0) that keeps the most work-items resident, preferring the larger on ties.
     pub fn potential_block_size(&self, dynamic: usize, limit: c_int) -> Result<(c_int, c_int), hipError_t> {
         let mut max = match self.kernel.max_flat_workgroup_size {
             0 => 1024,

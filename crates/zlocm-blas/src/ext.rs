@@ -582,13 +582,13 @@ struct Built {
 impl Drop for Built {
     fn drop(&mut self) {
         // SAFETY: descriptors this made, or null.
-        unsafe {
+        {
             if !self.desc.is_null() {
-                hipblasLtMatmulDescDestroy(self.desc);
+                unsafe { hipblasLtMatmulDescDestroy(self.desc) };
             }
             for l in self.layouts {
                 if !l.is_null() {
-                    hipblasLtMatrixLayoutDestroy(l);
+                    unsafe { hipblasLtMatrixLayoutDestroy(l) };
                 }
             }
         }
@@ -1787,27 +1787,9 @@ unsafe extern "C" fn problem_type_assign(this: Pimpl<ProblemType>, t: *const Pro
 
 export! { "_ZN13hipblaslt_ext10copyMatmulEP27hipblasLtMatmulDescOpaque_tS1_"
 fn copy_matmul(src: hipblasLtMatmulDesc_t, dst: hipblasLtMatmulDesc_t) -> Status {
-    // Every attribute both libraries have that this cuBLASLt reads back, as `src` holds it (8 bytes at most).
-    for attr in [
-        HIPBLASLT_MATMUL_DESC_TRANSA,
-        HIPBLASLT_MATMUL_DESC_TRANSB,
-        HIPBLASLT_MATMUL_DESC_EPILOGUE,
-        HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
-        HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
-        HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-        HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-        HIPBLASLT_MATMUL_DESC_C_SCALE_POINTER,
-        HIPBLASLT_MATMUL_DESC_D_SCALE_POINTER,
-        HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_POINTER,
-        HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER,
-        HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD,
-        HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_BATCH_STRIDE,
-        HIPBLASLT_MATMUL_DESC_POINTER_MODE,
-        HIPBLASLT_MATMUL_DESC_AMAX_D_POINTER,
-        HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE,
-        HIPBLASLT_MATMUL_DESC_A_SCALE_MODE,
-        HIPBLASLT_MATMUL_DESC_B_SCALE_MODE,
-    ] {
+    // Every attribute both libraries have (`convert::desc_attribute`) that this cuBLASLt reads back, as `src` holds
+    // it (8 bytes at most).
+    for attr in (0..=HIPBLASLT_MATMUL_DESC_MAX).filter(|a| crate::convert::desc_attribute(*a).is_some()) {
         // cuBLASLt reads back an attribute into a buffer of exactly its size, which a query with none gives.
         let (mut buf, mut n) = ([0u8; 8], 0usize);
         if hipblasLtMatmulDescGetAttribute(src, attr, buf.as_mut_ptr().cast(), 0, &mut n) != HIPBLAS_STATUS_SUCCESS

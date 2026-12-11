@@ -44,18 +44,19 @@ pub unsafe fn hipExtLaunchKernel(
     r
 }
 
-pub unsafe fn hipModuleLoadData(module: *mut hipModule_t, image: *const c_void) -> hipError_t {
-    if module.is_null() || image.is_null() {
+pub unsafe fn hipModuleLoadData(module: Option<&mut hipModule_t>, image: *const c_void) -> hipError_t {
+    let Some(module) = module else { return hipErrorInvalidValue };
+    if image.is_null() {
         return hipErrorInvalidValue;
     }
     let bytes = tri!(unsafe { kernel::image_at(image as *const u8) });
     let p = tri!(Program::new(bytes));
-    unsafe { *module = Arc::into_raw(Arc::new(p)) as hipModule_t };
+    *module = Arc::into_raw(Arc::new(p)) as hipModule_t;
     hipSuccess
 }
 
 pub unsafe fn hipModuleLoadDataEx(
-    module: *mut hipModule_t,
+    module: Option<&mut hipModule_t>,
     image: *const c_void,
     _numOptions: c_uint,
     _options: *mut hipJitOption,
@@ -64,11 +65,12 @@ pub unsafe fn hipModuleLoadDataEx(
     unsafe { hipModuleLoadData(module, image) }
 }
 
-pub unsafe fn hipModuleLoad(module: *mut hipModule_t, fname: *const c_char) -> hipError_t {
+pub unsafe fn hipModuleLoad(module: Option<&mut hipModule_t>, fname: *const c_char) -> hipError_t {
+    let Some(module) = module else { return hipErrorInvalidValue };
     let path = tri!(kernel::c_name(fname));
     let Ok(bytes) = std::fs::read(&path) else { return hipErrorFileNotFound };
     let p = tri!(Program::new(&bytes));
-    unsafe { *module = Arc::into_raw(Arc::new(p)) as hipModule_t };
+    *module = Arc::into_raw(Arc::new(p)) as hipModule_t;
     hipSuccess
 }
 
@@ -234,12 +236,10 @@ fn attributes(program: &Program, name: &str) -> Result<hipFuncAttributes, hipErr
     })
 }
 
-pub unsafe fn hipFuncGetAttributes(attr: *mut hipFuncAttributes, func: *const c_void) -> hipError_t {
-    if attr.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipFuncGetAttributes(attr: Option<&mut hipFuncAttributes>, func: *const c_void) -> hipError_t {
+    let Some(attr) = attr else { return hipErrorInvalidValue };
     let (program, name) = tri!(kernel::find(func));
-    unsafe { *attr = tri!(attributes(&program, &name)) };
+    *attr = tri!(attributes(&program, &name));
     hipSuccess
 }
 
@@ -276,21 +276,17 @@ pub unsafe fn hipModuleGetGlobal(
     hipSuccess
 }
 
-pub unsafe fn hipGetSymbolAddress(devPtr: *mut *mut c_void, symbol: *const c_void) -> hipError_t {
+pub unsafe fn hipGetSymbolAddress(devPtr: Option<&mut *mut c_void>, symbol: *const c_void) -> hipError_t {
+    let Some(devPtr) = devPtr else { return hipErrorInvalidValue };
     let (addr, _) = tri!(kernel::symbol(symbol));
-    if devPtr.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { *devPtr = addr as *mut c_void };
+    *devPtr = addr as *mut c_void;
     hipSuccess
 }
 
-pub unsafe fn hipGetSymbolSize(size: *mut usize, symbol: *const c_void) -> hipError_t {
+pub unsafe fn hipGetSymbolSize(size: Option<&mut usize>, symbol: *const c_void) -> hipError_t {
+    let Some(size) = size else { return hipErrorInvalidValue };
     let (_, n) = tri!(kernel::symbol(symbol));
-    if size.is_null() {
-        return hipErrorInvalidValue;
-    }
-    unsafe { *size = n };
+    *size = n;
     hipSuccess
 }
 
@@ -576,7 +572,7 @@ unsafe fn launch_each(list: *mut hipLaunchParams, n: c_int, cooperative: bool) -
     for k in 0..n as usize {
         let p = unsafe { &*list.add(k) };
         let mut device = saved;
-        if unsafe { super::hipStreamGetDevice(p.stream, &mut device) } == hipSuccess {
+        if unsafe { super::hipStreamGetDevice(p.stream, Some(&mut device)) } == hipSuccess {
             let _ = ctx::set_current(device);
         }
         r = unsafe {
@@ -633,11 +629,11 @@ fn cooperative(attrs: *const hipLaunchAttribute, n: c_uint) -> bool {
 }
 
 pub unsafe fn hipLaunchKernelExC(
-    config: *const hipLaunchConfig_t,
+    config: Option<&hipLaunchConfig_t>,
     fPtr: *const c_void,
     args: *mut *mut c_void,
 ) -> hipError_t {
-    let Some(c) = (unsafe { config.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(c) = config else { return hipErrorInvalidValue };
     let (program, name) = tri!(kernel::find(fPtr));
     let l = tri!(program.load(&name));
     let shared = c.dynamicSmemBytes as u32;
@@ -649,12 +645,12 @@ pub unsafe fn hipLaunchKernelExC(
 }
 
 pub unsafe fn hipDrvLaunchKernelEx(
-    config: *const HIP_LAUNCH_CONFIG,
+    config: Option<&HIP_LAUNCH_CONFIG>,
     f: hipFunction_t,
     params: *mut *mut c_void,
     extra: *mut *mut c_void,
 ) -> hipError_t {
-    let Some(c) = (unsafe { config.as_ref() }) else { return hipErrorInvalidValue };
+    let Some(c) = config else { return hipErrorInvalidValue };
     let func = tri!(function(f));
     let l = tri!(func.program.load(&func.name));
     let grid = dim3 { x: c.gridDimX, y: c.gridDimY, z: c.gridDimZ };
@@ -677,13 +673,11 @@ pub(crate) fn function<'a>(f: hipFunction_t) -> Result<&'a Function, hipError_t>
 }
 
 pub unsafe fn hipFuncGetAttribute(
-    value: *mut c_int,
+    value: Option<&mut c_int>,
     attrib: hipFunction_attribute,
     hfunc: hipFunction_t,
 ) -> hipError_t {
-    if value.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(value) = value else { return hipErrorInvalidValue };
     let func = tri!(function(hfunc));
     let a = tri!(attributes(&func.program, &func.name));
     let v = match attrib {
@@ -699,7 +693,7 @@ pub unsafe fn hipFuncGetAttribute(
         HIP_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => a.preferredShmemCarveout,
         _ => return hipErrorInvalidValue,
     };
-    unsafe { value.write(v) };
+    *value = v;
     hipSuccess
 }
 
@@ -730,41 +724,41 @@ pub unsafe fn hipKernelNameRefByPtr(hostFunction: *const c_void, _stream: hipStr
     }
 }
 
-pub unsafe fn hipGetFuncBySymbol(functionPtr: *mut hipFunction_t, symbolPtr: *const c_void) -> hipError_t {
-    if functionPtr.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipGetFuncBySymbol(functionPtr: Option<&mut hipFunction_t>, symbolPtr: *const c_void) -> hipError_t {
+    let Some(functionPtr) = functionPtr else { return hipErrorInvalidValue };
     let (program, name) = tri!(kernel::find(symbolPtr));
-    unsafe { functionPtr.write(Function { program, name }.into_handle()) };
+    *functionPtr = Function { program, name }.into_handle();
     hipSuccess
 }
 
-pub unsafe fn hipModuleGetFunctionCount(count: *mut c_uint, module: hipModule_t) -> hipError_t {
-    if count.is_null() || module.is_null() {
+pub unsafe fn hipModuleGetFunctionCount(count: Option<&mut c_uint>, module: hipModule_t) -> hipError_t {
+    let Some(count) = count else { return hipErrorInvalidValue };
+    if module.is_null() {
         return hipErrorInvalidValue;
     }
     // SAFETY: a live module handle.
     let program = unsafe { &*(module as *const Program) };
-    unsafe { count.write(program.kernels.len() as c_uint) };
+    *count = program.kernels.len() as c_uint;
     hipSuccess
 }
 
-pub unsafe fn hipModuleLoadFatBinary(module: *mut hipModule_t, fatbin: *const c_void) -> hipError_t {
+pub unsafe fn hipModuleLoadFatBinary(module: Option<&mut hipModule_t>, fatbin: *const c_void) -> hipError_t {
     unsafe { hipModuleLoadData(module, fatbin) }
 }
 
 pub unsafe fn hipOccupancyAvailableDynamicSMemPerBlock(
-    dynamicSmemSize: *mut usize,
+    dynamicSmemSize: Option<&mut usize>,
     f: *const c_void,
     numBlocks: c_int,
     blockSize: c_int,
 ) -> hipError_t {
-    if dynamicSmemSize.is_null() || blockSize <= 0 {
+    let Some(dynamicSmemSize) = dynamicSmemSize else { return hipErrorInvalidValue };
+    if blockSize <= 0 {
         return hipErrorInvalidValue;
     }
     let (program, name) = tri!(kernel::find(f));
     let l = tri!(program.load(&name));
-    unsafe { dynamicSmemSize.write(tri!(l.available_dynamic(numBlocks, blockSize as u32))) };
+    *dynamicSmemSize = tri!(l.available_dynamic(numBlocks, blockSize as u32));
     hipSuccess
 }
 
@@ -832,16 +826,14 @@ fn proc_address(symbol: *const c_char) -> Option<*mut c_void> {
 
 pub unsafe fn hipGetProcAddress(
     symbol: *const c_char,
-    pfn: *mut *mut c_void,
+    pfn: Option<&mut *mut c_void>,
     _hipVersion: c_int,
     _flags: u64,
     symbolStatus: *mut hipDriverProcAddressQueryResult,
 ) -> hipError_t {
-    if pfn.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(pfn) = pfn else { return hipErrorInvalidValue };
     let found = proc_address(symbol);
-    unsafe { pfn.write(found.unwrap_or(std::ptr::null_mut())) };
+    *pfn = found.unwrap_or(std::ptr::null_mut());
     if !symbolStatus.is_null() {
         let s = if found.is_some() { HIP_GET_PROC_ADDRESS_SUCCESS } else { HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND };
         unsafe { symbolStatus.write(s) };
@@ -851,15 +843,13 @@ pub unsafe fn hipGetProcAddress(
 
 pub unsafe fn hipGetDriverEntryPoint(
     symbol: *const c_char,
-    funcPtr: *mut *mut c_void,
+    funcPtr: Option<&mut *mut c_void>,
     _flags: c_ulonglong,
     driverStatus: *mut hipDriverEntryPointQueryResult,
 ) -> hipError_t {
-    if funcPtr.is_null() {
-        return hipErrorInvalidValue;
-    }
+    let Some(funcPtr) = funcPtr else { return hipErrorInvalidValue };
     let found = proc_address(symbol);
-    unsafe { funcPtr.write(found.unwrap_or(std::ptr::null_mut())) };
+    *funcPtr = found.unwrap_or(std::ptr::null_mut());
     if !driverStatus.is_null() {
         let s = if found.is_some() { hipDriverEntryPointSuccess } else { hipDriverEntryPointSymbolNotFound };
         unsafe { driverStatus.write(s) };
@@ -869,7 +859,7 @@ pub unsafe fn hipGetDriverEntryPoint(
 
 pub unsafe fn hipGetDriverEntryPoint_spt(
     symbol: *const c_char,
-    funcPtr: *mut *mut c_void,
+    funcPtr: Option<&mut *mut c_void>,
     flags: c_ulonglong,
     driverStatus: *mut hipDriverEntryPointQueryResult,
 ) -> hipError_t {
@@ -888,7 +878,8 @@ pub unsafe fn hipLibraryLoadData(
     _libraryOptionValues: *mut *mut c_void,
     _numLibraryOptions: c_uint,
 ) -> hipError_t {
-    unsafe { hipModuleLoadData(library.cast(), code) }
+    // SAFETY: a library is a module.
+    unsafe { hipModuleLoadData(library.cast::<hipModule_t>().as_mut(), code) }
 }
 
 pub unsafe fn hipLibraryLoadFromFile(
@@ -901,7 +892,8 @@ pub unsafe fn hipLibraryLoadFromFile(
     _libraryOptionValues: *mut *mut c_void,
     _numLibraryOptions: c_uint,
 ) -> hipError_t {
-    unsafe { hipModuleLoad(library.cast(), fileName) }
+    // SAFETY: a library is a module.
+    unsafe { hipModuleLoad(library.cast::<hipModule_t>().as_mut(), fileName) }
 }
 
 pub unsafe fn hipLibraryUnload(library: hipLibrary_t) -> hipError_t {
@@ -912,7 +904,7 @@ pub unsafe fn hipLibraryGetKernel(pKernel: *mut hipKernel_t, library: hipLibrary
     unsafe { hipModuleGetFunction(pKernel.cast(), library.cast(), name) }
 }
 
-pub unsafe fn hipLibraryGetKernelCount(count: *mut c_uint, library: hipLibrary_t) -> hipError_t {
+pub unsafe fn hipLibraryGetKernelCount(count: Option<&mut c_uint>, library: hipLibrary_t) -> hipError_t {
     unsafe { hipModuleGetFunctionCount(count, library.cast()) }
 }
 
@@ -939,12 +931,10 @@ pub unsafe fn hipLibraryEnumerateKernels(
     hipSuccess
 }
 
-pub unsafe fn hipKernelGetLibrary(library: *mut hipLibrary_t, kernel: hipKernel_t) -> hipError_t {
-    if library.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipKernelGetLibrary(library: Option<&mut hipLibrary_t>, kernel: hipKernel_t) -> hipError_t {
+    let Some(library) = library else { return hipErrorInvalidValue };
     let func = tri!(function(kernel.cast()));
-    unsafe { library.write(Arc::as_ptr(&func.program) as hipLibrary_t) };
+    *library = Arc::as_ptr(&func.program) as hipLibrary_t;
     hipSuccess
 }
 

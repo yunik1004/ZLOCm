@@ -1,7 +1,7 @@
 //! `zlocm-bindgen hip|blas ROCM OUT`: Rust declarations of ROCm libraries' C APIs from `ROCM/include`, written to
-//! `OUT`: the HIP runtime (`hip`), or hipBLAS and hipBLASLt together (`blas`: they share their types). Settings follow ZLUDA's `zluda_bindgen`
-//! (`generate_hip_runtime`), without its Result conversion: entry points keep returning the raw status, since
-//! they are exported to C callers as is.
+//! `OUT`: the HIP runtime (`hip`), or hipBLAS and hipBLASLt together (`blas`: they share their types). Settings follow
+//! ZLUDA's `zluda_bindgen` (`generate_hip_runtime`), without its Result conversion: entry points keep returning the raw
+//! status, since they are exported to C callers as is.
 
 use std::process::ExitCode;
 

@@ -216,14 +216,17 @@ translated from machine code, one kernel at a time, when it is first launched on
    one to two minutes and up to 9 GB. Those functions are the same in every kernel calling them, so such a kernel
    (functions over 4 MB of PTX) is also translated in parts (`Module::parts`): each function compiles alone to a
    relocatable cubin (nvPTXCompiler, `crates/zlocm-hip/src/ptxc.rs`, when `ZLOCM_PTXCOMPILER` names it), cached
-   apart, and the kernel's own PTX is linked with them; the next kernel calling them compiles in about a second (`ZLOCM_SPLIT_BYTES` lowers the 4 MB: the tests compile
-   every kernel with functions so).
-   A function or kernel of more than 16,000 lines is also cut into pieces (`split_runs` in
-   `crates/zlocm-ptx/src/lib.rs`, `ZLOCM_RUN_LINES`): regions of that many lines, entered only at their start,
-   become functions called with the state they name (and EXEC); the branches leaving a region are its exits, and
-   the piece returns which it took for its caller to branch there. ptxas's memory grows faster than a function's
-   size: torch's largest dtype-casting function (22 MB of PTX) took it over 50 GB, and cut in 36 pieces 225 s and
-   1.9 GB.
+   apart, and the kernel's own PTX is linked with them; the next kernel calling them compiles in about a second
+   (`ZLOCM_SPLIT_BYTES` lowers the 4 MB: the tests compile every kernel with functions so). `zlocm precompile`
+   compiles a library's functions into the cache ahead of time.
+   A function or kernel of more than 16,000 lines is also cut into pieces (`crates/zlocm-ptx/src/split.rs`,
+   `ZLOCM_RUN_LINES`): regions of that many lines, entered only at their start, become functions called with the
+   state they name (and EXEC); the branches leaving a region are its exits, and the piece returns which it took for
+   its caller to branch there. A piece makes the values a called function makes for itself, so the kernel's or
+   function's own start (up to `//@begin`) never goes into one, nor its parameters. ptxas's memory grows faster than
+   a function's size: torch's largest dtype-casting function (22 MB of PTX) took it over 50 GB, and cut in pieces
+   about 4 minutes and 2 GB. The unit tests put every piece back where it is called and compare with the code
+   uncut.
    The cache makes all of it once per machine, and a process compiles PTX over 4 MB one at a time.
 7. **Launch.** The grid is unchanged; a workgroup of `T` work-items is `ceil(T / 64) * 32` threads (`T` rounded
    up to 32 on gfx1250). zlocm fills
@@ -308,6 +311,6 @@ The APIs mirror NVIDIA's, so most calls pass through:
 | `zluda_dnn`, `zluda_fft`, ... | planned library replacements |
 | `zluda_trace` | `ZLOCM_LOG=trace` (calls), `ZLOCM_DUMP` (code objects, PTX), `ZLOCM_TRACE` (registers) |
 | `zluda_cache` | `ZLOCM_CACHE`: cubins by PTX hash (translation itself still runs on each process's first launch) |
-| `zluda_precompile` | planned; `zlocm extract` finds the code objects |
+| `zluda_precompile` | `zlocm precompile` (functions kernels share); `zlocm extract` finds the code objects |
 
 ZLUDA is dual-licensed Apache-2.0 / MIT; code taken from it keeps its notice.

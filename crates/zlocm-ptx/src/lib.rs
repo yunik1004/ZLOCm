@@ -1,10 +1,10 @@
 //! Translates one AMD GPU kernel into a PTX entry for the CUDA driver's JIT.
 //!
-//! A wave runs on one warp: with 64 lanes each thread holds two ("halves": thread `l` runs lanes `l` and `l + 32`),
-//! so every cross-lane operation stays inside the warp; a wave32 (GFX12) lane is a thread. AMD control flow is scalar, the same for the whole wave,
-//! and becomes uniform branches; the exec mask predicates each lane's writes. Every thread keeps its own, identical
-//! copy of the scalar registers. A lane mask in a scalar register pair holds half `h`'s lanes in register `h`, at
-//! bit `%laneid`: one ballot per half writes it, one AND reads a lane's bit.
+//! A wave runs on one warp: with 64 lanes each thread holds two ("halves": thread `l` runs lanes `l` and `l + 32`), so
+//! every cross-lane operation stays inside the warp; a wave32 (GFX12) lane is a thread. AMD control flow is scalar, the
+//! same for the whole wave, and becomes uniform branches; the exec mask predicates each lane's writes. Every thread
+//! keeps its own, identical copy of the scalar registers. A lane mask in a scalar register pair holds half `h`'s lanes
+//! in register `h`, at bit `%laneid`: one ballot per half writes it, one AND reads a lane's bit.
 //!
 //! The entry takes two parameters: the kernarg segment, whose generic address the kernel gets in its kernarg
 //! SGPRs, and an HSA kernel dispatch packet, which holds the workgroup size and is what the dispatch pointer
@@ -12,6 +12,7 @@
 
 mod gfx12;
 mod gfx9;
+mod split;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
@@ -39,7 +40,8 @@ pub struct Module {
     /// The same kernel in parts, when its functions are more than `split_bytes()` of PTX (torch's dtype-casting ones):
     /// the kernel's module, declaring the functions it calls, then one module per function, declaring its callees.
     /// Each compiles to a relocatable object and their link is the kernel; a function's module depends on that
-    /// function (and its callees) alone, so its object serves every kernel calling it. Empty otherwise.
+    /// function (and its callees) alone, so its object serves every kernel calling it. Empty otherwise, and when the
+    /// kernel prints `ZLOCM_TRACE` points or uses named barriers.
     pub parts: Vec<String>,
     /// Lanes of one wave, and the threads a wave takes on the GPU.
     pub wave_size: u32,
@@ -76,11 +78,11 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T> {
 
 /// Generic-address apertures zlocm gives LDS and scratch (`src_shared_base`, `src_private_base`): above any
 /// CUDA virtual address, so a FLAT access tells them apart by the high dword.
-pub const SHARED_APERTURE: u64 = 0x0001_0000_0000_0000;
-pub const PRIVATE_APERTURE: u64 = 0x0002_0000_0000_0000;
+pub(crate) const SHARED_APERTURE: u64 = 0x0001_0000_0000_0000;
+pub(crate) const PRIVATE_APERTURE: u64 = 0x0002_0000_0000_0000;
 
 /// 2/pi in binary, as `v_trig_preop_f64` reads it (the table LLVM folds the instruction with).
-pub const TWO_BY_PI: [u32; 37] = [
+pub(crate) const TWO_BY_PI: [u32; 37] = [
     0xa2f9836e, 0x4e441529, 0xfc2757d1, 0xf534ddc0, 0xdb629599, 0x3c439041, 0xfe5163ab, 0xdebbc561, 0xb7246e3a,
     0x424dd2e0, 0x06492eea, 0x09d1921c, 0xfe1deb1c, 0xb129a73e, 0xe88235f5, 0x2ebb4484, 0xe99c7026, 0xb45f7e41,
     0x3991d639, 0x835339f4, 0x9c845f8b, 0xbdf9283b, 0x1ff897ff, 0xde05980f, 0xef2f118b, 0x5a0a6d1f, 0x6d367ecf,
@@ -120,12 +122,17 @@ const UNALIGNED: &str = "\
 ";
 
 /// Scalar registers a trapping wave prints.
-pub const TRAP_SGPRS: usize = 24;
+pub(crate) const TRAP_SGPRS: usize = 24;
 
 /// Translates `kernel`, compiled for `profile`, for NVIDIA `sm_<sm>`. `image` is its code object, where the
 /// functions the kernel calls are. Where that is loaded in device memory (what `s_getpc_b64` returns addresses in)
 /// is the entry's `codebase` parameter, so the PTX is the same in every process and caches.
 pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
+    translate_cut(kernel, image, profile, sm, split::run_lines())
+}
+
+/// `translate`, with regions of `run_lines` lines or more cut into pieces (`split::split`).
+fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run_lines: usize) -> Result<Module> {
     let family = profile.family;
     let d = &kernel.descriptor;
     let wave = if family == Family::Gfx12 { 32 } else { 64 };
@@ -207,6 +214,7 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
         } else {
             em.function_prologue();
         }
+        let _ = writeln!(em.body, "{}", split::BEGIN);
         let mut end = None;
         for i in &u.insts {
             if end.is_some_and(|e| e != i.offset) {
@@ -237,8 +245,8 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
             if writes_exec(&em.body[start..]) {
                 em.refresh_exec();
             }
-            // Between instructions: where `split_runs` may cut.
-            let _ = writeln!(em.body, "\t//@cut");
+            // Between instructions: where `split::split` may cut.
+            let _ = writeln!(em.body, "{}", split::CUT);
         }
         em.line("trap");
         if em.func {
@@ -297,7 +305,10 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
                     let t: u32 = m[5..].parse().unwrap();
                     body.push_str(&call_sequence(&format!("zlocm_f{t}"), &layout(index[&t]), em.halves, false));
                 }
-                Some("cut") => body.push_str("\t//@cut\n"),
+                Some("cut" | "begin") => {
+                    body.push_str(line);
+                    body.push('\n');
+                }
                 Some("load") => body.push_str(&move_state(&layout(k), "zi", true)),
                 Some("store") => body.push_str(&move_state(&layout(k), "zo", false)),
                 _ => {
@@ -306,8 +317,8 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
                 }
             }
         }
-        // Long straight runs as functions of their own (`split_runs`), defined before their caller.
-        let (body, pieces) = split_runs(&body, units[k].entry, &mut em);
+        // Long regions as functions of their own, defined before their caller.
+        let (body, pieces) = split::split(&body, units[k].entry, &mut em, run_lines);
         em.body = body;
         let vregs: BTreeSet<u16> =
             closure[k].iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
@@ -329,7 +340,7 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
             let def = match pieces.is_empty() {
                 true => def,
                 // Visible (a part of its own, `Module::parts`) is the function, not its pieces.
-                false => format!("{pieces}{SPLIT_MARK}{def}"),
+                false => format!("{pieces}{}{def}", split::MARK),
             };
             funcs.push_str(&def);
             heads.insert(units[k].entry, head);
@@ -350,14 +361,14 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
         let kernel_part = Shared { large_params: shared.large_params, ..std::mem::take(&mut units_shared[0]) };
         parts.push(kernel_part.module(sm, &externs(0), "", &entry));
         for (k, def) in &defs {
-            let def = match def.split_once(SPLIT_MARK) {
+            let def = match def.split_once(split::MARK) {
                 Some((pieces, def)) => format!("{pieces}.visible {def}"),
                 None => format!(".visible {def}"),
             };
             parts.push(units_shared[*k].module(sm, &externs(*k), &def, ""));
         }
     }
-    let funcs = funcs.replace(SPLIT_MARK, "");
+    let funcs = funcs.replace(split::MARK, "");
     Ok(Module {
         ptx: shared.module(sm, &protos, &funcs, &entry),
         parts,
@@ -368,288 +379,10 @@ pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> 
     })
 }
 
-/// Lines of a region past which `split_runs` makes it a function: ptxas's time and memory grow faster than the
-/// size of a function (one of 590,000 lines, with a block of 230,000, took it over 50 GB, even at -O0).
-/// `ZLOCM_RUN_LINES` sets another (tests cut small kernels with it).
-fn run_lines() -> usize {
-    std::env::var("ZLOCM_RUN_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(16_000).max(1)
-}
-
-/// Between a function's pieces and its definition in `defs`, so that parts can make the function alone visible.
-const SPLIT_MARK: &str = "//@pieces\n";
-
-/// The label a branch line jumps to.
-fn branch_target(line: &str) -> Option<&str> {
-    let mut words = line.split_whitespace();
-    words.find(|w| *w == "bra" || w.starts_with("bra."))?;
-    words.next()?.strip_suffix(';')
-}
-
-/// The label a line defines.
-fn label_of(line: &str) -> Option<&str> {
-    line.strip_suffix(':').filter(|l| !l.starts_with('\t') && !l.contains(' '))
-}
-
-/// `body` (a function's, after its calls are made) with regions of `run_lines()` lines or more cut, at instruction
-/// boundaries (`//@cut`), into pieces that are functions called with the state they name; and the pieces' PTX.
-/// A region is entered only at its start: every branch to a label it defines is in it (a label at its start stays
-/// in the caller, before the call). Its branches out are its exits: the piece returns which it took, and the
-/// caller branches there. A piece must be whole: its braces balance, no temporary it names is named outside it, it
-/// holds no return, and it names nothing only the kernel or the function has (the dispatch packet, kernel
-/// parameters, trap and trace buffers): a line that does ends the region. Each piece starts as a called function does and ends writing its state
-/// back; the caller then derives its exec predicates again (EXEC may have changed, and the predicates may have
-/// been made first in the piece).
-fn split_runs(body: &str, entry: u32, em: &mut Em) -> (String, String) {
-    use std::collections::{HashMap, HashSet};
-    // The temporaries a line names.
-    let temps = |text: &str, out: &mut Vec<(u8, u32)>| {
-        out.clear();
-        let b = text.as_bytes();
-        let mut i = 0;
-        while let Some(k) = text[i..].find('%') {
-            let at = i + k + 1;
-            i = at;
-            if let Some(&c @ (b't' | b'd' | b'p')) = b.get(at) {
-                let end = (at + 1..b.len()).find(|&j| !b[j].is_ascii_digit()).unwrap_or(b.len());
-                if end > at + 1 && !b.get(end).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
-                    out.push((c, text[at + 1..end].parse().unwrap_or(0)));
-                }
-            }
-        }
-    };
-    let run_lines = run_lines();
-    if body.lines().count() < run_lines {
-        return (body.replace("\t//@cut\n", ""), String::new());
-    }
-    let mut named = Vec::new();
-    let mut all = HashMap::<(u8, u32), usize>::new();
-    let mut refs = HashMap::<&str, usize>::new();
-    // The line of the last branch to each label.
-    let mut last = HashMap::<&str, usize>::new();
-    for (k, l) in body.lines().enumerate() {
-        temps(l, &mut named);
-        for t in &named {
-            *all.entry(*t).or_default() += 1;
-        }
-        if let Some(t) = branch_target(l) {
-            *refs.entry(t).or_default() += 1;
-            last.insert(t, k);
-        }
-    }
-    /// What makes the run whole, kept as lines join it.
-    #[derive(Default)]
-    struct Region<'a> {
-        lines: Vec<&'a str>,
-        // Temporaries it names, and how many of them are also named outside it.
-        own: HashMap<(u8, u32), usize>,
-        partial: usize,
-        // Branches in it by target, the labels it defines, and how many of those have branches outside it.
-        inside: HashMap<&'a str, usize>,
-        defined: HashSet<&'a str>,
-        entered: usize,
-        depth: i64,
-        unbalanced: bool,
-    }
-    let mut run = Region::default();
-    // Branches to each label so far (before the line at hand).
-    let mut seen = HashMap::<&str, usize>::new();
-    // The caller's body is `out` from here (`em.body` holds what `refresh_exec` writes).
-    em.body.clear();
-    let mut out = String::with_capacity(body.len());
-    let mut pieces = String::new();
-    let flush = |run: &mut Region, out: &mut String| {
-        for l in run.lines.drain(..) {
-            out.push_str(l);
-            out.push('\n');
-        }
-        *run = Region::default();
-    };
-    for (k, line) in body.lines().enumerate() {
-        if line == "\t//@cut" {
-            if run.lines.len() < run_lines {
-                continue;
-            }
-            let whole = !run.unbalanced && run.depth == 0 && run.entered == 0 && run.partial == 0;
-            if whole {
-                let text: String = run.lines.iter().flat_map(|l| [*l, "\n"]).collect();
-                // Exits in the order first taken; a branch out goes to the piece's ZX<k>.
-                let mut exits: Vec<&str> = Vec::new();
-                let mut code = String::with_capacity(text.len());
-                for l in &run.lines {
-                    match branch_target(l).filter(|t| !run.defined.contains(t)) {
-                        Some(t) => {
-                            let k = exits.iter().position(|e| *e == t).unwrap_or_else(|| {
-                                exits.push(t);
-                                exits.len() - 1
-                            });
-                            let at = l.rfind(t).unwrap_or(l.len());
-                            let _ = writeln!(code, "{}ZX{}{}", &l[..at], k + 1, &l[at + t.len()..]);
-                        }
-                        None => {
-                            code.push_str(l);
-                            code.push('\n');
-                        }
-                    }
-                }
-                let name = format!("zlocm_c{entry}_{}", pieces.matches(".func").count());
-                // The state it names, and EXEC, from which it derives its exec predicates.
-                let mut regs = registers(&text);
-                regs.extend((0..em.halves).map(|h| Reg::S(zlocm_isa::gfx9::EXEC + h as u8)));
-                let regs: Vec<Reg> = regs.into_iter().collect();
-                pieces.push_str(&piece(&name, &regs, &code, exits.len(), em));
-                out.push_str(&call_sequence(&name, &regs, em.halves, !exits.is_empty()));
-                // The exec predicates, which the piece may have set (the caller's may not be yet: those a kernel or
-                // function starts with can be in it).
-                em.refresh_exec();
-                out.push_str(&std::mem::take(&mut em.body));
-                for (k, e) in exits.iter().enumerate() {
-                    let _ = writeln!(out, "\tsetp.eq.u32 %pzx, %zxc, {};\n\t@%pzx bra.uni {e};", k + 1);
-                }
-                run = Region::default();
-            } else if run.lines.len() >= 8 * run_lines {
-                flush(&mut run, &mut out);
-            }
-            continue;
-        }
-        // A label branched to from before the run cannot be in it, nor one branched to from far after it (a long
-        // loop's head: the run could not end before the loop does): the run ends there and the label stays out.
-        let entered_before = label_of(line).is_some_and(|l| {
-            seen.get(l).copied().unwrap_or(0) > run.inside.get(l).copied().unwrap_or(0)
-                || last.get(l).is_some_and(|&b| b > k + 4 * run_lines)
-        });
-        // What only the kernel or the function has (the dispatch packet, kernel parameters, trap and trace
-        // buffers, its own parameters) stays in it, and so does what sets the values a piece makes for itself and
-        // does not return (the code base, private segments, lane values, LDS bounds: the start of a kernel or
-        // function).
-        let foreign = [
-            "kernarg",
-            "packet",
-            "trapbuf",
-            "tracebuf",
-            "%bx",
-            "%by",
-            "%bz",
-            "%bsize",
-            "[zi",
-            "[zo",
-            "[zc]",
-            "[zp",
-            "[codebase]",
-            "%laneid",
-            "%tid.x",
-            "lds;",
-            "%dynamic_smem_size",
-            "add.u32 %ldsend, %ldsend, %ldsbase",
-        ]
-        .iter()
-        .any(|w| line.contains(w));
-        let barrier = line.contains("ret;")
-            || line.contains("exit;")
-            || line.contains("//@")
-            || foreign
-            || entered_before
-            || (run.lines.is_empty() && label_of(line).is_some());
-        if let Some(t) = branch_target(line) {
-            *seen.entry(t).or_default() += 1;
-        }
-        if barrier {
-            flush(&mut run, &mut out);
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        run.lines.push(line);
-        temps(line, &mut named);
-        for t in &named {
-            let o = run.own.entry(*t).or_default();
-            if *o == 0 {
-                run.partial += 1;
-            }
-            *o += 1;
-            if *o == all[t] {
-                run.partial -= 1;
-            }
-        }
-        if let Some(t) = branch_target(line) {
-            let n = run.inside.entry(t).or_default();
-            *n += 1;
-            if run.defined.contains(t) && *n == refs[t] {
-                run.entered -= 1;
-            }
-        }
-        if let Some(l) = label_of(line) {
-            run.defined.insert(l);
-            if run.inside.get(l).copied().unwrap_or(0) != refs.get(l).copied().unwrap_or(0) {
-                run.entered += 1;
-            }
-        }
-        for c in line.bytes() {
-            run.depth += (c == b'{') as i64 - (c == b'}') as i64;
-            run.unbalanced |= run.depth < 0;
-        }
-    }
-    flush(&mut run, &mut out);
-    (out, pieces)
-}
-
-/// A piece of a function (`split_runs`) named `name`: `text`, run on the state `regs` from and back to its
-/// parameters (`regs` holds EXEC), with the code base, private segments, lane values and exec predicates made as
-/// a called function makes them, and the temporaries the function has (`em`'s counts). With `exits`, `text` branches to ZX1 ..
-/// ZX<exits> to leave, and the word after the state says which it took (0: none, run to its end).
-fn piece(name: &str, regs: &[Reg], text: &str, exits: usize, em: &Em) -> String {
-    let bytes = state_bytes(regs.len());
-    let out = if exits > 0 { bytes + 16 } else { bytes };
-    let mut o = format!(
-        ".func (.param .align 16 .b8 zo[{out}]) {name}(.param .align 16 .b8 zi[{bytes}], .param .b64 zc, .param .b64 zp0, .param .b64 zp1)\n{{\n"
-    );
-    o.push_str("\t.reg .b32 %s<128>;\n\t.reg .pred %scc;\n");
-    o.push_str("\t.reg .b32 %lane, %lmask, %lmasklt, %wave, %ldsbase, %ldsend, %sccw, %zx;\n");
-    o.push_str("\t.reg .b64 %codebase, %zpg;\n\t.reg .pred %ex<2>;\n");
-    let vregs: BTreeSet<u16> = regs.iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
-    for n in vregs {
-        let names: Vec<String> = (0..em.halves).map(|h| format!("%v{n}_{h}")).collect();
-        let _ = writeln!(o, "\t.reg .b32 {};", names.join(", "));
-    }
-    let _ = writeln!(
-        o,
-        "\t.reg .b32 %t<{}>;\n\t.reg .b64 %d<{}>;\n\t.reg .pred %p<{}>;\n\t.reg .b64 %priv<{}>;",
-        em.t32.max(1),
-        em.t64.max(1),
-        em.tp.max(1),
-        em.halves
-    );
-    o.push_str(&move_state(regs, "zi", true));
-    o.push_str("\tld.param.u64 %codebase, [zc];\n");
-    for h in 0..em.halves {
-        let _ = writeln!(o, "\tld.param.u64 %priv{h}, [zp{h}];\n\tcvta.to.local.u64 %priv{h}, %priv{h};");
-    }
-    o.push_str("\tmov.u32 %lane, %laneid;\n\tshl.b32 %lmask, 1, %lane;\n\tsub.u32 %lmasklt, %lmask, 1;\n");
-    o.push_str("\tmov.u32 %wave, %tid.x;\n\tshr.u32 %wave, %wave, 5;\n\tmov.u32 %ldsbase, lds;\n");
-    o.push_str("\tmov.u32 %ldsend, %dynamic_smem_size;\n\tadd.u32 %ldsend, %ldsend, %ldsbase;\n");
-    for h in 0..em.halves {
-        let e = zlocm_isa::gfx9::EXEC as usize + h;
-        let _ = writeln!(o, "\tand.b32 %zx, %s{e}, %lmask;\n\tsetp.ne.b32 %ex{h}, %zx, 0;");
-    }
-    o.push_str(text);
-    if exits > 0 {
-        o.push_str("\tmov.b32 %zx, 0;\n\tbra.uni ZEND;\n");
-        for k in 1..=exits {
-            let _ = writeln!(o, "ZX{k}:\n\tmov.b32 %zx, {k};\n\tbra.uni ZEND;");
-        }
-        o.push_str("ZEND:\n");
-    }
-    o.push_str(&move_state(regs, "zo", false));
-    if exits > 0 {
-        let _ = writeln!(o, "\tst.param.b32 [zo+{bytes}], %zx;");
-    }
-    o.push_str("\tret;\n}\n");
-    o
-}
-
 /// The `s_cbranch_execz`s of `insts` (in order) whose skip changes nothing: every instruction they jump over, run
 /// with no lane active, writes nothing. These are vector instructions (bar those that write a scalar register, or
-/// a lane whatever the mask, and matrix ones) and vector memory accesses, which take the mask lane by lane, and waits. Translated as
-/// nothing, they spare ptxas a block each: its time and memory grow with the blocks of a function.
+/// a lane whatever the mask, and matrix ones), vector memory accesses, which take the mask lane by lane, and waits.
+/// Translated as nothing, they spare ptxas a block each: its time and memory grow with the blocks of a function.
 fn needless_skips(insts: &[Inst]) -> BTreeSet<u32> {
     use zlocm_isa::gfx9::Format;
     let at: std::collections::HashMap<u32, usize> = insts.iter().enumerate().map(|(k, i)| (i.offset, k)).collect();
@@ -746,31 +479,16 @@ fn move_state(regs: &[Reg], param: &str, load: bool) -> String {
         o.push_str("\tselp.b32 %sccw, 1, 0, %scc;\n");
     }
     let names: Vec<String> = regs.iter().map(|r| r.name()).collect();
-    let mut at = 0;
-    while at < names.len() {
-        let n = match names.len() - at {
-            1 => 1,
-            2 | 3 => 2,
-            _ => 4,
-        };
-        let v = if n == 1 { String::new() } else { format!(".v{n}") };
-        let list = if n == 1 { names[at].clone() } else { format!("{{{}}}", names[at..at + n].join(", ")) };
-        if load {
-            let _ = writeln!(o, "\tld.param{v}.b32 {list}, [{param}+{}];", 4 * at);
-        } else {
-            let _ = writeln!(o, "\tst.param{v}.b32 [{param}+{}], {list};", 4 * at);
-        }
-        at += n;
-    }
+    o.push_str(&params(if load { "ld" } else { "st" }, param, &names));
     if load && regs.contains(&Reg::Scc) {
         o.push_str("\tsetp.ne.b32 %scc, %sccw, 0;\n");
     }
     o
 }
 
-/// A call of the function `callee` (`zlocm_f<address>`, or a piece), whose state is `regs`: the state goes in and comes back, with the code base and
-/// the private segments of the `halves` lanes (generic addresses; with one, it is passed for both). With `exit`,
-/// the callee (a piece) returns the exit it took after its state, into `%zxc`.
+/// A call of the function `callee` (`zlocm_f<address>`, or a piece), whose state is `regs`: the state goes in and
+/// comes back, with the code base and the private segments of the `halves` lanes (generic addresses; with one, it
+/// is passed for both). With `exit`, the callee (a piece) returns the exit it took after its state, into `%zxc`.
 fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool) -> String {
     // Names apart from the calling function's own parameters (zi, zo, zc, zp0, zp1), which PTX does not let a
     // block's shadow.
@@ -1118,7 +836,7 @@ fn trace_points(name: &str) -> std::collections::HashMap<u32, Vec<String>> {
 }
 
 /// AGPR `n` is register `AGPR_BASE + n`: with no matrix unit they are just more vector registers.
-pub const AGPR_BASE: u16 = 512;
+pub(crate) const AGPR_BASE: u16 = 512;
 
 fn agprs_as_vgprs(i: &Inst) -> Inst {
     let map = |o: Operand| match o {
@@ -1419,7 +1137,6 @@ pub(crate) struct Em {
     pub func: bool,
     /// Whether this function prints ZLOCM_TRACE points.
     uses_tracebuf: bool,
-    pub uses_lds: bool,
     pub uses_scratch: bool,
     pub uses_trap_print: bool,
     /// Whether the byte-by-byte functions for unaligned accesses are called.
@@ -1500,7 +1217,6 @@ impl Em {
             indirect: Vec::new(),
             func: false,
             uses_tracebuf: false,
-            uses_lds: false,
             uses_scratch: false,
             uses_trap_print: false,
             uses_unaligned: false,
@@ -1533,7 +1249,6 @@ impl Em {
         if !self.helpers.contains_key(name) {
             let mut sub = Em::new(1);
             sub.family = self.family;
-            sub.max_threads = self.max_threads;
             let values = body(&mut sub)?;
             let ldsend = sub.body.contains("%ldsend");
             let exec = !guarded && exec.is_some() && sub.body.contains("%ex0");
@@ -1563,7 +1278,6 @@ impl Em {
             o.push_str(&params("st", "zhr", &values));
             o.push_str("\tret;\n}\n");
             self.uses_unaligned |= sub.uses_unaligned;
-            self.uses_lds |= sub.uses_lds;
             self.helpers.append(&mut sub.helpers);
             self.helpers.insert(name.to_string(), Helper { results: values.len(), ldsend, exec, text: o });
         }
@@ -1703,7 +1417,7 @@ impl Em {
         // gfx1250 assembly kernels may declare more user SGPRs than they enable (all 32): the rest hold nothing.
         let known = (s + preloaded) as u32;
         if known != count && !(self.family == Family::Gfx12 && known < count) {
-            return unsupported(format!("{count} user SGPRs, of which zlocm knows {s}"));
+            return unsupported(format!("{count} user SGPRs, of which zlocm knows {known}"));
         }
         s += preloaded;
         if self.family == Family::Gfx12 {
@@ -1746,6 +1460,13 @@ impl Em {
     /// others, the rest made as the kernel makes it.
     fn function_prologue(&mut self) {
         let _ = writeln!(self.body, "\t//@load");
+        self.called_values();
+        self.refresh_exec();
+    }
+
+    /// What a called function (or a piece) makes for itself: the code base and private segments from its
+    /// parameters, the lane values and LDS bounds as the kernel makes them.
+    pub(crate) fn called_values(&mut self) {
         self.line("ld.param.u64 %codebase, [zc]");
         for h in 0..self.halves {
             self.line(format!("ld.param.u64 %priv{h}, [zp{h}]; cvta.to.local.u64 %priv{h}, %priv{h}"));
@@ -1754,7 +1475,6 @@ impl Em {
         self.line("mov.u32 %wave, %tid.x; shr.u32 %wave, %wave, 5");
         self.line("mov.u32 %ldsbase, lds");
         self.line("mov.u32 %ldsend, %dynamic_smem_size; add.u32 %ldsend, %ldsend, %ldsbase");
-        self.refresh_exec();
     }
 
     /// The function's PTX: `head`, then its registers (`vregs` the VGPRs it holds), its local memory (with
@@ -1766,7 +1486,7 @@ impl Em {
         let _ =
             writeln!(o, "\t.reg .b32 %lane, %lmask, %lmasklt, %wave, %bx, %by, %bz, %bsize, %ldsbase, %ldsend, %sccw;");
         let _ = writeln!(o, "\t.reg .b64 %codebase, %zpg;\n\t.reg .pred %ex<2>;");
-        // The exit a piece (`split_runs`) took, where one has exits.
+        // The exit a piece (`split::split`) took, where one has exits.
         if self.body.contains("%zxc") {
             let _ = writeln!(o, "\t.reg .b32 %zxc;\n\t.reg .pred %pzx;");
         }

@@ -34,7 +34,7 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
   `v_cmp`: wave64 on 32 threads), and predicated writes cost more than selects (masked VGPR writes are selects
   now: -20%). Splitting the function at its straight runs alone did not help (the rest, 180,000 lines of short
   blocks, still took ptxas over 25 minutes); cutting regions with branches in them, leaving by their exits, did
-  (`split_runs`: the largest function, 22 MB, from over 50 GB to 225 s and 1.9 GB). Things that did not help: a
+  (`crates/zlocm-ptx/src/split.rs`: the largest function, 22 MB, from over 50 GB to about 4 minutes and 2 GB). Things that did not help: a
   call per vote, `redux.sync` for votes, in-line unaligned accesses, lower `-O` levels.
   The functions are the same in every kernel calling them: compiled apart to relocatable cubins by nvPTXCompiler
   (`tools/build-ptxcompiler.sh`) and cached, each is compiled once, and the next kernel calling it takes about a

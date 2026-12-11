@@ -133,18 +133,21 @@ pub fn kernel(elf: &[u8], name: &str) -> Result<Kernel> {
     kernels(elf)?.into_iter().find(|k| k.name == name).ok_or_else(|| Error::Format(format!("no kernel {name}")))
 }
 
+/// `elf`, or a copy of it in `copy` when it is not 8-byte aligned, as the ELF parser wants it.
+fn aligned<'a>(elf: &'a [u8], copy: &'a mut Vec<u64>) -> &'a [u8] {
+    if elf.as_ptr().align_offset(8) == 0 {
+        return elf;
+    }
+    *copy = elf.chunks(8).map(|c| c.iter().rev().fold(0, |v, &b| v << 8 | b as u64)).collect();
+    // SAFETY: `copy` holds `elf`'s bytes in order (little-endian words), and is borrowed as long as the result.
+    let bytes = unsafe { std::slice::from_raw_parts(copy.as_ptr() as *const u8, copy.len() * 8) };
+    &bytes[..elf.len()]
+}
+
 /// Every kernel the metadata of code object `elf` lists.
 pub fn kernels(elf: &[u8]) -> Result<Vec<Kernel>> {
-    // The ELF parser wants 8-byte aligned input.
-    let copy: Vec<u64>;
-    let elf = if elf.as_ptr().align_offset(8) == 0 {
-        elf
-    } else {
-        copy = elf.chunks(8).map(|c| c.iter().rev().fold(0, |v, &b| v << 8 | b as u64)).collect();
-        // SAFETY: `copy` holds `elf`'s bytes in order (little-endian words), and lives until the function returns.
-        let bytes = unsafe { std::slice::from_raw_parts(copy.as_ptr() as *const u8, copy.len() * 8) };
-        &bytes[..elf.len()]
-    };
+    let mut copy = Vec::new();
+    let elf = aligned(elf, &mut copy);
     let file = object::File::parse(elf).map_err(|e| Error::Format(format!("code object: {e}")))?;
     let meta = metadata(&file)?;
     let read = |addr: u64, len: u64| -> Result<Vec<u8>> {
@@ -236,27 +239,10 @@ pub struct Image {
     pub symbols: Vec<(String, u64, u64)>,
 }
 
-impl Image {
-    /// The `len` file bytes at virtual address `addr`, if one segment holds them.
-    pub fn read(&self, addr: u64, len: u64) -> Option<&[u8]> {
-        self.segments.iter().find_map(|(a, d)| {
-            let at = addr.checked_sub(*a)? as usize;
-            d.get(at..at.checked_add(len as usize)?)
-        })
-    }
-}
-
 /// `elf` laid out for loading.
 pub fn image(elf: &[u8]) -> Result<Image> {
-    let copy: Vec<u64>;
-    let elf = if elf.as_ptr().align_offset(8) == 0 {
-        elf
-    } else {
-        copy = elf.chunks(8).map(|c| c.iter().rev().fold(0, |v, &b| v << 8 | b as u64)).collect();
-        // SAFETY: as in `kernels`.
-        let bytes = unsafe { std::slice::from_raw_parts(copy.as_ptr() as *const u8, copy.len() * 8) };
-        &bytes[..elf.len()]
-    };
+    let mut copy = Vec::new();
+    let elf = aligned(elf, &mut copy);
     let file = object::read::elf::ElfFile64::<object::LittleEndian>::parse(elf)
         .map_err(|e| Error::Format(format!("code object: {e}")))?;
     use object::read::elf::ProgramHeader;

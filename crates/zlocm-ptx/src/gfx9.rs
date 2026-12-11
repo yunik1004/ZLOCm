@@ -1472,10 +1472,11 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
     Ok(())
 }
 
-/// A vector instruction between `s_set_gpr_idx_on` and `s_set_gpr_idx_off`, or a `v_movrel*`: its operands named in
-/// the mode (1: source, 8: destination) are offset by the index in M0[7:0]. A `v_mov_b32` is translated, with an indexed source (the compiler's dynamic read
-/// of a register array: a choice among the registers the index may name), an indexed destination (its dynamic
-/// store: a write to each register the index may name, the one it does name taking it), or both.
+/// A vector instruction between `s_set_gpr_idx_on` and `s_set_gpr_idx_off`, or a `v_movrel*`: its operands named in the
+/// mode (1: source, 8: destination) are offset by the index in M0[7:0]. A `v_mov_b32` is translated, with an indexed
+/// source (the compiler's dynamic read of a register array: a choice among the registers the index may name), an
+/// indexed destination (its dynamic store: a write to each register the index may name, the one it does name taking
+/// it), or both.
 fn indexed(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
     let ("v_mov_b32", Operand::V(base), None, None) = (i.name, i.dst, i.mods.dpp, i.mods.sdwa) else {
         return unsupported("indexed register operands");
@@ -2373,7 +2374,6 @@ fn access_half(em: &mut Em, i: &Inst, acc: Access, space: &str, a: &str, e: &str
 /// A FLAT load or store, whose address may point into the LDS or scratch aperture: made a CUDA generic address
 /// (shared or local window by the high dword, else the address itself) for one generic access.
 fn flat_apertures(em: &mut Em, i: &Inst, acc: Access) -> Result<()> {
-    em.uses_lds = true;
     em.uses_scratch = true;
     let space = match (i.mods.cache & 0b101 != 0, acc.load) {
         (false, _) => "",
@@ -2497,7 +2497,6 @@ fn atomic(em: &mut Em, i: &Inst, space: &str, address: &mut AtomicAddress) -> Re
 }
 
 fn ds(em: &mut Em, i: &Inst) -> Result<()> {
-    em.uses_lds = true;
     let (off0, off1) = (i.imm & 0xff, (i.imm >> 8) & 0xff);
     let Operand::V(addr) = i.src[0] else { return unsupported("LDS address") };
     if let Some(r) = ds_atomic(em, i, addr) {
@@ -2659,7 +2658,6 @@ fn ds(em: &mut Em, i: &Inst) -> Result<()> {
 /// GFX12 ones are taken to follow it.
 pub(crate) fn transpose_read(em: &mut Em, i: &Inst, addr: u16, w: u32, bits: u32) -> Result<()> {
     let Operand::V(d) = i.dst else { return unsupported("LDS load destination") };
-    em.uses_lds = true;
     for h in 0..em.halves {
         let a = em.t();
         let av = em.v(addr, h);
@@ -2722,7 +2720,6 @@ pub(crate) fn async_lds(em: &mut Em, i: &Inst) -> Result<()> {
     if !matches!(bits, 8 | 32 | 64 | 128) {
         return unsupported("async LDS size");
     }
-    em.uses_lds = true;
     let ty = if bits == 8 { "u8" } else { "b32" };
     let (n, step) = if bits == 8 { (1, 1) } else { (bits / 32, 4) };
     let global = Inst { imm: 0, ..i.clone() };
@@ -2824,10 +2821,7 @@ fn ds_atomic(em: &mut Em, i: &Inst, addr: u16) -> Option<Result<()>> {
     })())
 }
 
-/// One LDS load or store of type `ty` at `addr + off`. AMD LDS takes unaligned addresses (the dynamic LDS of a
-/// kernel with one byte of static LDS starts at offset 1, say); PTX shared memory does not, so an unaligned
-/// access goes byte by byte.
-/// An LDS access as AMD hardware makes it: past the work-group's allocation (`%ldsend`) a store is dropped and a
+/// An LDS load or store of type `ty` at `addr + off` as AMD hardware makes it: past the work-group's allocation (`%ldsend`) a store is dropped and a
 /// load reads 0. Kernels rely on it: MIOpen's Winograd convolutions park idle lanes' stores at 64 KiB.
 fn lds_access(em: &mut Em, exec: &str, addr: &str, off: i32, reg: &str, ty: &str, load: bool) {
     let (t, inside) = (em.t(), em.p());

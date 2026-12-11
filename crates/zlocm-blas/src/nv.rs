@@ -165,7 +165,7 @@ lt! {
 }
 
 /// An NVIDIA library (`name` without `.so`): the path in the environment variable `var` (`tools/run.sh` mounts the
-/// host's library there), else by name from the loader's path, then from the CUDA toolkit's, CUDA 13 before 12.
+/// host's library there), else CUDA 13's then 12's, each by name from the loader's path, then from the CUDA toolkit.
 /// libcublas finds its libcublasLt beside itself.
 pub fn open(var: &str, name: &str) -> Result<libloading::Library, String> {
     let named = std::env::var(var).ok().filter(|p| !p.is_empty());

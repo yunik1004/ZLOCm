@@ -1,6 +1,6 @@
-//! gfx950 (or, with ZLOCM_ARCH=gfx1250, gfx1250) kernels compiled by ROCm's hipcc (tests/data/kernels), loaded with hipModuleLoadData and run on this
-//! machine's NVIDIA GPU through zlocm's PTX translation; results are checked against the same computation on
-//! the CPU. Each test returns early, passing, when no CUDA device is present.
+//! gfx950 (or, with ZLOCM_ARCH=gfx1250, gfx1250) kernels compiled by ROCm's hipcc (tests/data/kernels), loaded with
+//! hipModuleLoadData and run on this machine's NVIDIA GPU through zlocm's PTX translation; results are checked against
+//! the same computation on the CPU. Each test returns early, passing, when no CUDA device is present.
 
 #![allow(clippy::macro_metavars_in_unsafe)]
 
@@ -8,6 +8,9 @@ mod common;
 
 use amdhip64::*;
 use common::*;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use zlocm_hip_sys::{hipErrorInvalidConfiguration, hipErrorInvalidValue, hipSuccess};
 
 #[test]
 fn add_one_with_a_partial_last_wave() {
@@ -99,4 +102,27 @@ fn occupancy() {
     assert!(block <= 128, "block {block}");
     ok!(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&mut n, f, 256, 0));
     assert!(n > 0);
+}
+
+/// Launches zlocm refuses itself, before CUDA sees them: a grid of more than 2^32 work-items in a dimension (the
+/// dispatch packet's size), a workgroup over 1024, no arguments for a kernel that has some.
+#[test]
+fn bad_launches_are_refused() {
+    if !have_device() {
+        return;
+    }
+    let f = function("add_one");
+    let (mut out, mut inp, mut n) = (upload(&[0f32; 4]), upload(&[0f32; 4]), 4i32);
+    let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n)];
+    let launch = |grid: u32, block: u32, args: *mut *mut c_void| unsafe {
+        hipModuleLaunchKernel(f, grid, 1, 1, block, 1, 1, 0, null_mut(), args, null_mut())
+    };
+    assert_eq!(launch(u32::MAX / 64, 256, args.as_mut_ptr()), hipErrorInvalidConfiguration);
+    assert_eq!(launch(1, 2048, args.as_mut_ptr()), hipErrorInvalidConfiguration);
+    assert_eq!(launch(1, 256, null_mut()), hipErrorInvalidValue);
+    // Nothing was left broken: a good launch runs.
+    assert_eq!(launch(1, 256, args.as_mut_ptr()), hipSuccess);
+    ok!(hipDeviceSynchronize());
+    ok!(hipFree(out));
+    ok!(hipFree(inp));
 }

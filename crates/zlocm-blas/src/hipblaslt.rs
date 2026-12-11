@@ -32,15 +32,13 @@ macro_rules! lt_call {
 }
 
 /// hipBLASLt's version number for its header version (`major * 100000 + minor * 100 + patch`).
-pub const VERSION: c_int =
+const VERSION: c_int =
     (HIPBLASLT_VERSION_MAJOR * 100_000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH) as c_int;
 
-pub unsafe fn hipblasLtGetVersion(_handle: hipblasLtHandle_t, version: *mut c_int) -> hipblasStatus_t::Type {
-    if version.is_null() {
-        return HIPBLAS_STATUS_INVALID_VALUE;
-    }
+pub unsafe fn hipblasLtGetVersion(_handle: hipblasLtHandle_t, version: Option<&mut c_int>) -> hipblasStatus_t::Type {
+    let Some(version) = version else { return HIPBLAS_STATUS_INVALID_VALUE };
     // SAFETY: the caller's pointer to an int.
-    unsafe { *version = VERSION };
+    *version = VERSION;
     HIPBLAS_STATUS_SUCCESS
 }
 
@@ -111,6 +109,43 @@ unsafe fn value_from_lt(value: Value, buf: *mut c_void, size: usize) -> u32 {
     HIPBLAS_STATUS_SUCCESS
 }
 
+/// Sets an attribute whose hipBLASLt value is the `size` bytes at `buf`, through `set` (of the cuBLASLt value's
+/// address and size).
+///
+/// # Safety
+/// `buf` holds `size` bytes.
+unsafe fn set_attribute(
+    value: Value,
+    buf: *const c_void,
+    size: usize,
+    set: impl FnOnce(*const c_void, usize) -> hipblasStatus_t::Type,
+) -> hipblasStatus_t::Type {
+    // SAFETY: the caller's.
+    match unsafe { value_to_lt(value, buf, size) } {
+        Ok(Some(v)) => set((&raw const v).cast(), 4),
+        Ok(None) => set(buf, size),
+        Err(s) => s,
+    }
+}
+
+/// Reads an attribute through `get` (which fills the `size` bytes at `buf` with the cuBLASLt value), and makes it
+/// the hipBLASLt value.
+///
+/// # Safety
+/// `buf` holds `size` bytes.
+unsafe fn get_attribute(
+    value: Value,
+    buf: *mut c_void,
+    size: usize,
+    get: impl FnOnce() -> hipblasStatus_t::Type,
+) -> hipblasStatus_t::Type {
+    match get() {
+        // SAFETY: the caller's buffer, which cuBLASLt filled.
+        HIPBLAS_STATUS_SUCCESS => unsafe { value_from_lt(value, buf, size) },
+        s => s,
+    }
+}
+
 pub unsafe fn hipblasLtMatrixLayoutSetAttribute(
     layout: hipblasLtMatrixLayout_t,
     attr: hipblasLtMatrixLayoutAttribute_t::Type,
@@ -118,12 +153,9 @@ pub unsafe fn hipblasLtMatrixLayoutSetAttribute(
     size: usize,
 ) -> hipblasStatus_t::Type {
     let Some((a, value)) = convert::layout_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
+    let set = |p, n| lt_call!(cublasLtMatrixLayoutSetAttribute(layout.cast(), a, p, n));
     // SAFETY: the caller's buffer of `size` bytes.
-    match unsafe { value_to_lt(value, buf, size) } {
-        Ok(Some(v)) => lt_call!(cublasLtMatrixLayoutSetAttribute(layout.cast(), a, (&raw const v).cast(), 4)),
-        Ok(None) => lt_call!(cublasLtMatrixLayoutSetAttribute(layout.cast(), a, buf, size)),
-        Err(s) => s,
-    }
+    unsafe { set_attribute(value, buf, size, set) }
 }
 
 pub unsafe fn hipblasLtMatrixLayoutGetAttribute(
@@ -134,11 +166,9 @@ pub unsafe fn hipblasLtMatrixLayoutGetAttribute(
     written: *mut usize,
 ) -> hipblasStatus_t::Type {
     let Some((a, value)) = convert::layout_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
-    match lt_call!(cublasLtMatrixLayoutGetAttribute(layout.cast(), a, buf, size, written)) {
-        // SAFETY: the caller's buffer of `size` bytes, which cuBLASLt filled.
-        HIPBLAS_STATUS_SUCCESS => unsafe { value_from_lt(value, buf, size) },
-        s => s,
-    }
+    let get = || lt_call!(cublasLtMatrixLayoutGetAttribute(layout.cast(), a, buf, size, written));
+    // SAFETY: the caller's buffer of `size` bytes.
+    unsafe { get_attribute(value, buf, size, get) }
 }
 
 pub unsafe fn hipblasLtMatmulDescCreate(
@@ -163,12 +193,9 @@ pub unsafe fn hipblasLtMatmulDescSetAttribute(
     size: usize,
 ) -> hipblasStatus_t::Type {
     let Some((a, value)) = convert::desc_attribute(attr) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+    let set = |p, n| lt_call!(cublasLtMatmulDescSetAttribute(desc.cast(), a, p, n));
     // SAFETY: the caller's buffer of `size` bytes.
-    match unsafe { value_to_lt(value, buf, size) } {
-        Ok(Some(v)) => lt_call!(cublasLtMatmulDescSetAttribute(desc.cast(), a, (&raw const v).cast(), 4)),
-        Ok(None) => lt_call!(cublasLtMatmulDescSetAttribute(desc.cast(), a, buf, size)),
-        Err(s) => s,
-    }
+    unsafe { set_attribute(value, buf, size, set) }
 }
 
 pub unsafe fn hipblasLtMatmulDescGetAttribute(
@@ -179,11 +206,9 @@ pub unsafe fn hipblasLtMatmulDescGetAttribute(
     written: *mut usize,
 ) -> hipblasStatus_t::Type {
     let Some((a, value)) = convert::desc_attribute(attr) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
-    match lt_call!(cublasLtMatmulDescGetAttribute(desc.cast(), a, buf, size, written)) {
-        // SAFETY: the caller's buffer of `size` bytes, which cuBLASLt filled.
-        HIPBLAS_STATUS_SUCCESS => unsafe { value_from_lt(value, buf, size) },
-        s => s,
-    }
+    let get = || lt_call!(cublasLtMatmulDescGetAttribute(desc.cast(), a, buf, size, written));
+    // SAFETY: the caller's buffer of `size` bytes.
+    unsafe { get_attribute(value, buf, size, get) }
 }
 
 pub unsafe fn hipblasLtMatmulPreferenceCreate(pref: *mut hipblasLtMatmulPreference_t) -> hipblasStatus_t::Type {
@@ -225,7 +250,7 @@ type Algos = (Vec<(lt::Algo, usize)>, HashMap<lt::Algo, u32>);
 const ALGO_TAG: [u8; 4] = *b"zlcm";
 
 /// The hipBLASLt algorithm standing for `a`.
-pub fn algo_to_hip(a: &lt::Algo, workspace: usize) -> hipblasLtMatmulAlgo_t {
+fn algo_to_hip(a: &lt::Algo, workspace: usize) -> hipblasLtMatmulAlgo_t {
     let mut algos = ALGOS.lock().unwrap_or_else(|e| e.into_inner());
     let (list, index) = algos.get_or_insert_with(Default::default);
     let k = *index.entry(*a).or_insert_with(|| {
@@ -246,7 +271,7 @@ fn algo_at(k: u32, workspace: usize) -> hipblasLtMatmulAlgo_t {
 }
 
 /// The cuBLASLt algorithm a hipBLASLt one stands for, if it is one of `algo_to_hip`'s.
-pub fn algo_from_hip(a: &hipblasLtMatmulAlgo_t) -> Option<lt::Algo> {
+fn algo_from_hip(a: &hipblasLtMatmulAlgo_t) -> Option<lt::Algo> {
     if a.data[..4] != ALGO_TAG {
         return None;
     }
@@ -256,13 +281,13 @@ pub fn algo_from_hip(a: &hipblasLtMatmulAlgo_t) -> Option<lt::Algo> {
 }
 
 /// The index of a hipBLASLt algorithm `algo_to_hip` made.
-pub fn algo_index(a: &hipblasLtMatmulAlgo_t) -> Option<u32> {
+pub(crate) fn algo_index(a: &hipblasLtMatmulAlgo_t) -> Option<u32> {
     algo_from_hip(a)?;
     a.data[4..8].try_into().ok().map(u32::from_le_bytes)
 }
 
 /// The hipBLASLt algorithm of an index `algo_index` gave, with the largest workspace heuristics gave it.
-pub fn algo_of_index(k: u32) -> Option<hipblasLtMatmulAlgo_t> {
+pub(crate) fn algo_of_index(k: u32) -> Option<hipblasLtMatmulAlgo_t> {
     let algos = ALGOS.lock().unwrap_or_else(|e| e.into_inner());
     let &(_, workspace) = algos.as_ref()?.0.get(k as usize)?;
     Some(algo_at(k, workspace))
@@ -272,7 +297,7 @@ pub fn algo_of_index(k: u32) -> Option<hipblasLtMatmulAlgo_t> {
 ///
 /// # Safety
 /// The handle, descriptor and layouts are live hipBLASLt (cuBLASLt) objects.
-pub unsafe fn algo_check(
+pub(crate) unsafe fn algo_check(
     handle: hipblasLtHandle_t,
     desc: hipblasLtMatmulDesc_t,
     layouts: [hipblasLtMatrixLayout_t; 4],
@@ -402,12 +427,9 @@ pub unsafe fn hipblasLtMatrixTransformDescSetAttribute(
     size: usize,
 ) -> hipblasStatus_t::Type {
     let Some((a, value)) = convert::transform_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
+    let set = |p, n| lt_call!(cublasLtMatrixTransformDescSetAttribute(desc.cast(), a, p, n));
     // SAFETY: the caller's buffer of `size` bytes.
-    match unsafe { value_to_lt(value, buf, size) } {
-        Ok(Some(v)) => lt_call!(cublasLtMatrixTransformDescSetAttribute(desc.cast(), a, (&raw const v).cast(), 4)),
-        Ok(None) => lt_call!(cublasLtMatrixTransformDescSetAttribute(desc.cast(), a, buf, size)),
-        Err(s) => s,
-    }
+    unsafe { set_attribute(value, buf, size, set) }
 }
 
 pub unsafe fn hipblasLtMatrixTransformDescGetAttribute(
@@ -418,11 +440,9 @@ pub unsafe fn hipblasLtMatrixTransformDescGetAttribute(
     written: *mut usize,
 ) -> hipblasStatus_t::Type {
     let Some((a, value)) = convert::transform_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
-    match lt_call!(cublasLtMatrixTransformDescGetAttribute(desc.cast(), a, buf, size, written)) {
-        // SAFETY: the caller's buffer of `size` bytes, which cuBLASLt filled.
-        HIPBLAS_STATUS_SUCCESS => unsafe { value_from_lt(value, buf, size) },
-        s => s,
-    }
+    let get = || lt_call!(cublasLtMatrixTransformDescGetAttribute(desc.cast(), a, buf, size, written));
+    // SAFETY: the caller's buffer of `size` bytes.
+    unsafe { get_attribute(value, buf, size, get) }
 }
 
 pub unsafe fn hipblasLtMatrixTransform(
@@ -475,63 +495,49 @@ pub unsafe fn hipblasLtGetArchName(name: *mut *mut c_char) -> hipblasStatus_t::T
     HIPBLAS_STATUS_SUCCESS
 }
 
-// hipBLASLt's benchmark client settings and measurements, which describe its own kernels: zlocm keeps the settings
-// and has no measurements (zero).
-static BENCH_SETTINGS: Mutex<(bool, c_int, c_int, c_int)> = Mutex::new((false, 0, 0, 0));
+// hipBLASLt's benchmark client settings and measurements, which describe its own kernels: zlocm ignores the
+// settings and has no measurements (zero).
+pub fn hipblasltSetFlushValue(_flush: bool) {}
 
-fn bench(f: impl FnOnce(&mut (bool, c_int, c_int, c_int))) {
-    f(&mut BENCH_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()));
-}
+pub fn hipblasltSetRotatingBufferSizeValue(_size: c_int) {}
 
-pub unsafe fn hipblasltSetFlushValue(flush: bool) {
-    bench(|s| s.0 = flush)
-}
+pub fn hipblasltSetColdIterationsValue(_n: c_int) {}
 
-pub unsafe fn hipblasltSetRotatingBufferSizeValue(size: c_int) {
-    bench(|s| s.1 = size)
-}
+pub fn hipblasltSetHotIterationsValue(_n: c_int) {}
 
-pub unsafe fn hipblasltSetColdIterationsValue(n: c_int) {
-    bench(|s| s.2 = n)
-}
-
-pub unsafe fn hipblasltSetHotIterationsValue(n: c_int) {
-    bench(|s| s.3 = n)
-}
-
-pub unsafe fn hipblasltGetTotalGranularityValue() -> f64 {
+pub fn hipblasltGetTotalGranularityValue() -> f64 {
     0.0
 }
 
-pub unsafe fn hipblasltGetTilesPerCuValue() -> f64 {
+pub fn hipblasltGetTilesPerCuValue() -> f64 {
     0.0
 }
 
-pub unsafe fn hipblasltGetTile0Granularity() -> f64 {
+pub fn hipblasltGetTile0Granularity() -> f64 {
     0.0
 }
 
-pub unsafe fn hipblasltGetTile1Granularity() -> f64 {
+pub fn hipblasltGetTile1Granularity() -> f64 {
     0.0
 }
 
-pub unsafe fn hipblasltGetCuGranularity() -> f64 {
+pub fn hipblasltGetCuGranularity() -> f64 {
     0.0
 }
 
-pub unsafe fn hipblasltGetWaveGranularity() -> f64 {
+pub fn hipblasltGetWaveGranularity() -> f64 {
     0.0
 }
 
-pub unsafe fn hipblasltGetCUs() -> c_int {
+pub fn hipblasltGetCUs() -> c_int {
     0
 }
 
-pub unsafe fn hipblasltGetMemReadBytes() -> usize {
+pub fn hipblasltGetMemReadBytes() -> usize {
     0
 }
 
-pub unsafe fn hipblasltGetMemWriteBytesD() -> usize {
+pub fn hipblasltGetMemWriteBytesD() -> usize {
     0
 }
 

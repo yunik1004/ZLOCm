@@ -24,18 +24,6 @@ fn sreg(code: u32) -> Operand {
     }
 }
 
-/// Decodes every instruction of `code`.
-pub fn decode_all(code: &[u8]) -> Result<Vec<Inst>, Error> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < code.len() {
-        let i = decode(code, at as u32)?;
-        at += i.len as usize;
-        out.push(i);
-    }
-    Ok(out)
-}
-
 /// Decodes the instruction at byte `offset` of `code`.
 pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
     let word = |n: u32| -> Result<u32, Error> {
@@ -331,8 +319,8 @@ fn literal(i: &mut Inst, at: u32, word: &dyn Fn(u32) -> Result<u32, Error>) -> R
     Ok(i.len)
 }
 
-/// A vector instruction's DPP control word (src0 250: DPP16; 233, 234: DPP8) or literal after its first `words` bytes (4 for VOP1/2/C, 8
-/// for VOP3 and VOP3P). Returns the instruction's length.
+/// A vector instruction's DPP control word (src0 250: DPP16; 233, 234: DPP8) or literal after its first `words` bytes
+/// (4 for VOP1/2/C, 8 for VOP3 and VOP3P). Returns the instruction's length.
 fn extension(i: &mut Inst, words: u32, word: &dyn Fn(u32) -> Result<u32, Error>) -> Result<u32, Error> {
     let at = words.max(4);
     match i.src[0] {

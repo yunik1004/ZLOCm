@@ -103,6 +103,35 @@ fn record<R: Ret>(name: &str, r: &R) {
     }
 }
 
+/// An entry point's argument as its implementation takes it: as C passed it, or a pointer argument as a reference
+/// (`None` for null), which spares the implementation unsafe code. Converting trusts the C caller as the API does:
+/// a pointer that is not null points at a valid value that no other argument refers to while the call runs.
+pub trait FromC<T> {
+    /// # Safety
+    /// `t`, if a pointer, is null or valid for the call, and not aliased by another argument.
+    unsafe fn from_c(t: T) -> Self;
+}
+
+impl<T> FromC<T> for T {
+    unsafe fn from_c(t: T) -> T {
+        t
+    }
+}
+
+impl<T> FromC<*mut T> for Option<&mut T> {
+    unsafe fn from_c(p: *mut T) -> Self {
+        // SAFETY: the caller's.
+        unsafe { p.as_mut() }
+    }
+}
+
+impl<T> FromC<*const T> for Option<&T> {
+    unsafe fn from_c(p: *const T) -> Self {
+        // SAFETY: the caller's.
+        unsafe { p.as_ref() }
+    }
+}
+
 /// Runs an implemented entry point.
 pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
     if log_level() >= Log::Trace {

@@ -217,12 +217,10 @@ pub const JIT_INPUT_PTX: c_int = 1;
 pub const JIT_INPUT_CUBIN: c_int = 0;
 
 pub const CUDA_SUCCESS: CUresult = 0;
-pub const CUDA_ERROR_NOT_READY: CUresult = 600;
 
 /// `CUdevice_attribute` values zlocm reads.
 pub mod attr {
     use std::ffi::c_int;
-    pub const MAX_REGISTERS_PER_BLOCK: c_int = 12;
     pub const CLOCK_RATE: c_int = 13;
     pub const TOTAL_CONSTANT_MEMORY: c_int = 9;
     pub const CONCURRENT_KERNELS: c_int = 31;
@@ -243,8 +241,6 @@ pub mod attr {
 /// `CUjit_option` values zlocm passes.
 pub mod jit {
     use std::ffi::c_int;
-    pub const INFO_LOG_BUFFER: c_int = 3;
-    pub const INFO_LOG_BUFFER_SIZE_BYTES: c_int = 4;
     pub const ERROR_LOG_BUFFER: c_int = 5;
     pub const ERROR_LOG_BUFFER_SIZE_BYTES: c_int = 6;
 }
@@ -287,7 +283,6 @@ macro_rules! driver {
 driver! {
     cuInit(c_uint);
     cuDeviceGetCount(*mut c_int);
-    cuDeviceGet(*mut CUdevice, c_int);
     cuDeviceGetAttribute(*mut c_int, c_int, CUdevice);
     cuDeviceTotalMem_v2(*mut usize, CUdevice);
     cuDeviceGetPCIBusId(*mut c_char, c_int, CUdevice);
@@ -336,7 +331,6 @@ driver! {
     cuEventDestroy_v2(CUevent);
     cuModuleLoadDataEx(*mut CUmodule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);
-    cuModuleUnload(CUmodule);
     cuLinkCreate_v2(c_uint, *mut c_int, *mut *mut c_void, *mut CUlinkState);
     cuLinkAddData_v2(CUlinkState, c_int, *mut c_void, usize, *const c_char, c_uint, *mut c_int, *mut *mut c_void);
     cuLinkComplete(CUlinkState, *mut *mut c_void, *mut usize);
@@ -379,12 +373,10 @@ driver! {
     cuMemsetD2D32Async(CUdeviceptr, usize, c_uint, usize, usize, CUstream);
     cuMemAllocPitch_v2(*mut CUdeviceptr, *mut usize, usize, usize, c_uint);
     cuMemAllocManaged(*mut CUdeviceptr, usize, c_uint);
-    cuMemAllocHost_v2(*mut *mut c_void, usize);
     cuMemHostGetFlags(*mut c_uint, *mut c_void);
     cuMemAdvise_v2(CUdeviceptr, usize, c_int, MemLocation);
     cuMemPrefetchAsync_v2(CUdeviceptr, usize, MemLocation, c_uint, CUstream);
     cuMemRangeGetAttribute(*mut c_void, usize, c_int, CUdeviceptr, usize);
-    cuMemRangeGetAttributes(*mut *mut c_void, *mut usize, *mut c_int, usize, CUdeviceptr, usize);
     cuMemGetAddressRange_v2(*mut CUdeviceptr, *mut usize, CUdeviceptr);
     cuPointerSetAttribute(*const c_void, c_int, CUdeviceptr);
     cuPointerGetAttributes(c_uint, *mut c_int, *mut *mut c_void, CUdeviceptr);
@@ -448,9 +440,7 @@ driver! {
     cuCtxGetLimit(*mut usize, c_int);
     cuCtxSetCacheConfig(c_int);
     cuCtxGetCacheConfig(*mut c_int);
-    cuCtxGetApiVersion(CUcontext, *mut c_uint);
     cuCtxGetFlags(*mut c_uint);
-    cuDevicePrimaryCtxReset_v2(CUdevice);
     cuEventRecordWithFlags(CUevent, CUstream, c_uint);
     cuLaunchCooperativeKernel(CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, *mut *mut c_void);
     cuProfilerStart();

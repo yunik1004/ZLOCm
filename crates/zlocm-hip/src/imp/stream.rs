@@ -24,6 +24,8 @@ pub unsafe fn hipStreamCreateWithPriority(stream: *mut hipStream_t, flags: c_uin
 pub unsafe fn hipStreamDestroy(stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuStreamDestroy_v2)(stream.cast()));
+    // Its CU mask goes with it (CUDA may reuse the stream's address).
+    CU_MASKS.lock().unwrap().retain(|(s, _)| *s != stream as usize);
     hipSuccess
 }
 
@@ -57,10 +59,8 @@ pub unsafe fn hipStreamGetFlags(stream: hipStream_t, flags: *mut c_uint) -> hipE
 }
 
 /// The device of the stream's context; the null stream's is the current device.
-pub unsafe fn hipStreamGetDevice(stream: hipStream_t, device: *mut hipDevice_t) -> hipError_t {
-    if device.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipStreamGetDevice(stream: hipStream_t, device: Option<&mut hipDevice_t>) -> hipError_t {
+    let Some(device) = device else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let found = if stream.is_null() {
         ctx::current()
@@ -72,7 +72,7 @@ pub unsafe fn hipStreamGetDevice(stream: hipStream_t, device: *mut hipDevice_t) 
             None => return hipErrorContextIsDestroyed,
         }
     };
-    unsafe { device.write(found) };
+    *device = found;
     hipSuccess
 }
 
@@ -372,19 +372,17 @@ pub unsafe fn hipStreamCopyAttributes(dst: hipStream_t, src: hipStream_t) -> hip
     hipSuccess
 }
 
-pub unsafe fn hipStreamGetId(stream: hipStream_t, streamId: *mut c_ulonglong) -> hipError_t {
-    if streamId.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipStreamGetId(stream: hipStream_t, streamId: Option<&mut c_ulonglong>) -> hipError_t {
+    let Some(streamId) = streamId else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamGetId)(stream.cast(), streamId.cast()));
+    cu!((d.cuStreamGetId)(stream.cast(), std::ptr::from_mut(streamId).cast()));
     hipSuccess
 }
 
 /// The device of a stream, or -1 for an invalid one.
 pub unsafe fn hipGetStreamDeviceId(stream: hipStream_t) -> c_int {
     let mut device = -1;
-    if unsafe { hipStreamGetDevice(stream, &mut device) } != hipSuccess {
+    if unsafe { hipStreamGetDevice(stream, Some(&mut device)) } != hipSuccess {
         return -1;
     }
     device
@@ -412,10 +410,8 @@ pub unsafe fn hipExtStreamCreateWithCUMask(
 static CU_MASKS: std::sync::Mutex<Vec<(usize, Vec<u32>)>> = std::sync::Mutex::new(Vec::new());
 
 /// The CU mask of a stream: the one it was created with, or every CU.
-pub unsafe fn hipExtStreamGetCUMask(stream: hipStream_t, cuMaskSize: u32, cuMask: *mut u32) -> hipError_t {
-    if cuMask.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipExtStreamGetCUMask(stream: hipStream_t, cuMaskSize: u32, cuMask: Option<&mut u32>) -> hipError_t {
+    let Some(cuMask) = cuMask else { return hipErrorInvalidValue };
     let out = unsafe { std::slice::from_raw_parts_mut(cuMask, cuMaskSize as usize) };
     out.fill(0);
     let masks = CU_MASKS.lock().unwrap();
@@ -426,7 +422,7 @@ pub unsafe fn hipExtStreamGetCUMask(stream: hipStream_t, cuMaskSize: u32, cuMask
         return hipSuccess;
     }
     let mut n = 0;
-    let r = unsafe { super::hipDeviceGetAttribute(&mut n, hipDeviceAttributeMultiprocessorCount, ctx::current()) };
+    let r = super::hipDeviceGetAttribute(Some(&mut n), hipDeviceAttributeMultiprocessorCount, ctx::current());
     if r != hipSuccess {
         return r;
     }

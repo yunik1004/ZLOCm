@@ -11,33 +11,35 @@ pub unsafe fn hipDevicePrimaryCtxGetState(dev: hipDevice_t, flags: *mut c_uint, 
     hipSuccess
 }
 
-pub unsafe fn hipDevicePrimaryCtxRetain(pctx: *mut hipCtx_t, dev: hipDevice_t) -> hipError_t {
+pub unsafe fn hipDevicePrimaryCtxRetain(pctx: Option<&mut hipCtx_t>, dev: hipDevice_t) -> hipError_t {
+    let Some(pctx) = pctx else { return hipErrorInvalidValue };
     let d = tri!(ctx::initialized());
     let c = tri!(ctx::primary(d, dev));
-    unsafe { pctx.write(c.cast()) };
+    *pctx = c.cast();
     hipSuccess
 }
 
-pub unsafe fn hipDevicePrimaryCtxRelease(dev: hipDevice_t) -> hipError_t {
+pub fn hipDevicePrimaryCtxRelease(dev: hipDevice_t) -> hipError_t {
     tri!(ctx::check_device(dev));
     hipSuccess
 }
 
-pub unsafe fn hipDevicePrimaryCtxReset(dev: hipDevice_t) -> hipError_t {
+pub fn hipDevicePrimaryCtxReset(dev: hipDevice_t) -> hipError_t {
     tri!(ctx::check_device(dev));
     hipSuccess
 }
 
-pub unsafe fn hipDevicePrimaryCtxSetFlags(dev: hipDevice_t, flags: c_uint) -> hipError_t {
+pub fn hipDevicePrimaryCtxSetFlags(dev: hipDevice_t, flags: c_uint) -> hipError_t {
     let d = tri!(ctx::initialized());
     cu!((d.cuDevicePrimaryCtxSetFlags_v2)(dev, flags));
     hipSuccess
 }
 
-pub unsafe fn hipCtxGetCurrent(c: *mut hipCtx_t) -> hipError_t {
+pub unsafe fn hipCtxGetCurrent(c: Option<&mut hipCtx_t>) -> hipError_t {
+    let Some(c) = c else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     let p = tri!(ctx::primary(d, ctx::current()));
-    unsafe { c.write(p.cast()) };
+    *c = p.cast();
     hipSuccess
 }
 
@@ -52,12 +54,13 @@ pub unsafe fn hipCtxSetCurrent(c: hipCtx_t) -> hipError_t {
     }
 }
 
-pub unsafe fn hipCtxGetDevice(device: *mut hipDevice_t) -> hipError_t {
-    unsafe { device.write(ctx::current()) };
+pub fn hipCtxGetDevice(device: Option<&mut hipDevice_t>) -> hipError_t {
+    let Some(device) = device else { return hipErrorInvalidValue };
+    *device = ctx::current();
     hipSuccess
 }
 
-pub unsafe fn hipCtxSynchronize() -> hipError_t {
+pub fn hipCtxSynchronize() -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuCtxSynchronize)());
     hipSuccess
@@ -73,10 +76,8 @@ fn device_of(c: hipCtx_t) -> Result<c_int, hipError_t> {
 }
 
 /// The device's primary context, made current: zlocm has one context per device.
-pub unsafe fn hipCtxCreate(c: *mut hipCtx_t, flags: c_uint, device: hipDevice_t) -> hipError_t {
-    if c.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipCtxCreate(c: Option<&mut hipCtx_t>, flags: c_uint, device: hipDevice_t) -> hipError_t {
+    let Some(c) = c else { return hipErrorInvalidValue };
     let d = tri!(ctx::initialized());
     let p = tri!(ctx::primary(d, device));
     if flags != 0 {
@@ -84,7 +85,7 @@ pub unsafe fn hipCtxCreate(c: *mut hipCtx_t, flags: c_uint, device: hipDevice_t)
         unsafe { (d.cuDevicePrimaryCtxSetFlags_v2)(device, flags) };
     }
     tri!(ctx::set_current(device));
-    unsafe { c.write(p.cast()) };
+    *c = p.cast();
     hipSuccess
 }
 
@@ -125,32 +126,30 @@ pub unsafe fn hipCtxDisablePeerAccess(peerCtx: hipCtx_t) -> hipError_t {
     hipSuccess
 }
 
-pub unsafe fn hipCtxGetApiVersion(c: hipCtx_t, apiVersion: *mut c_uint) -> hipError_t {
-    if apiVersion.is_null() {
-        return hipErrorInvalidValue;
-    }
+pub unsafe fn hipCtxGetApiVersion(c: hipCtx_t, apiVersion: Option<&mut c_uint>) -> hipError_t {
+    let Some(apiVersion) = apiVersion else { return hipErrorInvalidValue };
     tri!(device_of(c));
     // HIP reports its own version; the context API has no separate one.
-    unsafe { apiVersion.write(super::HIP_VERSION as c_uint) };
+    *apiVersion = super::HIP_VERSION as c_uint;
     hipSuccess
 }
 
-pub unsafe fn hipCtxGetCacheConfig(cacheConfig: *mut hipFuncCache_t) -> hipError_t {
-    unsafe { super::hipDeviceGetCacheConfig(cacheConfig) }
+pub fn hipCtxGetCacheConfig(cacheConfig: Option<&mut hipFuncCache_t>) -> hipError_t {
+    super::hipDeviceGetCacheConfig(cacheConfig)
 }
 
-pub unsafe fn hipCtxSetCacheConfig(cacheConfig: hipFuncCache_t) -> hipError_t {
-    unsafe { super::hipDeviceSetCacheConfig(cacheConfig) }
+pub fn hipCtxSetCacheConfig(cacheConfig: hipFuncCache_t) -> hipError_t {
+    super::hipDeviceSetCacheConfig(cacheConfig)
 }
 
-pub unsafe fn hipCtxGetSharedMemConfig(pConfig: *mut hipSharedMemConfig) -> hipError_t {
-    unsafe { super::hipDeviceGetSharedMemConfig(pConfig) }
+pub fn hipCtxGetSharedMemConfig(pConfig: Option<&mut hipSharedMemConfig>) -> hipError_t {
+    super::hipDeviceGetSharedMemConfig(pConfig)
 }
 
-pub unsafe fn hipCtxSetSharedMemConfig(config: hipSharedMemConfig) -> hipError_t {
-    unsafe { super::hipDeviceSetSharedMemConfig(config) }
+pub fn hipCtxSetSharedMemConfig(config: hipSharedMemConfig) -> hipError_t {
+    super::hipDeviceSetSharedMemConfig(config)
 }
 
-pub unsafe fn hipCtxGetFlags(flags: *mut c_uint) -> hipError_t {
-    unsafe { super::hipGetDeviceFlags(flags) }
+pub fn hipCtxGetFlags(flags: Option<&mut c_uint>) -> hipError_t {
+    super::hipGetDeviceFlags(flags)
 }
