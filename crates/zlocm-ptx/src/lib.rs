@@ -52,7 +52,23 @@ pub struct Module {
     pub group_segment_bytes: u32,
     /// Bytes of the kernarg parameter.
     pub kernarg_bytes: u32,
+    /// Whether LDS is in global memory, for kernels needing more than a block can have on the GPU: the entry takes a
+    /// fourth parameter, `ldspool`, the address of a pool of LDS slots (`LdsPool`), and the launch gives it
+    /// `LDS_SHARED_BYTES` of shared memory. Each workgroup takes a free slot at its start and gives it back when its
+    /// last wave ends.
+    pub global_lds: bool,
 }
+
+/// The pool of LDS slots a `Module::global_lds` kernel takes its workgroups' LDS from: a header of `u32`s (the
+/// number of slots, the bytes between slots, the offset of slot 0), from `LDS_POOL_FLAGS` one word per slot (1
+/// while a workgroup has it, 0 when free; all 0 between launches), then the slots, each at least the launch's LDS
+/// (the packet's group segment size). Enough slots for every workgroup that can be resident on the GPU at once
+/// means a workgroup never waits for one.
+pub const LDS_POOL_FLAGS: u32 = 64;
+
+/// Shared memory a `Module::global_lds` kernel takes: its slot's address (`u64`), the slot's number, the waves of
+/// the workgroup that have ended, the LDS bytes, and the pool's address (`u64`).
+pub const LDS_SHARED_BYTES: u32 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -130,11 +146,25 @@ pub(crate) const TRAP_SGPRS: usize = 24;
 /// functions the kernel calls are. Where that is loaded in device memory (what `s_getpc_b64` returns addresses in)
 /// is the entry's `codebase` parameter, so the PTX is the same in every process and caches.
 pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
-    translate_cut(kernel, image, profile, sm, split::run_lines())
+    translate_cut(kernel, image, profile, sm, split::run_lines(), false)
 }
 
-/// `translate`, with regions of `run_lines` lines or more cut into pieces (`split::split`).
-fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run_lines: usize) -> Result<Module> {
+/// `translate` with the kernel's LDS in global memory (`Module::global_lds`), for a kernel that needs more than a
+/// block can have on the GPU.
+pub fn translate_global_lds(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
+    translate_cut(kernel, image, profile, sm, split::run_lines(), true)
+}
+
+/// `translate`, with regions of `run_lines` lines or more cut into pieces (`split::split`), and LDS in global
+/// memory when `global_lds`.
+fn translate_cut(
+    kernel: &Kernel,
+    image: &Image,
+    profile: &Profile,
+    sm: u32,
+    run_lines: usize,
+    global_lds: bool,
+) -> Result<Module> {
     let family = profile.family;
     let d = &kernel.descriptor;
     let wave = if family == Family::Gfx12 { 32 } else { 64 };
@@ -191,6 +221,7 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
     let emit = |k: usize, u: &Unit, traces: Vec<String>| -> Result<Em> {
         let mut em = Em::new(wave as usize / 32);
         em.family = family;
+        em.global_lds = global_lds;
         em.func = k > 0;
         em.jumps = u.jumps.clone();
         em.calls = u.calls.clone();
@@ -336,7 +367,8 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
             closure[k].iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
         if k == 0 {
             let head = format!(
-                ".visible .entry {ENTRY}(.param .align 16 .b8 kernarg[{kernarg_bytes}], .param .align 8 .b8 packet[{PACKET_BYTES}], .param .u64 codebase)\n.maxntid {}, 1, 1",
+                ".visible .entry {ENTRY}(.param .align 16 .b8 kernarg[{kernarg_bytes}], .param .align 8 .b8 packet[{PACKET_BYTES}], .param .u64 codebase{})\n.maxntid {}, 1, 1",
+                if global_lds { ", .param .u64 ldspool" } else { "" },
                 em.max_threads
             );
             let scratch = (uses_scratch || scratch > 0).then_some(scratch);
@@ -409,6 +441,7 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
         threads_per_wave: 32,
         group_segment_bytes: kernel.group_segment_fixed_size.max(d.group_segment_fixed_size),
         kernarg_bytes,
+        global_lds,
     })
 }
 
@@ -1238,6 +1271,8 @@ pub(crate) struct Em {
     pub indirect: Vec<u32>,
     /// Whether this is a called function (a PTX `.func`), not the kernel.
     pub func: bool,
+    /// Whether LDS is in global memory (`Module::global_lds`): `%ldsg` is the workgroup's slot, `%ldsbase` 0.
+    pub global_lds: bool,
     /// Whether this function prints ZLOCM_TRACE points.
     uses_tracebuf: bool,
     pub uses_scratch: bool,
@@ -1254,6 +1289,9 @@ pub(crate) struct Em {
     pub vgprs: u16,
     /// The operands `s_set_gpr_idx_on` indexes until `s_set_gpr_idx_off`.
     pub gpr_idx: Option<u8>,
+    /// The predicate of `s_setvskip`'s VSKIP while it may be set: vector instructions are skipped, as if no lane
+    /// were active (the exec predicates leave it out).
+    pub vskip: Option<String>,
     /// GFX12's VGPR MSBs (`s_set_vgpr_msb`): bits 8-9 of the VGPR numbers of src0 (bits 1:0), src1 (3:2), src2
     /// (5:4) and the destination (7:6) of the instructions that follow. The compiler zeroes them at the end of
     /// each block, so they hold in address order.
@@ -1324,6 +1362,7 @@ impl Em {
             func: false,
             uses_tracebuf: false,
             uses_scratch: false,
+            global_lds: false,
             uses_trap_print: false,
             uses_unaligned: false,
             traces: Vec::new(),
@@ -1332,6 +1371,7 @@ impl Em {
             max_threads: 1024,
             vgprs: 256,
             gpr_idx: None,
+            vskip: None,
             vgpr_msb: 0,
             mode: 0x3C0,
             helpers: Default::default(),
@@ -1356,6 +1396,7 @@ impl Em {
         if !self.helpers.contains_key(name) {
             let mut sub = Em::new(1);
             sub.family = self.family;
+            sub.global_lds = self.global_lds;
             let values = body(&mut sub)?;
             let ldsend = sub.body.contains("%ldsend");
             let exec = !guarded && exec.is_some() && sub.body.contains("%ex0");
@@ -1369,7 +1410,10 @@ impl Em {
                 4 * values.len().max(1),
                 4 * inputs.len().max(1)
             );
-            o.push_str("\t.reg .b32 %lane, %ldsend, %sccw;\n\t.reg .pred %ex0;\n");
+            o.push_str("\t.reg .b32 %lane, %ldsend, %sccw;\n\t.reg .b64 %ldsg;\n\t.reg .pred %ex0;\n");
+            if sub.body.contains("%ldsg") {
+                o.push_str("\tld.shared.u64 %ldsg, [lds];\n");
+            }
             for v in (0..args.len() as u16).chain(sub.vregs.iter().copied()).collect::<BTreeSet<_>>() {
                 o.push_str(&format!("\t.reg .b32 %v{v}_0;\n"));
             }
@@ -1464,6 +1508,9 @@ impl Em {
             let t = self.t();
             let e = zlocm_isa::gfx9::EXEC as usize + h;
             self.line(format!("and.b32 {t}, %s{e}, %lmask; setp.ne.b32 %ex{h}, {t}, 0"));
+            if let Some(p) = self.vskip.clone() {
+                self.line(format!("and.pred %ex{h}, %ex{h}, !{p}"));
+            }
         }
     }
     /// Writes a lane mask: lane bit = `preds[h]` for each half.
@@ -1540,9 +1587,79 @@ impl Em {
         } else {
             self.workgroup_sgprs(d, s);
         }
-        self.line("mov.u32 %ldsbase, lds; ld.param.u64 %codebase, [codebase]");
-        self.line("mov.u32 %ldsend, %dynamic_smem_size; add.u32 %ldsend, %ldsend, %ldsbase");
+        self.line("ld.param.u64 %codebase, [codebase]");
+        if self.global_lds {
+            self.take_lds_slot();
+        }
+        self.lds_values();
         Ok(())
+    }
+
+    /// `%ldsbase`, `%ldsend` and, with LDS in global memory, `%ldsg`: from the shared memory the kernel's start
+    /// left them in then (`take_lds_slot`), else from the dynamic shared memory that is LDS.
+    fn lds_values(&mut self) {
+        if self.global_lds {
+            self.line("mov.u32 %ldsbase, 0; ld.shared.u32 %ldsend, [lds+16]; ld.shared.u64 %ldsg, [lds]");
+        } else {
+            self.line("mov.u32 %ldsbase, lds");
+            self.line("mov.u32 %ldsend, %dynamic_smem_size; add.u32 %ldsend, %ldsend, %ldsbase");
+        }
+    }
+
+    /// The workgroup's first thread takes a free slot of the LDS pool (`LDS_POOL_FLAGS`), looking from the one
+    /// its workgroup number names, and leaves the slot's address and number, a count of ended waves, the LDS
+    /// bytes and the pool's address in shared memory (`LDS_SHARED_BYTES`) for the workgroup.
+    fn take_lds_slot(&mut self) {
+        let (first, n, slot, flag, old, stride) = (self.p(), self.t(), self.t(), self.d(), self.t(), self.t());
+        let (pool, at, busy) = (self.d(), self.d(), self.p());
+        self.line(format!("mov.u32 {n}, %tid.x; setp.eq.u32 {first}, {n}, 0; @!{first} bra ZLDS1"));
+        self.line(format!("ld.param.u64 {pool}, [ldspool]; ld.global.u32 {n}, [{pool}]"));
+        self.line(format!("mov.u32 {slot}, %ctaid.x; rem.u32 {slot}, {slot}, {n}"));
+        let _ = writeln!(self.body, "ZLDS0:");
+        self.line(format!("mul.wide.u32 {flag}, {slot}, 4; add.u64 {flag}, {flag}, {pool}"));
+        self.line(format!("atom.acquire.gpu.global.cas.b32 {old}, [{flag}+{LDS_POOL_FLAGS}], 0, 1"));
+        self.line(format!("setp.ne.u32 {busy}, {old}, 0; @{busy} add.u32 {slot}, {slot}, 1"));
+        self.line(format!("@{busy} rem.u32 {slot}, {slot}, {n}; @{busy} bra ZLDS0"));
+        self.line(format!("ld.global.u32 {stride}, [{pool}+4]; ld.global.u32 {old}, [{pool}+8]"));
+        self.line(format!(
+            "cvt.u64.u32 {at}, {old}; add.u64 {at}, {at}, {pool}; mad.wide.u32 {at}, {slot}, {stride}, {at}"
+        ));
+        self.line(format!("st.shared.u64 [lds], {at}; st.shared.u32 [lds+8], {slot}; st.shared.u32 [lds+12], 0"));
+        self.line(format!(
+            "ld.param.u32 {old}, [packet+28]; st.shared.u32 [lds+16], {old}; st.shared.u64 [lds+24], {pool}"
+        ));
+        let _ = writeln!(self.body, "ZLDS1:");
+        self.line("bar.sync 0");
+    }
+
+    /// The end of the wave (`s_endpgm`). With LDS in global memory the workgroup's last wave to end gives its slot
+    /// back first.
+    pub fn end_program(&mut self) {
+        if self.global_lds {
+            let (lane0, last, ended, waves, slot) = (self.p(), self.p(), self.t(), self.t(), self.t());
+            let (pool, flag) = (self.d(), self.d());
+            self.line(format!("mov.u32 {ended}, %laneid; setp.eq.u32 {lane0}, {ended}, 0; mov.u32 {ended}, 0"));
+            self.line(format!("@{lane0} atom.shared.add.u32 {ended}, [lds+12], 1"));
+            self.line(format!("mov.u32 {waves}, %ntid.x; add.u32 {waves}, {waves}, 31; shr.u32 {waves}, {waves}, 5"));
+            self.line(format!(
+                "sub.u32 {waves}, {waves}, 1; setp.eq.u32 {last}, {ended}, {waves}; and.pred {last}, {last}, {lane0}"
+            ));
+            self.line(format!("@{last} ld.shared.u32 {slot}, [lds+8]; @{last} ld.shared.u64 {pool}, [lds+24]"));
+            self.line(format!("@{last} mul.wide.u32 {flag}, {slot}, 4; @{last} add.u64 {flag}, {flag}, {pool}"));
+            self.line(format!("@{last} atom.release.gpu.global.exch.b32 {slot}, [{flag}+{LDS_POOL_FLAGS}], 0"));
+        }
+        self.line("exit");
+    }
+
+    /// The state space and address of an access to LDS at the 32-bit LDS address `a` (`%ldsbase` added): `a`
+    /// in shared memory, or with LDS in global memory the workgroup's slot plus `a`.
+    pub fn lds_at(&mut self, a: &str) -> (&'static str, String) {
+        if !self.global_lds {
+            return (".shared", a.to_string());
+        }
+        let g = self.d();
+        self.line(format!("cvt.u64.u32 {g}, {a}; add.u64 {g}, {g}, %ldsg"));
+        (".global", g)
     }
 
     /// The system SGPRs from `s` on that a GFX9 kernel asks for: its workgroup ids, workgroup info and private
@@ -1580,8 +1697,7 @@ impl Em {
         }
         self.line("mov.u32 %lane, %laneid; shl.b32 %lmask, 1, %lane; sub.u32 %lmasklt, %lmask, 1");
         self.line("mov.u32 %wave, %tid.x; shr.u32 %wave, %wave, 5");
-        self.line("mov.u32 %ldsbase, lds");
-        self.line("mov.u32 %ldsend, %dynamic_smem_size; add.u32 %ldsend, %ldsend, %ldsbase");
+        self.lds_values();
     }
 
     /// The function's PTX: `head`, then its registers (`vregs` the VGPRs it holds), its local memory (with
@@ -1592,7 +1708,7 @@ impl Em {
         let _ = writeln!(o, "\t.reg .b32 %s<128>;\n\t.reg .pred %scc;");
         let _ =
             writeln!(o, "\t.reg .b32 %lane, %lmask, %lmasklt, %wave, %bx, %by, %bz, %bsize, %ldsbase, %ldsend, %sccw;");
-        let _ = writeln!(o, "\t.reg .b64 %codebase, %zpg;\n\t.reg .pred %ex<2>;");
+        let _ = writeln!(o, "\t.reg .b64 %codebase, %zpg, %ldsg;\n\t.reg .pred %ex<2>;");
         // The exit a piece (`split::split`) took, where one has exits.
         if self.body.contains("%zxc") {
             let _ = writeln!(o, "\t.reg .b32 %zxc;\n\t.reg .pred %pzx;");
@@ -1622,6 +1738,15 @@ impl Em {
             for h in 0..self.halves {
                 let _ = writeln!(o, "\t.local .align 16 .b8 priv{h}_mem[{}];", scratch.max(16).next_multiple_of(16));
                 let _ = writeln!(o, "\tmov.u64 %priv{h}, priv{h}_mem;");
+            }
+        }
+        if head.starts_with(".visible .entry") {
+            // A wave's VGPRs start as 0: kernels read registers no lane wrote (aiter's skinny GEMMs pass operands
+            // never loaded, of lanes past the end of K, to MFMA, which reads every lane), where PTX's are undefined.
+            for n in vregs.iter().chain(self.vregs.difference(vregs)) {
+                for h in 0..self.halves {
+                    let _ = writeln!(o, "	mov.b32 %v{n}_{h}, 0;");
+                }
             }
         }
         o.push_str(&self.body);

@@ -105,10 +105,21 @@ A device reports two kinds of properties (`crates/zlocm-hip/src/imp/device.rs`):
 - what it is, from the architecture profile chosen by `ZLOCM_ARCH` (default `gfx950`): name, `gcnArchName`,
   wave size, compute units, LDS size, `major.minor` (9.5 for gfx950). Kernels compiled for the architecture may
   assume these.
-- what it has, from the CUDA device: memory size, clocks, L2, PCI location, UUID.
+- what it has, from the CUDA device: memory size, clocks, L2, PCI location, UUID. `sharedMemPerBlock` is the
+  profile's LDS (160 KiB on gfx950), which aiter checks its kernels against, though a CUDA block may have less
+  (99 KiB on an RTX A6000): a kernel needing more has its LDS in global memory (see Launch).
 
 Reporting the profile's compute units (256 for an MI355X) on a GPU with fewer SMs keeps results the same but
 changes how persistent kernels spread over the GPU.
+
+`hipGetProcAddress` gives the form of a function a HIP version names, as AMD's does: for a version from 6.0 the
+`R0600` one where there is one (`hipGetDeviceProperties` then fills the 6.0 `hipDeviceProp_t`), for an earlier
+one the `R0000`. It finds them among the library's own exports, which works when the library was loaded
+`RTLD_LOCAL` (Triton loads it so).
+
+Programs that ask ROCm's tools what GPUs there are (aiter, sglang) find them through `tools/rocminfo` and
+`tools/offload-arch`, which `tools/run.sh` mounts over the image's (those read the KFD driver, which a CUDA machine
+lacks): each NVIDIA GPU is an agent of the profile's architecture, name and compute units, with its own memory.
 
 ### Architecture profiles
 
@@ -164,7 +175,11 @@ translated from machine code, one kernel at a time, when it is first launched on
    per thread. AMD control flow is scalar: SGPRs are ordinary
    registers, equal in every thread of the warp, and branches are `bra.uni`; vector instructions are predicated
    on the lane's exec bit. A 64-bit lane mask keeps half `h` in `s[base + h]` at bit `%laneid`. Every lane reads
-   its sources before any lane writes: vector results are committed at the end of each instruction.
+   its sources before any lane writes: vector results are committed at the end of each instruction. MFMA ignores
+   exec, as the ISA says: it reads and writes every lane (aiter's skinny GEMMs pass it lanes past the end of K).
+   A wave's VGPRs start as 0 (PTX's would be undefined; such kernels read registers they never loaded). VOP3 abs
+   and neg of a 16-bit float source act on bit 15. `v_log_f32` is accurate to an ulp or two, as AMD's is
+   (`lg2.approx`'s error is absolute: thousands of ulps near 1), and `v_exp_f32` within about one.
 5. **PTX.** The entry takes the kernarg segment and an HSA dispatch packet as parameters; the prologue sets up
    the user and system SGPRs and VGPR work-item ids the descriptor asks for. LDS is dynamic shared memory,
    scratch is `.local` per half, FLAT addresses are told apart by zlocm's apertures (`src_shared_base`,
@@ -173,23 +188,38 @@ translated from machine code, one kernel at a time, when it is first launched on
    dwordx2 / x4 is one vector access. Accesses with sc0 / sc1 are acquire (loads) or release (stores) at GPU
    scope; cache write-back / invalidation are fences. `s_memtime` reads `%clock64`, `s_memrealtime` the global
    timer at 100 MHz. Between `s_set_gpr_idx_on` and `s_set_gpr_idx_off`, a `v_mov_b32` writing a VGPR indexed by
-   M0 writes each VGPR the kernel allocates whose index matches, and one reading an indexed VGPR selects among them.
+   M0 writes each VGPR the kernel allocates whose index matches, and one reading an indexed VGPR selects among them;
+   any other VALU instruction has its indexed sources gathered into spare registers the same way, runs on those,
+   and its result is scattered to the VGPR the index names. `s_setvskip` sets VSKIP, while which vector
+   instructions are skipped (it is ANDed out of EXEC). `ds_swizzle_b32` is a shuffle in its quad-permute or
+   bitmask (and, or, xor within 32 lanes) form.
    `s_getreg_b32` reads HW_ID from the warp and SM numbers, MODE as the `s_setreg`s before it in the code left it,
    and 0 for the others (one XCC, no traps). `s_setreg` of MODE's denormal fields is kept for that (translated code
    keeps denormals whatever they say: PTX without `.ftz`); any other register, field or rounding mode is refused.
    The OCP 8-bit float conversions (`v_cvt_*fp8*`, `v_cvt_*bf8*`, the `scalef32` forms multiplying by their
-   scale) are integer arithmetic: sm_86 has no fp8 types. f64 atomic min / max are compare-and-swap loops.
+   scale) are integer arithmetic: sm_86 has no fp8 types; so are gfx950's fp4 (E2M1) ones, which round to nearest
+   even and saturate at 6, a byte picked by OPSEL as hipcc's builtins set it. `global_load_lds_dword{,x3,x4}`
+   write each lane's dwords to LDS at M0 plus the offset plus the lane's place, as many dwords per lane. f64 atomic min / max are compare-and-swap loops.
    A call through a register the code sets to one of several functions (Tensile's activation functions) compares
    the address against each and calls the matching one. `s_trap` prints the wave's state and traps. As on AMD
    hardware, LDS accesses past the work-group's allocation are dropped (stores) or read 0 (loads); MIOpen's
    Winograd kernels park idle lanes' stores there.
-   Buffer (MUBUF) accesses compute the address from the 128-bit resource and check the range per dword
-   (`crates/zlocm-ptx/src/buffer.rs`); a resource with data format 0 is disabled. MFMA (`crates/zlocm-ptx/src/mfma.rs`)
+   Buffer (MUBUF) accesses compute the address from the 128-bit resource and check the range per dword as the
+   ISA does (`crates/zlocm-ptx/src/buffer.rs`): by index with idxen, by soffset plus offset otherwise whatever the
+   stride (aiter's paged attention reads past its query rows through stride-4 resources, which must read 0; Tensile's
+   GEMMs read the rows past K of their last K tile through soffset, which the ISA's formula leaves out but the
+   hardware counts), never for add_tid without idxen; a resource with data format 0 is disabled. LDS writes past the workgroup's LDS (DS atomics,
+   loads to LDS) are dropped. MFMA (`crates/zlocm-ptx/src/mfma.rs`)
    is an unrolled product: for each output element of each half, the lanes holding its A and B inputs (from AMD's
    layouts, with CBSZ / ABID / BLGP) are fetched by `shfl.sync` and accumulated with `fma` (f32, f16, bf16,
    fp8 / bf8 converted in software), `dp4a` (i8) or f64 `fma`. In the f8f6f4 forms CBSZ and BLGP give the formats
    of A and B instead (fp8, bf8, fp6, bf6, fp4: 8, 6 or 4 registers per lane), and a 6-bit element may straddle
-   two registers. Sparse MFMA (`v_smfmac`) holds two of every four A elements along k, in the dense layout of half
+   two registers. An 8-bit operand (256 bits a lane) is two 128-bit chunks: the lane groups take turns along k a
+   chunk at a time (32x32x64: lanes 0-31 hold k 0-15 and 32-47), as composable_kernel's "NumAccess of 2" says
+   and Triton's `dot_scaled` results confirm; 4- and 6-bit operands are contiguous. The scaled forms
+   (`v_mfma_scale_f32_*_f8f6f4`, a 16-byte instruction whose `v_mfma_ld_scale_b32` prefix names the scale
+   registers and, in OPSEL / OPSEL_HI, the byte) multiply each product by the E8M0 scales of its 32-element block,
+   row `i`'s block `b` held by lane `i + m * b`. Sparse MFMA (`v_smfmac`) holds two of every four A elements along k, in the dense layout of half
    the k, with two index bits per element in src2 (the set ABID picks): each product takes the B element of the
    four the index names. GFX950's lane swaps (`v_permlane{16,32}_swap`) are shuffles; transposing LDS reads
    (`ds_read_b64_tr_b{4,8,16}`, and gfx1250's `ds_load_tr{4,8}_b64` / `ds_load_tr16_b128` taken to follow the same
@@ -244,11 +274,17 @@ translated from machine code, one kernel at a time, when it is first launched on
 7. **Launch.** The grid is unchanged; a workgroup of `T` work-items is `ceil(T / 64) * 32` threads (`T` rounded
    up to 32 on gfx1250). zlocm fills
    the hidden arguments and the packet, and passes LDS size as dynamic shared memory (allowed above 48 KiB). A
-   kernel needing more than a block can have on the device (gfx950 allows 160 KiB, an RTX A6000 99 KiB) fails its
-   launch with `hipErrorInvalidValue`, said once on stderr.
+   kernel needing more than the architecture's LDS fails its launch with `hipErrorInvalidValue`. One needing more
+   than a block can have on the device (gfx950 allows 160 KiB, an RTX A6000 99 KiB), said once on stderr, runs a
+   second translation of the kernel whose LDS is global memory (`translate_global_lds`): a pool for the kernel of
+   one slot per workgroup that can be resident (SMs times blocks per SM), passed as a fourth parameter. A header
+   (slot count, stride, offset of slot 0) and a flag word per slot lead it. Thread 0 of each workgroup takes a free
+   slot (`atom.cas` from slot `ctaid.x` mod n) and keeps its address, the LDS size and a count of ended warps in 32
+   bytes of shared memory; every LDS access is to that slot, and the last warp to end frees it. `ZLOCM_GLOBAL_LDS=1`
+   puts every kernel's LDS there, which the kernel tests also run with.
 
-Not translated yet: typed (MTBUF / format) and swizzled buffer accesses, `ds_read_b96_tr_b6`, GPR indexing of
-instructions other than `v_mov_b32`, stochastic-rounding conversions; on gfx1250 sparse WMMAs with INDEX_KEY other
+Not translated yet: typed (MTBUF / format) and swizzled buffer accesses, `ds_read_b96_tr_b6`, stochastic-rounding
+conversions; on gfx1250 sparse WMMAs with INDEX_KEY other
 than 0. Neither architecture has image (MIMG) instructions.
 AGPRs, which gfx950 code also uses as spill space, are more vector registers. A kernel
 that cannot be translated fails its launch with `hipErrorNotSupported` and the reason on stderr. `zlocm-interp`, the

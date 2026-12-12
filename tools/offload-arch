@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# zlocm's offload-arch (and amdgpu-arch, a link to it): one line per GPU with the architecture zlocm presents
+# (ZLOCM_ARCH, gfx950 by default), as LLVM's prints the AMD GPUs it finds. LLVM's reads the KFD topology in sysfs,
+# which zlocm does not have, and then prints nothing. tools/run.sh mounts it over the image's.
+set -euo pipefail
+arch=${ZLOCM_ARCH:-gfx950}
+[ "$arch" = gfx1250 ] || arch=gfx950
+for _ in $(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null); do
+  echo "$arch"
+done

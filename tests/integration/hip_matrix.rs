@@ -138,6 +138,18 @@ impl Shape {
         let per_lane = self.k / (64 / (outer * self.blocks));
         (b * outer + k / per_lane * outer * self.blocks + i, k % per_lane)
     }
+    /// As `input`, of a dense MFMA's `elem`: a lane holding 256 bits (an `f8f6f4` MFMA's 8-bit floats) holds two
+    /// 128-bit chunks, the lane groups' chunks in turn along k, as gfx950 reads them (its block scales tell the
+    /// order; CK: "8-bit datatypes require a NumAccess of 2").
+    fn input_of(&self, outer: usize, i: usize, k: usize, b: usize, elem: El) -> (usize, usize) {
+        let groups = 64 / (outer * self.blocks);
+        if self.k / groups * elem.bits() != 256 {
+            return self.input(outer, i, k, b);
+        }
+        let chunk = 128 / elem.bits();
+        let (c, g, j) = (k / (chunk * groups), k / chunk % groups, k % chunk);
+        (b * outer + g * outer * self.blocks + i, c * chunk + j)
+    }
     fn output(&self, i: usize, j: usize, b: usize) -> (usize, usize) {
         let (m, n) = (self.m, self.n);
         let rows = 64 / n;
@@ -247,8 +259,8 @@ fn check(name: &str, (cbsz, abid, blgp): (usize, usize, usize)) {
                     _ => El::F32.value(element(&c, nc, lane, e, 32)),
                 };
                 for k in 0..s.k {
-                    let (la, ea) = s.input(s.m, i, k, ablk);
-                    let (lb, eb) = s.input(s.n, j, k, blk);
+                    let (la, ea) = s.input_of(s.m, i, k, ablk, s.a);
+                    let (lb, eb) = s.input_of(s.n, j, k, blk, s.b);
                     let x = s.a.value(element(&a, na, la, ea, s.a.bits()));
                     let y = s.b.value(element(&b, nb, blgp_lane(lb), eb, s.b.bits()));
                     want += x * y;
@@ -436,8 +448,8 @@ fn buffer_loads_and_stores() {
     for l in 0..64 {
         assert_eq!(got[l], if in_range(4 * l, 4) { a[l] } else { 0 }, "dword, lane {l}");
         for c in 0..2 {
-            // soffset 4 moves the address but is not counted in the range.
-            let want = if in_range(8 * l + 4 * c, 4) { a[1 + 2 * l + c] } else { 0 };
+            // soffset 4 moves the address and counts in the range, as Tensile's GEMMs need.
+            let want = if in_range(4 + 8 * l + 4 * c, 4) { a[1 + 2 * l + c] } else { 0 };
             assert_eq!(got[64 + 2 * l + c], want, "dwordx2, lane {l}.{c}");
         }
         for c in 0..4 {

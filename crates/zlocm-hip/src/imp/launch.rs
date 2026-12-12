@@ -236,21 +236,26 @@ fn attributes(program: &Program, name: &str) -> Result<hipFuncAttributes, hipErr
     })
 }
 
+/// The kernel `func` names: a kernel's host stub or, as HIP takes too, a function handle (`hipFunction_t`).
+fn kernel_of(func: *const c_void) -> Result<(Arc<Program>, String), hipError_t> {
+    kernel::find(func).or_else(|e| Function::of_handle(func).map(|f| (f.program.clone(), f.name.clone())).ok_or(e))
+}
+
 pub unsafe fn hipFuncGetAttributes(attr: Option<&mut hipFuncAttributes>, func: *const c_void) -> hipError_t {
     let Some(attr) = attr else { return hipErrorInvalidValue };
-    let (program, name) = tri!(kernel::find(func));
+    let (program, name) = tri!(kernel_of(func));
     *attr = tri!(attributes(&program, &name));
     hipSuccess
 }
 
 pub unsafe fn hipFuncSetAttribute(func: *const c_void, _attr: hipFuncAttribute, _value: c_int) -> hipError_t {
     // Dynamic shared memory above 48 KiB is allowed at launch.
-    tri!(kernel::find(func));
+    tri!(kernel_of(func));
     hipSuccess
 }
 
 pub unsafe fn hipFuncSetCacheConfig(func: *const c_void, _config: hipFuncCache_t) -> hipError_t {
-    tri!(kernel::find(func));
+    tri!(kernel_of(func));
     hipSuccess
 }
 
@@ -763,7 +768,7 @@ pub unsafe fn hipOccupancyAvailableDynamicSMemPerBlock(
 }
 
 pub unsafe fn hipFuncSetSharedMemConfig(func: *const c_void, _config: hipSharedMemConfig) -> hipError_t {
-    tri!(kernel::find(func));
+    tri!(kernel_of(func));
     hipSuccess
 }
 
@@ -811,28 +816,67 @@ pub unsafe fn hipLaunchByPtr(func: *const c_void) -> hipError_t {
 }
 
 /// The address of an exported HIP function: one generated from the HIP declarations, or else one written by
-/// hand, found in this library's own symbols. `hipGetProcAddress` and `hipGetDriverEntryPoint` look up names,
-/// not versions.
-fn proc_address(symbol: *const c_char) -> Option<*mut c_void> {
+/// hand, found in this library's own symbols. A name with a versioned form (`hipGetDeviceProperties`,
+/// `hipChooseDevice`: the headers' macros for their `R0600` functions) gives that form, unless `old` (a caller
+/// built before HIP 6.0), as HIP's own lookup does.
+fn proc_address(symbol: *const c_char, old: bool) -> Option<*mut c_void> {
     let name = kernel::c_name(symbol).ok()?;
-    if let Some(p) = crate::entry_point(&name) {
+    let names = if old { [format!("{name}R0000"), name.clone()] } else { [format!("{name}R0600"), name.clone()] };
+    names.iter().find_map(|n| own_symbol(n))
+}
+
+/// The address of `name` among this library's exports: the generated entry points, then its own dynamic symbols
+/// (the library is found by an address in it, as it may be loaded with `RTLD_LOCAL`).
+fn own_symbol(name: &str) -> Option<*mut c_void> {
+    if let Some(p) = crate::entry_point(name) {
         return Some(p.cast_mut());
     }
-    let this = libloading::os::unix::Library::this();
-    // SAFETY: only the address is taken.
-    let f = unsafe { this.get::<*mut c_void>(name.as_bytes()) }.ok()?;
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const c_char,
+        fbase: *mut c_void,
+        sname: *const c_char,
+        saddr: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+    }
+    let mut info = DlInfo {
+        fname: std::ptr::null(),
+        fbase: std::ptr::null_mut(),
+        sname: std::ptr::null(),
+        saddr: std::ptr::null_mut(),
+    };
+    // SAFETY: `info` is written by the call; `fname`, when set, is a NUL-terminated path the loader keeps.
+    let path = unsafe {
+        if dladdr(own_symbol as *const c_void, &mut info) == 0 || info.fname.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(info.fname).to_str().ok()?
+    };
+    use libloading::os::unix::{Library, RTLD_NOW};
+    const RTLD_NOLOAD: c_int = 4;
+    // SAFETY: the library is loaded already (`RTLD_NOLOAD`): nothing runs; only the address is taken.
+    let lib = unsafe { Library::open(Some(path), RTLD_NOW | RTLD_NOLOAD) }.ok()?;
+    let f = unsafe { lib.get::<*mut c_void>(name.as_bytes()) }.ok()?;
     Some(f.into_raw())
+}
+
+/// Whether `hipGetProcAddress`'s version is before HIP 6.0: as `HIP_VERSION_MAJOR * 100 + MINOR` or as
+/// `HIP_VERSION` (major * 10,000,000 and up).
+fn before_6(version: c_int) -> bool {
+    (1..600).contains(&version) || (10_000..60_000_000).contains(&version)
 }
 
 pub unsafe fn hipGetProcAddress(
     symbol: *const c_char,
     pfn: Option<&mut *mut c_void>,
-    _hipVersion: c_int,
+    hipVersion: c_int,
     _flags: u64,
     symbolStatus: *mut hipDriverProcAddressQueryResult,
 ) -> hipError_t {
     let Some(pfn) = pfn else { return hipErrorInvalidValue };
-    let found = proc_address(symbol);
+    let found = proc_address(symbol, before_6(hipVersion));
     *pfn = found.unwrap_or(std::ptr::null_mut());
     if !symbolStatus.is_null() {
         let s = if found.is_some() { HIP_GET_PROC_ADDRESS_SUCCESS } else { HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND };
@@ -848,7 +892,7 @@ pub unsafe fn hipGetDriverEntryPoint(
     driverStatus: *mut hipDriverEntryPointQueryResult,
 ) -> hipError_t {
     let Some(funcPtr) = funcPtr else { return hipErrorInvalidValue };
-    let found = proc_address(symbol);
+    let found = proc_address(symbol, false);
     *funcPtr = found.unwrap_or(std::ptr::null_mut());
     if !driverStatus.is_null() {
         let s = if found.is_some() { hipDriverEntryPointSuccess } else { hipDriverEntryPointSymbolNotFound };

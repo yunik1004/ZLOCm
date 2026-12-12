@@ -46,8 +46,16 @@ back on host tensor([1., 2., 3.])
 - ROCm 7.0, 7.1 and 7.2 are supported: torch 2.10 (ROCm 7.0), 2.13 (7.1) and 2.14.1 (7.2) wheels run torch's op
   tests on the host, and every gfx950 kernel of their libraries translates but two of rocSPARSE's (dynamic stack).
   ROCm 6 cannot be: its runtime and its libraries know no gfx950 or gfx1250.
-- A kernel needing more LDS than a block can have on the GPU (101,376 bytes on an RTX A6000; aiter's bf16 flash
-  attention asks 160 KiB) fails to launch with `hipErrorInvalidValue`, and says so once.
+- Triton's AMD backend compiles kernels for gfx950 at run time and they run (`hipModuleLoadData`): `tl.dot` in
+  fp32, fp16, bf16 and fp8, `tl.dot_scaled` with fp8 and fp4 operands, reductions, scans, atomics and flash
+  attention; torch.compile's Inductor kernels, max-autotune included, give eager mode's results.
+- An LLM decodes end to end in sglang with its defaults for gfx950 (aiter's attention, composable_kernel's
+  prefill, HIP graphs), every token the model on the CPU would pick or one within 0.25 of its log-probability.
+- aiter's hand-written gfx950 assembly kernels run (MoE top-k softmax, bf16 and MXFP4 GEMMs, attention), and its
+  HIP kernels (composable_kernel GEMMs, skinny GEMMs).
+- A kernel needing more LDS than a block can have on the GPU (101,376 bytes on an RTX A6000, against gfx950's
+  160 KiB; aiter's MXFP4 GEMMs and attention ask that much) has its LDS in global memory: each workgroup takes a
+  slot of a pool for the kernel, and says so once. `ZLOCM_GLOBAL_LDS=1` makes every kernel do that (for tests).
 
 ## Quick start
 

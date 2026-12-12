@@ -10,7 +10,7 @@ use amdhip64::*;
 use common::*;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use zlocm_hip_sys::{hipErrorInvalidConfiguration, hipErrorInvalidValue, hipSuccess};
+use zlocm_hip_sys::{hipDeviceProp_tR0600, hipErrorInvalidConfiguration, hipErrorInvalidValue, hipSuccess};
 
 #[test]
 fn add_one_with_a_partial_last_wave() {
@@ -105,8 +105,9 @@ fn occupancy() {
 }
 
 /// Launches zlocm refuses itself, before CUDA sees them: a grid of more than 2^32 work-items in a dimension (the
-/// dispatch packet's size), a workgroup over 1024, no arguments for a kernel that has some, more LDS than a block
-/// can have on the GPU (an AMD kernel may ask for up to 160 KiB).
+/// dispatch packet's size), a workgroup over 1024, no arguments for a kernel that has some, more LDS than the
+/// architecture has. All the architecture's LDS is fine, though more than a block can have on the GPU (it is in
+/// global memory then).
 #[test]
 fn bad_launches_are_refused() {
     if !have_device() {
@@ -122,8 +123,13 @@ fn bad_launches_are_refused() {
     assert_eq!(launch(1, 2048, 0, args.as_mut_ptr()), hipErrorInvalidConfiguration);
     assert_eq!(launch(1, 256, 0, null_mut()), hipErrorInvalidValue);
     assert_eq!(launch(1, 256, 1 << 30, args.as_mut_ptr()), hipErrorInvalidValue);
-    // Nothing was left broken: a good launch runs, with 64 KiB of LDS (above CUDA's 48 KiB default).
+    // Nothing was left broken: a good launch runs, with 64 KiB of LDS (above CUDA's 48 KiB default), and with all
+    // of the architecture's.
     assert_eq!(launch(1, 256, 64 << 10, args.as_mut_ptr()), hipSuccess);
+    let mut props = hipDeviceProp_tR0600::default();
+    ok!(hipGetDevicePropertiesR0600(&mut props, 0));
+    assert_eq!(launch(1, 256, props.sharedMemPerBlock as u32 + 4, args.as_mut_ptr()), hipErrorInvalidValue);
+    assert_eq!(launch(1, 256, props.sharedMemPerBlock as u32, args.as_mut_ptr()), hipSuccess);
     ok!(hipDeviceSynchronize());
     ok!(hipFree(out));
     ok!(hipFree(inp));

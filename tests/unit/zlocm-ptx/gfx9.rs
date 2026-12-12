@@ -54,3 +54,22 @@ fn sixteen_bit_medians_are_vector_instructions() {
         assert!(VALU.iter().any(|r| r.0 == name), "{name}");
     }
 }
+
+/// VOP3 abs and neg of a conversion from a 16-bit float act on its sign, bit 15 (PyTorch's f16 losses take
+/// `v_cvt_f32_f16_e64 v14, |v12|`).
+#[test]
+fn sixteen_bit_conversions_keep_their_source_modifiers() {
+    for (name, abs, neg) in [("v_cvt_f32_f16", 1, 0), ("v_cvt_f32_bf16", 0, 1)] {
+        let mut em = Em::new(2);
+        let mut i = setreg_imm(0, 0, 1, 0);
+        i.format = Format::Vop3;
+        i.name = name;
+        i.dst = Operand::V(14);
+        i.src[0] = Operand::V(12);
+        i.mods.abs = abs;
+        i.mods.neg = neg;
+        valu(&mut em, &i).unwrap();
+        let op = if abs == 1 { "and.b32 %t0, %v12_0, 0x7FFF" } else { "xor.b32 %t0, %v12_0, 0x8000" };
+        assert!(em.body.contains(op), "{name}: {}", em.body);
+    }
+}

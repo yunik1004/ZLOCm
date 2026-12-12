@@ -35,7 +35,7 @@ fn device_reports_the_gfx950_profile() {
     assert_eq!(s(&p.name), "AMD Instinct MI355X");
     assert_eq!(s(&p.gcnArchName), "gfx950:sramecc+:xnack-");
     assert_eq!((p.warpSize, p.major, p.minor, p.multiProcessorCount), (64, 9, 5, 256));
-    assert_eq!(p.sharedMemPerBlock, 160 * 1024);
+    assert_eq!(p.sharedMemPerBlock, 160 * 1024, "gfx950's LDS");
     assert!(p.totalGlobalMem > 0, "memory comes from the real device");
     let mut warp = 0;
     ok!(hipDeviceGetAttribute(&mut warp, hipDeviceAttributeWarpSize, 0));

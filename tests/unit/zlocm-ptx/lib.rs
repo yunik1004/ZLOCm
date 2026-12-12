@@ -22,6 +22,30 @@ fn translates_every_test_kernel() {
     }
 }
 
+/// With LDS in global memory every LDS access is a global one at the workgroup's slot: shared memory holds only
+/// the slot's bookkeeping (at `lds`), and the entry takes the pool.
+#[test]
+fn global_lds_leaves_shared_memory_to_the_slot() {
+    for (co, profile) in [
+        (BASIC, gfx950()),
+        (&include_bytes!("../../data/gfx950/features.co")[..], gfx950()),
+        (&include_bytes!("../../data/gfx1250/features.co")[..], zlocm_isa::profile("gfx1250").unwrap()),
+    ] {
+        let image = zlocm_loader::kernel::image(co).unwrap();
+        for k in zlocm_loader::kernel::kernels(co).unwrap() {
+            let m = translate_global_lds(&k, &image, profile, 86).unwrap_or_else(|e| panic!("{}: {e}", k.name));
+            assert!(m.global_lds && m.ptx.contains(".param .u64 ldspool)"), "{}", k.name);
+            // Named barriers keep their state in shared memory of their own.
+            if m.ptx.contains("zlocm_nbar[") {
+                continue;
+            }
+            for l in m.ptx.lines().filter(|l| l.contains(".shared")) {
+                assert!(l.contains("[lds") || l.contains(" lds[]"), "{}: {l}", k.name);
+            }
+        }
+    }
+}
+
 #[test]
 fn branches_get_labels() {
     let k = zlocm_loader::kernel::kernel(BASIC, "saxpy").unwrap();

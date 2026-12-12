@@ -47,11 +47,26 @@ pub struct Loaded {
     wave_size: u32,
     /// Where the kernel's code object is in device memory: the entry's `codebase` parameter.
     code_base: u64,
+    program: Arc<Program>,
+    /// The translation with LDS in global memory, made at the first launch needing more LDS than a block can have.
+    global: Mutex<Option<Arc<GlobalLds>>>,
+}
+
+/// A kernel translated with its LDS in global memory (`zlocm_ptx::Module::global_lds`), and the pools of LDS slots
+/// (`zlocm_ptx::LDS_POOL_FLAGS`) its launches take: (device address, slots, bytes per slot), the last the
+/// largest. Earlier pools are kept, as launches still running may use them.
+struct GlobalLds {
+    func: CUfunction,
+    _module: CUmodule,
+    pools: Mutex<Vec<(u64, u32, u32)>>,
 }
 
 // SAFETY: CUDA module and function handles may be used from any thread.
 unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
+// SAFETY: as for `Loaded`.
+unsafe impl Send for GlobalLds {}
+unsafe impl Sync for GlobalLds {}
 
 /// The program of each registered fat binary, by its modules handle.
 static FAT_BINARY_PROGRAMS: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
@@ -181,17 +196,48 @@ impl Program {
             return Ok(l.clone());
         }
         let kernel = self.kernels.get(name).ok_or(hipErrorNotFound)?.clone();
+        let base = self.base()?;
+        // A kernel whose own LDS is more than a block can have is only made with LDS in global memory.
+        let global = kernel.group_segment_fixed_size.max(kernel.descriptor.group_segment_fixed_size) > block_shared(d)?;
+        let (module, func, m) = self.function(d, &kernel, global)?;
+        let made = global.then(|| Arc::new(GlobalLds { func, _module: module, pools: Mutex::new(Vec::new()) }));
+        let l = Arc::new(Loaded {
+            func,
+            _module: module,
+            kernel,
+            kernarg_bytes: m.kernarg_bytes,
+            group_segment_bytes: m.group_segment_bytes,
+            threads_per_wave: m.threads_per_wave,
+            wave_size: m.wave_size,
+            code_base: base,
+            program: self.clone(),
+            global: Mutex::new(made),
+        });
+        LOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, l.clone());
+        Ok(l)
+    }
+
+    /// `kernel` translated (with its LDS in global memory when `global_lds`), compiled (or taken from the cache)
+    /// and loaded on the current device: its module, entry and translation.
+    fn function(
+        &self,
+        d: &'static zlocm_cuda::Driver,
+        kernel: &Kernel,
+        global_lds: bool,
+    ) -> Result<(CUmodule, CUfunction, zlocm_ptx::Module), hipError_t> {
+        let name = &kernel.name;
         let _relaxed = ctx::RelaxedCapture::new(d);
         let sm = sm(d)?;
-        let base = self.base()?;
         let started = std::time::Instant::now();
-        let m = match zlocm_ptx::translate(&kernel, &self.image, ctx::profile(), sm) {
+        let translate = if global_lds { zlocm_ptx::translate_global_lds } else { zlocm_ptx::translate };
+        let m = match translate(kernel, &self.image, ctx::profile(), sm) {
             Ok(m) => m,
             Err(e) => {
                 return Err(crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {e}")));
             }
         };
-        dump(&format!("{:016x}-{}.ptx", self.hash, short(name)), format!("// {name}\n{}", m.ptx).as_bytes());
+        let suffix = if global_lds { "-global-lds" } else { "" };
+        dump(&format!("{:016x}-{}{suffix}.ptx", self.hash, short(name)), format!("// {name}\n{}", m.ptx).as_bytes());
         let entry = match m.ptx.is_empty() {
             true => crate::cache::parts_key(&m.parts, sm, driver_version(d)),
             false => crate::cache::key(&m.ptx, sm, driver_version(d)),
@@ -210,7 +256,7 @@ impl Program {
                         let why = "too large to compile whole; ZLOCM_PTXCOMPILER compiles it in parts";
                         return Err(crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {why}")));
                     }
-                    None => compile(d, name, m.ptx)?,
+                    None => compile(d, name, m.ptx.clone())?,
                 };
                 crate::cache::store(&entry, &cubin);
                 let compiled = started.elapsed() - translated;
@@ -232,18 +278,7 @@ impl Program {
         if r != zlocm_cuda::CUDA_SUCCESS {
             return Err(ctx::hip(r));
         }
-        let l = Arc::new(Loaded {
-            func,
-            _module: module,
-            kernel,
-            kernarg_bytes: m.kernarg_bytes,
-            group_segment_bytes: m.group_segment_bytes,
-            threads_per_wave: m.threads_per_wave,
-            wave_size: m.wave_size,
-            code_base: base,
-        });
-        LOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, l.clone());
-        Ok(l)
+        Ok((module, func, m))
     }
 }
 
@@ -317,15 +352,19 @@ pub struct Prepared {
     kernarg: Vec<u8>,
     packet: [u8; zlocm_ptx::PACKET_BYTES],
     code_base: u64,
+    /// The LDS pool, for a translation with LDS in global memory (its fourth parameter); else unused.
+    lds_pool: u64,
 }
 
 impl Prepared {
-    /// The kernel parameters, pointing into `self`; CUDA copies what they point at when it takes them.
-    pub fn params(&mut self) -> [*mut c_void; 3] {
+    /// The kernel parameters, pointing into `self`; CUDA copies what they point at when it takes them, and reads
+    /// as many as the entry has (three, or four with LDS in global memory).
+    pub fn params(&mut self) -> [*mut c_void; 4] {
         [
             self.kernarg.as_mut_ptr() as *mut c_void,
             self.packet.as_mut_ptr() as *mut c_void,
             &mut self.code_base as *mut u64 as *mut c_void,
+            &mut self.lds_pool as *mut u64 as *mut c_void,
         ]
     }
 
@@ -476,6 +515,10 @@ pub fn prepare(
         put(&mut kernarg, a, v);
     }
     let lds = l.group_segment_bytes + shared;
+    // As AMD's runtime: no more LDS than the architecture's.
+    if lds > ctx::profile().lds_per_workgroup {
+        return Err(hipErrorInvalidValue);
+    }
     // HSA kernel dispatch packet: workgroup size, grid size in work-items, group segment size.
     let mut packet = [0u8; zlocm_ptx::PACKET_BYTES];
     for (o, v) in [(4, block.x), (6, block.y), (8, block.z)] {
@@ -484,38 +527,33 @@ pub fn prepare(
     for (o, v) in [(12, items[0] as u32), (16, items[1] as u32), (20, items[2] as u32), (28, lds)] {
         packet[o..o + 4].copy_from_slice(&v.to_le_bytes());
     }
-    l.allow_shared(d, lds)?;
     let waves = threads.div_ceil(l.wave_size as u64) as u32;
-    Ok(Prepared {
-        func: l.func,
-        grid,
-        threads: waves * l.threads_per_wave,
-        lds,
-        kernarg,
-        packet,
-        code_base: l.code_base,
-    })
+    let cuda_threads = waves * l.threads_per_wave;
+    let (func, shared, lds_pool) = if lds > l.shared_limit(d)? {
+        let g = l.global_lds(d)?;
+        (g.func, zlocm_ptx::LDS_SHARED_BYTES, g.pool(d, lds, cuda_threads)?)
+    } else {
+        l.allow_shared(d, lds)?;
+        (l.func, lds, 0)
+    };
+    Ok(Prepared { func, grid, threads: cuda_threads, lds: shared, kernarg, packet, code_base: l.code_base, lds_pool })
 }
 
-impl Loaded {
-    /// Lets the function use `lds` bytes of shared memory: above 48 KiB CUDA wants it allowed explicitly, up to
-    /// what a block can have on the device besides the function's own shared variables. More is
-    /// `hipErrorInvalidValue`, as AMD's runtime returns for more LDS than the device has, and is logged: an AMD
-    /// kernel may use up to 160 KiB, more than most NVIDIA GPUs give a block.
-    fn allow_shared(&self, d: &zlocm_cuda::Driver, lds: u32) -> Result<(), hipError_t> {
-        if lds <= 48 * 1024 {
-            return Ok(());
-        }
-        let (mut most, mut own) = (0, 0);
-        // SAFETY: plain queries of the current device and a loaded function.
+impl GlobalLds {
+    /// A pool with a slot of `lds` bytes for each workgroup of `threads` CUDA threads that can be resident on the
+    /// device at once: the last made, or a new one.
+    fn pool(&self, d: &'static zlocm_cuda::Driver, lds: u32, threads: u32) -> Result<u64, hipError_t> {
+        let (mut per_sm, mut sms) = (0, 0);
+        // SAFETY: plain queries of a loaded function and the current device.
         let r = unsafe {
-            match (d.cuDeviceGetAttribute)(
-                &mut most,
-                zlocm_cuda::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-                ctx::current(),
+            match (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(
+                &mut per_sm,
+                self.func,
+                threads as c_int,
+                zlocm_ptx::LDS_SHARED_BYTES as usize,
             ) {
                 zlocm_cuda::CUDA_SUCCESS => {
-                    (d.cuFuncGetAttribute)(&mut own, zlocm_cuda::FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, self.func)
+                    (d.cuDeviceGetAttribute)(&mut sms, zlocm_cuda::attr::MULTIPROCESSOR_COUNT, ctx::current())
                 }
                 r => r,
             }
@@ -523,12 +561,74 @@ impl Loaded {
         if r != zlocm_cuda::CUDA_SUCCESS {
             return Err(ctx::hip(r));
         }
-        let limit = most.saturating_sub(own).max(0) as u32;
-        if lds > limit {
-            crate::entry::warn_once(&format!(
-                "kernel {}: {lds} bytes of LDS, more than the {limit} a block can have on this GPU",
-                self.kernel.name
-            ));
+        let slots = (per_sm.max(1) * sms.max(1)) as u32;
+        let stride = lds.next_multiple_of(256);
+        let mut pools = self.pools.lock().unwrap();
+        let (slots, stride) = match pools.last() {
+            Some(&(at, n, s)) if n >= slots && s >= stride => return Ok(at),
+            Some(&(_, n, s)) => (slots.max(n), stride.max(s)),
+            None => (slots, stride),
+        };
+        let first = (zlocm_ptx::LDS_POOL_FLAGS + 4 * slots).next_multiple_of(256);
+        let bytes = first as usize + slots as usize * stride as usize;
+        let _relaxed = ctx::RelaxedCapture::new(d);
+        let mut at = 0;
+        let header = [slots, stride, first];
+        // SAFETY: a new allocation of `bytes`, its flags zeroed and its header written from `header`.
+        let r = unsafe {
+            match (d.cuMemAlloc_v2)(&mut at, bytes) {
+                zlocm_cuda::CUDA_SUCCESS => match (d.cuMemsetD8_v2)(at, 0, first as usize) {
+                    zlocm_cuda::CUDA_SUCCESS => (d.cuMemcpy)(at, header.as_ptr() as u64, size_of_val(&header)),
+                    r => r,
+                },
+                r => r,
+            }
+        };
+        if r != zlocm_cuda::CUDA_SUCCESS {
+            return Err(ctx::hip(r));
+        }
+        pools.push((at, slots, stride));
+        Ok(at)
+    }
+}
+
+impl Loaded {
+    /// The translation with LDS in global memory, made at the first call.
+    fn global_lds(&self, d: &'static zlocm_cuda::Driver) -> Result<Arc<GlobalLds>, hipError_t> {
+        let mut g = self.global.lock().unwrap();
+        if let Some(g) = &*g {
+            return Ok(g.clone());
+        }
+        crate::entry::warn_once(&format!(
+            "kernel {}: more LDS than a block can have on this GPU, so in global memory",
+            self.kernel.name
+        ));
+        let (module, func, _) = self.program.function(d, &self.kernel, true)?;
+        let made = Arc::new(GlobalLds { func, _module: module, pools: Mutex::new(Vec::new()) });
+        *g = Some(made.clone());
+        Ok(made)
+    }
+
+    /// The LDS a workgroup can have in shared memory: what a block can have on the device (`block_shared`) besides
+    /// the function's own shared variables. A launch needing more runs the translation with LDS in global memory.
+    fn shared_limit(&self, d: &zlocm_cuda::Driver) -> Result<u32, hipError_t> {
+        let most = block_shared(d)?;
+        let mut own = 0;
+        // SAFETY: a plain query of a loaded function.
+        let r = unsafe { (d.cuFuncGetAttribute)(&mut own, zlocm_cuda::FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, self.func) };
+        if r != zlocm_cuda::CUDA_SUCCESS {
+            return Err(ctx::hip(r));
+        }
+        Ok(most.saturating_sub(own.max(0) as u32))
+    }
+
+    /// Lets the function use `lds` bytes of shared memory: above 48 KiB CUDA wants it allowed explicitly, up to
+    /// `shared_limit`. More is `hipErrorInvalidValue` (launches needing more run with LDS in global memory).
+    fn allow_shared(&self, d: &zlocm_cuda::Driver, lds: u32) -> Result<(), hipError_t> {
+        if lds <= 48 * 1024 {
+            return Ok(());
+        }
+        if lds > self.shared_limit(d)? {
             return Err(hipErrorInvalidValue);
         }
         // SAFETY: a loaded function.
@@ -560,12 +660,18 @@ impl Loaded {
     pub fn active_blocks(&self, threads: u32, dynamic: usize) -> Result<c_int, hipError_t> {
         let d = ctx::bind()?;
         let lds = self.group_segment_bytes + dynamic as u32;
-        self.allow_shared(d, lds)?;
+        // With more LDS than a block can have, the translation with LDS in global memory runs.
+        let (func, lds) = if lds > self.shared_limit(d)? {
+            (self.global_lds(d)?.func, zlocm_ptx::LDS_SHARED_BYTES)
+        } else {
+            self.allow_shared(d, lds)?;
+            (self.func, lds)
+        };
         let cuda_threads = threads.div_ceil(self.wave_size) * self.threads_per_wave;
         let mut n = 0;
         // SAFETY: a loaded function; plain query.
         let r = unsafe {
-            (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut n, self.func, cuda_threads as c_int, lds as usize)
+            (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut n, func, cuda_threads as c_int, lds as usize)
         };
         if r != zlocm_cuda::CUDA_SUCCESS {
             return Err(ctx::hip(r));
@@ -598,6 +704,24 @@ impl Loaded {
         unsafe { (d.cuDeviceGetAttribute)(&mut sms, zlocm_cuda::attr::MULTIPROCESSOR_COUNT, ctx::current()) };
         Ok((best_blocks * sms, best_block as c_int))
     }
+}
+
+/// The shared memory a block can have on the current device, or none with `ZLOCM_GLOBAL_LDS=1` (the tests' way
+/// to have every kernel's LDS in global memory).
+fn block_shared(d: &zlocm_cuda::Driver) -> Result<u32, hipError_t> {
+    static ALL_GLOBAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL_GLOBAL.get_or_init(|| std::env::var("ZLOCM_GLOBAL_LDS").is_ok_and(|v| v == "1")) {
+        return Ok(0);
+    }
+    let mut most = 0;
+    // SAFETY: a plain attribute query of the current device.
+    let r = unsafe {
+        (d.cuDeviceGetAttribute)(&mut most, zlocm_cuda::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, ctx::current())
+    };
+    if r != zlocm_cuda::CUDA_SUCCESS {
+        return Err(ctx::hip(r));
+    }
+    Ok(most.max(0) as u32)
 }
 
 /// The current device's `sm_XY`.

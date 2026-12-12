@@ -131,6 +131,8 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     }
     // Architecture: what kernels compiled for it may assume.
     p.warpSize = profile.wave_size as c_int;
+    // LDS: the architecture's, though a GPU's blocks may have less (a workgroup needing more has its LDS in
+    // global memory).
     p.sharedMemPerBlock = profile.lds_per_workgroup as usize;
     p.sharedMemPerBlockOptin = p.sharedMemPerBlock;
     p.maxSharedMemoryPerMultiProcessor = p.sharedMemPerBlock;

@@ -585,17 +585,18 @@ fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     ));
     let in_lds = em.p();
     em.line(format!("setp.lt.u32 {in_lds}, {la}, %ldsend"));
+    let (sp, la) = em.lds_at(&la);
     for (bytes, ty) in [(1, "u8"), (2, "u16"), (4, "u32"), (8, "u64")] {
         let w = if bytes == 8 { "%w8" } else { "%w" };
         let decl = if bytes == 8 { ".reg .b64 %w8;" } else { ".reg .b32 %w;" };
         let zero = format!("mov.b{} {w}, 0", if bytes == 8 { 64 } else { 32 });
         if store {
             em.line(format!(
-                "{{ .reg .pred %k, %g; {decl} setp.eq.u32 %k, {size}, {bytes}; and.pred %g, %k, {inside}; and.pred %g, %g, {in_lds}; @%g ld.shared.{ty} {w}, [{la}]; @%g st.global.{ty} [{ga}], {w}; }}"
+                "{{ .reg .pred %k, %g; {decl} setp.eq.u32 %k, {size}, {bytes}; and.pred %g, %k, {inside}; and.pred %g, %g, {in_lds}; @%g ld{sp}.{ty} {w}, [{la}]; @%g st.global.{ty} [{ga}], {w}; }}"
             ));
         } else {
             em.line(format!(
-                "{{ .reg .pred %k, %g; {decl} setp.eq.u32 %k, {size}, {bytes}; {zero}; and.pred %g, %k, {inside}; @%g ld.global.{ty} {w}, [{ga}]; and.pred %k, %k, {in_lds}; @%k st.shared.{ty} [{la}], {w}; }}"
+                "{{ .reg .pred %k, %g; {decl} setp.eq.u32 %k, {size}, {bytes}; {zero}; and.pred %g, %k, {inside}; @%g ld.global.{ty} {w}, [{ga}]; and.pred %k, %k, {in_lds}; @%k st{sp}.{ty} [{la}], {w}; }}"
             ));
         }
     }

@@ -99,14 +99,15 @@ pub struct Mods {
     /// Whether the DPP dword is GFX12's DPP8: a lane select of 3 bits for each lane of 8, from bit 8.
     pub dpp8: bool,
     pub sdwa: Option<u32>,
-    /// A GFX12 scaled WMMA's block scales.
+    /// A GFX12 scaled WMMA's block scales, or a gfx950 scaled MFMA's.
     pub scale: Option<Scale>,
 }
 
 /// The block scales of a scaled WMMA (`v_wmma_scale[16]_*`): A's (src0's) and B's (src1's) scale registers, which
 /// half of the lanes each is read from (MATRIX_A_SCALE / MATRIX_B_SCALE: lanes 16-31 when set), their formats
 /// (0: E8M0, 1: E5M3, 2: E4M3) and whether blocks are 16 elements of k (`scale16`, 8 scales in a register pair)
-/// rather than 32 (4 scales in a register).
+/// rather than 32 (4 scales in a register). A gfx950 scaled MFMA (`v_mfma_scale_*`) has E8M0 scales, one per lane,
+/// in byte `a_byte` and `b_byte` of its registers (op_sel and op_sel_hi of the prefix, low and high bit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scale {
     pub a: Operand,
@@ -116,6 +117,8 @@ pub struct Scale {
     pub a_fmt: u8,
     pub b_fmt: u8,
     pub block16: bool,
+    pub a_byte: u8,
+    pub b_byte: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,6 +362,30 @@ pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
         if i.format == Format::Vop2 && CARRY_OUT.contains(&i.name) {
             i.sdst = Operand::S(VCC);
         }
+    } else if top9 == 0x1A7 && (w >> 16) & 0x7f == 0x2c {
+        // gfx950's scaled MFMA: this 8-byte prefix (`v_mfma_ld_scale_b32`) with the scales, then the MFMA it scales.
+        let w1 = word(1)?;
+        let mut base = decode(code, offset + 8)?;
+        base.name = match base.name {
+            "v_mfma_f32_16x16x128_f8f6f4" => "v_mfma_scale_f32_16x16x128_f8f6f4",
+            "v_mfma_f32_32x32x64_f8f6f4" => "v_mfma_scale_f32_32x32x64_f8f6f4",
+            _ => return Err(unknown("scaled MFMA")),
+        };
+        base.offset = offset;
+        base.len += 8;
+        let (op_sel, op_sel_hi) = ((w >> 11) & 7, (w1 >> 27) & 3);
+        base.mods.scale = Some(Scale {
+            a: Operand::src(w1 & 0x1ff),
+            b: Operand::src((w1 >> 9) & 0x1ff),
+            a_high: false,
+            b_high: false,
+            a_fmt: 0,
+            b_fmt: 0,
+            block16: false,
+            a_byte: (op_sel & 1 | (op_sel_hi & 1) << 1) as u8,
+            b_byte: (op_sel >> 1 & 1 | (op_sel_hi >> 1 & 1) << 1) as u8,
+        });
+        return Ok(base);
     } else if top9 == 0x1A7 {
         let w1 = word(1)?;
         i.len = 8;
@@ -429,7 +456,17 @@ pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
             _ => return Err(unknown("FLAT segment 3")),
         };
         i.format = format;
-        i.name = named(table, i.op as u32, what)?;
+        // gfx950's wide loads to LDS have opcodes of their own, which the opcode tables (from the disassembler, which
+        // takes them only with their LDS operand) leave out: as the loads they are, with the LDS bit.
+        let lds_wide = match (seg, i.op) {
+            (2, 0x7d) => Some("global_load_dwordx4"),
+            (2, 0x7e) => Some("global_load_dwordx3"),
+            _ => None,
+        };
+        i.name = match lds_wide {
+            Some(n) => n,
+            None => named(table, i.op as u32, what)?,
+        };
         let acc = (w1 >> 23) & 1 == 1;
         let reg = |r: u32| if acc { Operand::A(r as u16) } else { Operand::V(r as u16) };
         i.dst = reg(w1 >> 24);
@@ -443,7 +480,7 @@ pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
         i.imm = if seg == 0 { (w & 0xfff) as i32 } else { sext(w & 0x1fff, 13) };
         i.mods.cache = ((w >> 16) & 1) as u8 | (((w >> 17) & 1) << 1) as u8 | (((w >> 25) & 1) << 2) as u8;
         if seg != 1 {
-            i.mods.flags = (((w >> 13) & 1) << 3) as u8;
+            i.mods.flags = (((w >> 13) & 1 | lds_wide.is_some() as u32) << 3) as u8;
         }
         if i.name.contains("store") {
             i.dst = Operand::None;

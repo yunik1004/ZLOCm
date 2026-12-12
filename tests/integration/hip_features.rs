@@ -1007,3 +1007,18 @@ fn named_barrier_16_of_gfx1250() {
         assert_eq!(got[t], a[(t + 64) % 128].wrapping_mul(2), "thread {t}");
     }
 }
+
+#[test]
+fn swizzles() {
+    if !have_device() {
+        return;
+    }
+    let a = data(256, 22);
+    let got = run_feature("swizzle", 1, 256, &a, &a, 3 * 256);
+    for i in 0..256 {
+        let group = i & !31;
+        let quad = [2, 0, 3, 1][i % 4];
+        let want = [a[group + ((i & 31) ^ 5)], a[group + ((i & 0x18) | 3)], a[(i & !3) + quad]];
+        assert_eq!(&got[3 * i..3 * i + 3], &want, "lane {i}");
+    }
+}

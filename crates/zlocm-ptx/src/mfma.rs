@@ -80,6 +80,7 @@ pub(crate) fn format(code: u8) -> Option<Elem> {
 /// The shape of an MFMA: `v_mfma_<out>_<m>x<n>x<k>[_<blocks>b]_<in>[_<in of B>]`, or gfx950's
 /// `v_mfma_f32_<m>x<n>x<k>_f8f6f4`, whose formats are the CBSZ and BLGP fields (`cbsz`, `blgp`).
 pub(crate) fn shape_of(name: &str, cbsz: u8, blgp: u8) -> Option<Shape> {
+    let name = &name.replacen("v_mfma_scale_", "v_mfma_", 1);
     if let Some(dims) = name.strip_prefix("v_mfma_f32_").and_then(|r| r.strip_suffix("_f8f6f4")) {
         let dims: Vec<u32> = dims.split('x').map(|d| d.parse().ok()).collect::<Option<_>>()?;
         let [m, n, k] = dims[..] else { return None };
@@ -120,6 +121,19 @@ impl Shape {
     pub(crate) fn input(&self, outer: u32, i: u32, k: u32, b: u32) -> (u32, u32) {
         let per_lane = self.k / (64 / (outer * self.blocks));
         (b * outer + k / per_lane * outer * self.blocks + i, k % per_lane)
+    }
+
+    /// As `input`, for an element of `elem`: a lane holding 256 bits of it (an `f8f6f4` MFMA's 8-bit floats) holds
+    /// them in 128-bit chunks, the lanes' chunks in turn along k (in `v_mfma_f32_32x32x64_f8f6f4`, lanes 0-31 hold
+    /// k 0-15 and 32-47, lanes 32-63 k 16-31 and 48-63).
+    pub(crate) fn input_of(&self, outer: u32, i: u32, k: u32, b: u32, elem: Elem) -> (u32, u32) {
+        let groups = 64 / (outer * self.blocks);
+        if self.k / groups * elem.bits() != 256 {
+            return self.input(outer, i, k, b);
+        }
+        let chunk = 128 / elem.bits();
+        let (c, g, j) = (k / (chunk * groups), k / chunk % groups, k % chunk);
+        (b * outer + g * outer * self.blocks + i, c * chunk + j)
     }
 
     /// The lane holding D[i][j] of block `b`, and which element of that lane's result it is.
@@ -172,6 +186,9 @@ struct Fetches {
     regs: HashMap<(u16, [u32; 32]), String>,
     index: HashMap<[u32; 32], Index>,
     values: HashMap<(String, u32, Elem), String>,
+    /// E8M0 scales as f32 by the register they are in, and values times them.
+    scales: HashMap<String, String>,
+    scaled: HashMap<(String, String), String>,
 }
 
 impl Fetches {
@@ -309,10 +326,38 @@ impl Fetches {
         self.values.insert(key, x.clone());
         x
     }
+
+    /// `x` times the E8M0 scale in byte `byte` of `w`: 2^(e - 127), NaN for 255.
+    fn scale(&mut self, em: &mut Em, x: &str, w: &str, byte: u8) -> String {
+        let key = format!("{w}.{byte}");
+        let s = match self.scales.get(&key) {
+            Some(s) => s.clone(),
+            None => {
+                let (s, e, p) = (em.t(), em.t(), em.p());
+                em.line(format!("bfe.u32 {e}, {w}, {}, 8; shl.b32 {s}, {e}, 23", 8 * byte));
+                em.line(format!("setp.eq.u32 {p}, {e}, 0; selp.b32 {s}, 0x00400000, {s}, {p}"));
+                em.line(format!("setp.eq.u32 {p}, {e}, 255; selp.b32 {s}, 0x7FC00000, {s}, {p}"));
+                self.scales.insert(key, s.clone());
+                s
+            }
+        };
+        let k = (x.to_string(), s.clone());
+        if let Some(v) = self.scaled.get(&k) {
+            return v.clone();
+        }
+        let v = em.t();
+        em.line(format!("mul.rn.f32 {v}, {x}, {s}"));
+        self.scaled.insert(k, v.clone());
+        v
+    }
 }
 
+/// An MFMA; gfx950's scaled ones (`v_mfma_scale_*_f8f6f4`) multiply each element of A and B by the E8M0 scale
+/// of its block of 32 along k: block b of row (or column) i is lane i + m (or n) x b's, in the scale operand's byte
+/// the prefix names.
 pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
     let scaled_formats = i.name.ends_with("_f8f6f4");
+    let scales = i.mods.scale;
     let Some(s) = shape_of(i.name, i.mods.cbsz, i.mods.blgp) else { return unsupported("matrix instruction") };
     // In f8f6f4 forms CBSZ and BLGP are formats: no broadcast, no B lane pattern.
     let (cbsz, abid, blgp) = if scaled_formats { (0, 0, 0) } else { (i.mods.cbsz, i.mods.abid, i.mods.blgp) };
@@ -361,10 +406,10 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
                     let mut element = None;
                     for (t, &(blk, r, c)) in coords.iter().enumerate() {
                         let (lane, el) = if b_side {
-                            let (l, el) = s.input(outer, c, k, blk);
+                            let (l, el) = s.input_of(outer, c, k, blk, elem);
                             (b_lane(l, blgp), el)
                         } else {
-                            s.input(outer, r, k, a_block(blk, cbsz, abid))
+                            s.input_of(outer, r, k, a_block(blk, cbsz, abid), elem)
                         };
                         if element.is_some_and(|x| x != el) {
                             return unsupported("matrix instruction element pattern");
@@ -379,13 +424,28 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
                         return Ok(x);
                     }
                     let v = f.reg(em, reg, lanes)?;
-                    if bit % 32 + elem.bits() > 32 {
+                    let x = if bit % 32 + elem.bits() > 32 {
                         // A 6-bit element across two registers.
                         let (hi, x) = (f.reg(em, reg + 1, lanes)?, em.t());
                         em.line(format!("shf.r.wrap.b32 {x}, {v}, {hi}, {}", bit % 32));
-                        return Ok(f.value(em, &x, 0, elem));
-                    }
-                    Ok(f.value(em, &v, bit % 32, elem))
+                        f.value(em, &x, 0, elem)
+                    } else {
+                        f.value(em, &v, bit % 32, elem)
+                    };
+                    let Some(sc) = scales else { return Ok(x) };
+                    let (reg, byte) = if b_side { (sc.b, sc.b_byte) } else { (sc.a, sc.a_byte) };
+                    // The scale of block k / 32 of row (column) i is lane i + outer x (k / 32)'s.
+                    let w = match reg {
+                        Operand::V(r) => {
+                            let lanes = std::array::from_fn(|t| {
+                                let (_, r, c) = coords[t];
+                                (if b_side { c } else { r }) + outer * (k / 32)
+                            });
+                            f.reg(em, r, lanes)?
+                        }
+                        o => src32(em, o, 0, Ty::B32)?,
+                    };
+                    Ok(f.scale(em, &x, &w, byte))
                 };
                 let x = sources(s.m, a, s.a, &mut f, em, false)?;
                 let y = sources(s.n, b, s.b, &mut f, em, true)?;
@@ -399,14 +459,14 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
         }
     }
     // Written after every lane read its sources: D may overlap A, B or C.
+    let ex = every_lane(em);
     for (h, e, v) in results {
-        let ex = format!("%ex{h}");
         if s.out == Elem::F64 {
             let (lo, hi) = (em.v(d + 2 * e as u16, h as usize), em.v(d + 2 * e as u16 + 1, h as usize));
-            em.pending.push(format!("@{ex} mov.b64 {{{lo}, {hi}}}, {v}"));
+            em.pending.push(format!("{ex}mov.b64 {{{lo}, {hi}}}, {v}"));
         } else {
             let r = em.v(d + e as u16, h as usize);
-            em.pending.push(format!("@{ex} mov.b32 {r}, {v}"));
+            em.pending.push(format!("{ex}mov.b32 {r}, {v}"));
         }
     }
     Ok(())
@@ -501,11 +561,18 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
         }
     }
     // Written after every lane read its sources: D may overlap A or B.
+    let ex = every_lane(em);
     for (h, e, v) in results {
         let r = em.v(d + e as u16, h as usize);
-        em.pending.push(format!("@%ex{h} mov.b32 {r}, {v}"));
+        em.pending.push(format!("{ex}mov.b32 {r}, {v}"));
     }
     Ok(())
+}
+
+/// The guard of an MFMA's writes: MFMA ignores exec and writes every lane (CDNA 4 ISA, "Execution Mask: ignores
+/// exec mask ... and forces it to 1 for all threads"), unless `s_setvskip` skips vector instructions.
+fn every_lane(em: &Em) -> String {
+    em.vskip.as_ref().map_or(String::new(), |p| format!("@!{p} "))
 }
 
 #[cfg(test)]

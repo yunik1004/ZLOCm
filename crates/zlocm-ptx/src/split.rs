@@ -407,7 +407,7 @@ fn piece(name: &str, regs: &[Reg], text: &str, exits: usize, entries: &[&str], e
     );
     o.push_str("\t.reg .b32 %s<128>;\n\t.reg .pred %scc, %pze;\n");
     o.push_str("\t.reg .b32 %lane, %lmask, %lmasklt, %wave, %ldsbase, %ldsend, %sccw, %zx;\n");
-    o.push_str("\t.reg .b64 %codebase, %zpg;\n\t.reg .pred %ex<2>;\n");
+    o.push_str("\t.reg .b64 %codebase, %zpg, %ldsg;\n\t.reg .pred %ex<2>;\n");
     let vregs: BTreeSet<u16> = regs.iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
     for n in vregs {
         let names: Vec<String> = (0..em.halves).map(|h| format!("%v{n}_{h}")).collect();
@@ -423,6 +423,7 @@ fn piece(name: &str, regs: &[Reg], text: &str, exits: usize, entries: &[&str], e
     );
     o.push_str(&move_state(regs, "zi", true));
     let mut values = Em::new(em.halves);
+    values.global_lds = em.global_lds;
     values.called_values();
     o.push_str(&values.body);
     for h in 0..em.halves {

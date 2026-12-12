@@ -90,3 +90,16 @@ fn matrix_instruction_fields() {
     let i = decode(&le(&[0xD3CD0000, 0x02020D04]), 0).unwrap();
     assert_eq!(i.src[2], Operand::Int(0));
 }
+
+/// gfx950's scaled MFMA: the `v_mfma_ld_scale_b32` prefix's scale registers and bytes, on the MFMA after it.
+#[test]
+fn scaled_matrix_instruction() {
+    let le = |ws: &[u32]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    // v_mfma_scale_f32_32x32x64_f8f6f4 v[0:15], v[44:51], v[28:35], v[0:15], v19, v18 op_sel:[1,1,0]
+    let i = decode(&le(&[0xD3AC1800, 0x00022513, 0xD3AE0800, 0x0402392C]), 0).unwrap();
+    assert_eq!((i.name, i.len, i.dst), ("v_mfma_scale_f32_32x32x64_f8f6f4", 16, Operand::V(0)));
+    assert_eq!(i.src, [Operand::V(44), Operand::V(28), Operand::V(0)]);
+    let sc = i.mods.scale.unwrap();
+    assert_eq!((sc.a, sc.b, sc.a_byte, sc.b_byte), (Operand::V(19), Operand::V(18), 1, 1));
+    assert_eq!((i.mods.cbsz, i.mods.blgp), (0, 0));
+}

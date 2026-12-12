@@ -37,7 +37,7 @@ fn saved(node: hipGraphNode_t) -> Option<Saved> {
 struct KernelNode {
     prepared: Prepared,
     /// Pointers into `prepared`, set by `cuda` once it no longer moves.
-    params: [*mut c_void; 3],
+    params: [*mut c_void; 4],
 }
 
 impl KernelNode {
@@ -56,7 +56,7 @@ impl KernelNode {
             (true, true) => Args::Pointers(std::ptr::null_mut()),
         };
         let prepared = kernel::prepare(&l, p.gridDim, p.blockDim, p.sharedMemBytes, args, 0)?;
-        Ok(KernelNode { prepared, params: [std::ptr::null_mut(); 3] })
+        Ok(KernelNode { prepared, params: [std::ptr::null_mut(); 4] })
     }
 
     fn cuda(&mut self) -> KernelNodeParams {

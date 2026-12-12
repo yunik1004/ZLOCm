@@ -37,6 +37,8 @@ and `tests/` (at `/zlocm/tests`), then runs the command with the GPU.
 | `ZLOCM_ARCH` | the architecture devices report: `gfx950` (default) or `gfx1250` |
 | `ZLOCM_CACHE` | the directory of compiled kernels (`~/.cache/zlocm` by default, mounted into the container), or `off` |
 | `ZLOCM_NCCL` | the host's libnccl.so.2 that `tools/run.sh` mounts (none by default: then RCCL calls fail, saying so); in the container or on the host, the NCCL librccl loads (else the `nvidia-nccl` wheel beside torch, else the loader's path) |
+| `ZLOCM_GLOBAL_LDS` | `1`: every kernel's LDS in global memory, as a kernel needing more than a block can have runs (for tests) |
+| `ZLOCM_MODEL` | for `tools/test.sh --image`: a Hugging Face model's directory sglang decodes with (Qwen2.5-0.5B-Instruct) |
 | `ZLOCM_COMPILE_THREADS` | threads compiling a kernel's functions at once (nvPTXCompiler), the cores up to 8 by default |
 | `ZLOCM_CUBLAS`, `ZLOCM_CUBLASLT` | the host's libcublas and libcublasLt that `tools/run.sh` mounts (from `/usr/local/cuda/lib64` by default); in the container, the paths libhipblas and libhipblaslt load |
 

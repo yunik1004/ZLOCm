@@ -692,3 +692,18 @@ KERNEL scale_cvt_gfx1250(ARGS) {
     *(v16hf*)(out + 512 + 8 * l) = w;
 }
 #endif
+
+// ds_swizzle in its two modes, three values per lane: lane (lane & 31) ^ 5 of its 32, lane (lane & 0x18) | 3, and
+// the quad permute [2, 0, 3, 1].
+KERNEL swizzle(ARGS) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int v = i < n ? (int)a[i] : 0;
+    int x = __builtin_amdgcn_ds_swizzle(v, 0x1f | 5 << 10);
+    int y = __builtin_amdgcn_ds_swizzle(v, 0x18 | 3 << 5);
+    int z = __builtin_amdgcn_ds_swizzle(v, 0x8000 | 2 | 0 << 2 | 3 << 4 | 1 << 6);
+    if (i < n) {
+        out[3 * i] = x;
+        out[3 * i + 1] = y;
+        out[3 * i + 2] = z;
+    }
+}

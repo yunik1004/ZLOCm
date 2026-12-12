@@ -1,10 +1,13 @@
 //! Buffer (MUBUF) loads, stores and atomics. A buffer access names a 128-bit resource in four SGPRs: a 48-bit base
 //! address, a stride, the number of records and flags. Its address is `base + soffset + offset + stride * index`,
 //! where the offset is the instruction's plus a VGPR's (offen) and the index a VGPR's (idxen) plus the lane's number
-//! when the resource asks for it (add_tid). Accesses out of the buffer's range read 0 and write nothing: past
-//! `num_records` bytes of offset (soffset not counted) when the stride is 0, past `num_records` records of index
-//! otherwise; each dword is checked on its own. A load with the LDS bit writes the LDS instead of registers, at
-//! `M0 + offset + lane * size`. Swizzled and typed (format) buffers are not translated.
+//! when the resource asks for it (add_tid). Accesses out of the buffer's range read 0 and write nothing, as the
+//! CDNA ISA checks them: a structured buffer (idxen) past `num_records` records of index, a raw one (no idxen nor
+//! add_tid, whatever its stride) past `num_records` bytes of soffset plus offset, a private one (add_tid without
+//! idxen) never; each dword is checked on its own. The ISA's formula for raw buffers leaves soffset out, but the
+//! hardware counts it: Tensile's GEMMs load the rows past K of their last K tile through soffset and need them read
+//! as 0. A load with the LDS bit writes the LDS instead of registers, at `M0 + offset + lane * size`. Swizzled and
+//! typed (format) buffers are not translated.
 //!
 //! A gfx1250 resource holds a 57-bit base address, a 45-bit `num_records` from bit 57 and the stride at bits
 //! 108-121, as its compiler builds them; ranges are checked as above.
@@ -73,14 +76,20 @@ fn locate(em: &mut Em, i: &Inst, res: &Resource, h: usize, n: usize, size: u32) 
     em.line(format!("add.u32 {lane}, %lane, {}; @{} add.u32 {idx}, {idx}, {lane}", 32 * h, res.add_tid));
     em.line(format!("add.u32 {lane}, {off}, {}; cvt.u64.u32 {a}, {lane}; add.u64 {a}, {a}, {}", res.soffset, res.base));
     em.line(format!("mul.wide.u32 {w}, {idx}, {}; add.u64 {a}, {a}, {w}", res.stride));
-    let (raw, by_index, end, records) = (em.p(), em.p(), em.d(), em.d());
-    em.line(format!("setp.eq.u32 {raw}, {}, 0; setp.lt.u32 {by_index}, {idx}, {}", res.stride, res.records));
+    // The range checks of the module's comment: by index, not at all, or by soffset plus offset.
+    let (by_index, end, records, start) = (em.p(), em.d(), em.d(), em.d());
+    em.line(format!("setp.lt.u32 {by_index}, {idx}, {}", res.records));
     em.line(format!("cvt.u64.u32 {records}, {}", res.records));
+    em.line(format!("cvt.u64.u32 {start}, {off}; cvt.u64.u32 {end}, {}; add.u64 {start}, {start}, {end}", res.soffset));
     let ok = (0..n)
         .map(|c| {
             let p = em.p();
-            em.line(format!("cvt.u64.u32 {end}, {off}; add.u64 {end}, {end}, {}", 4 * c as u32 + size));
-            em.line(format!("setp.le.u64 {p}, {end}, {records}; @!{raw} mov.pred {p}, {by_index}"));
+            if idxen {
+                em.line(format!("mov.pred {p}, {by_index}"));
+            } else {
+                em.line(format!("add.u64 {end}, {start}, {}", 4 * c as u32 + size));
+                em.line(format!("setp.le.u64 {p}, {end}, {records}; or.pred {p}, {p}, {}", res.add_tid));
+            }
             p
         })
         .collect();
@@ -176,7 +185,12 @@ fn piece(
         let t = em.t();
         em.line(format!("mov.b32 {t}, 0"));
         mem_access(em, go, space, a, off, &t, acc.ty, true);
-        em.line(format!("@{go} st.shared.b32 [{l}+{off}], {t}; @{out} st.shared.b32 [{l}+{off}], {t}"));
+        // Past the workgroup's LDS (`%ldsend`) the write is dropped, as on AMD.
+        let (end, inside, w) = (em.t(), em.p(), em.p());
+        em.line(format!("add.u32 {end}, {l}, {}; setp.le.u32 {inside}, {end}, %ldsend", off + 4));
+        em.line(format!("or.pred {w}, {go}, {out}; and.pred {w}, {w}, {inside}"));
+        let (sp, l) = em.lds_at(l);
+        em.line(format!("@{w} st{sp}.b32 [{l}+{off}], {t}"));
         return Ok(());
     }
     let r = em.v(d + c as u16, h);
@@ -198,3 +212,7 @@ fn piece(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-ptx/buffer.rs"]
+mod tests;

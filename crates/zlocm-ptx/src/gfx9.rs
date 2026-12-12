@@ -605,6 +605,22 @@ fn salu(em: &mut Em, i: &Inst) -> Result<()> {
         em.gpr_idx = Some(mode & 15);
         return Ok(());
     }
+    if i.name == "s_setvskip" {
+        // VSKIP = bit src1[4:0] of src0: while set, vector instructions are skipped.
+        em.vskip = match (i.src[0], i.src[1]) {
+            (Operand::Int(0), _) => None,
+            (a, b) => {
+                let (x, n, p) = (src32(em, a, 0, Ty::B32)?, src32(em, b, 0, Ty::B32)?, em.p());
+                let t = em.t();
+                em.line(format!(
+                    "and.b32 {t}, {n}, 31; shr.u32 {t}, {x}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {p}, {t}, 0"
+                ));
+                Some(p)
+            }
+        };
+        em.refresh_exec();
+        return Ok(());
+    }
     if i.name == "s_getreg_b32" {
         // simm16: register id [5:0], bit offset [10:6], bits - 1 [15:11].
         let (id, off, bits) = (i.imm & 0x3f, i.imm >> 6 & 0x1f, (i.imm >> 11 & 0x1f) + 1);
@@ -663,7 +679,7 @@ fn sopp(em: &mut Em, i: &Inst) -> Result<()> {
     match i.name {
         "s_nop" | "s_waitcnt" | "s_setprio" | "s_sleep" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel"
         | "s_ttracedata" | "s_sendmsg" | "s_wakeup" => {}
-        "s_endpgm" => em.line("exit"),
+        "s_endpgm" => em.end_program(),
         "s_set_gpr_idx_off" => {
             em.line(format!("and.b32 %s{M0}, %s{M0}, 0xFFFF0FFF"));
             em.gpr_idx = None;
@@ -849,7 +865,7 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_cvt_rpi_i32_f32", "f32 -> i32", "add.f32 $e, $0, 0f3F000000; cvt.rmi.s32.f32 $d, $e"),
     ("v_cvt_flr_i32_f32", "f32 -> i32", "cvt.rmi.s32.f32 $d, $0"),
     ("v_cvt_f16_f32", "f32 -> b32", "{ .reg .b16 %h; cvt.rn.f16.f32 %h, $0; cvt.u32.u16 $d, %h; }"),
-    ("v_cvt_f32_f16", "b32 -> f32", "{ .reg .b16 %l, %h; mov.b32 {%l, %h}, $0; cvt.f32.f16 $d, %l; }"),
+    ("v_cvt_f32_f16", "f16 -> f32", "{ .reg .b16 %l, %h; mov.b32 {%l, %h}, $0; cvt.f32.f16 $d, %l; }"),
     ("v_cvt_f32_ubyte0", "u32 -> f32", "bfe.u32 $e, $0, 0, 8; cvt.rn.f32.u32 $d, $e"),
     ("v_cvt_f32_ubyte1", "u32 -> f32", "bfe.u32 $e, $0, 8, 8; cvt.rn.f32.u32 $d, $e"),
     ("v_cvt_f32_ubyte2", "u32 -> f32", "bfe.u32 $e, $0, 16, 8; cvt.rn.f32.u32 $d, $e"),
@@ -865,7 +881,20 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_rsq_f32", "f32 -> f32", "rsqrt.approx.f32 $d, $0"),
     ("v_sqrt_f32", "f32 -> f32", "sqrt.rn.f32 $d, $0"),
     ("v_exp_f32", "f32 -> f32", "ex2.approx.f32 $d, $0"),
-    ("v_log_f32", "f32 -> f32", "lg2.approx.f32 $d, $0"),
+    // To within an ulp or two of the result, as AMD's: lg2.approx's error is absolute, thousands of ulps near 1.
+    // x = 2^e m, m in [1/sqrt 2, sqrt 2), and log2 m = s P(s^2), s = (m - 1)/(m + 1), P log2(e) times atanh's
+    // series; zero, subnormals, infinities, NaN and negatives as lg2.approx.
+    ("v_log_f32", "f32 -> f32", concat!(
+        "{ .reg .b32 %lb, %le, %lt; .reg .f32 %lm, %ls, %lz, %lp; .reg .pred %lq, %lr; ",
+        "mov.b32 %lb, $0; sub.s32 %le, %lb, 0x3F3504F3; shr.s32 %le, %le, 23; shl.b32 %lt, %le, 23; ",
+        "sub.s32 %lb, %lb, %lt; mov.b32 %lm, %lb; sub.f32 %lm, %lm, 0f3F800000; add.f32 %ls, %lm, 0f40000000; ",
+        "div.rn.f32 %ls, %lm, %ls; mul.f32 %lz, %ls, %ls; ",
+        "fma.rn.f32 %lp, %lz, 0f3E864D42, 0f3EA4258A; fma.rn.f32 %lp, %lp, %lz, 0f3ED30BB1; ",
+        "fma.rn.f32 %lp, %lp, %lz, 0f3F13BB63; fma.rn.f32 %lp, %lp, %lz, 0f3F76384F; ",
+        "fma.rn.f32 %lp, %lp, %lz, 0f4038AA3B; mul.f32 %lp, %ls, %lp; cvt.rn.f32.s32 %lz, %le; add.f32 %lp, %lz, %lp; ",
+        "setp.ge.f32 %lq, $0, 0f00800000; setp.lt.f32 %lr, $0, 0f7F800000; and.pred %lq, %lq, %lr; ",
+        "lg2.approx.f32 $d, $0; @%lq mov.f32 $d, %lp; }"
+    )),
     ("v_sin_f32", "f32 -> f32", "mul.f32 $e, $0, 0f40C90FDB; sin.approx.f32 $d, $e"),
     ("v_cos_f32", "f32 -> f32", "mul.f32 $e, $0, 0f40C90FDB; cos.approx.f32 $d, $e"),
     ("v_floor_f32", "f32 -> f32", "cvt.rmi.f32.f32 $d, $0"),
@@ -1043,6 +1072,8 @@ const VALU: &[(&str, &str, &str)] = &[
 
 /// VOP3 float source modifiers: abs/neg apply to float sources only.
 fn modify(em: &mut Em, i: &Inst, k: usize, v: String, ty: Ty) -> String {
+    // A bf16 source's modifiers are its sign bit, as an f16's.
+    let ty = if i.name == "v_cvt_f32_bf16" { Ty::F16 } else { ty };
     if i.format != Format::Vop3 || !ty.float() {
         return v;
     }
@@ -1383,6 +1414,7 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
         "v_mad_u64_u32" | "v_mad_i64_i32" => return mad64(em, i),
         "v_perm_b32" => return perm(em, i),
         _ if eight_bit && i.mods.dpp.is_none() => return fp8(em, i),
+        _ if i.name.starts_with("v_cvt_scalef32_pk_") && i.name.contains("fp4") => return fp4(em, i),
         "v_trig_preop_f64" => return trig_preop(em, i),
         "v_swap_b32" => {
             let (Operand::V(a), Operand::V(b)) = (i.dst, i.src[0]) else { return unsupported("v_swap operands") };
@@ -1483,10 +1515,10 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
 /// it), or both.
 fn indexed(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
     let ("v_mov_b32", Operand::V(base), None, None) = (i.name, i.dst, i.mods.dpp, i.mods.sdwa) else {
-        return unsupported("indexed register operands");
+        return indexed_any(em, i, mode);
     };
     if mode & !9 != 0 || mode == 0 {
-        return unsupported("indexed register operands");
+        return indexed_any(em, i, mode);
     }
     let idx = em.t();
     em.line(format!("and.b32 {idx}, %s{M0}, 0xFF"));
@@ -1521,6 +1553,71 @@ fn indexed(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
             let (e, p) = (em.exec(h), em.p());
             em.line(format!("and.pred {p}, {hit}, {e}"));
             put_vector(em, Operand::V(k), h, v, Ty::B32, &p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Registers standing for indexed operands: source k's from `INDEXED + 4 k`, the destination's from
+/// `INDEXED + 12`; above the VGPRs and AGPRs (`AGPR_BASE` + 256).
+const INDEXED: u16 = crate::AGPR_BASE + 256;
+
+/// Any other vector instruction with indexed operands (mode bits 1, 2, 4: sources 0-2; 8: the destination): each
+/// indexed register (two of a 64-bit operand) is read from the one the index names into a register of its own
+/// (`INDEXED`), among those from it to the end of its file, the instruction runs on those, and an indexed
+/// destination (read first, as lanes it does not write keep their value) is written back to the one the index names.
+fn indexed_any(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
+    let width: u16 = if ["_f64", "_b64", "_u64", "_i64", "v_pk_"].iter().any(|t| i.name.contains(t)) { 2 } else { 1 };
+    let end = |r: u16, vgprs: u16| if r >= crate::AGPR_BASE { crate::AGPR_BASE + 256 } else { vgprs.max(r + 1) };
+    let idx = em.t();
+    em.line(format!("and.b32 {idx}, %s{M0}, 0xFF"));
+    // Register `to + w` takes the one `idx` names from `r + w` on.
+    let gather = |em: &mut Em, r: u16, to: u16| {
+        let last = end(r, em.vgprs);
+        for w in 0..width {
+            for h in 0..em.halves {
+                let (v, hit) = (em.v(to + w, h), em.p());
+                em.line(format!("mov.b32 {v}, 0"));
+                for k in r + w..last {
+                    let x = em.v(k, h);
+                    em.line(format!("setp.eq.u32 {hit}, {idx}, {}; @{hit} mov.b32 {v}, {x}", k - r - w));
+                }
+            }
+        }
+    };
+    let mut j = i.clone();
+    for (slot, bit) in [1u8, 2, 4].into_iter().enumerate() {
+        if mode & bit != 0
+            && let Operand::V(r) = i.src[slot]
+        {
+            let to = INDEXED + 4 * slot as u16;
+            gather(em, r, to);
+            j.src[slot] = Operand::V(to);
+        }
+    }
+    let dst = match (mode & 8 != 0, i.dst) {
+        (true, Operand::V(r)) => {
+            gather(em, r, INDEXED + 12);
+            j.dst = Operand::V(INDEXED + 12);
+            Some(r)
+        }
+        _ => None,
+    };
+    em.gpr_idx = None;
+    let done = valu(em, &j);
+    em.gpr_idx = Some(mode);
+    done?;
+    let Some(r) = dst else { return Ok(()) };
+    em.commit();
+    let last = end(r, em.vgprs);
+    for k in r..last {
+        let hit = em.p();
+        em.line(format!("setp.eq.u32 {hit}, {idx}, {}", k - r));
+        for w in 0..width.min(last - k) {
+            for h in 0..em.halves {
+                let (to, from) = (em.v(k + w, h), em.v(INDEXED + 12 + w, h));
+                em.line(format!("@{hit} mov.b32 {to}, {from}"));
+            }
         }
     }
     Ok(())
@@ -1677,7 +1774,10 @@ fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
                     put_vector(em, Operand::V(d + k as u16), h, f, Ty::F32, &e)?;
                 }
             }
-            "v_cvt_scalef32_pk_f16_fp8" | "v_cvt_scalef32_pk_f16_bf8" => {
+            "v_cvt_scalef32_pk_f16_fp8"
+            | "v_cvt_scalef32_pk_f16_bf8"
+            | "v_cvt_scalef32_pk_bf16_fp8"
+            | "v_cvt_scalef32_pk_bf16_bf8" => {
                 let v = picked(em, 16, (i.mods.op_sel & 1) as u32)?;
                 let mut out = Vec::new();
                 for k in 0..2 {
@@ -1686,7 +1786,8 @@ fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
                     out.push(scale(em, f)?);
                 }
                 let r = em.t();
-                em.line(format!("cvt.rn.f16x2.f32 {r}, {}, {}", out[1], out[0]));
+                let ty = if i.name.contains("_pk_bf16_") { "bf16x2" } else { "f16x2" };
+                em.line(format!("cvt.rn.{ty}.f32 {r}, {}, {}", out[1], out[0]));
                 put_vector(em, i.dst, h, &r, Ty::B32, &e)?;
             }
             "v_cvt_pk_fp8_f32" | "v_cvt_pk_bf8_f32" | "v_cvt_scalef32_pk_fp8_f32" | "v_cvt_scalef32_pk_bf8_f32" => {
@@ -1709,6 +1810,119 @@ fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
                 let (x, y) = (divide(em, &x, &s), divide(em, &y, &s));
                 let (bx, by) = (to_fp8(em, &x, bf8), to_fp8(em, &y, bf8));
                 pack(em, &bx, &by)?;
+            }
+            _ => return unsupported("vector instruction"),
+        }
+    }
+    Ok(())
+}
+
+/// The f32 value of the OCP E2M1 (FP4) code in the low 4 bits of `c`: its magnitude bits moved to f32's exponent,
+/// times 2^126 (subnormal 0.5 included).
+fn from_fp4(em: &mut Em, c: &str) -> String {
+    let (f, s) = (em.t(), em.t());
+    em.line(format!("and.b32 {f}, {c}, 7; shl.b32 {f}, {f}, 22; mul.rn.f32 {f}, {f}, 0f7E800000"));
+    em.line(format!("and.b32 {s}, {c}, 8; shl.b32 {s}, {s}, 28; or.b32 {f}, {f}, {s}"));
+    f
+}
+
+/// The E2M1 code of the f32 `x`, rounded to nearest even and saturated (to 6): the magnitude counts the boundaries
+/// it is past (ties to the even code: 0.25 to 0, 0.75 to 1, 1.25 to 1, 1.75 to 2, 2.5 to 2, 3.5 to 4, 5 to 4). A NaN
+/// is 0, with its sign.
+fn to_fp4(em: &mut Em, x: &str) -> String {
+    let (a, c, k, p) = (em.t(), em.t(), em.t(), em.p());
+    em.line(format!("abs.f32 {a}, {x}; mov.b32 {c}, 0"));
+    for (bound, at) in [
+        ("0f3E800000", "gt"),
+        ("0f3F400000", "ge"),
+        ("0f3FA00000", "gt"),
+        ("0f3FE00000", "ge"),
+        ("0f40200000", "gt"),
+        ("0f40600000", "ge"),
+        ("0f40A00000", "gt"),
+    ] {
+        em.line(format!("setp.{at}.f32 {p}, {a}, {bound}; selp.u32 {k}, 1, 0, {p}; add.u32 {c}, {c}, {k}"));
+    }
+    em.line(format!("shr.u32 {k}, {x}, 28; and.b32 {k}, {k}, 8; or.b32 {c}, {c}, {k}"));
+    c
+}
+
+/// gfx950's scaled conversions between f32/f16/bf16 pairs and two E2M1 (FP4) values in a byte, the scale an f32
+/// whose exponent alone counts (as `fp8`'s): to FP4 the values are divided by it and the byte is the one
+/// op_sel[2] | op_sel[3] << 1 picks of the destination (the others kept); from FP4 the byte op_sel[1:0] picks of
+/// the source is multiplied by it.
+fn fp4(em: &mut Em, i: &Inst) -> Result<()> {
+    let Operand::V(d) = i.dst else { return unsupported("fp4 destination") };
+    for h in 0..em.halves {
+        let e = em.exec(h);
+        let factor = |em: &mut Em, k: usize| -> Result<String> {
+            let s = vsrc(em, i, k, h, Ty::B32)?;
+            let (f, p) = (em.t(), em.p());
+            em.line(format!("and.b32 {f}, {s}, 0x7F800000; setp.eq.u32 {p}, {f}, 0; @{p} mov.b32 {f}, 0x00400000"));
+            em.line(format!("setp.eq.u32 {p}, {f}, 0x7F800000; @{p} mov.b32 {f}, 0x7FC00000"));
+            Ok(f)
+        };
+        let divide = |em: &mut Em, x: &str, s: &str| {
+            let (q, sign) = (em.t(), em.t());
+            em.line(format!("div.rn.f32 {q}, {x}, {s}; and.b32 {sign}, {x}, 0x80000000; or.b32 {q}, {q}, {sign}"));
+            q
+        };
+        let half = |em: &mut Em, v: &str, hi: bool, bf16: bool| {
+            let f = em.t();
+            if bf16 {
+                em.line(format!(
+                    "{} {f}, {v}, {}",
+                    if hi { "and.b32" } else { "shl.b32" },
+                    if hi { "0xFFFF0000" } else { "16" }
+                ));
+            } else {
+                em.line(format!(
+                    "{{ .reg .b16 %l, %h; mov.b32 {{%l, %h}}, {v}; cvt.f32.f16 {f}, {}; }}",
+                    if hi { "%h" } else { "%l" }
+                ));
+            }
+            f
+        };
+        if i.name.starts_with("v_cvt_scalef32_pk_fp4_") {
+            let (x, y, s) = if i.name.ends_with("_f32") {
+                (vsrc(em, i, 0, h, Ty::F32)?, vsrc(em, i, 1, h, Ty::F32)?, factor(em, 2)?)
+            } else {
+                let v = vsrc(em, i, 0, h, Ty::B32)?;
+                let bf16 = i.name.ends_with("bf16");
+                (half(em, &v, false, bf16), half(em, &v, true, bf16), factor(em, 1)?)
+            };
+            let (x, y) = (divide(em, &x, &s), divide(em, &y, &s));
+            let (cx, cy) = (to_fp4(em, &x), to_fp4(em, &y));
+            let at = 8 * (i.mods.op_sel >> 2 & 3) as u32;
+            let cur = current(em, i.dst, h, Ty::B32)?;
+            let r = em.t();
+            em.line(format!("bfi.b32 {cy}, {cy}, {cx}, 4, 4; bfi.b32 {r}, {cy}, {cur}, {at}, 8"));
+            put_vector(em, i.dst, h, &r, Ty::B32, &e)?;
+            continue;
+        }
+        let v = vsrc(em, i, 0, h, Ty::B32)?;
+        let s = factor(em, 1)?;
+        let byte = em.t();
+        em.line(format!("bfe.u32 {byte}, {v}, {}, 8", 8 * (i.mods.op_sel & 3) as u32));
+        let mut out = Vec::new();
+        for k in 0..2 {
+            let c = em.t();
+            em.line(format!("shr.u32 {c}, {byte}, {}", 4 * k));
+            let f = from_fp4(em, &c);
+            em.line(format!("mul.f32 {f}, {f}, {s}"));
+            out.push(f);
+        }
+        match i.name {
+            "v_cvt_scalef32_pk_f32_fp4" => {
+                for (k, f) in out.iter().enumerate() {
+                    put_vector(em, Operand::V(d + k as u16), h, f, Ty::F32, &e)?;
+                }
+            }
+            "v_cvt_scalef32_pk_f16_fp4" | "v_cvt_scalef32_pk_bf16_fp4" => {
+                let r = em.t();
+                let ty = if i.name.contains("bf16") { "bf16x2" } else { "f16x2" };
+                em.line(format!("cvt.rn.{ty}.f32 {r}, {}, {}", out[1], out[0]));
+                put_vector(em, i.dst, h, &r, Ty::B32, &e)?;
             }
             _ => return unsupported("vector instruction"),
         }
@@ -2296,7 +2510,7 @@ fn address(em: &mut Em, i: &Inst, h: usize) -> Result<String> {
 
 fn flat(em: &mut Em, i: &Inst) -> Result<()> {
     if i.mods.flags & 8 != 0 {
-        return unsupported("load to LDS");
+        return load_to_lds(em, i);
     }
     let space = match i.format {
         Format::Global => ".global",
@@ -2377,6 +2591,47 @@ fn access_half(em: &mut Em, i: &Inst, acc: Access, space: &str, a: &str, e: &str
 
 /// A FLAT load or store, whose address may point into the LDS or scratch aperture: made a CUDA generic address
 /// (shared or local window by the high dword, else the address itself) for one generic access.
+/// A global load to LDS (`global_load_lds_*`): each active lane's dwords (a narrower element extended to one) go to
+/// LDS at M0[17:0] + the offset + 4 x dwords x lane, the offset added to the global address too.
+fn load_to_lds(em: &mut Em, i: &Inst) -> Result<()> {
+    let Some(acc) = access(i.name).filter(|a| a.load && i.format == Format::Global) else {
+        return unsupported("load to LDS");
+    };
+    let n = acc.n;
+    for h in 0..em.halves {
+        let a = address(em, i, h)?;
+        let e = em.exec(h);
+        let l = em.t();
+        em.line(format!(
+            "and.b32 {l}, %s{M0}, 0x3FFFF; add.u32 {l}, {l}, %ldsbase; add.u32 {l}, {l}, {}; mad.lo.u32 {l}, %lane, {}, {l}",
+            i.imm,
+            4 * n
+        ));
+        if h == 1 {
+            em.line(format!("add.u32 {l}, {l}, {}", 32 * 4 * n));
+        }
+        // Past the workgroup's LDS (`%ldsend`) a dword is dropped, as on AMD.
+        let inside: Vec<String> = (0..n)
+            .map(|c| {
+                let (end, p) = (em.t(), em.p());
+                em.line(format!(
+                    "add.u32 {end}, {l}, {}; setp.le.u32 {p}, {end}, %ldsend; and.pred {p}, {p}, {e}",
+                    4 * c + 4
+                ));
+                p
+            })
+            .collect();
+        let (space, l) = em.lds_at(&l);
+        for (c, p) in inside.iter().enumerate() {
+            let t = em.t();
+            em.line(format!("mov.b32 {t}, 0"));
+            mem_access(em, &e, ".global", &a, 4 * c as i32, &t, acc.ty, true);
+            em.line(format!("@{p} st{space}.b32 [{l}+{}], {t}", 4 * c));
+        }
+    }
+    Ok(())
+}
+
 fn flat_apertures(em: &mut Em, i: &Inst, acc: Access) -> Result<()> {
     em.uses_scratch = true;
     let space = match (i.mods.cache & 0b101 != 0, acc.load) {
@@ -2394,7 +2649,11 @@ fn flat_apertures(em: &mut Em, i: &Inst, acc: Access) -> Result<()> {
             crate::SHARED_APERTURE >> 32,
             crate::PRIVATE_APERTURE >> 32
         ));
-        em.line(format!("add.u32 {hi}, %ldsbase, {lo}; cvt.u64.u32 {sg}, {hi}; cvta.shared.u64 {sg}, {sg}"));
+        em.line(format!("add.u32 {hi}, %ldsbase, {lo}"));
+        match em.lds_at(&hi) {
+            (".shared", _) => em.line(format!("cvt.u64.u32 {sg}, {hi}; cvta.shared.u64 {sg}, {sg}")),
+            (_, g) => em.line(format!("cvta.global.u64 {sg}, {g}")),
+        }
         em.line(format!("cvt.u64.u32 {pg}, {lo}; add.u64 {pg}, {pg}, %priv{h}; cvta.local.u64 {pg}, {pg}"));
         em.line(format!("selp.b64 {a}, {sg}, {a}, {sh}; selp.b64 {a}, {pg}, {a}, {pr}"));
         access_half(em, i, acc, space, &a, &e, h)?;
@@ -2565,6 +2824,7 @@ fn ds(em: &mut Em, i: &Inst) -> Result<()> {
         "ds_write2st64_b32" => (1, "b32", vec![off0 * 256, off1 * 256], false),
         "ds_write2st64_b64" => (2, "b32", vec![off0 * 512, off1 * 512], false),
         "ds_bpermute_b32" | "ds_permute_b32" => return permute(em, i),
+        "ds_swizzle_b32" => return swizzle(em, i),
         "ds_read_b64_tr_b16" | "ds_load_tr16_b64" => return transpose_read(em, i, addr, 16, 64),
         "ds_read_b64_tr_b8" | "ds_load_tr8_b64" => return transpose_read(em, i, addr, 8, 64),
         "ds_read_b64_tr_b4" | "ds_load_tr4_b64" => return transpose_read(em, i, addr, 4, 64),
@@ -2596,12 +2856,14 @@ fn ds(em: &mut Em, i: &Inst) -> Result<()> {
                     "and.pred {fast}, {fast}, {slow}; and.pred {slow}, !{fast}, {e}; and.pred {fast}, {fast}, {e}"
                 ));
                 let list = regs.join(", ");
+                let (space, ta) = em.lds_at(&t);
                 if load {
-                    em.line(format!("@{fast} ld.shared.v{n}.b32 {{{list}}}, [{t}]"));
+                    em.line(format!("@{fast} ld{space}.v{n}.b32 {{{list}}}, [{ta}]"));
                     // Else the aligned words around it, shifted into place (inline: a call at every access
                     // would cost ptxas more than the code); a dword past the end reads 0.
                     let (base, shift, q) = (em.t(), em.t(), em.p());
                     em.line(format!("and.b32 {base}, {t}, -4; and.b32 {shift}, {t}, 3; shl.b32 {shift}, {shift}, 3"));
+                    let (_, ba) = em.lds_at(&base);
                     let words: Vec<String> = (0..=n)
                         .map(|k| {
                             let w = em.t();
@@ -2609,7 +2871,7 @@ fn ds(em: &mut Em, i: &Inst) -> Result<()> {
                                 "add.u32 {end}, {base}, {}; setp.lt.u32 {q}, {end}, %ldsend; and.pred {q}, {q}, {slow}",
                                 4 * k
                             ));
-                            em.line(format!("mov.b32 {w}, 0; @{q} ld.shared.b32 {w}, [{base}+{}]", 4 * k));
+                            em.line(format!("mov.b32 {w}, 0; @{q} ld{space}.b32 {w}, [{ba}+{}]", 4 * k));
                             w
                         })
                         .collect();
@@ -2623,7 +2885,7 @@ fn ds(em: &mut Em, i: &Inst) -> Result<()> {
                         em.line(format!("@{slow} mov.b32 {r}, 0; @{q} mov.b32 {r}, {v}"));
                     }
                 } else {
-                    em.line(format!("@{fast} st.shared.v{n}.b32 [{t}], {{{list}}}"));
+                    em.line(format!("@{fast} st{space}.v{n}.b32 [{ta}], {{{list}}}"));
                     let mut args = vec![t.clone()];
                     args.extend(regs.iter().cloned());
                     em.outline(&format!("zlocm_ds_st{n}"), &args, Some(&slow), true, |em| {
@@ -2697,7 +2959,8 @@ fn transpose(em: &mut Em, w: u32, bits: u32) -> Result<Vec<String>> {
         em.line(format!(
             "add.u32 {at}, {at}, {off}; setp.lt.u32 {q}, {at}, %ldsend; and.pred {q}, {q}, %ex0; mov.b32 {v}, 0"
         ));
-        em.line(format!("@{q} ld.shared.{ty} {v}, [{at}]"));
+        let (space, aa) = em.lds_at(&at);
+        em.line(format!("@{q} ld{space}.{ty} {v}, [{aa}]"));
         if w == 4 {
             em.line(format!("shr.u32 {v}, {v}, {shift}"));
         }
@@ -2803,12 +3066,20 @@ fn ds_atomic(em: &mut Em, i: &Inst, addr: u16) -> Option<Result<()>> {
                 v = n;
             }
             let old = if wide { em.d() } else { em.t() };
+            // Past the workgroup's LDS (`%ldsend`) nothing is written and 0 returned, as on AMD.
+            let (end, inside) = (em.t(), em.p());
+            let bytes = i.imm as u32 + if wide { 8 } else { 4 };
+            em.line(format!(
+                "add.u32 {end}, {a}, {bytes}; setp.le.u32 {inside}, {end}, %ldsend; and.pred {inside}, {inside}, {e}"
+            ));
+            em.line(format!("mov.b{} {old}, 0", if wide { 64 } else { 32 }));
+            let (space, a) = em.lds_at(&a);
             if atom.starts_with("cas") {
                 // ds_cmpst: data0 is the value compared, data1 the one stored.
                 let new = data(em, 2, h)?;
-                em.line(format!("@{e} atom.shared.{atom} {old}, [{a}+{}], {v}, {new}", i.imm));
+                em.line(format!("@{inside} atom{space}.{atom} {old}, [{a}+{}], {v}, {new}", i.imm));
             } else {
-                em.line(format!("@{e} atom.shared.{atom} {old}, [{a}+{}], {v}", i.imm));
+                em.line(format!("@{inside} atom{space}.{atom} {old}, [{a}+{}], {v}", i.imm));
             }
             if rtn {
                 let Operand::V(d) = i.dst else { return unsupported("LDS atomic destination") };
@@ -2838,7 +3109,8 @@ fn lds_access(em: &mut Em, exec: &str, addr: &str, off: i32, reg: &str, ty: &str
             "not.pred {outside}, {inside}; and.pred {outside}, {outside}, {exec}; @{outside} mov.b32 {reg}, 0"
         ));
     }
-    mem_access(em, &inside, ".shared", addr, off, reg, ty, load);
+    let (space, at) = em.lds_at(addr);
+    mem_access(em, &inside, space, &at, off, reg, ty, load);
 }
 
 /// One load or store of type `ty` (b32, u16, s16, b16, u8, s8, b8) at `addr + off` in `space` (".global",
@@ -2921,6 +3193,38 @@ fn permute(em: &mut Em, i: &Inst) -> Result<()> {
         let a = gather(em, &vals, &l);
         let e = em.exec(h);
         put_vector(em, i.dst, h, &a, Ty::B32, &e)?;
+    }
+    Ok(())
+}
+
+/// `ds_swizzle_b32`: each lane reads `addr` of another lane in its 32, by the offset: with bit 15, of lane
+/// (lane & ~3) | the 2-bit field (lane & 3) of the offset (a quad permute); else of lane
+/// ((lane & and) | or) ^ xor, the masks in bits 4:0, 9:5 and 14:10.
+fn swizzle(em: &mut Em, i: &Inst) -> Result<()> {
+    let Operand::V(src) = i.src[0] else { return unsupported("swizzle operand") };
+    let offset = i.imm as u32 & 0xffff;
+    let l = em.t();
+    if offset & 0x8000 != 0 {
+        let q = em.t();
+        em.line(format!(
+            "and.b32 {q}, %lane, 3; shl.b32 {q}, {q}, 1; shr.b32 {q}, {}, {q}; and.b32 {q}, {q}, 3",
+            offset & 0xff
+        ));
+        em.line(format!("and.b32 {l}, %lane, 28; or.b32 {l}, {l}, {q}"));
+    } else {
+        let (and, or, xor) = (offset & 31, offset >> 5 & 31, offset >> 10 & 31);
+        em.line(format!("and.b32 {l}, %lane, {and}; or.b32 {l}, {l}, {or}; xor.b32 {l}, {l}, {xor}"));
+    }
+    let vals: Vec<String> = (0..em.halves)
+        .map(|h| {
+            let (v, x) = (em.t(), em.v(src, h));
+            em.line(format!("shfl.sync.idx.b32 {v}, {x}, {l}, 31, -1"));
+            v
+        })
+        .collect();
+    for (h, v) in vals.iter().enumerate() {
+        let e = em.exec(h);
+        put_vector(em, i.dst, h, v, Ty::B32, &e)?;
     }
     Ok(())
 }

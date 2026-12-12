@@ -212,6 +212,8 @@ pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
             a_fmt: ((w1 >> 29) & 3) as u8,
             b_fmt: ((w >> 8) & 3) as u8,
             block16: (w >> 16) & 0x7f == 0x3a,
+            a_byte: 0,
+            b_byte: 0,
         });
         return Ok(base);
     } else if w >> 24 == 0xCC {
