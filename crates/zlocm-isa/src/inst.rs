@@ -95,6 +95,8 @@ pub struct Mods {
     pub dpp: Option<u32>,
     /// Whether the DPP dword is GFX12's DPP8: a lane select of 3 bits for each lane of 8, from bit 8.
     pub dpp8: bool,
+    /// GFX12's DPP8FI (src0 234): DPP8 that reads inactive lanes too; plain DPP8 reads 0 from them.
+    pub dpp8_fi: bool,
     pub sdwa: Option<u32>,
     /// A GFX12 scaled WMMA's block scales, or a gfx950 scaled MFMA's.
     pub scale: Option<Scale>,

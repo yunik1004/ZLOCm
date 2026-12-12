@@ -3,8 +3,9 @@
 //! `hipStream_t` for `cudaStream_t`. Under zlocm a HIP stream is a CUDA stream, device pointers are CUDA's and a
 //! HIP device is the CUDA device of the same number, in its primary context, so most functions are NCCL's, called
 //! with the same arguments (`forward!`). Those NCCL lacks, or has only in late versions, are made of NCCL's
-//! (all-to-all, gather and scatter of grouped sends and receives); RCCL's own algorithms (MSCCL, all-reduce with
-//! bias) are reported unimplemented.
+//! (all-to-all, gather and scatter of grouped sends and receives, all-reduce with bias as NCCL's all-reduce and a
+//! kernel adding the bias, `bias`); RCCL's own that RCCL 2.27 no longer runs (MSCCL's entry points, the tuning
+//! query `rcclGetAlgoInfo`) do what its release build does.
 //!
 //! NCCL is loaded on first use: from `ZLOCM_NCCL`, else from the NVIDIA wheel beside the Python package this
 //! library was loaded from (`site-packages/nvidia/nccl/lib`, for torch's `torch/lib/librccl.so`: `pip install
@@ -14,6 +15,8 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
+
+pub mod bias;
 
 pub type ncclResult_t = c_int;
 pub type ncclComm_t = *mut c_void;
@@ -73,11 +76,6 @@ impl zlocm_entry::Ret<Rccl> for ncclResult_t {
 /// Runs an entry point, panics turned into `ncclInternalError` instead of unwinding into C.
 fn call(name: &str, f: impl FnOnce() -> ncclResult_t) -> ncclResult_t {
     zlocm_entry::call::<Rccl, _>(name, f)
-}
-
-/// An entry point zlocm does not implement: logged once, `ncclInvalidUsage`.
-fn unimplemented(name: &str) -> ncclResult_t {
-    zlocm_entry::unimplemented::<Rccl, _>(name)
 }
 
 /// NCCL, loaded once; `Err` says why it could not be.
@@ -180,9 +178,6 @@ forward! {
         comm: ncclComm_t, stream: Stream);
     ncclSend(sendbuff: *const c_void, count: usize, datatype: c_int, peer: c_int, comm: ncclComm_t, stream: Stream);
     ncclRecv(recvbuff: *mut c_void, count: usize, datatype: c_int, peer: c_int, comm: ncclComm_t, stream: Stream);
-    ncclGroupStart();
-    ncclGroupEnd();
-    ncclGroupSimulateEnd(info: *mut c_void);
 }
 
 /// `ncclCommGetAsyncError`, its result as RCCL's.
@@ -243,14 +238,12 @@ unsafe fn ranks(comm: ncclComm_t) -> Result<(c_int, c_int), ncclResult_t> {
 /// `post` between `ncclGroupStart` and `ncclGroupEnd`: its first failure, else the group's result. The group is
 /// ended even after a failure, as NCCL requires.
 unsafe fn grouped(post: impl FnOnce() -> ncclResult_t) -> ncclResult_t {
-    // SAFETY: no arguments.
-    let r = unsafe { ncclGroupStart() };
+    let r = ncclGroupStart();
     if r != result::SUCCESS {
         return r;
     }
     let posted = post();
-    // SAFETY: no arguments.
-    let ended = unsafe { ncclGroupEnd() };
+    let ended = ncclGroupEnd();
     if posted != result::SUCCESS { posted } else { ended }
 }
 
@@ -455,32 +448,127 @@ fn name_of(names: &[&'static CStr], k: c_int, out: *mut *const c_char) -> ncclRe
     }
 }
 
-/// RCCL's tuning query: not NCCL's, so unimplemented (whatever its arguments, none is read).
+/// NCCL's `ncclGroupStart` or `ncclGroupEnd` (`name`), resolved into `slot`.
+fn group_call(slot: &OnceLock<Option<usize>>, name: &CStr) -> ncclResult_t {
+    let Some(f) = symbol(slot, name) else { return result::INVALID_USAGE };
+    // SAFETY: NCCL's function of this name, which takes no arguments.
+    from_nccl(unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> ncclResult_t>(f)() })
+}
+
+/// Starts a group (NCCL's), whose all-reduces with bias add it when the outermost group ends.
+#[unsafe(no_mangle)]
+pub extern "C" fn ncclGroupStart() -> ncclResult_t {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    call("ncclGroupStart", || {
+        let r = group_call(&F, c"ncclGroupStart");
+        if r == result::SUCCESS {
+            bias::group_started();
+        }
+        r
+    })
+}
+
+/// Ends a group (NCCL's), then adds the biases of its all-reduces with bias if it is the outermost.
+#[unsafe(no_mangle)]
+pub extern "C" fn ncclGroupEnd() -> ncclResult_t {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    call("ncclGroupEnd", || bias::group_ended(group_call(&F, c"ncclGroupEnd")))
+}
+
+/// Ends a group without running it (NCCL's simulation), and with it the waiting biases of the outermost.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncclGroupSimulateEnd(info: *mut c_void) -> ncclResult_t {
+    static F: OnceLock<Option<usize>> = OnceLock::new();
+    call("ncclGroupSimulateEnd", || {
+        let Some(f) = symbol(&F, c"ncclGroupSimulateEnd") else { return result::INVALID_USAGE };
+        // SAFETY: NCCL's function of this name; `info` is the caller's simulation record.
+        let f = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void) -> ncclResult_t>(f) };
+        bias::group_simulated(from_nccl(unsafe { f(info) }))
+    })
+}
+
+/// RCCL's tuning query, which its release build refuses (it is built without `RCCL_EXPOSE_STATIC`, so the function
+/// returns `ncclInvalidUsage` before reading its arguments).
 #[unsafe(no_mangle)]
 pub extern "C" fn rcclGetAlgoInfo() -> ncclResult_t {
-    unimplemented("rcclGetAlgoInfo")
+    call("rcclGetAlgoInfo", || {
+        zlocm_entry::warn_once("librccl: rcclGetAlgoInfo needs RCCL built with RCCL_EXPOSE_STATIC, which it is not");
+        result::INVALID_USAGE
+    })
 }
 
-/// All-reduce adding a bias: RCCL's own, unimplemented.
+/// NCCL's all-reduce of `count` elements, then `recvbuff[i] = op(acc[i], recvbuff[i])` on the stream (`bias`). As
+/// RCCL's: a null `acc` is an invalid argument, and only gfx942 and gfx950 have the kernels (`ncclInvalidUsage` on
+/// gfx1250).
 #[unsafe(no_mangle)]
-pub extern "C" fn ncclAllReduceWithBias() -> ncclResult_t {
-    unimplemented("ncclAllReduceWithBias")
+pub unsafe extern "C" fn ncclAllReduceWithBias(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    op: c_int,
+    comm: ncclComm_t,
+    stream: Stream,
+    acc: *const c_void,
+) -> ncclResult_t {
+    call("ncclAllReduceWithBias", || {
+        if acc.is_null() {
+            return result::INVALID_ARGUMENT;
+        }
+        if std::env::var("ZLOCM_ARCH").is_ok_and(|a| a.starts_with("gfx1250")) {
+            zlocm_entry::warn_once("librccl: RCCL has no all-reduce with bias on gfx1250 (only gfx942 and gfx950)");
+            return result::INVALID_USAGE;
+        }
+        let (ctx, kernel) = match bias::context_of(stream).and_then(|c| Ok((c, bias::resolve(c, datatype, op)?))) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        // SAFETY: the caller's arguments, as NCCL's all-reduce takes them.
+        let r = unsafe { ncclAllReduce(sendbuff, recvbuff, count, datatype, op, comm, stream) };
+        let b = bias::Bias { recv: recvbuff, acc, count, datatype, op, comm, stream, ctx, kernel };
+        // SAFETY: the buffers hold `count` elements, as the API requires.
+        unsafe { bias::after(b, r) }
+    })
 }
 
-/// MSCCL algorithms, RCCL's own: unimplemented.
+/// MSCCL's algorithm loading, which RCCL 2.27 keeps only as a deprecated entry point that does nothing and
+/// succeeds (`src/msccl.cc`).
 #[unsafe(no_mangle)]
-pub extern "C" fn mscclLoadAlgo() -> ncclResult_t {
-    unimplemented("mscclLoadAlgo")
+pub extern "C" fn mscclLoadAlgo(_path: *const c_char, _handle: *mut c_int, _rank: c_int) -> ncclResult_t {
+    call("mscclLoadAlgo", || msccl_deprecated("mscclLoadAlgo"))
 }
 
+/// MSCCL's algorithm run: deprecated in RCCL 2.27, which does nothing and succeeds.
 #[unsafe(no_mangle)]
-pub extern "C" fn mscclRunAlgo() -> ncclResult_t {
-    unimplemented("mscclRunAlgo")
+pub extern "C" fn mscclRunAlgo(
+    _sendbuff: *const c_void,
+    _sendcounts: *const usize,
+    _sdispls: *const usize,
+    _recvbuff: *mut c_void,
+    _recvcounts: *const usize,
+    _rdispls: *const usize,
+    _count: usize,
+    _datatype: c_int,
+    _root: c_int,
+    _peer: c_int,
+    _op: c_int,
+    _handle: c_int,
+    _comm: ncclComm_t,
+    _stream: Stream,
+) -> ncclResult_t {
+    call("mscclRunAlgo", || msccl_deprecated("mscclRunAlgo"))
 }
 
+/// MSCCL's algorithm unloading: deprecated in RCCL 2.27, which does nothing and succeeds.
 #[unsafe(no_mangle)]
-pub extern "C" fn mscclUnloadAlgo() -> ncclResult_t {
-    unimplemented("mscclUnloadAlgo")
+pub extern "C" fn mscclUnloadAlgo(_handle: c_int) -> ncclResult_t {
+    call("mscclUnloadAlgo", || msccl_deprecated("mscclUnloadAlgo"))
+}
+
+/// RCCL's warning for a deprecated MSCCL entry point, once, and its success.
+fn msccl_deprecated(name: &str) -> ncclResult_t {
+    zlocm_entry::warn_once(&format!("librccl: {name} is deprecated. Function call has no effect."));
+    result::SUCCESS
 }
 
 /// Makes RCCL read its debug settings again: NCCL reads its own once, so nothing.

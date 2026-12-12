@@ -61,9 +61,11 @@ more mounts, and the variables it does not pass on by itself (below).
 | `ZLOCM_IMAGE` | `tools/bindgen.sh`, `tools/gen-isa.sh`, `tests/data/build.sh` | the ROCm image, where none is given |
 | `ZLOCM_DOCKER_ARGS` | `tools/run.sh` | more `docker run` arguments |
 | `ZLOCM_MODEL` | `tools/test.sh --image` | a Hugging Face model's directory sglang decodes with (Qwen2.5-0.5B-Instruct) |
+| `HIPBLASLT_BENCH_PERF`, `HIPBLASLT_BENCH_PERF_ALL` | libhipblaslt | set: each matmul records the benchmark client's values (`hipblasltGet*Granularity`, `hipblasltGetCUs`, ...), as hipBLASLt's do |
 | `ZLOCM_FAULT_TESTS` | the tests | `1`: also run the trap test, which faults the GPU (on a GPU nothing else uses) |
 | `ZLOCM_THREADS` | `zlocm coverage`, `check`, `precompile` | threads to work on (one per core by default) |
 | `ZLOCM_VERBOSE` | `zlocm coverage`, `check` | print failing kernels and where translation time goes |
+| `ZLOCM_PTXAS` | the translation tests (`zlocm-ptx`) | a ptxas that assembles every instruction form's translation (`tools/test.sh` sets it when ptxas is at hand) |
 | `ZLOCM_PTXAS_MIB` | `zlocm check`, `precompile` | memory ptxas runs may use together (three quarters of the available by default) |
 | `ZLOCM_SM`, `ZLOCM_MAX_KIB`, `ZLOCM_LIST_ONLY` | `zlocm precompile` | target (86 by default); leave out larger functions; only list those left to compile, writing their PTX to a directory |
 
@@ -116,7 +118,8 @@ listed in the macro's last list. Tests go to `tests/integration/blas.rs` or `bla
 ### RCCL
 
 `crates/zlocm-rccl/exports-rccl.txt` (written by hand) lists librccl's exports; each is defined in
-`crates/zlocm-rccl/src/lib.rs`, most as `forward!` to NCCL's function of the same name. Tests go to
+`crates/zlocm-rccl/src/lib.rs`, most as `forward!` to NCCL's function of the same name (all-reduce with bias in
+`bias.rs`). Tests go to
 `tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
 
 ## Without Docker
@@ -171,7 +174,11 @@ Debugging a kernel that runs but computes the wrong thing, in `tools/run.sh`:
 - `ZLOCM_DOCKER_ARGS="-v /usr/local/cuda:/usr/local/cuda:ro"` lets the container run the host's
   `compute-sanitizer`, which finds misaligned and out-of-bounds accesses of translated kernels.
 - A feature kernel in `tests/data/kernels/features.hip` with its test in `tests/integration/hip_features.rs`
-  reproduces an instruction group in isolation.
+  reproduces an instruction group in isolation. Single instructions in inline assembly, checked against a CPU
+  model, go to the instruction tests' kernel files (`valu.hip`, `valu12.hip`, `convert.hip`, `scalar.hip`,
+  `memory.hip`, `matrix2.hip`; [tests/README.md](../tests/README.md)).
+- `cargo test -p zlocm-ptx every_` translates every opcode and every encoded form of both architectures
+  (`tests/data/<arch>/opcodes.txt`, `forms.txt`) and lists those that fail, with why.
 
 ## Regenerate
 
@@ -181,10 +188,11 @@ Generated files are never edited by hand; rerun their generator.
 |---|---|---|
 | `tools/bindgen.sh [IMAGE]` | `crates/zlocm-hip-sys`: `src/hip.rs`, `exports.txt`, `api-names.txt`; `crates/zlocm-blas-sys`: `src/blas.rs`, `exports-hipblas.txt`, `exports-hipblaslt.txt` | the image's ROCm headers and libraries |
 | `tools/gen-hipblas.py` | `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of `blas_entry_points!` | `blas.rs` and the CUDA toolkit's `cublas_api.h` |
-| `tools/gen-isa.sh [IMAGE]` | the gfx950 and gfx1250 opcode tables, `crates/zlocm-isa/src/tables/` | every opcode disassembled by the image's `llvm-mc` |
-| `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s` | `tests/data/kernels/*.hip`, with the image's hipcc |
+| `tools/gen-isa.sh [IMAGE]` | the gfx950 and gfx1250 opcode tables, `crates/zlocm-isa/src/tables/`; the census lists `tests/data/<arch>/opcodes.txt` (one instruction of each opcode) and `forms.txt` (every form the opcodes' encodings reach) | every opcode disassembled by the image's `llvm-mc` (`tools/gen-isa.py`, `--encodings` and `--variants` for the lists) |
+| `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s` (a source whose first line is `// arch: A B` only for those) | `tests/data/kernels/*.hip`, with the image's hipcc |
 
-After a ROCm upgrade, check what changed in the export lists.
+After a ROCm upgrade, check what changed in the export lists, and run the census tests on the new `opcodes.txt` and
+`forms.txt`: a new opcode or form shows there.
 
 ## Tests
 
@@ -200,10 +208,11 @@ ZLOCM_FAULT_TESTS=1 tools/test.sh           # also the trap test, on a GPU nothi
 2. with an NVIDIA GPU, zlocm-hip's and zlocm-blas's tests under `compute-sanitizer --tool memcheck` (not the trap
    test; not RCCL's, as NCCL makes CUDA calls that fail by design);
 3. every crate's tests (`cargo test`);
-4. zlocm-hip's kernel, feature, runtime and trap tests as gfx1250;
-5. the kernel tests again: with every function compiled apart by nvPTXCompiler (`ZLOCM_SPLIT_BYTES=0`, when the
-   CUDA toolkit has it; gfx950), then cut in pieces of 7 lines and with LDS in global memory, on both
-   architectures (the matrix tests on gfx950 only);
+4. zlocm-hip's kernel, feature, runtime and trap tests and the instruction tests (`valu`, `valu12`, `convert`,
+   `scalar`, `memory`, `matrix2`) as gfx1250;
+5. the kernel tests again: the kernel and feature tests with every function compiled apart by nvPTXCompiler
+   (`ZLOCM_SPLIT_BYTES=0`, when the CUDA toolkit has it; gfx950), then the kernel, feature and instruction tests cut
+   in pieces of 7 lines and with LDS in global memory, on both architectures (`hip_matrix.rs` on gfx950 only);
 6. `tests/image/check_exports.sh`: the linked libraries' symbols (and libamdhip64's versions);
 7. with `--image`: in the image, torch (smoke, operations, every OpInfo operator: hours the first time, while
    their kernels compile into the cache; results in `target/opinfo.jsonl`), Triton, torch.compile, aiter's

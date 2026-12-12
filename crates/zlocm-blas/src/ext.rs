@@ -1739,6 +1739,20 @@ fn matmul_supported(
     }
 }}
 
+// Whether the problem has a solution tuned for exactly its sizes (hipBLASLt's `MatchingTag::Equal`): -1 for a null
+// argument, else 0, cuBLASLt's heuristics having no table of tuned sizes.
+export! { "_ZN13hipblaslt_ext13matmulIsTunedEPvP27hipblasLtMatmulDescOpaque_tP29hipblasLtMatrixLayoutOpaque_tS4_S4_S4_"
+fn matmul_is_tuned(
+    h: hipblasLtHandle_t,
+    desc: hipblasLtMatmulDesc_t,
+    la: hipblasLtMatrixLayout_t,
+    lb: hipblasLtMatrixLayout_t,
+    lc: hipblasLtMatrixLayout_t,
+    ld: hipblasLtMatrixLayout_t,
+) -> c_int {
+    if h.is_null() || desc.is_null() || [la, lb, lc, ld].iter().any(|l| l.is_null()) { -1 } else { 0 }
+}}
+
 // `GemmProblemType::GemmProblemTypeImpl` is `ProblemType`.
 ctor!("_ZN13hipblaslt_ext15GemmProblemType", "ERKNS0_19GemmProblemTypeImplE", fn(this: Pimpl<ProblemType>, t: *const ProblemType) {
     unsafe { this.write(boxed(*t)) }

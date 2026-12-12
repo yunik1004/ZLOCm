@@ -7,6 +7,7 @@
 
 use crate::convert::{self, Value};
 use crate::nv::{self as lt, Lt};
+use crate::perf;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
@@ -285,7 +286,7 @@ fn algo_at(k: u32, workspace: usize) -> hipblasLtMatmulAlgo_t {
 }
 
 /// The cuBLASLt algorithm a hipBLASLt one stands for, if it is one of `algo_to_hip`'s.
-fn algo_from_hip(a: &hipblasLtMatmulAlgo_t) -> Option<lt::Algo> {
+pub(crate) fn algo_from_hip(a: &hipblasLtMatmulAlgo_t) -> Option<lt::Algo> {
     if a.data[..4] != ALGO_TAG {
         return None;
     }
@@ -401,6 +402,7 @@ pub unsafe fn hipblasLtMatmul(
             None => return HIPBLAS_STATUS_INVALID_VALUE,
         },
     };
+    crate::perf::record(handle, desc, [a_layout, b_layout, c_layout, d_layout], algo, workspace_size);
     let algo_ptr = algo.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     lt_call!(cublasLtMatmul(
         handle,
@@ -509,8 +511,8 @@ pub unsafe fn hipblasLtGetArchName(name: *mut *mut c_char) -> hipblasStatus_t::T
     HIPBLAS_STATUS_SUCCESS
 }
 
-// hipBLASLt's benchmark client settings and measurements, which describe its own kernels: zlocm ignores the
-// settings and has no measurements (zero).
+// hipBLASLt's benchmark client settings, which tune how its client times its own kernels: zlocm has none to time
+// and ignores them. Its measurements are `perf`'s.
 pub fn hipblasltSetFlushValue(_flush: bool) {}
 
 pub fn hipblasltSetRotatingBufferSizeValue(_size: c_int) {}
@@ -520,39 +522,39 @@ pub fn hipblasltSetColdIterationsValue(_n: c_int) {}
 pub fn hipblasltSetHotIterationsValue(_n: c_int) {}
 
 pub fn hipblasltGetTotalGranularityValue() -> f64 {
-    0.0
+    perf::perf().total_granularity
 }
 
 pub fn hipblasltGetTilesPerCuValue() -> f64 {
-    0.0
+    perf::perf().tiles_per_cu
 }
 
 pub fn hipblasltGetTile0Granularity() -> f64 {
-    0.0
+    perf::perf().tile0_granularity
 }
 
 pub fn hipblasltGetTile1Granularity() -> f64 {
-    0.0
+    perf::perf().tile1_granularity
 }
 
 pub fn hipblasltGetCuGranularity() -> f64 {
-    0.0
+    perf::perf().cu_granularity
 }
 
 pub fn hipblasltGetWaveGranularity() -> f64 {
-    0.0
+    perf::perf().wave_granularity
 }
 
 pub fn hipblasltGetCUs() -> c_int {
-    0
+    perf::perf().cus
 }
 
 pub fn hipblasltGetMemReadBytes() -> usize {
-    0
+    perf::perf().mem_read_bytes
 }
 
 pub fn hipblasltGetMemWriteBytesD() -> usize {
-    0
+    perf::perf().mem_write_bytes_d
 }
 
 // Exported by hipBLASLt without a declaration in its headers.

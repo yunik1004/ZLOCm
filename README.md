@@ -23,29 +23,30 @@ back on host tensor([1., 2., 3.])
 ```
 
 - Every symbol of ROCm 7.2.4's `libamdhip64.so.7`, with its symbol version, is exported (523 of 525; two unused
-  helpers are left out).
+  helpers are left out), and every one is implemented (texture and surface functions refuse as AMD's runtime does
+  on these devices).
 - Devices, contexts, memory, streams and events run on CUDA.
 - gfx950 kernels (and gfx1250's, with `ZLOCM_ARCH=gfx1250`) are translated to PTX at their first use: torch's
   elementwise ops, reductions, sort, scan, softmax, layer norm and indexing compute the same results as on the CPU;
-  every gfx950 kernel of libtorch_hip translates. Compiled kernels are cached on disk (`~/.cache/zlocm`), so a kernel
-  is compiled once per machine; `zlocm precompile` fills the cache with the large functions kernels share (torch's
-  dtype-casting ones), after which a mixed-dtype op compiles in a second or two.
+  every gfx950 kernel of libtorch_hip translates, and so does every opcode of both architectures in every encoded
+  form. Compiled kernels are cached on disk (`~/.cache/zlocm`), so a kernel is compiled once per machine; `zlocm
+  precompile` fills the cache with the large functions kernels share (torch's dtype-casting ones), after which a
+  mixed-dtype op compiles in a second or two.
 - torch's matrix multiplications run on NVIDIA's libraries:
   - through zlocm's hipBLASLt on cuBLASLt: `mm`, `addmm`, `linear` and `bmm` in fp32, fp16 and bf16;
   - through zlocm's hipBLAS on cuBLAS: float64 and complex products, `mv`, `dot`, triangular solves and batched
     LU solves;
   - rocBLAS's GEMMs (torch's `preferred_blas_library("cublas")`), through zlocm's `hipblaslt_ext` on cuBLASLt.
 - All 1191 hipBLAS functions are implemented, and every function of hipBLASLt's C API and `hipblaslt_ext` C++
-  classes but one (`matmulIsTuned`).
+  classes.
 - The libraries' own kernels are translated too, MFMA and buffer instructions included: convolutions run MIOpen's
   kernels (hand-written Winograd assembly, and rocBLAS's Tensile GEMMs), attention runs AOTriton's (fp32, causal,
   bf16), and SVD, QR, eigh, Cholesky and inverse run rocSOLVER's.
 - torch.distributed's `nccl` backend runs on NVIDIA's NCCL through zlocm's RCCL: all-reduce, broadcast,
-  all-gather, reduce-scatter, all-to-all and send/receive. NCCL comes from the `nvidia-nccl-cu13` wheel in the
+  all-gather, reduce-scatter, all-to-all and send/receive; RCCL's all-reduce with bias too. NCCL comes from the `nvidia-nccl-cu13` wheel in the
   environment, or `ZLOCM_NCCL`.
-- ROCm 7.0, 7.1 and 7.2 are supported: torch 2.10 (ROCm 7.0), 2.13 (7.1) and 2.14.1 (7.2) wheels run torch's op tests on
-  the host, and every gfx950 kernel of their libraries translates but two of rocSPARSE's (dynamic stack); in the ROCm
-  7.2.4 image, every one. ROCm 6 cannot be supported: its runtime and its libraries know no gfx950 or gfx1250.
+- ROCm 7.0, 7.1 and 7.2 are supported: torch 2.10 (ROCm 7.0), 2.13 (7.1) and 2.14.1 (7.2) wheels run torch's op
+  tests on the host, and every gfx950 kernel of their libraries translates, as in the ROCm 7.2.4 image. ROCm 6 cannot be supported: its runtime and its libraries know no gfx950 or gfx1250.
 - Triton's AMD backend compiles kernels for gfx950 at run time and they run (`hipModuleLoadData`): `tl.dot` in
   fp32, fp16, bf16 and fp8, `tl.dot_scaled` with fp8 and fp4 operands, reductions, scans, atomics and flash
   attention; torch.compile's Inductor kernels, max-autotune included, give eager mode's results.

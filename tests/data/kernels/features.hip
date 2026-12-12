@@ -181,6 +181,18 @@ KERNEL calls(ARGS) {
     out[i] = r;
 }
 
+// Calls through a table of function pointers in device memory (the code object's relocations fill it), chosen per
+// lane: out[i] = op_{b[i] % 3}(a[i], b[i]) with op_0 = mix, op_1 = x * 3 + y, op_2 = x ^ (y << 1).
+__device__ __attribute__((noinline)) unsigned op1(unsigned x, unsigned y) { return x * 3 + y; }
+__device__ __attribute__((noinline)) unsigned op2(unsigned x, unsigned y) { return x ^ (y << 1); }
+__device__ unsigned (*ops[3])(unsigned, unsigned) = {mix, op1, op2};
+
+KERNEL table_calls(ARGS) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = ops[b[i] % 3](a[i], b[i]);
+}
+
 #ifdef __GFX9__  // GFX9 DPP (row broadcasts) and wave64.
 // DPP lane movement: out[i * 12 + k] is lane i's result for the k-th control below; lanes with no valid source
 // keep `old` (0xFFFFFFFF): bound_ctrl off, all rows and banks enabled.
@@ -465,9 +477,9 @@ KERNEL wmma12(ARGS) {
     v8f ds = __builtin_amdgcn_wmma_f32_16x16x4_f32(false, sa, false, sb, (short)0, zero, false, false);
     v8f df = __builtin_amdgcn_wmma_f32_16x16x64_fp8_fp8(fa, fb, (short)0, zero, false, false);
     v16i a6 = {}, b4 = {};  // the builtin takes 16 registers each; fp6 uses 12, fp4 8.
-    // Here k is spread as gfx1250 lays these out: by turns between the lane halves, 16 fp6 or 32 fp4 at a time.
+    // Here k is spread as gfx1250 lays these out: by turns between the lane halves, 32 fp6 or fp4 at a time.
     for (int e = 0; e < 64; e++) {
-        int k = e / 16 * 32 + g * 16 + e % 16;
+        int k = e / 32 * 64 + g * 32 + e % 32;
         unsigned long long x = (unsigned long long)(a[(r * 128 + k) % 1024] & 0x3F) << (6 * e % 32);
         a6[6 * e / 32] |= (unsigned)x;
         if (6 * e % 32 > 26) a6[6 * e / 32 + 1] |= (unsigned)(x >> 32);

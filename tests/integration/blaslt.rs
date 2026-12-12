@@ -364,3 +364,70 @@ fn extension_softmax_layer_norm_and_amax() {
     assert_eq!(download::<u16>(pmax, 1)[0], half(3.0));
     free(pin);
 }
+
+unsafe extern "C" {
+    #[link_name = "_ZN13hipblaslt_ext13matmulIsTunedEPvP27hipblasLtMatmulDescOpaque_tP29hipblasLtMatrixLayoutOpaque_tS4_S4_S4_"]
+    fn matmul_is_tuned(
+        h: hipblasLtHandle_t,
+        desc: hipblasLtMatmulDesc_t,
+        a: hipblasLtMatrixLayout_t,
+        b: hipblasLtMatrixLayout_t,
+        c: hipblasLtMatrixLayout_t,
+        d: hipblasLtMatrixLayout_t,
+    ) -> i32;
+}
+
+/// The tile and split-K TensileLite's model takes for `got` of `p`, if any gives it: what makes the problem read
+/// from the descriptors (sizes, batch, element bytes) the one described.
+fn modelled(p: &zlocm_blas::perf::Problem, got: &zlocm_blas::perf::Perf) -> Option<((f64, f64), u32)> {
+    use zlocm_blas::perf::{model, tile};
+    (1..=634)
+        .filter_map(tile)
+        .flat_map(|t| (1..=64).map(move |gsu| (t, gsu)))
+        .find(|&(t, gsu)| model(p, t, f64::from(gsu), 256.0) == *got)
+}
+
+#[test]
+fn benchmark_values_model_the_problem_and_tuning_is_per_size() {
+    let Some(h) = setup() else { return };
+    use zlocm_blas::perf::{Problem, measure};
+    // f32 with A transposed (k x m): K is A's rows.
+    let (m, n, k) = (300u64, 200u64, 128u64);
+    let mut desc = null_mut();
+    ok!(hipblasLtMatmulDescCreate(&mut desc, HIPBLAS_COMPUTE_32F, HIP_R_32F));
+    set_desc(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &HIPBLAS_OP_T);
+    let (la, lb, lc) =
+        (layout(HIP_R_32F, k, m, k as i64), layout(HIP_R_32F, k, n, k as i64), layout(HIP_R_32F, m, n, m as i64));
+    let got = measure(h, desc, [la, lb, lc, lc], None, 1 << 22, 256).expect("measured");
+    let p = Problem { m: 300.0, n: 200.0, k: 128.0, batch: 1.0, bytes: [4.0; 4] };
+    let ((mt0, mt1), gsu) = modelled(&p, &got).expect("the model of the problem");
+    assert_eq!(got.cus, 256);
+    assert!(got.total_granularity > 0.0 && got.total_granularity <= 1.0);
+    eprintln!("f32: tile {mt0}x{mt1}, split-K {gsu}: {got:?}");
+    // matmulIsTuned: no size is tuned in cuBLASLt; -1 for a missing argument.
+    assert_eq!(unsafe { matmul_is_tuned(h, desc, la, lb, lc, lc) }, 0);
+    assert_eq!(unsafe { matmul_is_tuned(h, desc, la, null_mut(), lc, lc) }, -1);
+    ok!(hipblasLtMatmulDescDestroy(desc));
+
+    // bf16, 3 in a batch.
+    let mut desc = null_mut();
+    ok!(hipblasLtMatmulDescCreate(&mut desc, HIPBLAS_COMPUTE_32F, HIP_R_32F));
+    let batched = |rows: u64, cols: u64| {
+        let l = layout(HIP_R_16BF, rows, cols, rows as i64);
+        let (count, stride) = (3i32, (rows * cols) as i64);
+        ok!(hipblasLtMatrixLayoutSetAttribute(l, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, (&raw const count).cast(), 4));
+        ok!(hipblasLtMatrixLayoutSetAttribute(
+            l,
+            HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+            (&raw const stride).cast(),
+            8
+        ));
+        l
+    };
+    let (la, lb, lc) = (batched(96, 40), batched(40, 72), batched(96, 72));
+    let got = measure(h, desc, [la, lb, lc, lc], None, 1 << 22, 256).expect("measured");
+    let p = Problem { m: 96.0, n: 72.0, k: 40.0, batch: 3.0, bytes: [2.0; 4] };
+    assert!(modelled(&p, &got).is_some(), "the model of the batched problem: {got:?}");
+    ok!(hipblasLtMatmulDescDestroy(desc));
+    ok!(hipblasLtDestroy(h));
+}

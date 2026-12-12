@@ -276,11 +276,25 @@ fn flat(i: &mut Inst, words: &Words) -> Result<(), Error> {
         _ => return Err(words.unknown("FLAT segment 3")),
     };
     i.format = format;
-    // gfx950's wide loads to LDS have opcodes of their own, which the opcode tables (from the disassembler, which
-    // takes them only with their LDS operand) leave out: as the loads they are, with the LDS bit.
+    // gfx950's loads to LDS have opcodes of their own (CDNA4 ISA, 38-42 and 125-126), which the opcode tables (from
+    // the disassembler, which takes them only with their LDS operand) leave out: as the loads they are, with the LDS
+    // bit.
     let lds_wide = match (seg, i.op) {
         (2, 0x7d) => Some("global_load_dwordx4"),
         (2, 0x7e) => Some("global_load_dwordx3"),
+        (1, 0x26..=0x2a) => Some(
+            [
+                "scratch_load_ubyte",
+                "scratch_load_sbyte",
+                "scratch_load_ushort",
+                "scratch_load_sshort",
+                "scratch_load_dword",
+            ][(i.op - 0x26) as usize],
+        ),
+        (2, 0x26..=0x2a) => Some(
+            ["global_load_ubyte", "global_load_sbyte", "global_load_ushort", "global_load_sshort", "global_load_dword"]
+                [(i.op - 0x26) as usize],
+        ),
         _ => None,
     };
     i.name = match lds_wide {
@@ -301,6 +315,8 @@ fn flat(i: &mut Inst, words: &Words) -> Result<(), Error> {
     i.mods.cache = ((w >> 16) & 1) as u8 | (((w >> 17) & 1) << 1) as u8 | (((w >> 25) & 1) << 2) as u8;
     if seg != 1 {
         i.mods.flags = (((w >> 13) & 1 | lds_wide.is_some() as u32) << 3) as u8;
+    } else if lds_wide.is_some() {
+        i.mods.flags = 8;
     }
     if i.name.contains("store") {
         i.dst = Operand::None;

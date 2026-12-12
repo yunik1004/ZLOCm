@@ -103,7 +103,8 @@ fn mode_writes_set_vgpr_msbs_in_their_rotated_order() {
     i.imm = 26 | 1 << 11;
     setreg(&mut em, &i).unwrap();
     assert_eq!(em.vgpr_msb, 1 << 4 | 2 << 6);
-    // The rounding mode is not modelled.
+    // The rounding mode is kept for the float instructions after it.
     i.imm = 1 | 3 << 11;
-    assert!(setreg(&mut em, &i).is_err());
+    setreg(&mut em, &i).unwrap();
+    assert_eq!(em.mode & 0xF, 2);
 }

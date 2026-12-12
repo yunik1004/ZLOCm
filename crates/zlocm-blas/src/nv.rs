@@ -154,6 +154,7 @@ lt! {
     cublasLtMatmul(Handle, MatmulDesc, *const c_void, *const c_void, MatrixLayout, *const c_void, MatrixLayout,
         *const c_void, *const c_void, MatrixLayout, *mut c_void, MatrixLayout, *const Algo, *mut c_void, usize,
         *mut c_void);
+    cublasLtMatmulAlgoConfigGetAttribute(*const Algo, u32, *mut c_void, usize, *mut usize);
     cublasLtMatmulAlgoCheck(Handle, MatmulDesc, MatrixLayout, MatrixLayout, MatrixLayout, MatrixLayout, *const Algo,
         *mut HeuristicResult);
     cublasLtMatrixTransformDescCreate(*mut TransformDesc, u32);

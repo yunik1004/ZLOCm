@@ -38,8 +38,32 @@ name = "features"
 path = "../../tests/integration/hip_features.rs"
 
 [[test]]
+name = "valu"
+path = "../../tests/integration/hip_valu.rs"
+
+[[test]]
+name = "convert"
+path = "../../tests/integration/hip_convert.rs"
+
+[[test]]
 name = "matrix"
 path = "../../tests/integration/hip_matrix.rs"
+
+[[test]]
+name = "valu12"
+path = "../../tests/integration/hip_valu12.rs"
+
+[[test]]
+name = "matrix2"
+path = "../../tests/integration/hip_matrix2.rs"
+
+[[test]]
+name = "memory"
+path = "../../tests/integration/hip_memory.rs"
+
+[[test]]
+name = "scalar"
+path = "../../tests/integration/hip_scalar.rs"
 
 [[test]]
 name = "trap"
@@ -48,3 +72,7 @@ path = "../../tests/integration/hip_trap.rs"
 [[test]]
 name = "runtime"
 path = "../../tests/integration/hip_runtime.rs"
+
+[[test]]
+name = "managed"
+path = "../../tests/integration/hip_managed.rs"

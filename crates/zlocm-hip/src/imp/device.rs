@@ -391,9 +391,14 @@ pub unsafe fn hipDeviceGetByPCIBusId(device: Option<&mut c_int>, pciBusId: *cons
     hipSuccess
 }
 
-/// Limit numbers (stack size, printf FIFO, malloc heap) are CUDA's.
+/// Limit numbers (stack size, printf FIFO, malloc heap) are CUDA's. The stack size is ROCm's (`stack::limit`): the
+/// private segment of kernels with a dynamic stack.
 pub fn hipDeviceSetLimit(limit: hipLimit_t, value: usize) -> hipError_t {
     let d = tri!(ctx::bind());
+    if limit == hipLimitStackSize {
+        tri!(crate::stack::limit(value as u64));
+        return hipSuccess;
+    }
     cu!((d.cuCtxSetLimit)(limit as c_int, value));
     hipSuccess
 }
@@ -401,6 +406,10 @@ pub fn hipDeviceSetLimit(limit: hipLimit_t, value: usize) -> hipError_t {
 pub fn hipDeviceGetLimit(pValue: Option<&mut usize>, limit: hipLimit_t) -> hipError_t {
     let Some(pValue) = pValue else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
+    if limit == hipLimitStackSize {
+        *pValue = crate::stack::get(ctx::current()) as usize;
+        return hipSuccess;
+    }
     cu!((d.cuCtxGetLimit)(pValue, limit as c_int));
     hipSuccess
 }

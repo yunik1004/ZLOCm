@@ -237,6 +237,8 @@ pub struct Image {
     pub unsupported_relocations: Vec<u32>,
     /// Symbols: (name, virtual address, size) of every defined data or function symbol.
     pub symbols: Vec<(String, u64, u64)>,
+    /// Virtual addresses of the defined function symbols (kernels among them).
+    pub functions: Vec<u64>,
 }
 
 /// `elf` laid out for loading.
@@ -278,6 +280,9 @@ pub fn image(elf: &[u8]) -> Result<Image> {
             && let Ok(n) = y.name()
         {
             img.symbols.push((n.to_string(), y.address(), y.size()));
+            if y.kind() == object::SymbolKind::Text {
+                img.functions.push(y.address());
+            }
         }
     }
     Ok(img)

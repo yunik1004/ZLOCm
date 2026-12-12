@@ -1,7 +1,8 @@
 // hipblaslt_ext's C++ API, compiled against the image's header and run on zlocm's libhipblaslt: Gemm, GroupedGemm
-// with device user arguments, the algorithm functions, moves, and deletion through the base class. Checks the
-// products against the CPU's; prints "ok" and exits 0 when all pass.
+// with device user arguments, the algorithm functions, moves, and deletion through the base class, and the benchmark
+// client's values. Checks the products against the CPU's; prints "ok" and exits 0 when all pass.
 #include <hip/hip_runtime.h>
+#include <hipblaslt/hipblaslt-ext-op.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
 #include <cmath>
@@ -220,10 +221,27 @@ int main() {
                 && need <= max_workspace)
                 supported = int(i);
         EXPECT(supported >= 0);
+        // No size has a tuned solution in cuBLASLt; a missing argument is -1.
+        EXPECT(matmulIsTuned(handle, desc, la, lb, lc, ld) == 0);
+        EXPECT(matmulIsTuned(handle, desc, la, nullptr, lc, ld) == -1);
+        // The benchmark client's values: none until HIPBLASLT_BENCH_PERF asks for those of a matmul.
+        EXPECT(hipblasltGetCUs() == 0 && hipblasltGetTotalGranularityValue() == 0);
+        setenv("HIPBLASLT_BENCH_PERF", "1", 1);
         CHECK(hipblasLtMatmul(handle, desc, &alpha, a.dev, la, b.dev, lb, &beta, c.dev, lc, d.dev, ld,
                               &again[supported].algo, workspace, need, stream));
+        unsetenv("HIPBLASLT_BENCH_PERF");
         CHECK(hipStreamSynchronize(stream));
         check(a, b, c, d, alpha, beta);
+        int cus = 0;
+        CHECK(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, 0));
+        double t0 = hipblasltGetTile0Granularity(), t1 = hipblasltGetTile1Granularity();
+        double cu = hipblasltGetCuGranularity(), wave = hipblasltGetWaveGranularity();
+        EXPECT(hipblasltGetCUs() == cus && cus > 0);
+        EXPECT(t0 > 0 && t0 <= 1 && t1 > 0 && t1 <= 1 && cu > 0 && cu <= 1 && wave == 1);
+        EXPECT(hipblasltGetTotalGranularityValue() == t0 * t1 * cu * wave && hipblasltGetTilesPerCuValue() > 0);
+        size_t d_bytes = size_t(m) * n * sizeof(float);
+        EXPECT(hipblasltGetMemWriteBytesD() == d_bytes || hipblasltGetMemWriteBytesD() == 3 * d_bytes);
+        EXPECT(hipblasltGetMemReadBytes() > d_bytes); // C, then A and B
 
         // A Gemm on the same descriptors.
         Matrix d2(m, n, 21);

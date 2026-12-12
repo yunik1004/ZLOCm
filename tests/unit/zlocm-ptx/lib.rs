@@ -80,14 +80,11 @@ fn translates_every_gfx1250_test_kernel() {
 }
 
 #[test]
-fn refuses_what_it_cannot_translate() {
+fn refuses_a_kernel_of_another_wave_size() {
     // A gfx950 (wave64) kernel is not a gfx1250 one.
     let gfx1250 = zlocm_isa::profile("gfx1250").unwrap();
     let k = zlocm_loader::kernel::kernel(BASIC, "add_one").unwrap();
     assert!(matches!(translate(&k, &image(), gfx1250, 86), Err(Error::Unsupported(_))));
-    let mut dynamic_stack = k.clone();
-    dynamic_stack.descriptor.kernel_code_properties |= 1 << 11;
-    assert!(matches!(translate(&dynamic_stack, &image(), gfx950(), 86), Err(Error::Unsupported(_))));
 }
 
 /// An image whose only segment, at 0x1000, holds `words`.
@@ -99,6 +96,7 @@ fn code_image(words: &[u32]) -> zlocm_loader::kernel::Image {
         relative: Vec::new(),
         unsupported_relocations: Vec::new(),
         symbols: Default::default(),
+        functions: Vec::new(),
     }
 }
 
@@ -193,4 +191,142 @@ fn no_cut_point_while_vskip_may_be_set() {
     em.vskip = Some("%p0".into());
     em.cut_point();
     assert_eq!(em.body.matches(split::CUT).count(), 1);
+}
+
+/// Each instruction of `arch`'s `opcodes.txt` or `forms.txt` (as llvm-mc writes it) translated as the only
+/// instruction of a kernel. Left out: encodings llvm-mc marks invalid, and jumps and calls through a register nothing
+/// in the kernel sets, whose target no translation can know.
+fn translations(arch: &str, list: &str, co: &[u8]) -> Vec<(String, Result<Module>)> {
+    let profile = zlocm_isa::profile(arch).unwrap();
+    let mut k = zlocm_loader::kernel::kernel(co, "add_one").unwrap();
+    let end: u32 = if profile.family == Family::Gfx9 { 0xBF810000 } else { 0xBFB00000 };
+    let unknowable = ["s_setpc_b64", "s_swappc_b64", "s_set_pc_i64", "s_swap_pc_i64"];
+    let mut out = Vec::new();
+    for line in list.lines().filter(|l| !l.starts_with('#')) {
+        let [_, _, hex, text] = line.splitn(4, ' ').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let name = text.split(' ').next().unwrap();
+        if text.contains("Invalid") || unknowable.contains(&name) {
+            continue;
+        }
+        let mut code: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        // s_endpgm after it, and as far as any branch or call it makes can reach.
+        while code.len() < 0x4000 {
+            code.extend(end.to_le_bytes());
+        }
+        let img = zlocm_loader::kernel::Image {
+            size: 0x1000 + code.len() as u64,
+            segments: vec![(0x1000, code.clone())],
+            relative: Vec::new(),
+            unsupported_relocations: Vec::new(),
+            symbols: Default::default(),
+            functions: Vec::new(),
+        };
+        k.entry = 0x1000;
+        k.code = code;
+        out.push((text.to_string(), translate(&k, &img, profile, 86)));
+    }
+    out
+}
+
+/// Why each instruction of the list does not translate: empty when every one does.
+fn untranslated(arch: &str, list: &str, co: &[u8]) -> Vec<String> {
+    let all = translations(arch, list, co);
+    all.into_iter().filter_map(|(text, m)| m.err().map(|e| format!("{text}: {e}"))).collect()
+}
+
+/// Why the translation of each instruction of the list does not assemble with the ptxas `ZLOCM_PTXAS` names (for
+/// sm_86): empty when every one does, and when `ZLOCM_PTXAS` is not set.
+fn unassembled(arch: &str, list: &str, co: &[u8]) -> Vec<String> {
+    let Some(ptxas) = std::env::var_os("ZLOCM_PTXAS") else { return Vec::new() };
+    let all: Vec<(String, String)> =
+        translations(arch, list, co).into_iter().filter_map(|(t, m)| m.ok().map(|m| (t, m.ptx))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bad = std::sync::Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let (next, bad, all, ptxas) = (&next, &bad, &all, &ptxas);
+            s.spawn(move || {
+                // One file per thread (a translation can be past the size of one command-line argument).
+                let file = std::env::temp_dir().join(format!("zlocm-assembles-{}-{arch}-{t}.ptx", std::process::id()));
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((text, ptx)) = all.get(k) else { break };
+                    std::fs::write(&file, ptx).unwrap();
+                    let out = std::process::Command::new(ptxas)
+                        .args(["-arch=sm_86", "-o", "/dev/null"])
+                        .arg(&file)
+                        .output()
+                        .unwrap_or_else(|e| panic!("ZLOCM_PTXAS: {e}"));
+                    if !out.status.success() {
+                        let log = String::from_utf8_lossy(&out.stderr);
+                        bad.lock().unwrap().push(format!("{text}: {}", log.lines().next().unwrap_or("")));
+                    }
+                }
+                let _ = std::fs::remove_file(&file);
+            });
+        }
+    });
+    bad.into_inner().unwrap()
+}
+
+#[test]
+fn every_gfx950_opcode_translates() {
+    let bad = untranslated(
+        "gfx950",
+        include_str!("../../data/gfx950/opcodes.txt"),
+        include_bytes!("../../data/gfx950/basic.co"),
+    );
+    assert!(bad.is_empty(), "{} opcodes do not translate:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_gfx1250_opcode_translates() {
+    let bad = untranslated(
+        "gfx1250",
+        include_str!("../../data/gfx1250/opcodes.txt"),
+        include_bytes!("../../data/gfx1250/basic.co"),
+    );
+    assert!(bad.is_empty(), "{} opcodes do not translate:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_gfx950_form_translates() {
+    let bad = untranslated(
+        "gfx950",
+        include_str!("../../data/gfx950/forms.txt"),
+        include_bytes!("../../data/gfx950/basic.co"),
+    );
+    assert!(bad.is_empty(), "{} forms do not translate:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_gfx1250_form_translates() {
+    let bad = untranslated(
+        "gfx1250",
+        include_str!("../../data/gfx1250/forms.txt"),
+        include_bytes!("../../data/gfx1250/basic.co"),
+    );
+    assert!(bad.is_empty(), "{} forms do not translate:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_gfx950_form_assembles() {
+    let bad = unassembled(
+        "gfx950",
+        include_str!("../../data/gfx950/forms.txt"),
+        include_bytes!("../../data/gfx950/basic.co"),
+    );
+    assert!(bad.is_empty(), "{} forms do not assemble:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_gfx1250_form_assembles() {
+    let bad = unassembled(
+        "gfx1250",
+        include_str!("../../data/gfx1250/forms.txt"),
+        include_bytes!("../../data/gfx1250/basic.co"),
+    );
+    assert!(bad.is_empty(), "{} forms do not assemble:\n{}", bad.len(), bad.join("\n"));
 }

@@ -26,7 +26,8 @@ use amdhip64::{
     hipModuleLaunchCooperativeKernel, hipModuleLaunchCooperativeKernelMultiDevice, hipModuleLaunchKernel,
     hipModuleLoadData, hipModuleUnload, hipPointerGetAttribute, hipPointerGetAttributes, hipStreamBeginCapture,
     hipStreamCreate, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture, hipStreamGetId,
-    hipStreamIsCapturing, hipStreamSynchronize, hipStreamWaitValue32, hipStreamWriteValue32, hipStreamWriteValue64,
+    hipStreamIsCapturing, hipStreamSynchronize, hipStreamWaitValue32, hipStreamWaitValue64, hipStreamWriteValue32,
+    hipStreamWriteValue64,
 };
 use common::*;
 use std::ffi::{CStr, c_int, c_uint, c_void};
@@ -251,13 +252,70 @@ fn stream_host_functions_and_memory_operations() {
     let mut id = 0;
     ok!(hipStreamGetId(stream, &mut id));
     assert_eq!(unsafe { hipGetStreamDeviceId(stream) }, 0);
-    // A mask CUDA cannot express is refused.
+    // A wait needs memory and one of HIP's conditions, as AMD's runtime checks.
     assert_eq!(
         unsafe { hipStreamWaitValue32(stream, null_mut(), 1, hipStreamWaitValueEq, 0xff) },
-        hipErrorNotSupported
+        hipErrorInvalidValue
     );
+    assert_eq!(unsafe { hipStreamWaitValue32(stream, flag, 1, 4, u32::MAX) }, hipErrorInvalidValue);
     unsafe { hipGetLastError() };
     ok!(hipStreamDestroy(stream));
+}
+
+#[test]
+fn waits_with_a_mask_or_an_unsigned_order_hold_the_stream_until_the_value_matches() {
+    let Some(_guard) = exclusive() else { return };
+    let mut stream: hipStream_t = null_mut();
+    ok!(hipStreamCreate(&mut stream));
+    let (mut gate, mut mark) = (null_mut(), null_mut());
+    ok!(hipHostMalloc(&mut gate, 16, 0));
+    ok!(hipHostMalloc(&mut mark, 4, 0));
+    // The gate, a second gate another stream waits on, the stream's mark past the wait; as addresses for a thread.
+    let (gate64, other_gate, mark) = (gate as usize, gate as usize + 8, mark as usize);
+    let at = |p: usize| p as *mut u64;
+    // Whether the stream is held at a wait with the gate at `closed`: another thread looks at the mark, then opens
+    // the gate at `open` (and the second gate), while this one may be inside the launch of the polling kernel
+    // (compute-sanitizer returns from a launch when the kernel ends).
+    let held = |closed: u64, open: u64, wait: &dyn Fn()| {
+        unsafe { (at(gate64).write_volatile(closed), at(mark).cast::<u32>().write_volatile(0)) };
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let was_held = unsafe { at(mark).cast::<u32>().read_volatile() } == 0;
+            unsafe { (at(gate64).write_volatile(open), at(other_gate).write_volatile(7)) };
+            was_held
+        });
+        wait();
+        ok!(hipStreamWriteValue32(stream, mark as *mut c_void, 1, 0));
+        let was_held = opener.join().unwrap();
+        ok!(hipStreamSynchronize(stream));
+        assert_eq!(unsafe { at(mark).cast::<u32>().read_volatile() }, 1);
+        was_held
+    };
+    let wait32 = |value, flags, mask| move || ok!(hipStreamWaitValue32(stream, gate, value, flags, mask));
+    // The first polling wait, while another stream is held by CUDA's own wait: its kernel was loaded before.
+    let mut other: hipStream_t = null_mut();
+    ok!(hipStreamCreate(&mut other));
+    unsafe { at(other_gate).write_volatile(0) };
+    ok!(hipStreamWaitValue64(other, other_gate as *mut c_void, 7, hipStreamWaitValueEq, u64::MAX));
+    assert!(held(0x2F, 0x1F, &wait32(0x10, hipStreamWaitValueEq, 0xF0)));
+    ok!(hipStreamSynchronize(other));
+    ok!(hipStreamDestroy(other));
+    // Equal under a mask: 0x2F & 0xF0 is not 0x10, 0x1F & 0xF0 is.
+    assert!(held(0x2F, 0x1F, &wait32(0x10, hipStreamWaitValueEq, 0xF0)));
+    // Unsigned: 0x8000_0000 >= 0, which CUDA's cyclic order denies; 5 < 0x8000_0000 <= 0x9000_0000.
+    assert!(!held(0x8000_0000, 0x8000_0000, &wait32(0, hipStreamWaitValueGte, u32::MAX)));
+    assert!(held(5, 0x9000_0000, &wait32(0x8000_0000, hipStreamWaitValueGte, u32::MAX)));
+    // Nor under a mask: a bit of 0xF clear in both the value (0x3) and the gate.
+    assert!(held(0xFC, 0xF8, &wait32(0x3, hipStreamWaitValueNor, 0xF)));
+    // And under a mask, which CUDA's own wait takes folded.
+    assert!(held(0x10, 0x01, &wait32(0x3, hipStreamWaitValueAnd, 0xF)));
+    // 64 bits: the high word under a mask.
+    let wait64 = |value, flags, mask| move || ok!(hipStreamWaitValue64(stream, gate, value, flags, mask));
+    assert!(held(0x2_0000_0005, 0x1_FFFF_FFFF, &wait64(0x1_0000_0000, hipStreamWaitValueEq, 0xF_0000_0000)));
+    assert!(held(1, 1 << 63, &wait64(1 << 62, hipStreamWaitValueGte, u64::MAX)));
+    ok!(hipStreamDestroy(stream));
+    ok!(hipHostFree(gate));
+    ok!(hipHostFree(mark as *mut c_void));
 }
 
 #[test]

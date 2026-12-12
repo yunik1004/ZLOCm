@@ -5,7 +5,7 @@
 //! them (`shfl.sync`, each register and lane pattern fetched once) and accumulates their products onto C in k order,
 //! in f32 (f32, f16, bf16 and 8-bit float inputs), i32 (i8, four products at a time) or f64.
 
-use super::{Ty, src32, src64};
+use super::{Ty, src32, src64, swmmac};
 use crate::{Em, Result, unsupported};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -17,6 +17,8 @@ pub(crate) enum Elem {
     F16,
     Bf16,
     I8,
+    /// GFX12's 4-bit integers (`iu4`), signed or not by NEG as `iu8`.
+    I4,
     F64,
     /// OCP 8-bit floats: E4M3 (`fp8`) and E5M2 (`bf8`).
     Fp8,
@@ -46,7 +48,7 @@ impl Elem {
             Elem::F16 | Elem::Bf16 => 16,
             Elem::I8 | Elem::Fp8 | Elem::Bf8 => 8,
             Elem::Fp6 | Elem::Bf6 => 6,
-            Elem::Fp4 => 4,
+            Elem::Fp4 | Elem::I4 => 4,
             Elem::F64 => 64,
         }
     }
@@ -320,9 +322,9 @@ fn e8m0(em: &mut Em, x: &str, e: &str, p: &str) {
 }
 
 /// Element `sub` (in bits) of the register `v` as an f32 (f64 and i8 are handled by their callers).
-fn element(em: &mut Em, v: &str, sub: u32, elem: Elem) -> String {
+pub(super) fn element(em: &mut Em, v: &str, sub: u32, elem: Elem) -> String {
     match elem {
-        Elem::F32 | Elem::F64 | Elem::I8 => v.to_string(),
+        Elem::F32 | Elem::F64 | Elem::I8 | Elem::I4 => v.to_string(),
         Elem::F16 => {
             let (lo, hi) = f16_halves(em, v);
             if sub == 0 { lo } else { hi }
@@ -408,8 +410,14 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
     let scaled_formats = i.name.ends_with("_f8f6f4");
     let scales = i.mods.scale;
     let Some(s) = shape_of(i.name, i.mods.cbsz, i.mods.blgp) else { return unsupported("matrix instruction") };
-    // In f8f6f4 forms CBSZ and BLGP are formats: no broadcast, no B lane pattern.
-    let (cbsz, abid, blgp) = if scaled_formats { (0, 0, 0) } else { (i.mods.cbsz, i.mods.abid, i.mods.blgp) };
+    // In f8f6f4 forms CBSZ and BLGP are formats: no broadcast, no B lane pattern. ABID counts only with a nonzero
+    // CBSZ; f64 forms ignore both and take BLGP as the negation of A, B and C (CDNA 4 ISA, 7.1.6 and 13.3).
+    let f64_neg = if s.out == Elem::F64 { i.mods.blgp } else { 0 };
+    let (cbsz, abid, blgp) = match (scaled_formats || s.out == Elem::F64, i.mods.cbsz) {
+        (true, _) => (0, 0, 0),
+        (false, 0) => (0, 0, i.mods.blgp),
+        (false, c) => (c, i.mods.abid, i.mods.blgp),
+    };
     let (Operand::V(a), Operand::V(b), Operand::V(d)) = (i.src[0], i.src[1], i.dst) else {
         return unsupported("matrix instruction operands");
     };
@@ -429,6 +437,9 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
                         o => src64(em, o, h as usize, Ty::F64)?,
                     };
                     em.line(format!("mov.b64 {acc}, {c}"));
+                    if f64_neg & 4 != 0 {
+                        em.line(format!("neg.f64 {acc}, {acc}"));
+                    }
                 }
                 _ => {
                     let ty = if s.out == Elem::I8 { Ty::B32 } else { Ty::F32 };
@@ -457,6 +468,9 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
                     if elem == Elem::F64 {
                         let (lo, hi, x) = (f.reg(em, reg, lanes)?, f.reg(em, reg + 1, lanes)?, em.d());
                         em.line(format!("mov.b64 {x}, {{{lo}, {hi}}}"));
+                        if f64_neg >> b_side as u8 & 1 != 0 {
+                            em.line(format!("neg.f64 {x}, {x}"));
+                        }
                         return Ok(x);
                     }
                     let v = f.reg(em, reg, lanes)?;
@@ -606,7 +620,11 @@ fn every_lane(em: &Em) -> String {
 pub(crate) fn wmma_shape(name: &str, a_fmt: u8, b_fmt: u8) -> Option<(Elem, Elem, Elem, u32, u32)> {
     let name = name.replacen("v_wmma_scale16_", "v_wmma_", 1).replacen("v_wmma_scale_", "v_wmma_", 1);
     match name.as_str() {
-        "v_wmma_f32_16x16x128_f8f6f4" => return Some((Elem::F32, format(a_fmt)?, format(b_fmt)?, 128, 16)),
+        "v_wmma_f32_16x16x128_f8f6f4" => {
+            // Codes 5-7 are reserved; LLVM's disassembler gives them FP8's operand size, so they read as FP8.
+            let f = |c: u8| if c > 4 { Some(Elem::Fp8) } else { format(c) };
+            return Some((Elem::F32, f(a_fmt)?, f(b_fmt)?, 128, 16));
+        }
         "v_wmma_f32_32x16x128_f4" => return Some((Elem::F32, Elem::Fp4, Elem::Fp4, 128, 32)),
         _ => {}
     }
@@ -622,7 +640,11 @@ pub(crate) fn wmma_shape(name: &str, a_fmt: u8, b_fmt: u8) -> Option<(Elem, Elem
     };
     let (dims, rest) = rest.split_once('_')?;
     let k = dims.strip_prefix("16x16x")?.parse().ok()?;
-    let elem = |s: &str| if s == "iu8" { Some(Elem::I8) } else { Elem::parse(s).filter(|e| *e != Elem::F64) };
+    let elem = |s: &str| match s {
+        "iu8" => Some(Elem::I8),
+        "iu4" => Some(Elem::I4),
+        _ => Elem::parse(s).filter(|e| *e != Elem::F64),
+    };
     let (a, b) = match rest.split_once('_') {
         Some((a, b)) => (elem(a)?, elem(b)?),
         None => (elem(rest)?, elem(rest)?),
@@ -637,15 +659,27 @@ fn c_elem(name: &str, out: Elem) -> Elem {
 
 /// The lane holding element `k` of row `i` of a WMMA's A (or of column `i` of its B) of depth `depth`, and which
 /// element of that lane's operand it is. Rows 0-15 are lanes 0-15 and again 16-31; k goes to the two lane halves
-/// by turns, 128 bits at a time (as aiter's gfx1250 kernels load them: an fp8 lane reads bytes 0-15, 32-47, ... of
-/// its row, the other half 16-31, 48-63, ...; fp4, 32 elements at a time). 6-bit elements, which do not fill 128
-/// bits evenly, are taken to go 16 at a time as the 8-bit ones they replace. Rows 16-31 of a 32-row A follow rows
-/// 0-15's elements.
+/// by turns, `wmma_run` elements at a time. Rows 16-31 of a 32-row A follow rows 0-15's elements.
 pub(crate) fn wmma_input(i: u32, k: u32, depth: u32, bits: u32) -> (u32, u32) {
     let per_lane = depth / 2;
-    let run = (if bits == 6 { 16 } else { 128 / bits }).min(per_lane);
+    let run = wmma_run(bits, depth);
     let half = (k / run) % 2;
     (i % 16 + 16 * half, (i / 16) * per_lane + (k / (2 * run)) * run + k % run)
+}
+
+/// How many k of a row a WMMA's lane half holds before the other half takes the next as many (`wmma_input`):
+/// 128 bits (CDNA 5 ISA 7.12.2 and 7.12.6.1: 16-bit 16x32 A, F8 and FP4 block-scale A), but 32 6-bit elements
+/// (7.12.6.1.2: lanes 0-15 hold K=0..31 in 6 registers) and, for GFX12's 16-bit WMMAs of depth 16, which CDNA 5
+/// does not have, 64 bits (RDNA 4 ISA 7.12.2, as AMD's matrix instruction calculator gives it); at most a lane's
+/// share. CDNA 5's table of dense 8-bit A has 64 bits at a time while its block-scale F8 and sparse 8-bit B tables
+/// have 128; 128 is kept for all 8-bit forms, whose k order shows in no result (A and B share it, unscaled).
+pub(crate) fn wmma_run(bits: u32, depth: u32) -> u32 {
+    let run = match (bits, depth) {
+        (6, _) => 32,
+        (16, 16) => 4,
+        _ => 128 / bits,
+    };
+    run.min(depth / 2)
 }
 
 /// The lane holding D[i][j] (and C[i][j]) of a WMMA, and which element of its result it is: rows 0-7 in lanes 0-15,
@@ -671,8 +705,14 @@ pub(super) fn wmma(em: &mut Em, i: &Inst) -> Result<()> {
         // The dense WMMA the sparse one is, its C the destination.
         Some(_) => {
             let name = i.name.replacen("v_swmmac_", "v_wmma_", 1);
-            let Some(&name) = WMMA_OF_SPARSE.iter().find(|n| **n == name) else { return unsupported("WMMA") };
-            dense = Inst { name, src: [i.src[0], i.src[1], i.dst], ..i.clone() };
+            let Some(&name) = WMMA_OF_SPARSE.iter().chain(&swmmac::DENSE).find(|n| **n == name) else {
+                return unsupported("WMMA");
+            };
+            // OP_SEL is the index key, used up by `sparse_operands`, as is a float A's NEG_LO and NEG_HI.
+            let a_neg = if i.name.contains("_iu") { 0 } else { 1 };
+            let mods =
+                zlocm_isa::gfx9::Mods { op_sel: 0, neg: i.mods.neg & !a_neg, neg_hi: i.mods.neg_hi & !a_neg, ..i.mods };
+            dense = Inst { name, src: [i.src[0], i.src[1], i.dst], mods, ..i.clone() };
             &dense
         }
         None => i,
@@ -698,6 +738,8 @@ pub(super) fn wmma(em: &mut Em, i: &Inst) -> Result<()> {
         match o {
             Operand::V(r) => (0..n).for_each(|j| args.push(em.v(r + j, 0))),
             Operand::S(r) => (0..n).for_each(|j| args.push(format!("%s{}", r as u16 + j))),
+            // `null` (an inline constant): every register reads it.
+            Operand::Int(_) => (0..n).try_for_each(|j| matrix_reg(em, o, j).map(|r| args.push(r)))?,
             o => return unsupported(format!("WMMA operand {o:?}")),
         }
         Ok(Operand::V(at))
@@ -766,20 +808,39 @@ struct Sparse {
 /// k (its row's k' = 2j, 2j + 1 for the group j = k / 4); the index (`src[2]`: one register for the 16-bit forms,
 /// two for the 8-bit ones) of the lane holding k' has at bit 2 (k' % 16) of its register k' / 32 the places of
 /// the two, among the group's four, where they go; the other two are zero, and of two in one place the first
-/// counts. INDEX_KEY must be 0, and NEG_LO and NEG_HI, but for iu8 (where NEG_LO is signedness), only together.
+/// counts. NEG_LO and NEG_HI of a 16-bit A negate the low and high halves of its packed registers (RDNA 4 ISA 7.12:
+/// "applied on SRC0's low 16bit"; CDNA 5 does not say). A `null` A or B reads zeros. The GFX12 forms are
+/// `swmmac::operands`'.
 fn sparse_operands(em: &mut Em, i: &Inst) -> Result<Option<Sparse>> {
     if !i.name.starts_with("v_swmmac_") {
         return Ok(None);
     }
     let name = i.name.replacen("v_swmmac_", "v_wmma_", 1);
-    let iu8 = name.ends_with("_iu8");
-    if !WMMA_OF_SPARSE.contains(&name.as_str()) || i.mods.op_sel & 3 != 0 || (!iu8 && i.mods.neg != i.mods.neg_hi) {
+    if swmmac::DENSE.contains(&name.as_str()) {
+        return swmmac::operands(em, i).map(|a| Some(Sparse { a, b: None }));
+    }
+    if !WMMA_OF_SPARSE.contains(&name.as_str()) || i.mods.op_sel & 2 != 0 {
         return unsupported("sparse WMMA");
     }
-    let (Operand::V(a), Operand::V(b), Operand::V(x)) = (i.src[0], i.src[1], i.src[2]) else {
+    let (a, b) = (i.src[0], i.src[1]);
+    let Operand::V(x) = i.src[2] else {
         return unsupported("sparse WMMA operands");
     };
     let bits: u32 = if name.contains("x128") { 8 } else { 16 };
+    let neg = |half: u8| bits == 16 && half & 1 != 0;
+    let (neg_lo, neg_hi) = (neg(i.mods.neg), neg(i.mods.neg_hi));
+    // INDEX_KEY 1 reads the index from its second half: the 16-bit forms' 32-bit index shifted right by 16, the
+    // 8-bit forms' 64-bit one by 32 (as LLVM's SelectSWMMACIndex16 and SelectSWMMACIndex32 select it).
+    let index: Vec<String> = match (i.mods.op_sel & 1, bits) {
+        (0, 16) => vec![em.v(x, 0)],
+        (0, _) => vec![em.v(x, 0), em.v(x + 1, 0)],
+        (_, 16) => {
+            let (w, r) = (em.t(), em.v(x, 0));
+            em.line(format!("shr.u32 {w}, {r}, 16"));
+            vec![w]
+        }
+        _ => vec![em.v(x + 1, 0), "0".to_string()],
+    };
     let (m, h, p) = (em.t(), em.t(), em.p());
     em.line(format!("and.b32 {m}, %lane, 15; shr.u32 {h}, %lane, 4; setp.ne.u32 {p}, {h}, 0"));
     // Register `reg` of lane m + 16 s.
@@ -804,12 +865,16 @@ fn sparse_operands(em: &mut Em, i: &Inst) -> Result<Option<Sparse>> {
             let k0 = 2 * j;
             let s = k0 % 32 / 16;
             let (reg, at) = if bits == 16 { (k0 % 16 / 2, 0) } else { (4 * (k0 / 32) + k0 % 16 / 4, 8 * (k0 % 4)) };
-            let r = em.v(a + reg as u16, 0);
+            let r = matrix_reg(em, a, reg as u16)?;
             let v = from(em, r, s);
             let (lo, hi) = (em.t(), em.t());
             em.line(format!("bfe.u32 {lo}, {v}, {at}, {bits}; bfe.u32 {hi}, {v}, {}, {bits}", at + bits));
-            let w = em.v(x + (k0 / 32) as u16, 0);
-            let iw = from(em, w, s);
+            for (h, on) in [(&lo, neg_lo), (&hi, neg_hi)] {
+                if on {
+                    em.line(format!("xor.b32 {h}, {h}, 0x8000"));
+                }
+            }
+            let iw = from(em, index[(k0 / 32) as usize].clone(), s);
             let f = em.t();
             em.line(format!("bfe.u32 {f}, {iw}, {}, 4", 2 * (k0 % 16)));
             // The two values, low 16 bits the first.
@@ -845,18 +910,38 @@ fn sparse_operands(em: &mut Em, i: &Inst) -> Result<Option<Sparse>> {
     }
     // 16-bit B: dense register r of lane half hh holds k = 16 (r / 4) + 8 hh + 2 (r % 4) and the next, which the
     // sparse layout has in register 8 (r / 8) + 4 hh + r % 4 of lane half r / 4 % 2.
-    let dense_b = (bits == 16).then(|| {
-        (0..16u32)
-            .map(|r| {
-                let v = [0, 1].map(|hh| {
-                    let reg = em.v(b + (8 * (r / 8) + 4 * hh + r % 4) as u16, 0);
-                    from(em, reg, r / 4 % 2)
-                });
-                pick(em, v)
-            })
-            .collect()
-    });
+    let dense_b = if bits == 16 {
+        let mut regs = Vec::new();
+        for r in 0..16u32 {
+            let mut v = [String::new(), String::new()];
+            for hh in 0..2 {
+                let reg = matrix_reg(em, b, (8 * (r / 8) + 4 * hh + r % 4) as u16)?;
+                v[hh as usize] = from(em, reg, r / 4 % 2);
+            }
+            regs.push(pick(em, v));
+        }
+        Some(regs)
+    } else {
+        // The 8-bit forms' B goes as it is; a `null` one as zeros.
+        match b {
+            Operand::V(_) => None,
+            _ => Some((0..16).map(|j| matrix_reg(em, b, j)).collect::<Result<_>>()?),
+        }
+    };
     Ok(Some(Sparse { a: dense_a, b: dense_b }))
+}
+
+/// Register `j` of a matrix operand in this lane: of a VGPR range, or a `null` (inline constant) operand's value.
+pub(crate) fn matrix_reg(em: &mut Em, o: Operand, j: u16) -> Result<String> {
+    match o {
+        Operand::V(r) => Ok(em.v(r + j, 0)),
+        Operand::Int(v) => {
+            let t = em.t();
+            em.line(format!("mov.b32 {t}, {}", v as u32));
+            Ok(t)
+        }
+        o => unsupported(format!("WMMA operand {o:?}")),
+    }
 }
 
 /// The values of D's registers (in this lane) for the WMMA `i`, as `wmma` describes it, its registers the
@@ -870,13 +955,17 @@ fn wmma_loop(em: &mut Em, i: &Inst) -> Result<Vec<String>> {
     let (Operand::V(a), Operand::V(b)) = (i.src[0], i.src[1]) else {
         return unsupported("WMMA operands");
     };
-    if i.mods.clamp || (out == Elem::I8 && i.mods.neg_hi != 0) {
+    if (i.mods.clamp && out != Elem::I8) || (out == Elem::I8 && i.mods.neg_hi != 0) {
         return unsupported("WMMA clamp");
     }
+    // CLAMP of an integer WMMA: "clamp result to [INT_MIN, INT_MAX]" (CDNA 5 ISA 7.12.2). The products' sum fits an
+    // i32 exactly, so the sum starts at 0 and C is added at the end, saturating.
+    let clamp = i.mods.clamp;
+    let mut cs = Vec::new();
     let (neg_lo, neg_hi) = (i.mods.neg, i.mods.neg_hi);
     let outs = m / 2;
     let per_lane = k / 2;
-    let run = |e: Elem| (if e.bits() == 6 { 16 } else { 128 / e.bits() }).min(per_lane);
+    let run = |e: Elem| wmma_run(e.bits(), k);
     // Row e % 8 + 8 (lane / 16) + 16 (e / 8) of D, column lane % 16, in result e; A's row i in lane i % 16 + 16 h,
     // B's column likewise, h alternating every run of k; rows 16-31 after rows 0-15's elements. What follows
     // computes these: check it against `wmma_output` and `wmma_input`.
@@ -925,7 +1014,13 @@ fn wmma_loop(em: &mut Em, i: &Inst) -> Result<Vec<String>> {
                 f.value(em, &r, 0, out)
             }
         };
-        em.line(format!("mov.b32 {acc}, {c}"));
+        if clamp {
+            let cv = em.t();
+            em.line(format!("mov.b32 {cv}, {c}; mov.b32 {acc}, 0"));
+            cs.push(cv);
+        } else {
+            em.line(format!("mov.b32 {acc}, {c}"));
+        }
         if out != Elem::I8 {
             if neg_hi & 4 != 0 {
                 em.line(format!("abs.f32 {acc}, {acc}"));
@@ -1039,13 +1134,28 @@ fn wmma_loop(em: &mut Em, i: &Inst) -> Result<Vec<String>> {
         let x = operand(em, "zwa", (e / 8) * words(16, ea), &lane, ea, 0, &sa[e as usize])?;
         if out == Elem::I8 {
             let sign = |side: u8| if neg_lo >> side & 1 == 1 { "s32" } else { "u32" };
-            em.line(format!("dp4a.{}.{} {acc}, {x}, {y}, {acc}", sign(0), sign(1)));
+            if ea == Elem::I4 {
+                // Eight 4-bit elements as two words of four bytes each (the even and the odd ones), extended.
+                for shift in [0, 4] {
+                    let [xb, yb] = [(&x, 0u8), (&y, 1)].map(|(v, side)| nibbles(em, v, shift, neg_lo >> side & 1 == 1));
+                    em.line(format!("dp4a.{}.{} {acc}, {xb}, {yb}, {acc}", sign(0), sign(1)));
+                }
+            } else {
+                em.line(format!("dp4a.{}.{} {acc}, {x}, {y}, {acc}", sign(0), sign(1)));
+            }
         } else {
             em.line(format!("fma.rn.f32 {acc}, {x}, {y}, {acc}"));
         }
     }
-    let step = if out == Elem::I8 { 4 } else { 1 };
+    let step = match ea {
+        Elem::I4 => 8,
+        Elem::I8 => 4,
+        _ => 1,
+    };
     em.line(format!("add.u32 {kk}, {kk}, {step}; setp.lt.u32 {p}, {kk}, {k}; @{p} bra ZWK"));
+    for (acc, c) in accs.iter().zip(&cs) {
+        em.line(format!("add.sat.s32 {acc}, {acc}, {c}"));
+    }
     if matches!(out, Elem::F32 | Elem::I8) {
         return Ok(accs);
     }
@@ -1062,14 +1172,29 @@ fn wmma_loop(em: &mut Em, i: &Inst) -> Result<Vec<String>> {
     Ok(packed)
 }
 
-/// An 8-bit scale `b` (in the low bits of a register) as an f32: E8M0 (`fmt` 0) is 2^(b - 127) (255: NaN), E5M3
-/// (1) an unsigned float of bias 15, E4M3 (2) OCP's.
+/// The 4-bit elements at bits `shift` + 8 j of `v` as the bytes j of a word, sign-extended when `signed`.
+fn nibbles(em: &mut Em, v: &str, shift: u32, signed: bool) -> String {
+    let (x, t) = (em.t(), em.t());
+    em.line(format!("shr.u32 {x}, {v}, {shift}; and.b32 {x}, {x}, 0x0F0F0F0F"));
+    if signed {
+        // Bit 3 of each byte, times 30, sets its bits 4-7 (no carry between bytes).
+        em.line(format!("and.b32 {t}, {x}, 0x08080808; mul.lo.u32 {t}, {t}, 30; or.b32 {x}, {x}, {t}"));
+    }
+    x
+}
+
+/// An 8-bit scale `b` (in the low bits of a register) as an f32, as CDNA 5's table of scale formats has them: E8M0
+/// (`fmt` 0) is 2^(b - 127) (255: NaN), E5M3 (1) an unsigned float of bias 15 (255: NaN), E4M3 (2) OCP's (0x7F
+/// NaN; the table gives 7 bits, bit 7 taken as the sign E4M3 elements have).
 fn scale_value(em: &mut Em, b: &str, fmt: u8) -> Result<String> {
     let (x, p) = (em.t(), em.p());
     match fmt {
         0 => e8m0(em, &x, b, &p),
-        // Exponent and mantissa to f32's, times 2^(127 - 15).
-        1 => em.line(format!("shl.b32 {x}, {b}, 20; mul.rn.f32 {x}, {x}, 0f77800000")),
+        // Exponent and mantissa to f32's, times 2^(127 - 15); 0xFF is NaN, there is no infinity (CDNA 5 ISA 7.12.6).
+        1 => {
+            em.line(format!("shl.b32 {x}, {b}, 20; mul.rn.f32 {x}, {x}, 0f77800000"));
+            em.line(format!("setp.eq.u32 {p}, {b}, 255; selp.b32 {x}, 0x7FC00000, {x}, {p}"));
+        }
         2 => return Ok(element(em, b, 0, Elem::Fp8)),
         _ => return unsupported("WMMA scale format"),
     }
@@ -1098,7 +1223,7 @@ pub(crate) fn cvt_scale_pk(em: &mut Em, i: &Inst) -> Result<()> {
         "bf6" => (Elem::Bf6, 6),
         _ => return unsupported("scaled conversion"),
     };
-    let (Operand::V(src), Operand::V(d)) = (i.src[0], i.dst) else { return unsupported("scaled conversion operands") };
+    let Operand::V(d) = i.dst else { return unsupported("scaled conversion operands") };
     if em.halves != 1 || count * bits > 96 {
         return unsupported("scaled conversion");
     }
@@ -1131,7 +1256,9 @@ pub(crate) fn cvt_scale_pk(em: &mut Em, i: &Inst) -> Result<()> {
     em.line(format!("bfe.u32 {e}, {word}, {shift}, 8"));
     let factor = scale_value(em, &e, 0)?;
     // The source as one 96-bit window of words, each element moved to the bottom of a word.
-    let words: Vec<String> = (0..(count * bits).div_ceil(32)).map(|k| em.v(src + k as u16, 0)).collect();
+    let words = (0..(count * bits).div_ceil(32))
+        .map(|k| super::convert::word(em, i.src[0], k as u16, 0))
+        .collect::<Result<Vec<_>>>()?;
     let mut fetch = Fetches::default();
     let mut values = Vec::new();
     for k in 0..count {

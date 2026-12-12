@@ -294,6 +294,28 @@ fn function_calls() {
 }
 
 #[test]
+fn calls_through_a_function_table() {
+    if !have_device() {
+        return;
+    }
+    let mix = |x: u32, y: u32| {
+        let t: Vec<u32> = (0..8).map(|k| x.wrapping_mul(k + 1).wrapping_add(y)).collect();
+        t[(y & 7) as usize] ^ (x >> 3)
+    };
+    let (a, b) = (data(N, 22), data(N, 23));
+    let got = run_kernel(features(), "table_calls", GRID, BLOCK, &a, &b, N);
+    for i in 0..N {
+        let (x, y) = (a[i], b[i]);
+        let want = match y % 3 {
+            0 => mix(x, y),
+            1 => x.wrapping_mul(3).wrapping_add(y),
+            _ => x ^ (y << 1),
+        };
+        assert_eq!(got[i], want, "element {i}: {x} {y}");
+    }
+}
+
+#[test]
 fn indexed_register_writes() {
     if !have_device() || gfx1250() {
         return;

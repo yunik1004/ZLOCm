@@ -160,6 +160,18 @@ pub fn lower(mut i: Inst) -> Inst {
         (i.mods.neg, i.mods.abs, i.mods.omod) = ((i.imm & 7) as u8, (i.imm >> 3 & 7) as u8, (i.imm >> 6 & 3) as u8);
         return i;
     }
+    if i.name == "s_add_pc_i64" {
+        // By a constant: a branch to the next instruction plus it, its offset in dwords where `target()` reads it.
+        let by = match i.src[0] {
+            Operand::Int(k) => Some(k as i64),
+            Operand::Lit(x) => Some(x as i32 as i64),
+            Operand::Lit64(x) => Some(x as i64),
+            _ => None,
+        };
+        if let Some(by) = by {
+            i.imm = ((i.len as i64 - 4 + by) >> 2) as i32;
+        }
+    }
     let renamed = gfx9_name(i.name);
     if i.name.starts_with("ds_cmpstore") && renamed != i.name {
         // GFX12 takes the new value in data0 and the comparand in data1, GFX9 the other way round.
@@ -172,6 +184,9 @@ pub fn lower(mut i: Inst) -> Inst {
 /// Translates a lowered GFX12 instruction: X and Y of a dual-issue one, both reading before either writes (the
 /// writes are made when the instruction is done).
 pub fn inst(em: &mut Em, i: &Inst) -> Result<()> {
+    if gfx9::scalar::msb_dynamic(em) && i.name != "s_set_vgpr_msb" {
+        return gfx9::scalar::dynamic_msb(em, i, dual);
+    }
     if em.vgpr_msb != 0 && i.name != "s_set_vgpr_msb" {
         let mut wide = high_vgprs(i, em.vgpr_msb);
         if let Some(y) = &i.dual {
@@ -373,13 +388,16 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
 }
 
 fn one(em: &mut Em, i: &Inst) -> Result<()> {
+    if gfx9::gfx12_memory(em, i)? {
+        return Ok(());
+    }
     match i.name {
         // Waits on counters, ALU dependency hints, clauses: PTX orders what they order.
         n if n.starts_with("s_wait_") => {}
-        "s_delay_alu" | "s_clause" | "s_barrier_wait" | "s_round_mode" | "s_denorm_mode" | "s_setprio_inc_wg"
-        | "s_version" => {}
+        "s_delay_alu" | "s_clause" | "s_barrier_wait" | "s_setprio_inc_wg" | "s_version" => {}
+        "s_round_mode" | "s_denorm_mode" => gfx9::scalar::mode_imm(em, i)?,
         // Its bits 15:8 are the MSBs it replaces.
-        "s_set_vgpr_msb" => em.vgpr_msb = i.imm as u8,
+        "s_set_vgpr_msb" => gfx9::scalar::set_vgpr_msb(em, i.imm as u8),
         // Padding after the program's end.
         "s_code_end" => em.line("trap"),
         // The workgroup barrier: its wait is s_barrier_wait.
@@ -393,8 +411,8 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         | "s_barrier_join"
         | "s_barrier_leave"
         | "s_get_barrier_state" => named_barrier(em, i)?,
-        "s_getreg_b32" if gfx9::hwreg(i.imm).0 != 1 => {
-            // Registers other than MODE (HW_REG_IB_STS2 among them: no clusters) read zero.
+        "s_getreg_b32" if !matches!(gfx9::hwreg(i.imm).0, 1 | 18) => {
+            // Registers other than MODE and EXCP_FLAG_USER (HW_REG_IB_STS2 among them: no clusters) read zero.
             let Operand::S(n) = i.dst else { return unsupported("s_getreg destination") };
             em.line(format!("mov.b32 %s{n}, 0"));
         }
@@ -435,23 +453,17 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
 }
 
 /// A hardware register write. MODE[19:12] are the VGPR MSBs (dst, src0, src1, src2: `s_set_vgpr_msb`'s fields
-/// rotated by one), set here at translation time, so only from an immediate. MODE[25:24] and register 26
-/// (scheduling hints) change nothing translated; other fields are not modelled.
+/// rotated by one), set here at translation time, so only from an immediate; register 26 (scheduling hints)
+/// changes nothing translated; the rest is `gfx9::scalar::setreg`'s.
 fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
     let (id, offset, _, field) = gfx9::hwreg(i.imm);
-    match id {
-        26 => Ok(()),
-        1 if field & !0x30F_F000 == 0 => {
-            if field & 0xF_F000 != 0 {
-                let Operand::Lit(v) = i.src[0] else { return unsupported("VGPR MSBs set from a register") };
-                let mode = (em.vgpr_msb.rotate_left(2) as u32) << 12;
-                let mode = (mode & !field) | (v << offset & field);
-                em.vgpr_msb = ((mode >> 12) as u8).rotate_right(2);
-            }
-            Ok(())
-        }
-        _ => unsupported(format!("hardware register {id} write")),
+    if id == 26 {
+        return Ok(());
     }
+    if id == 1 && field & 0xF_F000 != 0 {
+        gfx9::scalar::vgpr_msb_write(em, i, offset, field)?;
+    }
+    gfx9::scalar::setreg(em, i)
 }
 
 /// The tensor data mover: a tile of up to five dimensions copied between global memory and LDS, as the

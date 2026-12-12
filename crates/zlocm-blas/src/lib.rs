@@ -22,6 +22,7 @@ pub mod hipblas;
 pub mod hipblaslt;
 mod nv;
 mod ops;
+pub mod perf;
 
 use zlocm_blas_sys::*;
 
@@ -1395,6 +1396,7 @@ zlocm_hip_macros::blas_entry_points!(
         "_ZN13hipblaslt_ext15GemmProblemTypeaSERKNS0_19GemmProblemTypeImplE",
         "_ZN13hipblaslt_ext15GemmProblemTypeaSERKS0_",
         "_ZN13hipblaslt_ext15gemmType2StringB5cxx11ENS_8GemmTypeE",
+        "_ZN13hipblaslt_ext13matmulIsTunedEPvP27hipblasLtMatmulDescOpaque_tP29hipblasLtMatrixLayoutOpaque_tS4_S4_S4_",
         "_ZN13hipblaslt_ext16getIndexFromAlgoER22_hipblasLtMatmulAlgo_t",
         "_ZN13hipblaslt_ext17getAlgosFromIndexEPvRSt6vectorIiSaIiEERS1_I33_hipblasLtMatmulHeuristicResult_tSaIS5_EE",
         "_ZN13hipblaslt_ext21getKernelNameFromAlgoB5cxx11EPvR22_hipblasLtMatmulAlgo_t",

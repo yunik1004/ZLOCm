@@ -8,7 +8,9 @@ mod entry;
 mod extra;
 mod imp;
 mod kernel;
+mod managed;
 mod ptxc;
+mod stack;
 
 use zlocm_hip_sys::*;
 

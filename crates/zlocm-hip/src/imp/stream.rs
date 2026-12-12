@@ -179,16 +179,12 @@ pub unsafe fn hipStreamAddCallback_spt(
     unsafe { hipStreamAddCallback(per_thread(stream).cast(), callback, userData, flags) }
 }
 
-/// The CUDA wait condition for a HIP one with a mask. CUDA has no mask: an `And` folds it into the value, and
-/// the other conditions take only a full mask.
-fn wait_flags(flags: c_uint, value: u64, mask: u64, full: u64) -> Result<(u64, c_uint), hipError_t> {
-    match flags {
-        _ if mask == full => Ok((value, flags)),
-        hipStreamWaitValueAnd => Ok((value & mask, flags)),
-        _ => Err(hipErrorNotSupported),
-    }
+/// HIP's wait conditions (Gte, Eq, And, Nor) and a pointer are required, as AMD's runtime checks.
+fn wait_checked(ptr: *mut c_void, flags: c_uint) -> Result<(), hipError_t> {
+    if ptr.is_null() || flags > hipStreamWaitValueNor { Err(hipErrorInvalidValue) } else { Ok(()) }
 }
 
+/// Waits CUDA's own wait does (with an and's mask folded into its value), else `wait::poll`'s.
 pub unsafe fn hipStreamWaitValue32(
     stream: hipStream_t,
     ptr: *mut c_void,
@@ -196,12 +192,19 @@ pub unsafe fn hipStreamWaitValue32(
     flags: c_uint,
     mask: u32,
 ) -> hipError_t {
-    let (v, f) = tri!(wait_flags(flags, value as u64, mask as u64, u32::MAX as u64));
+    tri!(wait_checked(ptr, flags));
+    tri!(super::wait::ready());
+    if !super::wait::native(flags, mask as u64, u32::MAX as u64) {
+        // SAFETY: the caller's memory, as the API requires.
+        return unsafe { super::wait::poll(stream, ptr, value as u64, mask as u64, flags, false) };
+    }
+    let v = if flags == hipStreamWaitValueAnd { value & mask } else { value };
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWaitValue32_v2)(stream.cast(), dptr(ptr), v as u32, f));
+    cu!((d.cuStreamWaitValue32_v2)(stream.cast(), dptr(ptr), v, flags));
     hipSuccess
 }
 
+/// As `hipStreamWaitValue32`.
 pub unsafe fn hipStreamWaitValue64(
     stream: hipStream_t,
     ptr: *mut c_void,
@@ -209,9 +212,15 @@ pub unsafe fn hipStreamWaitValue64(
     flags: c_uint,
     mask: u64,
 ) -> hipError_t {
-    let (v, f) = tri!(wait_flags(flags, value, mask, u64::MAX));
+    tri!(wait_checked(ptr, flags));
+    tri!(super::wait::ready());
+    if !super::wait::native(flags, mask, u64::MAX) {
+        // SAFETY: the caller's memory, as the API requires.
+        return unsafe { super::wait::poll(stream, ptr, value, mask, flags, true) };
+    }
+    let v = if flags == hipStreamWaitValueAnd { value & mask } else { value };
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWaitValue64_v2)(stream.cast(), dptr(ptr), v, f));
+    cu!((d.cuStreamWaitValue64_v2)(stream.cast(), dptr(ptr), v, flags));
     hipSuccess
 }
 

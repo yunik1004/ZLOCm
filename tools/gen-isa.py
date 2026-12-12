@@ -5,11 +5,15 @@ Run by tools/gen-isa.sh inside a ROCm image. For every opcode of every encoding 
 word with fixed, valid operand fields, disassembles all of them with llvm-mc, and prints a Rust table per format:
 the mnemonic of each opcode, "" where llvm-mc rejects it. GFX9 targets (gfx950) and GFX12 targets (gfx1250) have
 formats of their own; a dual-issue format (VOPD, VOPD3) has a table for each of its two operations (X, Y), the
-other one a v_dual_mov_b32. Usage: gen-isa.py MCPU
+other one a v_dual_mov_b32. With --encodings it prints instead one instruction of each opcode: its format, opcode,
+bytes (hex) and llvm-mc's text; with --variants every form of an instruction those encodings reach (below).
+Usage: gen-isa.py MCPU [--encodings | --variants]
 """
 import re, subprocess, sys
 
 mcpu = sys.argv[1]
+encodings = sys.argv[2:] == ["--encodings"]
+forms = sys.argv[2:] == ["--variants"]
 
 # format: (opcode count, words(op) -> list of 32-bit words, ...). Operand fields s0/s4/s6, v0/v2/v4 are valid for any
 # width; an opcode whose first variant is rejected (an unused field set, say) is tried with the next.
@@ -33,11 +37,12 @@ GFX9 = {
               lambda op: [0xD3800000 | op << 16 | 1 << 14 | 4, 3 << 27 | 0x100],
               lambda op: [0xD3800000 | op << 16 | 4, 3 << 27 | 0x100 | 0x102 << 9],
               lambda op: [0xD3800000 | op << 16 | 4, 1 << 27 | 0x100]),
-    "FLAT": (128, *(lambda op, v=v: [0xDC000000 | 0 << 14 | op << 18, v] for v in [4 << 24, 2 << 8, 4 << 24 | 2 << 8])),
+    # The last: loads to LDS, which have neither destination nor data.
+    "FLAT": (128, *(lambda op, v=v: [0xDC000000 | 0 << 14 | op << 18, v] for v in [4 << 24, 2 << 8, 4 << 24 | 2 << 8, 0])),
     "SCRATCH": (128, *(lambda op, v=v: [0xDC000000 | 1 << 14 | op << 18, 0x7F << 16 | v]
-                       for v in [4 << 24, 2 << 8, 4 << 24 | 2 << 8])),
+                       for v in [4 << 24, 2 << 8, 4 << 24 | 2 << 8, 0])),
     "GLOBAL": (128, *(lambda op, v=v: [0xDC000000 | 2 << 14 | op << 18, 0x7F << 16 | v]
-                      for v in [4 << 24, 2 << 8, 4 << 24 | 2 << 8])),
+                      for v in [4 << 24, 2 << 8, 4 << 24 | 2 << 8, 0])),
     "DS": (256, *(lambda op, v=v: [0xD8000000 | op << 17, v | 1] for v in [
         4 << 24, 2 << 8, 2 << 8 | 3 << 16, 4 << 24 | 2 << 8, 4 << 24 | 2 << 8 | 3 << 16, 0])),
     # The second: cache controls (buffer_wbl2, buffer_inv) take no operands, sc1 set.
@@ -55,10 +60,12 @@ GFX12 = {
     "SOP1": GFX9["SOP1"],
     "SOPC": GFX9["SOPC"],
     "SOPP": GFX9["SOPP"],
-    # sbase s[2:3], sdata s0, soffset null; then without a base (cache controls), without data either.
+    # sbase s[2:3], sdata s0, soffset null; then without a base (cache controls), without data either; then with no
+    # operand field set (s_dcache_inv).
     "SMEM": (64, lambda op: [0xF4000000 | op << 13 | 0 << 6 | 1, 0xF8000000],
              lambda op: [0xF4000000 | op << 13 | 0 << 6, 0xF8000000],
-             lambda op: [0xF4000000 | op << 13, 0xF8000000]),
+             lambda op: [0xF4000000 | op << 13, 0xF8000000],
+             lambda op: [0xF4000000 | op << 13, 0]),
     # The second: v_fmaak_f64 and v_fmamk_f64 take a 64-bit constant.
     "VOP2": (64, *GFX9["VOP2"][1:], lambda op: [op << 25 | 1 << 17 | 2 << 9 | 0x100, 0, 0x3FF00000]),
     "VOP1": GFX9["VOP1"],
@@ -123,23 +130,120 @@ for line in out.splitlines():
         enc = bytes(int(x, 16) for x in m.group(3).split(","))
         # A dual-issue instruction: both mnemonics, X :: Y.
         y = re.search(r"::\s*([a-z_0-9]+)", m.group(2))
-        names.setdefault(enc, [re.sub(r"_(e32|e64|e64_dpp|sdwa|dpp)$", "", m.group(1)), y and y.group(1)])
+        names.setdefault(enc, [re.sub(r"_(e32|e64|e64_dpp|sdwa|dpp)$", "", m.group(1)), y and y.group(1),
+                               enc, line.split(";")[0].strip()])
 
 # llvm-mc reports each rejected word as a warning and still succeeds; a failure or a near-empty table means the
 # disassembler did not run as expected (each architecture has over a thousand opcodes).
 MIN_OPCODES = 1000
-tables = {}
+tables, found_as = {}, {}
 for fmt, (n, *_) in FORMATS.items():
     row = [""] * n
     for f, op, b in keys:
         if f == fmt and not row[op]:
             got = names.get(b) or names.get(b + TRAILER) or names.get(b + 2 * TRAILER)
             row[op] = (got[1] if fmt.endswith("Y") and fmt.startswith("VOPD") else got[0]) if got else ""
+            if got:
+                found_as[fmt, op] = got
     tables[fmt] = row
 found = sum(1 for row in tables.values() for x in row if x)
 if run.returncode != 0 or found < MIN_OPCODES:
     sys.exit(f"gen-isa.py: llvm-mc exited with {run.returncode} and named {found} opcodes for {mcpu} "
              f"(expected {MIN_OPCODES} or more):\n{run.stderr[-2000:]}")
+
+# The forms --variants lists: each opcode's encoding with any one bit flipped (clamp, omod, abs / neg, op_sel, a
+# memory instruction's flags and offsets, other registers and operand kinds), and a VOP1/2/C/3/3P one with its
+# src0 replaced by a literal, inline constants and SGPRs, and as SDWA (GFX9), DPP16 or DPP8 (GFX12) with any one bit
+# of that word flipped too. Forms that differ only in register numbers and integer values are one form.
+VOP_SHORT = ("VOP1", "VOP2", "VOPC")
+DPP16 = 0xFF0000E4  # row and bank masks all, quad_perm:[0,1,2,3]
+DPP8 = 0o76543210 << 8  # dpp8:[0,1,2,3,4,5,6,7], src0 v0
+
+
+def with_src0(fmt, words, src0):
+    """The words with the VOP src0 field set to src0: word 0 of VOP1/2/C, word 1 of VOP3/VOP3P."""
+    k = 0 if fmt in VOP_SHORT else 1
+    return words[:k] + [words[k] & ~0x1FF | src0] + words[k + 1:]
+
+
+def candidates(fmt, enc):
+    words = [int.from_bytes(enc[i:i + 4], "little") for i in range(0, len(enc), 4)]
+    for w in range(len(words)):
+        for bit in range(32):
+            yield words[:w] + [words[w] ^ 1 << bit] + words[w + 1:]
+    if fmt not in VOP_SHORT + ("VOP3", "VOP3P"):
+        return
+    # A VOP2 with a constant (v_fmaak) keeps it after the extra word.
+    k = 1 if fmt in VOP_SHORT else 2
+    head, tail = words[:k], words[k:]
+    for src0 in [0x80, 0x81, 0xC1, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0x02, 0x6A, 0x7C, 0x7E]:
+        yield with_src0(fmt, head, src0) + tail
+    yield with_src0(fmt, head, 0xFF) + [0x3FC00000] + tail
+    gfx12 = FORMATS is GFX12
+    extra = [(0xFA, DPP16), (0xE9, DPP8), (0xEA, DPP8)] if gfx12 else [(0xFA, DPP16)]
+    if not gfx12 and fmt in VOP_SHORT:
+        extra.append((0xF9, 0))
+    for src0, word in extra:
+        base = with_src0(fmt, head, src0)
+        yield base + [word] + tail
+        for bit in range(32):
+            yield base + [word ^ 1 << bit] + tail
+
+
+def normalized(text):
+    text = re.sub(r"\b([vsa]|ttmp)\[\d+:\d+\]", r"\1[]", text)
+    text = re.sub(r"\b([vsa]|ttmp)\d+\b", r"\1", text)
+    return re.sub(r"(?<![\w.])-?(0x[0-9a-fA-F]+|\d+)(?![\w.])", "N", text)
+
+
+def variant_forms():
+    lines = []
+    for (fmt, _), (_, _, enc, _) in found_as.items():
+        for words in candidates(fmt, enc):
+            b = b"".join(w.to_bytes(4, "little") for w in words)
+            lines.append(" ".join(f"0x{x:02x}" for x in b + 2 * TRAILER))
+    seen = {}
+    # llvm-mc decodes the lines as one stream, so the forms are read back from its output, each with the encoding it
+    # printed; the input goes in chunks to bound its memory.
+    for start in range(0, len(lines), 4096):
+        chunk = lines[start:start + 4096]
+        out = subprocess.run(
+            ["/opt/rocm/llvm/bin/llvm-mc", "-arch=amdgcn", f"-mcpu={mcpu}", "--disassemble", "--show-encoding"],
+            input="\n".join(chunk) + "\n", capture_output=True, text=True,
+        ).stdout
+        for line in out.splitlines():
+            m = re.match(r"\s*([a-z_0-9]+)\b(.*?);\s*encoding:\s*\[([^\]]*)\]", line)
+            if not m or m.group(1) == "s_endpgm":
+                continue
+            text = line.split(";")[0].strip()
+            if "Invalid" in text:
+                continue
+            key = normalized(text)
+            if key not in seen:
+                enc = bytes(int(x, 16) for x in m.group(3).split(","))
+                seen[key] = (enc, text)
+    names_of = {}
+    for (fmt, op), got in found_as.items():
+        names_of.setdefault(got[0], (fmt, op))
+    for enc, text in seen.values():
+        name = re.sub(r"_(e32|e64|e64_dpp|sdwa|dpp)$", "", text.split(" ")[0])
+        fmt, op = names_of.get(name, ("?", 0))
+        yield fmt, op, enc, text
+
+
+if forms:
+    print(f"# Generated by tools/gen-isa.sh from llvm-mc -mcpu={mcpu} (ROCm). Do not edit.")
+    print("# Each form of an instruction the opcodes' encodings reach: format, opcode, bytes, llvm-mc's text.")
+    for fmt, op, enc, text in variant_forms():
+        print(f"{fmt} {op} {enc.hex()} {text}")
+    sys.exit()
+
+if encodings:
+    print(f"# Generated by tools/gen-isa.sh from llvm-mc -mcpu={mcpu} (ROCm). Do not edit.")
+    print("# One instruction of each opcode: format, opcode, bytes, llvm-mc's text.")
+    for (fmt, op), (_, _, enc, text) in found_as.items():
+        print(f"{fmt} {op} {enc.hex()} {text}")
+    sys.exit()
 
 print(f"// Generated by tools/gen-isa.sh from llvm-mc -mcpu={mcpu} (ROCm). Do not edit.")
 print("// Mnemonic of each opcode per encoding format; \"\" where the disassembler rejects the opcode.\n")

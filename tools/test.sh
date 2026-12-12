@@ -21,6 +21,8 @@ step() { printf '\n== %s\n' "$*"; }
 quiet() { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
 # zlocm-hip's tests ARGS, quietly.
 hip_tests() { cargo test -q -p zlocm-hip "$@" 2>&1 | quiet; }
+# The instruction tests: one kernel file each, compiled for both architectures.
+isa=(--test valu --test valu12 --test convert --test scalar --test memory --test matrix2)
 step fmt; cargo fmt --check
 step clippy; cargo clippy -q --all-targets -- -D warnings
 # The GPU tests first under compute-sanitizer, which fails them on any bad memory access or CUDA API error (an
@@ -42,20 +44,23 @@ for l in sys.stdin:
     done
 fi
 step "unit and CUDA tests"
+# With ptxas at hand the translation tests also assemble every instruction form's translation.
+ptxas=$(command -v ptxas || echo /usr/local/cuda/bin/ptxas)
+[[ -x $ptxas ]] && export ZLOCM_PTXAS=$ptxas
 cargo test -q 2>&1 | quiet
 step "kernel tests as gfx1250"
-ZLOCM_ARCH=gfx1250 hip_tests --test kernels --test features --test runtime --test trap
+ZLOCM_ARCH=gfx1250 hip_tests --test kernels --test features --test runtime --test trap "${isa[@]}"
 ptxc=$(tools/build-ptxcompiler.sh)
 if [[ -n $ptxc ]]; then
   step "kernel tests with functions compiled apart (nvPTXCompiler)"
   ZLOCM_PTXCOMPILER=$ptxc ZLOCM_SPLIT_BYTES=0 ZLOCM_CACHE=off hip_tests --test kernels --test features
 fi
 step "kernel tests with code cut in pieces of 7 lines"
-ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test kernels --test features --test matrix
-ZLOCM_ARCH=gfx1250 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test kernels --test features
+ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test kernels --test features --test matrix "${isa[@]}"
+ZLOCM_ARCH=gfx1250 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test kernels --test features "${isa[@]}"
 step "kernel tests with LDS in global memory (in pieces of 7 lines too)"
-ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features --test matrix
-ZLOCM_ARCH=gfx1250 ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features
+ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features --test matrix "${isa[@]}"
+ZLOCM_ARCH=gfx1250 ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features "${isa[@]}"
 ZLOCM_GLOBAL_LDS=1 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test features
 step exports; tests/image/check_exports.sh
 if [[ -n $image ]]; then

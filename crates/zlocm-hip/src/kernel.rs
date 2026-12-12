@@ -38,6 +38,8 @@ pub struct Program {
     copies: Mutex<HashMap<c_int, DeviceImage>>,
     /// Kernels translated and loaded, by name and device.
     loaded: Mutex<HashMap<(String, c_int), Arc<Loaded>>>,
+    /// The modules handle of the fat binary it is the program of, whose managed variables it points at.
+    fat_binary: std::sync::OnceLock<usize>,
 }
 
 /// A code object's image in one device's memory: its segments copied, relocations applied. Freed on drop.
@@ -91,6 +93,8 @@ pub struct Loaded {
     group_segment_bytes: u32,
     threads_per_wave: u32,
     wave_size: u32,
+    /// Whether it has a dynamic stack and recurses (`stack::reserve`).
+    recursive: bool,
     /// The program, for the translation with LDS in global memory.
     program: Weak<Program>,
 }
@@ -129,6 +133,26 @@ static FAT_BINARY_PROGRAMS: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex:
 /// Programs loaded as modules (`hipModule_t`, `hipLibrary_t`), by handle, until unloaded.
 static MODULES: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
 
+/// Copies `bytes` to device address `at` on a stream of its own that does not synchronize with the legacy stream,
+/// which may be capturing; the copy has finished on return.
+pub(crate) fn copy_apart(d: &Driver, at: u64, bytes: &[u8]) -> Result<(), hipError_t> {
+    let mut stream = std::ptr::null_mut();
+    // SAFETY: `at` holds `bytes.len()` bytes; the copy has finished when the stream is synchronized.
+    ctx::check(unsafe {
+        match (d.cuStreamCreate)(&mut stream, 1) {
+            0 => {
+                let r = match (d.cuMemcpyAsync)(at, bytes.as_ptr() as u64, bytes.len(), stream) {
+                    0 => (d.cuStreamSynchronize)(stream),
+                    r => r,
+                };
+                (d.cuStreamDestroy_v2)(stream);
+                r
+            }
+            r => r,
+        }
+    })
+}
+
 impl Program {
     /// The kernels of the code object for the reported architecture among those in `image` (a code object,
     /// offload bundle or host binary).
@@ -153,7 +177,14 @@ impl Program {
             .map(|k| (k.name.clone(), Arc::new(k)))
             .collect();
         let image = zlocm_loader::kernel::image(&co.data).map_err(|e| invalid("segments", &e))?;
-        Ok(Program { kernels, hash, image, copies: Mutex::default(), loaded: Mutex::default() })
+        Ok(Program {
+            kernels,
+            hash,
+            image,
+            copies: Mutex::default(),
+            loaded: Mutex::default(),
+            fat_binary: Default::default(),
+        })
     }
 
     /// Registers a program loaded as a module; its handle is the program's address.
@@ -208,22 +239,15 @@ impl Program {
                 w.copy_from_slice(&v.to_le_bytes());
             }
         }
-        // On a stream of its own that does not synchronize with the legacy stream, which may be capturing.
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: `base` holds `bytes.len()` bytes; the copy has finished when the stream is synchronized.
-        ctx::check(unsafe {
-            match (d.cuStreamCreate)(&mut stream, 1) {
-                0 => {
-                    let r = match (d.cuMemcpyAsync)(base, bytes.as_ptr() as u64, bytes.len(), stream) {
-                        0 => (d.cuStreamSynchronize)(stream),
-                        r => r,
-                    };
-                    (d.cuStreamDestroy_v2)(stream);
-                    r
-                }
-                r => r,
+        // The device pointers of managed variables, to their memory.
+        for (name, at) in self.fat_binary.get().map_or(Ok(Vec::new()), |&m| crate::managed::bind(d, m))? {
+            if let Some(&(_, off, 8)) = self.image.symbols.iter().find(|(n, _, _)| *n == name)
+                && let Some(w) = bytes.get_mut(off as usize..off as usize + 8)
+            {
+                w.copy_from_slice(&at.to_le_bytes());
             }
-        })?;
+        }
+        copy_apart(d, base, &bytes)?;
         copies.insert(device, copy);
         Ok(base)
     }
@@ -246,7 +270,9 @@ impl Program {
             return Err(hipErrorInvalidImage);
         }
         let image = unsafe { image_at(wrapper.binary) }?;
-        let p = Arc::new(Program::new(image)?);
+        let p = Program::new(image)?;
+        p.fat_binary.set(modules).expect("a new program");
+        let p = Arc::new(p);
         // A thread that got here first keeps its program, which addresses may already point into.
         let mut all = FAT_BINARY_PROGRAMS.lock().unwrap();
         Ok(all.get_or_insert_with(HashMap::new).entry(modules).or_insert(p).clone())
@@ -263,15 +289,21 @@ impl Program {
     /// Translates and loads kernel `name` on the current device, once.
     pub fn load(self: &Arc<Self>, name: &str) -> Result<Arc<Loaded>, hipError_t> {
         let d = ctx::bind()?;
-        let key = (name.to_string(), ctx::current());
-        if let Some(l) = self.loaded.lock().unwrap().get(&key) {
-            return Ok(l.clone());
-        }
         let kernel = self.kernels.get(name).ok_or(hipErrorNotFound)?.clone();
+        // A kernel with a dynamic stack is made for the device's stack size limit at its launch.
+        let stack = crate::stack::of(&kernel);
+        let key = (stack.map_or_else(|| name.to_string(), |s| format!("{name}\0{s}")), ctx::current());
+        if let Some(l) = self.loaded.lock().unwrap().get(&key).cloned() {
+            if l.recursive {
+                crate::stack::reserve(d, stack.unwrap_or(0))?;
+            }
+            return Ok(l);
+        }
         let code_base = self.device_image()?;
         // A kernel whose own LDS is more than a block can have is only made with LDS in global memory.
         let global = kernel.group_segment_fixed_size.max(kernel.descriptor.group_segment_fixed_size) > block_shared()?;
-        let (module, func, m) = self.function(d, &kernel, global)?;
+        let made = stack.map(|s| crate::stack::sized(&kernel, s));
+        let (module, func, m) = self.function(d, made.as_deref().unwrap_or(&kernel), global)?;
         let module = Arc::new(module);
         let made = global.then(|| Arc::new(GlobalLds { func, module: module.clone(), pools: Mutex::default() }));
         let l = Arc::new(Loaded {
@@ -282,6 +314,7 @@ impl Program {
             group_segment_bytes: m.group_segment_bytes,
             threads_per_wave: m.threads_per_wave,
             wave_size: m.wave_size,
+            recursive: stack.is_some() && crate::stack::recursive(&m),
             code_base,
             program: Arc::downgrade(self),
             global: Mutex::new(made),
@@ -289,6 +322,9 @@ impl Program {
         // A kernel another thread loaded meanwhile is kept; this one is unloaded after the lock is released.
         let kept = self.loaded.lock().unwrap().entry(key).or_insert_with(|| l.clone()).clone();
         drop(l);
+        if kept.recursive {
+            crate::stack::reserve(d, stack.unwrap_or(0))?;
+        }
         Ok(kept)
     }
 

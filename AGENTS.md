@@ -24,8 +24,8 @@ target/release/zlocm check FILE    # translate every kernel of FILE and assemble
 - Generated files are never edited by hand; rerun their generator ("Regenerate" in DEVELOPMENT.md):
   `src/hip.rs`, `exports.txt` and `api-names.txt` of `crates/zlocm-hip-sys`, `src/blas.rs` and the export lists
   of `crates/zlocm-blas-sys` (`tools/bindgen.sh`), `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of
-  `blas_entry_points!` (`tools/gen-hipblas.py`), `crates/zlocm-isa/src/tables/` (`tools/gen-isa.sh`) and
-  `tests/data/<arch>/` (`tests/data/build.sh`).
+  `blas_entry_points!` (`tools/gen-hipblas.py`), `crates/zlocm-isa/src/tables/` and `tests/data/<arch>/opcodes.txt`
+  and `forms.txt` (`tools/gen-isa.sh`), and the rest of `tests/data/<arch>/` (`tests/data/build.sh`).
 - A HIP function is implemented in `crates/zlocm-hip/src/imp/<area>.rs` with the generated signature, then listed
   with `tools/implement.py`. A pointer argument it only reads or writes one value through, and must not be null, is
   taken as `Option<&T>` / `Option<&mut T>` instead (`entry::FromC`), so the body needs no unsafe code; the function
@@ -46,6 +46,9 @@ target/release/zlocm check FILE    # translate every kernel of FILE and assemble
 - Tests live under `tests/` ([tests/README.md](tests/README.md)): unit tests in `tests/unit/<crate>/`, linked to their
   module by `#[cfg(test)] #[path] mod tests;`; no inline test modules. Tests that need a GPU return early when
   they find no device, so `cargo test` passes anywhere.
+- Every opcode and encoded form of both architectures translates; the census tests (`every_*_translates` in
+  `tests/unit/zlocm-ptx/lib.rs`) keep it so. A new instruction's semantics come from the ISA's pseudocode, and a
+  reading the documents leave open is said at the code and in ROADMAP's known gaps.
 - A translation change that moves state or addresses (calls, cut pieces, memory accesses) is checked without the
   GPU first: the unit tests (`tests/unit/zlocm-ptx/`) and `zlocm check`, then the kernel tests under
   `compute-sanitizer --tool memcheck`. A bad address faults the whole GPU, and the GPU may be shared. The trap test

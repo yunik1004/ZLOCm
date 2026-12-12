@@ -18,6 +18,7 @@ mod link;
 mod memory;
 mod stream;
 mod vmm;
+mod wait;
 
 pub use arrays::*;
 pub use context::*;

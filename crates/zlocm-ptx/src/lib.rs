@@ -171,9 +171,8 @@ fn translate_cut(
     if kernel.wavefront_size != wave || d.wavefront_size32() != (wave == 32) {
         return unsupported(format!("wave{} kernel for {}", kernel.wavefront_size, profile.name));
     }
-    if d.kernel_code_properties >> 11 & 1 == 1 {
-        return unsupported("dynamic stack");
-    }
+    // A dynamic stack (kernel_code_properties bit 11) gets the private segment size the kernel is given, which a
+    // runtime raises to its stack size limit in `private_segment_fixed_size`, as ROCm's does.
     // The kernel and the functions it calls (and they call), each translated once: a function is a PTX `.func`.
     let mut units = vec![unit(image, kernel.entry as u32, Some(kernel), family)?];
     let mut index = std::collections::HashMap::from([(kernel.entry as u32, 0usize)]);
@@ -184,7 +183,7 @@ fn translate_cut(
         let mut dropped = BTreeSet::new();
         for t in units[next].calls.values().flatten().copied().collect::<BTreeSet<_>>() {
             if let std::collections::hash_map::Entry::Vacant(e) = index.entry(t) {
-                let chosen_only = units[next].calls.values().all(|c| c.len() > 1 || c[0] != t);
+                let chosen_only = units[next].calls.values().all(|c| c.len() != 1 || c[0] != t);
                 match unit(image, t, None, family) {
                     Ok(u) => {
                         e.insert(units.len());
@@ -197,11 +196,9 @@ fn translate_cut(
                 }
             }
         }
+        // A call left with no candidate traps.
         for c in units[next].calls.values_mut() {
             c.retain(|t| !dropped.contains(t));
-            if c.is_empty() {
-                return unsupported("call target not known");
-            }
         }
         next += 1;
     }
@@ -217,6 +214,7 @@ fn translate_cut(
         uses_named_barriers: units.iter().flat_map(|u| &u.insts).any(gfx12::is_named_barrier),
         ..Shared::default()
     };
+    let plan = gfx9::scalar::Plan::new(units.iter().flat_map(|u| &u.insts), family, d.compute_pgm_rsrc1);
     // The code of unit k, after the trace formats of the units before it (`each`).
     let emit = |k: usize, u: &Unit, traces: Vec<String>| -> Result<Em> {
         let mut em = Em::new(wave as usize / 32);
@@ -249,6 +247,7 @@ fn translate_cut(
         } else {
             em.function_prologue();
         }
+        gfx9::scalar::start(&mut em, &plan, &u.insts, k == 0);
         let _ = writeln!(em.body, "{}", split::BEGIN);
         let mut end = None;
         for i in &u.insts {
@@ -268,6 +267,7 @@ fn translate_cut(
             }
             let i = &agprs_as_vgprs(i);
             let start = em.body.len();
+            gfx9::scalar::before(&mut em, i);
             match family {
                 Family::Gfx9 => gfx9::inst(&mut em, i),
                 Family::Gfx12 => gfx12::inst(&mut em, i),
@@ -276,6 +276,7 @@ fn translate_cut(
                 Error::Unsupported(s) => Error::Unsupported(format!("{s} (at {:#x}: {})", i.offset, i.name)),
                 e => e,
             })?;
+            gfx9::scalar::after(&mut em, i, start);
             em.commit();
             if writes_exec(&em.body[start..]) {
                 em.refresh_exec();
@@ -546,7 +547,7 @@ fn needless_skips(insts: &[Inst]) -> BTreeSet<u32> {
 /// the lane values and the 32-bit ones `values`, the 64-bit ones and the exec predicates.
 fn state_regs(preds: &str, values: &str) -> String {
     format!(
-        "\t.reg .b32 %s<128>;\n\t.reg .pred {preds};\n\t.reg .b32 %lane, %lmask, %lmasklt, %wave, {values};\n\
+        "\t.reg .b32 %s<130>;\n\t.reg .pred {preds};\n\t.reg .b32 %lane, %lmask, %lmasklt, %wave, {values};\n\
          \t.reg .b64 %codebase, %zpg, %ldsg;\n\t.reg .pred %ex<2>;\n"
     )
 }
@@ -711,6 +712,20 @@ fn computed(insts: &[&Inst], image: &Image) -> BTreeSet<u32> {
     out
 }
 
+/// The functions whose address the image holds in memory: function symbols that `R_AMDGPU_RELATIVE64` relocations
+/// point at.
+fn address_taken(image: &Image) -> Vec<u32> {
+    let functions: BTreeSet<u64> = image.functions.iter().copied().collect();
+    let targets: BTreeSet<u32> = image
+        .relative
+        .iter()
+        .filter_map(|&(_, addend)| u64::try_from(addend).ok())
+        .filter(|a| functions.contains(a))
+        .filter_map(|a| u32::try_from(a).ok())
+        .collect();
+    targets.into_iter().collect()
+}
+
 /// Whether the code-object address `t` is in the image's code.
 fn in_code(image: &Image, t: u32) -> bool {
     image.segments.iter().any(|(a, d)| *a <= t as u64 && (t as u64) < a + d.len() as u64)
@@ -807,8 +822,10 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
         let insts: Vec<&Inst> = code.values().collect();
         let mut new = Vec::new();
         for (at, i) in insts.iter().enumerate() {
-            if (i.name != "s_swappc_b64" && i.name != "s_setpc_b64" && i.name != "s_call_b64")
-                || jumps.contains_key(&i.offset)
+            if !matches!(
+                i.name,
+                "s_swappc_b64" | "s_setpc_b64" | "s_call_b64" | "s_rfe_b64" | "s_rfe_restore_b64" | "s_cbranch_g_fork"
+            ) || jumps.contains_key(&i.offset)
                 || calls.contains_key(&i.offset)
                 || local_calls.contains_key(&i.offset)
                 || unknown.contains(&i.offset)
@@ -828,8 +845,16 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
                 calls.insert(i.offset, vec![i.target()]);
                 continue;
             }
-            let Operand::S(pair) = i.src[0] else { return unsupported(format!("{} source", i.name)) };
-            if trace(&insts, at, pair, image, true) == Some(Path::Dead) {
+            // A fork's target is its second source; an `s_rfe` (outside a trap handler) is a jump.
+            let fork = i.name == "s_cbranch_g_fork";
+            let Operand::S(pair) = i.src[usize::from(fork)] else {
+                // A constant address is outside the code object: `gfx9::scalar` traps there.
+                if fork || i.name.starts_with("s_rfe") {
+                    continue;
+                }
+                return unsupported(format!("{} source", i.name));
+            };
+            if !fork && trace(&insts, at, pair, image, true) == Some(Path::Dead) {
                 dead.insert(i.offset);
                 continue;
             }
@@ -844,8 +869,9 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
                     }
                 }
                 // s_setpc_b64 to an address the code did not compute here is a function's return; a kernel has
-                // nothing to return to.
+                // nothing to return to. A fork or `s_rfe` to an unknown address traps when it goes there.
                 None if i.name == "s_setpc_b64" && kernel.is_none() => {}
+                None if i.name != "s_setpc_b64" && i.name != "s_swappc_b64" => {}
                 // In a kernel: to one of the addresses it computes elsewhere, or a subroutine's return.
                 None if i.name == "s_setpc_b64" => {
                     unknown.insert(i.offset);
@@ -855,10 +881,14 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
                     let jumped: BTreeSet<u32> = jumps.values().copied().collect();
                     let targets: Vec<u32> =
                         pair_definitions(&insts, pair, image).into_iter().filter(|t| !jumped.contains(t)).collect();
-                    if targets.is_empty() {
-                        return unsupported(format!("call target not known (at {:#x})", i.offset));
+                    // Or a pointer loaded from memory (a function table, a virtual call): any function whose address a
+                    // relocation writes into the image. Where the image names its functions, only those are
+                    // candidates (the address computed may be the table's). None of them: the call traps.
+                    let mut targets: BTreeSet<u32> = targets.into_iter().chain(address_taken(image)).collect();
+                    if !image.functions.is_empty() {
+                        targets.retain(|&t| image.functions.contains(&(t as u64)));
                     }
-                    calls.insert(i.offset, targets);
+                    calls.insert(i.offset, targets.into_iter().collect());
                 }
             }
         }
@@ -875,10 +905,9 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
             }
         }
     }
+    // A jump to an address the kernel computes nowhere traps when it runs (as `call` emits it).
     if unknown.is_empty() {
         indirect.clear();
-    } else if indirect.is_empty() {
-        return unsupported(format!("jump target not known (at {:#x})", unknown.first().unwrap()));
     }
     Ok(Unit { entry, insts: code.into_values().collect(), jumps, calls, local_calls, dead, indirect })
 }
@@ -1043,7 +1072,10 @@ fn reachable(image: &Image, addr: u32, family: Family) -> Result<Vec<Inst>> {
             }
             let next = at + i.len;
             // A trap aborts the wave here.
-            let stop = matches!(i.name, "s_endpgm" | "s_setpc_b64" | "s_branch" | "s_trap");
+            let stop = matches!(
+                i.name,
+                "s_endpgm" | "s_setpc_b64" | "s_branch" | "s_trap" | "s_rfe_b64" | "s_rfe_restore_b64" | "s_add_pc_i64"
+            ) || i.name == "v_illegal";
             found.insert(at, i);
             if stop {
                 break;
@@ -1330,6 +1362,8 @@ pub(crate) struct Em {
     /// GFX9's MODE register as the code has set it so far, in address order (`s_setreg`), for `s_getreg` to read:
     /// round to nearest, f32 denormals flushed, f64/f16 denormals kept, IEEE and DX10 clamp on at the start.
     pub mode: u32,
+    /// The state of the scalar instructions of `gfx9::scalar`: MODE as known, the fork/join points.
+    pub scalar: gfx9::scalar::State,
     /// PTX functions the code calls that are not translated code (`Em::outline`), by name: how many values each
     /// returns, and its text.
     pub helpers: std::collections::BTreeMap<String, Helper>,
@@ -1439,6 +1473,7 @@ impl Em {
             vskip: None,
             vgpr_msb: 0,
             mode: 0x3C0,
+            scalar: Default::default(),
             helpers: Default::default(),
         }
     }

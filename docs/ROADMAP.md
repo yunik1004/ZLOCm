@@ -20,21 +20,32 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
 ## Coverage
 
 - Every gfx950 kernel of the 7.2.4 image's libraries translates (`zlocm coverage`): libtorch_hip, rocBLAS and its
-  Tensile library, rocSPARSE, rocSOLVER, MAGMA, RCCL, and hipSPARSELt and its Tensile library (112,354 kernels).
-  In the ROCm 7.0, 7.1 and 7.2 torch wheels, all but two of rocSPARSE's (dynamic stack).
+  Tensile library, rocSPARSE, rocSOLVER, MAGMA, RCCL, and hipSPARSELt and its Tensile library (112,354 kernels),
+  and so does every gfx950 kernel of the ROCm 7.0, 7.1 and 7.2 torch wheels' libraries.
+- Instructions: every opcode of gfx950 and gfx1250, in every form its encoding reaches (modifiers, SDWA, DPP16 and
+  DPP8, constant and `null` operands, integer clamp), translates as a kernel's only instruction
+  (`every_*_opcode_translates`, `every_*_form_translates` over `tests/data/<arch>/opcodes.txt` and `forms.txt`). What
+  the code around an instruction may leave unknown is in "What fails" in [ARCHITECTURE.md](ARCHITECTURE.md).
 - hipBLAS: all 1191 functions, most on their cuBLAS counterparts; batched forms cuBLAS lacks loop over the
   unbatched function, and LAPACK-style ones (getrf, getrs, geqrf, gels, trtri) use cuBLAS's batched solvers.
   rocBLAS itself stays ROCm's: its GEMMs go to zlocm's hipBLASLt (through `hipblaslt_ext`), its other kernels are
   translated.
-- hipBLASLt: every function of the C API and `hipblaslt_ext` but `matmulIsTuned`. `getAllAlgos` lists the
-  algorithms cuBLASLt finds for a 1024 x 1024 x 1024 problem, which callers check against theirs.
-- HIP: every function the image's libraries import, on the CUDA driver (`crates/zlocm-hip/src/imp`): strided,
-  3D and array copies, managed and virtual memory, pools, IPC, peer access, stream operations and capture, graphs,
-  cooperative launches, external memory and semaphores, contexts and the library API. `hipLink*`
-  links LLVM bitcode and relocatable code objects with ROCm's comgr (`libamd_comgr.so.3`, found in the image).
-  Texture and surface objects and references return `hipErrorNotSupported`, as AMD's runtime does on these
-  devices (`hipDeviceAttributeImageSupport` is 0, and HIP's headers make the device-side texture functions
-  unavailable for gfx950 and gfx1250).
+- hipBLASLt: every function of the C API and `hipblaslt_ext`. `getAllAlgos` lists the algorithms cuBLASLt finds for
+  a 1024 x 1024 x 1024 problem, which callers check against theirs; `matmulIsTuned` is 0 for every problem, cuBLASLt
+  having no tuned sizes; the benchmark client's values (`hipblasltGet*Granularity`, `hipblasltGetCUs`, ...) model the
+  last matmul as TensileLite would when `HIPBLASLT_BENCH_PERF` asks for them.
+- RCCL: NCCL's API on NCCL, all-to-all(-v), gather and scatter as grouped sends and receives, all-reduce with bias as
+  NCCL's all-reduce and a bias kernel; MSCCL's deprecated calls succeed without effect and `rcclGetAlgoInfo` returns
+  `ncclInvalidUsage`, as RCCL's release build does.
+- HIP: all 523 exports, on the CUDA driver (`crates/zlocm-hip/src/imp`): strided, 3D and array copies, managed and
+  virtual memory, pools, IPC, peer access, stream operations and capture, graphs, cooperative launches, external memory
+  and semaphores, contexts and the library API, `__managed__` variables, stream waits with masks and unsigned order, and
+  the stack size limit of kernels with a dynamic stack. `hipLink*` links LLVM bitcode and relocatable code objects with
+  ROCm's comgr (`libamd_comgr.so.3`, found in the image). Texture and surface objects and references return
+  `hipErrorNotSupported`, as AMD's runtime does on these devices (`hipDeviceAttributeImageSupport` is 0, and HIP's
+  headers make the device-side texture functions unavailable for gfx950 and gfx1250); registering a texture or surface
+  reference (`__hipRegisterTexture`, `__hipRegisterSurface`) records nothing. `hipGetCmdName` names every command kind
+  of AMD's runtime.
 - Compile time: kernels calling torch's dtype-casting functions (918 of libtorch_hip's carry over 8 MB of PTX) compile
   their shared functions once per machine, apart and cached; the next kernel calling them takes about a second (float
   `hypot` with a bf16 argument: 144 s the first time, its two functions, then 1.6 s; `atan2`, sharing one of them, 41
@@ -42,23 +53,47 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
 
 ## Open
 
-- `hipblaslt_ext::matmulIsTuned` is not implemented; the benchmark-client measurements
-  (`hipblasltGet*Granularity`, `hipblasltGetCUs`) are zero.
 - Math libraries other than hipBLAS(Lt) and RCCL (MIOpen, rocFFT, rocSPARSE) are translated, not replaced by
   cuDNN, cuFFT or cuSPARSE.
-- Not translated ("What fails" in [ARCHITECTURE.md](ARCHITECTURE.md)): typed (MTBUF) buffer accesses, sub-dword buffer
-  loads to LDS, `ds_read_b96_tr_b6` / `ds_load_tr6_b96`, stochastic-rounding conversions, gfx1250 sparse WMMAs with
-  INDEX_KEY other than 0, `s_setreg` other than of MODE's denormal fields, kernels of the other wave size, dynamic
-  stacks. Swizzled buffer accesses trap.
 - `zlocm-ir` and `zlocm-interp` (an IR and a CPU reference interpreter) are skeletons, used by nothing.
 
 ## Known gaps
 
 - MI455X's compute unit count, XCC count and PCI device ID are not known: gfx1250 devices report 256, 1 and 0.
-- Not checked on hardware: the gfx1250 WMMA layouts (k goes to the two lane halves by turns, 128 bits at a time, as
-  aiter's gfx1250 GEMMs load A and B; scale blocks follow that; the M, N and D placement and the scale lanes agree with
-  aiter's WMMA tests' comments; a product alone cannot tell k orders apart), gfx1250's transposing LDS reads (taken to
-  follow gfx950's layout), the sparse WMMA and `s_get_barrier_state` layouts (pantheonsim's reading of the CDNA 5 ISA),
-  and on MI355X the fp8 conversions and sparse-MFMA index bits.
+- Not checked on hardware: the gfx1250 WMMA layouts (k goes to the two lane halves by turns, 128 bits at a time, 6-bit
+  elements 32 at a time, as the CDNA 5 ISA's tables give them; scale blocks follow that; the M, N and D placement and
+  the scale lanes agree with aiter's WMMA tests' comments; a product alone cannot tell k orders apart), GFX12's 16-bit
+  WMMAs of depth 16 and sparse WMMAs (AMD's matrix instruction calculator for RDNA 4), gfx1250's transposing reads
+  (LDS and global, 4-, 6-, 8- and 16-bit: taken to follow gfx950's layout), the CDNA 5 sparse WMMA and
+  `s_get_barrier_state` layouts (pantheonsim's reading of the CDNA 5 ISA), and on MI355X the fp8 conversions and
+  sparse-MFMA index bits.
+- Semantics the ISA documents leave open, settled by a reading of them (each at its code):
+  - CDNA 5's table of dense 8-bit WMMA A has k 64 bits at a time where its block-scale F8 and sparse 8-bit B tables
+    have 128; 128 is kept for every 8-bit form, whose k order shows in no unscaled result (`mfma::wmma_run`).
+  - NEG_LO / NEG_HI of a sparse WMMA's 16-bit A negate the low and high halves of its registers, as RDNA 4's ISA says;
+    CDNA 5's does not say. Reserved f8f6f4 format codes read as FP8, LLVM's operand size for them.
+  - An E4M3 block scale's bit 7 is its sign (CDNA 5's table gives 7 bits). E5M3 has no sign: a negative input
+    converts to 0, as AMD's float to unsigned conversions saturate; its overflow is NaN, FP16_OVFL taken as its
+    default 0 (not modelled).
+  - FP4 conversion of NaN gives the largest magnitude with its sign, as ROCm's model (`amd_hip_ocp_host.hpp`) has it.
+  - snorm / unorm conversions round to nearest even and saturate, NaN 0 (GCN's pseudocode); GFX9 zeroes the high half
+    of `v_cvt_norm_*_f16` as LLVM says it does of the `frexp` ones.
+  - `v_log_legacy_f32` is `v_log_f32`; `v_exp_legacy_f32` is `2^x`, 0 below -126 (no denormal results).
+  - VOP3, DPP and SDWA abs / neg of `v_pk_fmac_f16` (and DPP's of packed sources) act on both halves of a source.
+  - Clamp on the SAD ops saturates the unsigned result, as for `v_add_u32`.
+  - Typed buffer stores convert values by the rules of the D3D formats AMD's hardware serves; GFX9's swizzled
+    resources, which have no element size field, take 4 bytes.
+  - MODE: the rounding and denormal fields apply to arithmetic, not to compares, minimum and maximum, matrix and dot
+    products, small-float and bf16 conversions or transcendental approximations. f16 arithmetic rounds to nearest
+    whatever MODE says (PTX has no other f16 rounding), conversions to f16 to nearest or toward zero; f64 denormals
+    are never flushed (PTX has no f64 `.ftz`). DX10 clamp, IEEE, the exception enables and FP16_OVFL are kept for
+    `s_getreg` but change nothing: VALU NaN handling is PTX's and no trap is taken.
+  - 64-bit DPP sources move as a pair under any DPP control (CDNA 4 calls only row_newbcast legal for them); a
+    scalar write to a constant or `src_*` operand code (`v_readfirstlane_b32 src_flat_scratch_base_hi, v0`) is
+    dropped.
+  - A kernel that switches GPR indexing (MODE.GPR_IDX_EN) or gfx1250's VGPR MSBs from a register anywhere carries,
+    with each vector instruction, its indexed form, taken when the run-time state asks for it: correct, and large.
+  - A recursing kernel with a dynamic stack has CUDA's per-thread stack raised to 16 times the AMD stack size limit,
+    an estimate of PTX frames, which carry the callee's registers: no frame bound is known before ptxas.
 - Performance is not modelled: a GPU with fewer SMs than the profile's compute units gives the same results but
   spreads persistent kernels differently, and ptxas takes minutes over the largest kernels the first time.

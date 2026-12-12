@@ -37,6 +37,9 @@ pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
         }
     } else if w >> 26 == 0b111101 {
         smem(&mut i, &words)?;
+    } else if w == 0 {
+        // LLVM's V_ILLEGAL (SIInstructions.td): an illegal instruction, which traps (CDNA5 ISA, TRAP_CTRL).
+        (i.name, i.format) = ("v_illegal", Format::Vop1);
     } else if w >> 31 == 0 {
         vector(&mut i, &words)?;
     } else if w >> 24 == 0xD0 && (w >> 16) & 0xbf == 0x31 {
@@ -165,7 +168,8 @@ fn vop3(i: &mut Inst, words: &Words) -> Result<(), Error> {
         i.dst = Operand::V((w & 0xff) as u16);
         i.sdst = sreg((w >> 8) & 0x7f);
     } else {
-        i.dst = if matches!(i.name, "v_readlane_b32" | "v_readfirstlane_b32") {
+        // The pseudo-scalar transcendentals (v_s_*) name an SGPR in VDST too (CDNA5 ISA 7.10).
+        i.dst = if matches!(i.name, "v_readlane_b32" | "v_readfirstlane_b32") || i.name.starts_with("v_s_") {
             sreg(w & 0xff)
         } else {
             Operand::V((w & 0xff) as u16)
@@ -316,11 +320,12 @@ fn extension(i: &mut Inst, bytes: u32, words: &Words) -> Result<u32, Error> {
             i.mods.dpp = Some(d);
             Ok(at + 4)
         }
-        Operand::Special(233 | 234) => {
+        Operand::Special(c @ (233 | 234)) => {
             let d = words.get(at / 4)?;
             i.src[0] = Operand::V((d & 0xff) as u16);
             i.mods.dpp = Some(d);
             i.mods.dpp8 = true;
+            i.mods.dpp8_fi = c == 234;
             Ok(at + 4)
         }
         _ => literal(i, at, words),

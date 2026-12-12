@@ -57,7 +57,9 @@ pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
     zlocm_entry::call::<Blas, R>(name, f)
 }
 
-/// An entry point zlocm does not implement yet: logged once (every time with `ZLOCM_LOG=trace`).
+/// An entry point zlocm does not implement yet: logged once (every time with `ZLOCM_LOG=trace`). The stubs
+/// `blas_entry_points!` makes for exports it is not given call it; there are none now.
+#[allow(dead_code)]
 pub fn unimplemented<R: Ret>(name: &str) -> R {
     zlocm_entry::unimplemented::<Blas, R>(name)
 }

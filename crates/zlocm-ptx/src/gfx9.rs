@@ -8,8 +8,21 @@ use crate::{Em, Error, Result, unsupported};
 
 #[path = "buffer.rs"]
 mod buffer;
+#[path = "convert.rs"]
+mod convert;
+#[path = "memory.rs"]
+mod memory;
 #[path = "mfma.rs"]
 mod mfma;
+#[path = "swmmac.rs"]
+mod swmmac;
+#[path = "valu12.rs"]
+mod valu12;
+#[path = "valu_more.rs"]
+mod valu_more;
+pub(crate) use memory::gfx12 as gfx12_memory;
+#[path = "scalar.rs"]
+pub(crate) mod scalar;
 pub(crate) use mfma::cvt_scale_pk;
 use std::fmt::Write;
 use zlocm_isa::gfx9::{EXEC, EXECZ, Format, Inst, M0, Operand, SCC, VCC, VCCZ};
@@ -58,7 +71,7 @@ fn signature(sig: &str) -> (Vec<Ty>, Option<Ty>) {
 }
 
 pub fn is_branch(i: &Inst) -> bool {
-    i.format == Format::Sopp && (i.name == "s_branch" || i.name.starts_with("s_cbranch_"))
+    (i.format == Format::Sopp && (i.name == "s_branch" || i.name.starts_with("s_cbranch_"))) || scalar::is_branch(i)
 }
 
 pub fn inst(em: &mut Em, i: &Inst) -> Result<()> {
@@ -156,8 +169,9 @@ fn src32(em: &mut Em, o: Operand, h: usize, ty: Ty) -> Result<String> {
             em.line(format!("selp.u32 {t}, 1, 0, {p}"));
             t
         }
-        // An aperture read as 32 bits is its high dword.
+        // An aperture read as 32 bits is its high dword; gfx1250's flat scratch base is two halves.
         Operand::Special(c @ 235..=238) => imm32((aperture(c) >> 32) as u32, ty),
+        Operand::Special(c @ 230..=231) => imm32((crate::PRIVATE_APERTURE >> (32 * (c - 230))) as u32, ty),
         o => return unsupported(format!("operand {o:?}")),
     })
 }
@@ -198,6 +212,8 @@ fn src64(em: &mut Em, o: Operand, h: usize, ty: Ty) -> Result<String> {
         Operand::Lit(x) => imm64(if ty == Ty::F64 { (x as u64) << 32 } else { x as u64 }, ty),
         Operand::Lit64(x) => imm64(x, ty),
         Operand::Special(c @ 235..=238) => imm64(aperture(c), Ty::B64),
+        // gfx1250's `src_flat_scratch_base`: generic private addresses are it plus the private offset.
+        Operand::Special(230) => imm64(crate::PRIVATE_APERTURE, Ty::B64),
         o => return unsupported(format!("64-bit operand {o:?}")),
     })
 }
@@ -208,6 +224,11 @@ fn src(em: &mut Em, o: Operand, h: usize, ty: Ty) -> Result<String> {
 
 fn put_scalar(em: &mut Em, dst: Operand, v: &str, ty: Ty) -> Result<()> {
     let Operand::S(n) = dst else { return unsupported(format!("scalar result to {dst:?}")) };
+    if n >= 128 {
+        // Codes 128 and up name constants and read-only sources (src_shared_base, src_scc, ...), no register a
+        // write could change: taken as discarded.
+        return Ok(());
+    }
     if ty.wide() {
         em.line(format!("mov.b64 {{%s{n}, %s{}}}, {v}", n + 1));
     } else {
@@ -595,13 +616,17 @@ fn call(em: &mut Em, i: &Inst) -> Result<()> {
 }
 
 fn salu(em: &mut Em, i: &Inst) -> Result<()> {
+    if let Some(done) = scalar::salu(em, i) {
+        return done;
+    }
     if matches!(i.name, "s_swappc_b64" | "s_setpc_b64" | "s_call_b64") {
         return call(em, i);
     }
     if i.name == "s_set_gpr_idx_on" {
         // M0[7:0] is the index, M0[15:12] the operands it applies to; the mode field is the raw ssrc1 field.
-        let (Operand::S(n), Operand::S(mode)) = (i.src[0], i.src[1]) else { return unsupported("gpr index operands") };
-        em.line(format!("and.b32 %s{M0}, %s{n}, 0xFF; or.b32 %s{M0}, %s{M0}, {}", (mode as u32 & 15) << 12));
+        let Operand::S(mode) = i.src[1] else { return unsupported("gpr index mode") };
+        let n = src32(em, i.src[0], 0, Ty::B32)?;
+        em.line(format!("and.b32 %s{M0}, {n}, 0xFF; or.b32 %s{M0}, %s{M0}, {}", (mode as u32 & 15) << 12));
         em.gpr_idx = Some(mode & 15);
         return Ok(());
     }
@@ -640,16 +665,13 @@ fn salu(em: &mut Em, i: &Inst) -> Result<()> {
         em.line(format!("bfe.u32 {d}, {v}, {off}, {bits}"));
         return put_scalar(em, i.dst, &d, Ty::B32);
     }
-    if matches!(i.name, "s_setreg_imm32_b32" | "s_setreg_b32") {
-        return setreg(em, i);
-    }
     if i.name == "s_getpc_b64" {
         // The address of the next instruction, in the code object's copy in device memory.
         let pc = em.d();
         em.line(format!("add.u64 {pc}, %codebase, {}", i.offset + 4));
         return put_scalar(em, i.dst, &pc, Ty::B64);
     }
-    let Some(&(_, sig, scc, tmpl)) = SALU.iter().find(|r| r.0 == i.name) else {
+    let Some(&(_, sig, scc, tmpl)) = SALU.iter().chain(scalar::SALU).find(|r| r.0 == i.name) else {
         return unsupported("scalar instruction");
     };
     let (tys, dst) = signature(sig);
@@ -669,11 +691,16 @@ fn salu(em: &mut Em, i: &Inst) -> Result<()> {
 }
 
 fn sopp(em: &mut Em, i: &Inst) -> Result<()> {
+    if let Some(done) = scalar::sopp(em, i) {
+        return done;
+    }
     let target = i.target();
     match i.name {
         "s_nop" | "s_waitcnt" | "s_setprio" | "s_sleep" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel"
         | "s_ttracedata" | "s_sendmsg" | "s_wakeup" => {}
-        "s_endpgm" => em.end_program(),
+        // The saved and ordered-pixel-shader forms only differ in what they signal to a context-switch trap
+        // handler or the pixel shader export ordering, neither of which a compute dispatch has.
+        "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" => em.end_program(),
         "s_set_gpr_idx_off" => {
             em.line(format!("and.b32 %s{M0}, %s{M0}, 0xFFFF0FFF"));
             em.gpr_idx = None;
@@ -798,6 +825,9 @@ fn scalar_atomic(em: &mut Em, i: &Inst, op: &str) -> Result<()> {
 }
 
 fn smem(em: &mut Em, i: &Inst) -> Result<()> {
+    if let Some(done) = scalar::smem(em, i) {
+        return done;
+    }
     if let Some(op) = i.name.strip_prefix("s_atomic_").or_else(|| i.name.strip_prefix("s_buffer_atomic_")) {
         return scalar_atomic(em, i, op);
     }
@@ -979,6 +1009,8 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_or3_b32", "b32 b32 b32 -> b32", "or.b32 $d, $0, $1; or.b32 $d, $d, $2"),
     ("v_xad_u32", "b32 b32 u32 -> u32", "xor.b32 $d, $0, $1; add.u32 $d, $d, $2"),
     ("v_mad_u32_u24", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFFFF; and.b32 $f, $1, 0xFFFFFF; mad.lo.u32 $d, $e, $f, $2"),
+    // The element op of v_pk_mad_u16 / v_pk_mad_i16 (the scalar ones are valu_more.rs's).
+    ("v_mad_u16", "u32 u32 u32 -> u32", "mad.lo.u32 $d, $0, $1, $2; and.b32 $d, $d, 0xFFFF"),
     ("v_mad_i32_i24", "i32 i32 i32 -> i32", "bfe.s32 $e, $0, 0, 24; bfe.s32 $f, $1, 0, 24; mad.lo.s32 $d, $e, $f, $2"),
     ("v_bcnt_u32_b32", "b32 u32 -> u32", "popc.b32 $d, $0; add.u32 $d, $d, $1"),
     ("v_mbcnt_lo_u32_b32", "b32 u32 -> u32", "and.b32 $e, $0, $L; popc.b32 $d, $e; add.u32 $d, $d, $1"),
@@ -1005,12 +1037,6 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_min_u16", "u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; min.u32 $d, $e, $f"),
     ("v_max_i16", "u32 u32 -> u32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; max.s32 $d, $e, $f; and.b32 $d, $d, 0xFFFF"),
     ("v_min_i16", "u32 u32 -> u32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; min.s32 $d, $e, $f; and.b32 $d, $d, 0xFFFF"),
-    ("v_mad_legacy_u16", "u32 u32 u32 -> u32", "mad.lo.u32 $d, $0, $1, $2; and.b32 $d, $d, 0xFFFF"),
-    ("v_mad_legacy_i16", "u32 u32 u32 -> u32", "mad.lo.u32 $d, $0, $1, $2; and.b32 $d, $d, 0xFFFF"),
-    ("v_mad_u16", "u32 u32 u32 -> u32", "mad.lo.u32 $d, $0, $1, $2; and.b32 $d, $d, 0xFFFF"),
-    ("v_mad_i16", "u32 u32 u32 -> u32", "mad.lo.u32 $d, $0, $1, $2; and.b32 $d, $d, 0xFFFF"),
-    ("v_mad_u32_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; mad.lo.u32 $d, $e, $f, $2"),
-    ("v_mad_i32_i16", "u32 u32 i32 -> i32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; mad.lo.s32 $d, $e, $f, $2"),
     ("v_med3_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; min.u32 $d, $e, $f; max.u32 $e, $e, $f; and.b32 $f, $2, 0xFFFF; min.u32 $e, $e, $f; max.u32 $d, $d, $e"),
     ("v_med3_i16", "u32 u32 u32 -> u32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; min.s32 $d, $e, $f; max.s32 $e, $e, $f; bfe.s32 $f, $2, 0, 16; min.s32 $e, $e, $f; max.s32 $d, $d, $e; and.b32 $d, $d, 0xFFFF"),
     ("v_max3_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; max.u32 $d, $e, $f; and.b32 $e, $2, 0xFFFF; max.u32 $d, $d, $e"),
@@ -1114,17 +1140,26 @@ fn vsrc(em: &mut Em, i: &Inst, k: usize, h: usize, ty: Ty) -> Result<String> {
         return Ok(if ty.float() { float_mods(em, v, ty, abs, neg) } else { v });
     }
     if let (Some(w), 0) = (i.mods.dpp, k) {
-        let (lane, valid) = dpp_lane(em, w, i.mods.dpp8, h);
+        let (lane, valid) = dpp_lane(em, w, i.mods.dpp8.then_some(i.mods.dpp8_fi), h);
         let Operand::V(n) = i.src[0] else { return unsupported("DPP source") };
         let vals: Vec<String> = (0..em.halves).map(|h| em.v(n, h)).collect();
-        let a = gather(em, &vals, &lane);
-        // Out of bounds or inactive source: 0 with bound_ctrl, else the lane is not written (`vput`).
+        let mut a = gather(em, &vals, &lane);
+        // An invalid read (out of range, or an inactive lane not fetched) is 0; `vput` may not write the lane.
         em.line(format!("@!{valid} mov.b32 {a}, 0"));
+        if ty.wide() {
+            // Both dwords from the lane the control names. CDNA4 calls only row_newbcast legal for 64-bit data;
+            // the others are taken to move the pair as the DPP_CTRL table moves a dword.
+            let vals: Vec<String> = (0..em.halves).map(|h| em.v(n + 1, h)).collect();
+            let (b, d) = (gather(em, &vals, &lane), em.d());
+            em.line(format!("@!{valid} mov.b32 {b}, 0; mov.b64 {d}, {{{a}, {b}}}"));
+            a = d;
+        }
         if i.format == Format::Vop3 {
             // GFX12's VOP3 DPP: the VOP3 modifiers.
             return Ok(modify(em, i, 0, a, ty));
         }
-        return Ok(if ty.float() && !i.mods.dpp8 {
+        // VOP3P's neg / neg_hi apply, not DPP16's abs / neg (CDNA5 ISA 7.9): the caller's.
+        return Ok(if ty.float() && !i.mods.dpp8 && i.format != Format::Vop3p {
             float_mods(em, a, ty, w >> 21 & 1 == 1, w >> 20 & 1 == 1)
         } else {
             a
@@ -1132,7 +1167,7 @@ fn vsrc(em: &mut Em, i: &Inst, k: usize, h: usize, ty: Ty) -> Result<String> {
     }
     let v = src(em, i.src[k], h, ty)?;
     let v = modify(em, i, k, v, ty);
-    if let (Some(w), 1, false, false) = (i.mods.dpp, k, i.mods.dpp8, i.format == Format::Vop3) {
+    if let (Some(w), 1, false, false) = (i.mods.dpp, k, i.mods.dpp8, matches!(i.format, Format::Vop3 | Format::Vop3p)) {
         return Ok(if ty.float() { float_mods(em, v, ty, w >> 23 & 1 == 1, w >> 22 & 1 == 1) } else { v });
     }
     Ok(v)
@@ -1153,22 +1188,27 @@ fn gather(em: &mut Em, vals: &[String], lane: &str) -> String {
     a
 }
 
-/// The lane DPP control `w` (GFX12's DPP8 lane selects when `dpp8`) reads for lane half `h`, and whether that read
-/// is valid (in range, and active unless the control fetches inactive lanes).
-fn dpp_lane(em: &mut Em, w: u32, dpp8: bool, h: usize) -> (String, String) {
+/// The lane DPP control `w` (GFX12's DPP8 lane selects when `dpp8` is `Some(fetch inactive)`) reads for lane half
+/// `h`, and whether that read is valid (in range, and active unless the control fetches inactive lanes). An invalid
+/// read is 0; it disables the lane's write only for DPP16 without bound_ctrl and FI (`vput`; CDNA5 ISA table 41).
+fn dpp_lane(em: &mut Em, w: u32, dpp8: Option<bool>, h: usize) -> (String, String) {
     let ctrl = w >> 8 & 0x1ff;
     let (l, src, valid, t) = (em.t(), em.t(), em.p(), em.t());
     em.line(format!("add.u32 {l}, %lane, {}", 32 * h));
     em.line(format!("setp.eq.u32 {valid}, 0, 0"));
     let lanes = 32 * em.halves;
-    if dpp8 {
-        // Lane l of each 8 reads lane select l of the 24 bits from bit 8.
+    if let Some(fi) = dpp8 {
+        // Lane l of each 8 reads lane select l of the 24 bits from bit 8: DPP8 0 from an inactive lane, DPP8FI its
+        // value (CDNA5 ISA 7.9.2).
         em.line(format!(
             "and.b32 {t}, {l}, 7; mul.lo.u32 {t}, {t}, 3; shr.u32 {t}, {}, {t}; and.b32 {t}, {t}, 7",
             w >> 8
         ));
         em.line(format!("and.b32 {src}, {l}, 0xFFFFFFF8; or.b32 {src}, {src}, {t}"));
-        return (src, valid);
+        if fi {
+            return (src, valid);
+        }
+        return active_source(em, src, valid);
     }
     let row_lane = |em: &mut Em| {
         let r = em.t();
@@ -1213,11 +1253,19 @@ fn dpp_lane(em: &mut Em, w: u32, dpp8: bool, h: usize) -> (String, String) {
         _ => em.line(format!("mov.u32 {src}, 31; setp.ge.u32 {valid}, {l}, 32")),
     }
     em.line(format!("and.b32 {src}, {src}, {}", lanes - 1));
-    if w >> 18 & 1 == 1 && em.family == zlocm_isa::Family::Gfx12 {
-        // FI: inactive lanes are read too.
+    if fetch_inactive(em, w) {
         return (src, valid);
     }
-    // The source lane must be active.
+    active_source(em, src, valid)
+}
+
+/// GFX12's DPP16 FI bit: inactive lanes are read too (GFX9 has no such bit).
+fn fetch_inactive(em: &Em, w: u32) -> bool {
+    w >> 18 & 1 == 1 && em.family == zlocm_isa::Family::Gfx12
+}
+
+/// `valid` and'ed with whether lane `src` is active.
+fn active_source(em: &mut Em, src: String, valid: String) -> (String, String) {
     let (b, e, act) = (em.t(), em.t(), em.p());
     em.line(format!("shr.u32 {b}, {src}, 5; setp.eq.u32 {act}, {b}, 0; selp.b32 {e}, %s{EXEC}, %s{}, {act}", EXEC + 1));
     em.line(format!("and.b32 {b}, {src}, 31; shr.b32 {e}, {e}, {b}; and.b32 {e}, {e}, 1; setp.ne.u32 {act}, {e}, 0"));
@@ -1234,12 +1282,12 @@ fn vput(em: &mut Em, i: &Inst, h: usize, v: &str, ty: Ty, exec: &str) -> Result<
             // Every lane is written; a read of an inactive lane is 0.
             return put_vector(em, i.dst, h, v, ty, exec);
         }
-        let (_, valid) = dpp_lane(em, w, false, h);
+        let (_, valid) = dpp_lane(em, w, None, h);
         let (t, p, q) = (em.t(), em.p(), em.p());
         em.line(format!("and.pred {p}, {exec}, 1"));
         em.line(format!("shr.u32 {t}, %lane, 4; add.u32 {t}, {t}, {}; shr.u32 {t}, {row_mask}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {q}, {t}, 0; and.pred {p}, {p}, {q}", 2 * h));
         em.line(format!("shr.u32 {t}, %lane, 2; and.b32 {t}, {t}, 3; shr.u32 {t}, {bank_mask}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {q}, {t}, 0; and.pred {p}, {p}, {q}"));
-        if !bound_ctrl {
+        if !bound_ctrl && !fetch_inactive(em, w) {
             em.line(format!("and.pred {p}, {p}, {valid}"));
         }
         return put_vector(em, i.dst, h, v, ty, &p);
@@ -1370,10 +1418,25 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
     if i.format == Format::Vopc || i.name.starts_with("v_cmp") {
         return compare(em, i);
     }
+    if let Some(r) = valu_more::inst(em, i) {
+        return r;
+    }
+    if let Some(done) = valu12::valu(em, i) {
+        return done;
+    }
     let extended = i.mods.dpp.is_some() || i.mods.sdwa.is_some();
-    let carries = matches!(i.name, "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32");
+    let carries = matches!(
+        i.name,
+        "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_addc_co_u32" | "v_subb_co_u32" | "v_subbrev_co_u32"
+    ) || i.name.starts_with("v_dot");
     let eight_bit = i.name.contains("fp8") || i.name.contains("bf8");
-    if extended && !VALU.iter().any(|r| r.0 == i.name) && i.name != "v_cndmask_b32" && !carries && !eight_bit {
+    if extended
+        && !VALU.iter().any(|r| r.0 == i.name)
+        && i.name != "v_cndmask_b32"
+        && !carries
+        && !eight_bit
+        && !convert::handles(em, i)
+    {
         return unsupported("DPP/SDWA form");
     }
     if matches!(i.name, "v_accvgpr_write_b32" | "v_accvgpr_read_b32" | "v_accvgpr_mov_b32") {
@@ -1401,7 +1464,13 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
         return packed(em, i);
     }
     match i.name {
-        "v_nop" => return Ok(()),
+        // v_pipeflush only orders the hardware pipeline, which PTX does not expose.
+        "v_nop" | "v_pipeflush" => return Ok(()),
+        // Clears the wave's exception status: TRAPSTS.EXCP, bits 8:0.
+        "v_clrexcp" => {
+            em.line("and.b32 %s129, %s129, 0xFFFFFE00");
+            return Ok(());
+        }
         "v_cndmask_b32" => return cndmask(em, i),
         "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
         | "v_subbrev_co_u32" => return carry(em, i),
@@ -1409,7 +1478,8 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
         "v_writelane_b32" => return writelane(em, i),
         "v_mad_u64_u32" | "v_mad_i64_i32" => return mad64(em, i),
         "v_perm_b32" => return perm(em, i),
-        _ if eight_bit && i.mods.dpp.is_none() => return fp8(em, i),
+        _ if convert::handles(em, i) => return convert::convert(em, i),
+        _ if eight_bit => return fp8(em, i),
         _ if i.name.starts_with("v_cvt_scalef32_pk_") && i.name.contains("fp4") => return fp4(em, i),
         "v_trig_preop_f64" => return trig_preop(em, i),
         "v_swap_b32" => {
@@ -1510,10 +1580,14 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
 /// indexed destination (its dynamic store: a write to each register the index may name, the one it does name taking
 /// it), or both.
 fn indexed(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
+    if mode & scalar::M0_MODE != 0 {
+        return scalar::indexed_at_run_time(em, i, mode);
+    }
     let ("v_mov_b32", Operand::V(base), None, None) = (i.name, i.dst, i.mods.dpp, i.mods.sdwa) else {
         return indexed_any(em, i, mode);
     };
     if mode & !9 != 0 || mode == 0 {
+        // Other operands, or those indexed known only at run time.
         return indexed_any(em, i, mode);
     }
     let idx = em.t();
@@ -1526,7 +1600,7 @@ fn indexed(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
                 v
             })
             .collect(),
-        (1, _) => return unsupported("indexed register operands"),
+        // A source that is not a VGPR is read as it is (null: 0); the ISA indexes VGPRs only.
         _ => (0..em.halves).map(|h| src32(em, i.src[0], h, Ty::B32)).collect::<Result<_>>()?,
     };
     if mode & 8 == 0 {
@@ -1565,60 +1639,61 @@ fn pick_indexed(em: &mut Em, idx: &str, v: &str, base: u16, first: u16, h: usize
     }
 }
 
-/// Registers standing for indexed operands: source k's from `INDEXED + 4 k`, the destination's from
-/// `INDEXED + 12`; above the VGPRs and AGPRs (`AGPR_BASE` + 256).
+/// Registers standing for indexed operands: operand k's (sources 0-2, the destination 3) from `INDEXED + 64 k`;
+/// above the VGPRs and AGPRs (`AGPR_BASE` + 256).
 const INDEXED: u16 = crate::AGPR_BASE + 256;
 
-/// Any other vector instruction with indexed operands (mode bits 1, 2, 4: sources 0-2; 8: the destination): each
-/// indexed register (two of a 64-bit operand) is read from the one the index names into a register of its own
-/// (`INDEXED`), among those from it to the end of its file, the instruction runs on those, and an indexed
-/// destination (read first, as lanes it does not write keep their value) is written back to the one the index names.
+/// Any other vector instruction with indexed operands (mode bits 1, 2, 4: sources 0-2; 8: the destination; all of
+/// them, each by M0 at run time, under `scalar::M0_MODE`): the instruction runs on registers of its own
+/// (`INDEXED`), each register of an indexed operand it uses read from the one the index names, among those from
+/// it to the end of its file, and a destination's (read first, as lanes it does not write keep their value)
+/// written back there.
 fn indexed_any(em: &mut Em, i: &Inst, mode: u8) -> Result<()> {
-    let width: u16 = if ["_f64", "_b64", "_u64", "_i64", "v_pk_"].iter().any(|t| i.name.contains(t)) { 2 } else { 1 };
-    let idx = em.t();
-    em.line(format!("and.b32 {idx}, %s{M0}, 0xFF"));
-    // Register `to + w` takes the one `idx` names from `r + w` on.
-    let gather = |em: &mut Em, r: u16, to: u16| {
-        for w in 0..width {
-            for h in 0..em.halves {
-                let v = em.v(to + w, h);
-                pick_indexed(em, &idx, &v, r, r + w, h);
-            }
-        }
-    };
+    let may = if mode & scalar::M0_MODE != 0 { 15 } else { mode };
     let mut j = i.clone();
-    for (slot, bit) in [1u8, 2, 4].into_iter().enumerate() {
-        if mode & bit != 0
-            && let Operand::V(r) = i.src[slot]
+    let mut slots = Vec::new();
+    for (k, bit) in [1u8, 2, 4, 8].into_iter().enumerate() {
+        let o = if k == 3 { &mut j.dst } else { &mut j.src[k] };
+        if may & bit != 0
+            && let Operand::V(r) = *o
         {
-            let to = INDEXED + 4 * slot as u16;
-            gather(em, r, to);
-            j.src[slot] = Operand::V(to);
+            let at = INDEXED + 64 * k as u16;
+            *o = Operand::V(at);
+            slots.push((bit, r, at));
         }
     }
-    let dst = match (mode & 8 != 0, i.dst) {
-        (true, Operand::V(r)) => {
-            gather(em, r, INDEXED + 12);
-            j.dst = Operand::V(INDEXED + 12);
-            Some(r)
-        }
-        _ => None,
-    };
+    let start = em.body.len();
     em.gpr_idx = None;
     let done = valu(em, &j);
     em.gpr_idx = Some(mode);
     done?;
-    let Some(r) = dst else { return Ok(()) };
     em.commit();
-    let last = indexed_end(r, em.vgprs);
-    for k in r..last {
-        let hit = em.p();
-        em.line(format!("setp.eq.u32 {hit}, {idx}, {}", k - r));
-        for w in 0..width.min(last - k) {
+    let text = em.body.split_off(start);
+    let used = crate::registers(&text);
+    let m0 = em.t();
+    em.line(format!("and.b32 {m0}, %s{M0}, 0xFF"));
+    let mut back = Vec::new();
+    for (bit, r, at) in slots {
+        let idx = scalar::indexed_operand(em, &m0, bit, mode);
+        for w in 0..64 {
             for h in 0..em.halves {
-                let (to, from) = (em.v(k + w, h), em.v(INDEXED + 12 + w, h));
-                em.line(format!("@{hit} mov.b32 {to}, {from}"));
+                if !used.contains(&crate::Reg::V(at + w, h as u8)) {
+                    continue;
+                }
+                let v = em.v(at + w, h);
+                pick_indexed(em, &idx, &v, r, r + w, h);
+                if bit == 8 {
+                    back.push((idx.clone(), r + w, h, v));
+                }
             }
+        }
+    }
+    em.body.push_str(&text);
+    for (idx, first, h, v) in back {
+        let hit = em.p();
+        for k in first..indexed_end(first, em.vgprs) {
+            let to = em.v(k, h);
+            em.line(format!("setp.eq.u32 {hit}, {idx}, {}; @{hit} mov.b32 {to}, {v}", k - first));
         }
     }
     Ok(())
@@ -1716,6 +1791,8 @@ fn half_f32(em: &mut Em, v: &str, hi: bool, bf16: bool, nan_sign: bool) -> Strin
 /// bytes) with SDWA, or in VOP3 with `op_sel`; packing into 8-bit floats writes the word `op_sel[3]` picks and
 /// keeps the other. The `scalef32` forms scale by 2^e, e the exponent of their f32 scale operand (the last; an
 /// exponent of 255 is a NaN scale): conversions from 8-bit floats multiply by it, conversions to them divide.
+/// DPP reads src0 from another lane and masks the write; CDNA4 limits DPP to row_newbcast for 64-bit input data
+/// only, so gfx950's v_cvt_pk_f32_fp8/bf8 (a 32-bit input) take every DPP control.
 fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
     let bf8 = i.name.contains("bf8");
     let vop3 = i.format == Format::Vop3;
@@ -1768,20 +1845,20 @@ fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
                 "bfi.b32 {by}, {by}, {bx}, 8, 8; bfi.b32 {r}, {by}, {cur}, {}, 16",
                 if i.mods.op_sel >> 3 & 1 == 1 { 16 } else { 0 }
             ));
-            put_vector(em, i.dst, h, &r, Ty::B32, &e)
+            convert::put(em, i, i.dst, h, &r, Ty::B32, &e)
         };
         match i.name {
             "v_cvt_f32_fp8" | "v_cvt_f32_bf8" | "v_cvt_scalef32_f32_fp8" | "v_cvt_scalef32_f32_bf8" => {
-                let v = picked(em, 8, (i.mods.op_sel & 3) as u32)?;
+                let v = picked(em, 8, convert::src_byte(em, i))?;
                 let b = byte(em, &v, 0);
                 let f = from_fp8(em, &b, bf8);
                 let f = scale(em, f)?;
-                put_vector(em, i.dst, h, &f, Ty::F32, &e)?;
+                convert::put(em, i, i.dst, h, &f, Ty::F32, &e)?;
             }
             "v_cvt_pk_f32_fp8" | "v_cvt_pk_f32_bf8" | "v_cvt_scalef32_pk_f32_fp8" | "v_cvt_scalef32_pk_f32_bf8" => {
                 let out = pair(em)?;
                 for (k, f) in out.iter().enumerate() {
-                    put_vector(em, Operand::V(d + k as u16), h, f, Ty::F32, &e)?;
+                    convert::put(em, i, Operand::V(d + k as u16), h, f, Ty::F32, &e)?;
                 }
             }
             "v_cvt_scalef32_pk_f16_fp8"
@@ -1792,10 +1869,10 @@ fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
                 let r = em.t();
                 let ty = if i.name.contains("_pk_bf16_") { "bf16x2" } else { "f16x2" };
                 em.line(format!("cvt.rn.{ty}.f32 {r}, {}, {}", out[1], out[0]));
-                put_vector(em, i.dst, h, &r, Ty::B32, &e)?;
+                convert::put(em, i, i.dst, h, &r, Ty::B32, &e)?;
             }
             "v_cvt_pk_fp8_f32" | "v_cvt_pk_bf8_f32" | "v_cvt_scalef32_pk_fp8_f32" | "v_cvt_scalef32_pk_bf8_f32" => {
-                let (mut x, mut y) = (vsrc(em, i, 0, h, Ty::F32)?, vsrc(em, i, 1, h, Ty::F32)?);
+                let (mut x, mut y) = (convert::signed_f32(em, i, 0, h)?, convert::signed_f32(em, i, 1, h)?);
                 if i.name.contains("scalef32") {
                     let s = factor(em, 2)?;
                     (x, y) = (divide(em, &x, &s), divide(em, &y, &s));
@@ -1808,6 +1885,7 @@ fn fp8(em: &mut Em, i: &Inst) -> Result<()> {
             | "v_cvt_scalef32_pk_fp8_bf16"
             | "v_cvt_scalef32_pk_bf8_bf16" => {
                 let v = vsrc(em, i, 0, h, Ty::B32)?;
+                let v = convert::half_mods(em, i, v);
                 let bf16 = i.name.ends_with("bf16");
                 let s = factor(em, 1)?;
                 let (x, y) = (half_f32(em, &v, false, bf16, true), half_f32(em, &v, true, bf16, true));
@@ -1832,7 +1910,7 @@ fn from_fp4(em: &mut Em, c: &str) -> String {
 
 /// The E2M1 code of the f32 `x`, rounded to nearest even and saturated (to 6): the magnitude counts the boundaries
 /// it is past (ties to the even code: 0.25 to 0, 0.75 to 1, 1.25 to 1, 1.75 to 2, 2.5 to 2, 3.5 to 4, 5 to 4). A NaN
-/// is 0, with its sign.
+/// is the largest magnitude (7), with its sign, as in ROCm's model (amd_hip_ocp_host.hpp, E2M1 `nan()`).
 fn to_fp4(em: &mut Em, x: &str) -> String {
     let (a, c, k, p) = (em.t(), em.t(), em.t(), em.p());
     em.line(format!("abs.f32 {a}, {x}; mov.b32 {c}, 0"));
@@ -1847,6 +1925,7 @@ fn to_fp4(em: &mut Em, x: &str) -> String {
     ] {
         em.line(format!("setp.{at}.f32 {p}, {a}, {bound}; selp.u32 {k}, 1, 0, {p}; add.u32 {c}, {c}, {k}"));
     }
+    em.line(format!("setp.nan.f32 {p}, {x}, {x}; @{p} mov.b32 {c}, 7"));
     em.line(format!("shr.u32 {k}, {x}, 28; and.b32 {k}, {k}, 8; or.b32 {c}, {c}, {k}"));
     c
 }
@@ -1865,12 +1944,12 @@ fn fp4(em: &mut Em, i: &Inst) -> Result<()> {
         };
         if i.name.starts_with("v_cvt_scalef32_pk_fp4_") {
             let (x, y, s) = if i.name.ends_with("_f32") {
-                (vsrc(em, i, 0, h, Ty::F32)?, vsrc(em, i, 1, h, Ty::F32)?, factor(em, 2)?)
+                (convert::signed_f32(em, i, 0, h)?, convert::signed_f32(em, i, 1, h)?, factor(em, 2)?)
             } else {
                 let v = vsrc(em, i, 0, h, Ty::B32)?;
+                let v = convert::half_mods(em, i, v);
                 let bf16 = i.name.ends_with("bf16");
-                // A NaN's sign is dropped here (unlike `fp8`'s), so a negative NaN becomes +0.
-                (half_f32(em, &v, false, bf16, false), half_f32(em, &v, true, bf16, false), factor(em, 1)?)
+                (half_f32(em, &v, false, bf16, true), half_f32(em, &v, true, bf16, true), factor(em, 1)?)
             };
             let (x, y) = (divide(em, &x, &s), divide(em, &y, &s));
             let (cx, cy) = (to_fp4(em, &x), to_fp4(em, &y));
@@ -1973,6 +2052,10 @@ fn carry(em: &mut Em, i: &Inst) -> Result<()> {
             em.line(format!("add.u64 {wa}, {wa}, {wb}; setp.gt.u64 {c}, {wa}, 0xFFFFFFFF"));
         }
         em.line(format!("cvt.u32.u64 {d}, {wa}"));
+        // Clamp saturates in the unsigned 32-bit domain (CDNA4 ISA: "Supports saturation"); the carry is kept.
+        if i.mods.clamp && i.format == Format::Vop3 || i.mods.sdwa.is_some_and(|w| w >> 13 & 1 == 1) {
+            em.line(format!("@{c} mov.b32 {d}, {}", if sub { 0 } else { u32::MAX }));
+        }
         let e = em.exec(h);
         if extended {
             vput(em, i, h, &d, Ty::U32, &e)?;
@@ -2162,7 +2245,7 @@ fn class(em: &mut Em, a: &str, mask: &str, ty: Ty, out: &str) {
 /// 4-7 src0); 8-11 replicate a sign bit (src1 bit 15, 31, src0 bit 15, 31), 12 is 0x00 and above is 0xFF.
 fn perm(em: &mut Em, i: &Inst) -> Result<()> {
     for h in 0..em.halves {
-        let a = src32(em, i.src[0], h, Ty::B32)?;
+        let a = vsrc(em, i, 0, h, Ty::B32)?;
         let b = src32(em, i.src[1], h, Ty::B32)?;
         let c = src32(em, i.src[2], h, Ty::B32)?;
         let (d, sel, byte, sign, p) = (em.t(), em.t(), em.t(), em.t(), em.p());
@@ -2176,7 +2259,7 @@ fn perm(em: &mut Em, i: &Inst) -> Result<()> {
             em.line(format!("shl.b32 {byte}, {byte}, {}; or.b32 {d}, {d}, {byte}", 8 * k));
         }
         let e = em.exec(h);
-        put_vector(em, i.dst, h, &d, Ty::B32, &e)?;
+        vput(em, i, h, &d, Ty::B32, &e)?;
     }
     Ok(())
 }
@@ -2289,8 +2372,19 @@ fn dot(em: &mut Em, i: &Inst) -> Result<()> {
     let signed = elem.starts_with('i');
     for h in 0..em.halves {
         let ty = if result == "f32" { Ty::F32 } else { Ty::B32 };
-        let a = src32(em, i.src[0], h, Ty::B32)?;
-        let b = src32(em, i.src[1], h, Ty::B32)?;
+        let (mut a, mut b) = (vsrc(em, i, 0, h, Ty::B32)?, vsrc(em, i, 1, h, Ty::B32)?);
+        if let (Some(w), false, "f16" | "bf16", false) = (i.mods.dpp, i.mods.dpp8, elem, i.format == Format::Vop3p) {
+            // DPP abs / neg of a packed source act on both halves, as for v_pk_fmac_f16.
+            for (v, k) in [(&mut a, 0), (&mut b, 1)] {
+                let (abs, neg) = (w >> (21 + 2 * k) & 1 == 1, w >> (20 + 2 * k) & 1 == 1);
+                if abs || neg {
+                    let t = em.t();
+                    em.line(format!("and.b32 {t}, {v}, {}", if abs { "0x7FFF7FFF" } else { "0xFFFFFFFF" }));
+                    em.line(format!("xor.b32 {t}, {t}, {}", if neg { "0x80008000" } else { "0" }));
+                    *v = t;
+                }
+            }
+        }
         let c = if acc_dst { src(em, i.dst, h, ty)? } else { src32(em, i.src[2], h, ty)? };
         let d = em.t();
         match elem {
@@ -2339,7 +2433,7 @@ fn dot(em: &mut Em, i: &Inst) -> Result<()> {
             }
         }
         let e = em.exec(h);
-        put_vector(em, i.dst, h, &d, Ty::B32, &e)?;
+        vput(em, i, h, &d, Ty::B32, &e)?;
     }
     Ok(())
 }
@@ -2574,9 +2668,9 @@ fn access_half(em: &mut Em, i: &Inst, acc: Access, space: &str, a: &str, e: &str
 }
 
 /// Where half `h`'s lane writes the `dwords` dwords of a load to LDS: M0[17:0] + `offset` + 4 x dwords x lane (the
-/// lane in the wave), `%ldsbase` added.
+/// lane in the wave; 16 bytes a lane for 3 dwords, as the ISA says), `%ldsbase` added.
 fn lds_destination(em: &mut Em, offset: i32, dwords: usize, h: usize) -> String {
-    let l = em.t();
+    let (l, dwords) = (em.t(), dwords.next_power_of_two());
     em.line(format!(
         "and.b32 {l}, %s{M0}, 0x3FFFF; add.u32 {l}, {l}, %ldsbase; add.u32 {l}, {l}, {offset}; mad.lo.u32 {l}, %lane, {}, {l}",
         4 * dwords
@@ -2595,12 +2689,15 @@ fn lds_address(em: &mut Em, addr: u16, h: usize) -> String {
     a
 }
 
-/// A global load to LDS (`global_load_lds_*`): each active lane's dwords (a narrower element extended to one) go to
-/// LDS at M0[17:0] + the offset + 4 x dwords x lane, the offset added to the global address too.
+/// A global or scratch load to LDS (`global_load_lds_*`, `scratch_load_lds_*`): each active lane's dwords (a
+/// narrower element extended to one) go to LDS at M0[17:0] + the offset + 4 x dwords x lane, the offset added to the
+/// memory address too.
 fn load_to_lds(em: &mut Em, i: &Inst) -> Result<()> {
-    let Some(acc) = access(i.name).filter(|a| a.load && i.format == Format::Global) else {
+    let Some(acc) = access(i.name).filter(|a| a.load && i.format != Format::Flat) else {
         return unsupported("load to LDS");
     };
+    let from = if i.format == Format::Scratch { ".local" } else { ".global" };
+    em.uses_scratch |= i.format == Format::Scratch;
     let n = acc.n;
     for h in 0..em.halves {
         let a = address(em, i, h)?;
@@ -2621,7 +2718,7 @@ fn load_to_lds(em: &mut Em, i: &Inst) -> Result<()> {
         for (c, p) in inside.iter().enumerate() {
             let t = em.t();
             em.line(format!("mov.b32 {t}, 0"));
-            mem_access(em, &e, ".global", &a, 4 * c as i32, &t, acc.ty, true);
+            mem_access(em, &e, from, &a, 4 * c as i32, &t, acc.ty, true);
             em.line(format!("@{p} st{space}.b32 [{l}+{}], {t}", 4 * c));
         }
     }
@@ -2638,11 +2735,14 @@ fn flat_apertures(em: &mut Em, i: &Inst, acc: Access) -> Result<()> {
         let e = em.exec(h);
         let (hi, lo, sh, pr, sg, pg) = (em.t(), em.t(), em.p(), em.p(), em.d(), em.d());
         em.line(format!("mov.b64 {{{lo}, {hi}}}, {a}"));
+        // gfx1250's private addresses carry the lane in bits 52-56 (wave64: 51-56), which select its own scratch
+        // (LLVM's addrspacecast with globally addressable scratch); here every lane's are its own.
         em.line(format!(
-            "setp.eq.u32 {sh}, {hi}, {}; setp.eq.u32 {pr}, {hi}, {}",
+            "setp.eq.u32 {sh}, {hi}, {}; and.b32 {lo}, {hi}, 0xFE07FFFF; setp.eq.u32 {pr}, {lo}, {}",
             crate::SHARED_APERTURE >> 32,
             crate::PRIVATE_APERTURE >> 32
         ));
+        em.line(format!("mov.b64 {{{lo}, {hi}}}, {a}"));
         em.line(format!("add.u32 {hi}, %ldsbase, {lo}"));
         match em.lds_at(&hi) {
             (".shared", _) => em.line(format!("cvt.u64.u32 {sg}, {hi}; cvta.shared.u64 {sg}, {sg}")),
@@ -2677,9 +2777,10 @@ fn atomic(em: &mut Em, i: &Inst, space: &str, address: &mut AtomicAddress) -> Re
         "pk_add_bf16" => float("bf16x2"),
         "max_f64" => float("max.f64"),
         "min_f64" => float("min.f64"),
-        _ => match integer_atomic(base, wide) {
-            Some(op) => op,
-            None => return unsupported("atomic"),
+        _ => match (integer_atomic(base, wide), memory::rmw(base, wide)) {
+            (Some(op), _) => op,
+            (None, Some((op, wide, _))) => return memory::atomic(em, i, space, address, op, wide),
+            (None, None) => return unsupported("atomic"),
         },
     };
     let returns = i.mods.cache & 1 == 1;
@@ -2734,6 +2835,9 @@ fn atomic(em: &mut Em, i: &Inst, space: &str, address: &mut AtomicAddress) -> Re
 fn ds(em: &mut Em, i: &Inst) -> Result<()> {
     let (off0, off1) = (i.imm & 0xff, (i.imm >> 8) & 0xff);
     let Operand::V(addr) = i.src[0] else { return unsupported("LDS address") };
+    if memory::ds(em, i, addr)? {
+        return Ok(());
+    }
     if let Some(op) = ds_atomic_op(i.name) {
         return ds_atomic(em, i, addr, op);
     }
@@ -2796,7 +2900,7 @@ fn ds(em: &mut Em, i: &Inst) -> Result<()> {
         "ds_write2_b64" => (2, "b32", vec![off0 * 8, off1 * 8], false),
         "ds_write2st64_b32" => (1, "b32", vec![off0 * 256, off1 * 256], false),
         "ds_write2st64_b64" => (2, "b32", vec![off0 * 512, off1 * 512], false),
-        "ds_bpermute_b32" | "ds_permute_b32" => return permute(em, i),
+        "ds_bpermute_b32" | "ds_bpermute_fi_b32" => return permute(em, i),
         "ds_swizzle_b32" => return swizzle(em, i),
         "ds_read_b64_tr_b16" | "ds_load_tr16_b64" => return transpose_read(em, i, addr, 16, 64),
         "ds_read_b64_tr_b8" | "ds_load_tr8_b64" => return transpose_read(em, i, addr, 8, 64),
@@ -3132,12 +3236,9 @@ fn mem_access(em: &mut Em, exec: &str, space: &str, addr: &str, off: i32, reg: &
     }
 }
 
-/// `ds_bpermute_b32`: each lane reads `data0` of lane `(addr + offset) / 4 % 64`. (`ds_permute_b32`, the push
-/// version, writes instead; with all lanes active it is the inverse permutation.)
+/// `ds_bpermute_b32`: each lane reads `data0` of lane `(addr + offset) / 4 % 64`, 0 if that lane is inactive;
+/// `ds_bpermute_fi_b32` reads inactive lanes too.
 fn permute(em: &mut Em, i: &Inst) -> Result<()> {
-    if i.name == "ds_permute_b32" {
-        return unsupported("ds_permute_b32");
-    }
     let (Operand::V(addr), Operand::V(data)) = (i.src[0], i.src[1]) else { return unsupported("permute operands") };
     let vals: Vec<String> = (0..em.halves).map(|h| em.v(data, h)).collect();
     for h in 0..em.halves {
@@ -3146,6 +3247,10 @@ fn permute(em: &mut Em, i: &Inst) -> Result<()> {
         em.line(format!("add.u32 {l}, {av}, {}; shr.u32 {l}, {l}, 2; and.b32 {l}, {l}, {}", i.imm, 32 * em.halves - 1));
         // Inactive lanes read but do not write.
         let a = gather(em, &vals, &l);
+        if i.name == "ds_bpermute_b32" {
+            let p = memory::lane_active(em, &l);
+            em.line(format!("@!{p} mov.b32 {a}, 0"));
+        }
         let e = em.exec(h);
         put_vector(em, i.dst, h, &a, Ty::B32, &e)?;
     }
@@ -3190,21 +3295,6 @@ pub(crate) fn hwreg(simm: i32) -> (u32, u32, u32, u32) {
     let simm = simm as u32 & 0xffff;
     let (id, offset, size) = (simm & 0x3f, simm >> 6 & 0x1f, (simm >> 11 & 0x1f) + 1);
     (id, offset, size, (((1u64 << size) - 1) << offset) as u32)
-}
-
-/// A hardware register write, from an immediate: MODE's denormal fields (bits 7:4) and a round-to-nearest rounding
-/// field (3:0), kept in `Em::mode` for `s_getreg`. Translated code keeps denormals whatever these fields say (PTX
-/// without `.ftz`), which is what the code that sets them asks for (`s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2),
-/// 3`: f32 denormals kept). Other registers, fields and rounding modes are not modelled.
-fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
-    let (id, offset, size, field) = hwreg(i.imm);
-    let Operand::Lit(v) = i.src[0] else { return unsupported("hardware register write from a register") };
-    let mode = (em.mode & !field) | (v << offset & field);
-    if id != 1 || field & !0xFF != 0 || mode & 0xF != 0 {
-        return unsupported(format!("hardware register {id} write of bits {offset}..{}", offset + size));
-    }
-    em.mode = mode;
-    Ok(())
 }
 
 #[cfg(test)]

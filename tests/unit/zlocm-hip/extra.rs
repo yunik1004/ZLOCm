@@ -41,3 +41,13 @@ fn registered_functions_go_with_their_binary() {
         assert!(!has(&REGISTRY.lock().unwrap()));
     }
 }
+
+#[test]
+fn command_names_are_amds() {
+    let name = |op| unsafe { std::ffi::CStr::from_ptr(hipGetCmdName(op)) }.to_str().unwrap();
+    assert_eq!(name(0x11F0), "KernelExecution");
+    assert_eq!(name(0x1203), "CopyDeviceToDevice2D");
+    assert_eq!(name(0x4501), "StreamWait");
+    assert_eq!(name(0), "InternalMarker");
+    assert_eq!(name(7), "Unknown command kind");
+}

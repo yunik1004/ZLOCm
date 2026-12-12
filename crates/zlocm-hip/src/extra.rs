@@ -5,7 +5,7 @@
 //! Not exported: `__gnu_f2h_ieee` and `__gnu_h2f_ieee`. Rust's compiler_builtins defines both hidden, which wins at
 //! link time, and no binary in the ROCm 7.2.4 image imports them from libamdhip64.
 
-use crate::entry::{call, unimplemented};
+use crate::entry::call;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::Mutex;
@@ -86,16 +86,23 @@ pub unsafe extern "C" fn __hipRegisterVar(
 /// Called by hipcc-generated code only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipRegisterManagedVar(
-    _hip_module: *mut c_void,
-    _pointer: *mut *mut c_void,
-    _init_value: *mut c_void,
-    _name: *const c_char,
-    _size: usize,
+    hip_module: *mut c_void,
+    pointer: *mut *mut c_void,
+    init_value: *mut c_void,
+    name: *const c_char,
+    size: usize,
     _align: c_uint,
 ) {
-    unimplemented::<()>("__hipRegisterManagedVar")
+    call("__hipRegisterManagedVar", || {
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        // SAFETY: hipcc's pointer variable and initial value of `size` bytes, which live as long as the binary.
+        unsafe { crate::managed::register(hip_module as usize, pointer, init_value, name, size) }
+    })
 }
 
+/// A surface reference: AMD's runtime records it for the texture-reference functions, which refuse every use on
+/// these devices (they have no image instructions), so there is nothing to record.
+///
 /// # Safety
 /// Called by hipcc-generated code only.
 #[unsafe(no_mangle)]
@@ -107,9 +114,11 @@ pub unsafe extern "C" fn __hipRegisterSurface(
     _type: c_int,
     _ext: c_int,
 ) {
-    unimplemented::<()>("__hipRegisterSurface")
+    call("__hipRegisterSurface", || ())
 }
 
+/// A texture reference: as `__hipRegisterSurface`.
+///
 /// # Safety
 /// Called by hipcc-generated code only.
 #[unsafe(no_mangle)]
@@ -123,7 +132,7 @@ pub unsafe extern "C" fn __hipRegisterTexture(
     _norm: c_int,
     _ext: c_int,
 ) {
-    unimplemented::<()>("__hipRegisterTexture")
+    call("__hipRegisterTexture", || ())
 }
 
 /// # Safety
@@ -135,6 +144,7 @@ pub unsafe extern "C" fn __hipUnregisterFatBinary(modules: *mut *mut c_void) {
         r.functions.retain(|(m, _, _)| *m != modules as usize);
         r.vars.retain(|(m, _, _)| *m != modules as usize);
         drop(r);
+        crate::managed::unregister(modules as usize);
         crate::kernel::Program::forget(modules as usize);
         if !modules.is_null() {
             drop(unsafe { Box::from_raw(modules) });
@@ -210,9 +220,47 @@ pub extern "C" fn amd_dbgapi_get_git_hash() -> *const c_char {
     c"zlocm".as_ptr()
 }
 
+/// The name of a command kind of AMD's runtime (`amd::activity_prof::getOclCommandKindString`: OpenCL's
+/// `cl_command_type` values and ROCclr's stream wait and write).
 #[unsafe(no_mangle)]
-pub extern "C" fn hipGetCmdName(_op: c_uint) -> *const c_char {
-    unimplemented("hipGetCmdName")
+pub extern "C" fn hipGetCmdName(op: c_uint) -> *const c_char {
+    let name = match op {
+        0 => c"InternalMarker",
+        0x11FE => c"Marker",
+        0x11F0 => c"KernelExecution",
+        0x11F3 => c"CopyDeviceToHost",
+        0x11F4 => c"CopyHostToDevice",
+        0x11F5 => c"CopyDeviceToDevice",
+        0x1201 => c"CopyDeviceToHost2D",
+        0x1202 => c"CopyHostToDevice2D",
+        0x1203 => c"CopyDeviceToDevice2D",
+        0x1207 => c"FillBuffer",
+        0x11F1 => c"Task",
+        0x11F2 => c"NativeKernel",
+        0x11F6 => c"ReadImage",
+        0x11F7 => c"WriteImage",
+        0x11F8 => c"CopyImage",
+        0x11F9 => c"CopyImageToBuffer",
+        0x11FA => c"CopyBufferToImage",
+        0x11FB => c"MapBuffer",
+        0x11FC => c"MapImage",
+        0x11FD => c"UnmapMemObject",
+        0x11FF => c"AcquireGLObjects",
+        0x1200 => c"ReleaseGLObjects",
+        0x1204 => c"User",
+        0x1205 => c"Barrier",
+        0x1206 => c"MigrateMemObjects",
+        0x1208 => c"FillImage",
+        0x1209 => c"SvmFree",
+        0x120A => c"SvmMemcpy",
+        0x120B => c"SvmMemFill",
+        0x120C => c"SvmMap",
+        0x120D => c"SvmUnmap",
+        0x4501 => c"StreamWait",
+        0x4502 => c"StreamWrite",
+        _ => c"Unknown command kind",
+    };
+    name.as_ptr()
 }
 
 /// `hipDeviceProp_t` as ROCm before 6.0 laid it out (hip_deprecated.h), for binaries built against it.

@@ -722,7 +722,7 @@ pub static SMEM: [&str; 64] = [
     "",
     "",
     "",
-    "",
+    "s_dcache_inv",
     "s_atc_probe",
     "s_atc_probe_buffer",
     "s_prefetch_inst",
