@@ -142,9 +142,10 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     p.maxThreadsDim = [1024, 1024, 1024];
     p.maxGridSize = [i32::MAX, 65536, 65536];
     p.maxThreadsPerMultiProcessor = 2048;
-    p.maxBlocksPerMultiProcessor = 2;
-    p.regsPerBlock = 65536;
-    p.regsPerMultiprocessor = 65536;
+    // As AMD's runtime counts them: a wave a block; registers of a SIMD's VGPRs times 4 SIMDs times the lanes.
+    p.maxBlocksPerMultiProcessor = p.maxThreadsPerMultiProcessor / p.warpSize;
+    p.regsPerBlock = (profile.vgprs * 4 * profile.wave_size) as c_int;
+    p.regsPerMultiprocessor = p.regsPerBlock;
     let (major, minor) = arch_version(profile.name);
     (p.major, p.minor) = (major, minor);
     p.arch.set_hasGlobalInt32Atomics(1);
@@ -158,13 +159,12 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     p.arch.set_hasWarpVote(1);
     p.arch.set_hasWarpBallot(1);
     p.arch.set_hasWarpShuffle(1);
-    p.arch.set_hasFunnelShift(1);
     p.arch.set_hasThreadFenceSystem(1);
-    p.arch.set_hasSyncThreadsExt(1);
     p.arch.set_has3dGrid(1);
     // The GPU underneath.
     p.clockRate = a(attr::CLOCK_RATE)?;
-    p.clockInstructionRate = p.clockRate;
+    // AMD's runtime reports a 1 GHz instruction timestamp.
+    p.clockInstructionRate = 1_000_000;
     p.memoryClockRate = a(attr::MEMORY_CLOCK_RATE)?;
     p.memoryBusWidth = a(attr::GLOBAL_MEMORY_BUS_WIDTH)?;
     p.l2CacheSize = a(attr::L2_CACHE_SIZE)?;
@@ -186,6 +186,29 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     p.hostRegisterSupported = 1;
     p.memoryPoolsSupported = 1;
     p.cooperativeLaunch = 1;
+    p.cooperativeMultiDeviceLaunch = 1;
+    p.cooperativeMultiDeviceUnmatchedFunc = 1;
+    p.cooperativeMultiDeviceUnmatchedGridDim = 1;
+    p.cooperativeMultiDeviceUnmatchedBlockDim = 1;
+    p.cooperativeMultiDeviceUnmatchedSharedMem = 1;
+    p.deviceOverlap = (p.asyncEngineCount > 0) as c_int;
+    p.ipcEventSupported = 1;
+    p.globalL1CacheSupported = 1;
+    p.localL1CacheSupported = 1;
+    p.isLargeBar = 1;
+    p.multiGpuBoardGroupID = p.pciDeviceID;
+    // Memory: what CUDA does with it, which is what zlocm's memory functions do.
+    p.integrated = a(attr::INTEGRATED)?;
+    p.kernelExecTimeoutEnabled = a(attr::KERNEL_EXEC_TIMEOUT)?;
+    p.hostNativeAtomicSupported = a(attr::HOST_NATIVE_ATOMIC_SUPPORTED)?;
+    p.concurrentManagedAccess = a(attr::CONCURRENT_MANAGED_ACCESS)?;
+    p.directManagedMemAccessFromHost = a(attr::DIRECT_MANAGED_MEM_ACCESS_FROM_HOST)?;
+    p.pageableMemoryAccess = a(attr::PAGEABLE_MEMORY_ACCESS)?;
+    p.pageableMemoryAccessUsesHostPageTables = a(attr::PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES)?;
+    p.canUseHostPointerForRegisteredMem = a(attr::CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)?;
+    p.memoryPoolSupportedHandleTypes = a(attr::MEMPOOL_SUPPORTED_HANDLE_TYPES)? as c_uint;
+    // Texture and surface limits stay 0: these devices have no image instructions. Preemption, persisting L2,
+    // access-policy windows, reserved shared memory and the precision ratio are 0 as AMD's runtime reports them.
     Ok(p)
 }
 
@@ -202,53 +225,110 @@ pub fn hipGetDevicePropertiesR0600(prop: Option<&mut hipDeviceProp_tR0600>, devi
     hipSuccess
 }
 
+/// Answers as AMD's runtime does, each attribute from the device's properties or from what zlocm does; attributes
+/// AMD's runtime does not answer (layered and cubemap texture sizes, the LUID, the HDP flush registers zlocm has no
+/// equivalent of, unused numbers) are `hipErrorInvalidValue`, as there.
 pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t, deviceId: c_int) -> hipError_t {
     let Some(pi) = pi else { return hipErrorInvalidValue };
     let p = tri!(properties(deviceId));
+    let device = &ctx::profile().device;
+    let clamp = |x: usize| x.min(i32::MAX as usize) as c_int;
     let v = match attr {
-        hipDeviceAttributeEccEnabled => p.ECCEnabled,
+        hipDeviceAttributeMaxThreadsPerBlock => p.maxThreadsPerBlock,
         hipDeviceAttributeAsyncEngineCount => p.asyncEngineCount,
-        hipDeviceAttributeCanMapHostMemory => p.canMapHostMemory,
-        hipDeviceAttributeCanUseHostPointerForRegisteredMem => 1,
-        hipDeviceAttributeClockRate | hipDeviceAttributeWallClockRate => p.clockRate,
-        hipDeviceAttributeComputeMode => p.computeMode,
-        hipDeviceAttributeConcurrentKernels => p.concurrentKernels,
-        hipDeviceAttributeCooperativeLaunch => p.cooperativeLaunch,
-        hipDeviceAttributeL2CacheSize => p.l2CacheSize,
-        hipDeviceAttributeComputeCapabilityMajor => p.major,
-        hipDeviceAttributeComputeCapabilityMinor => p.minor,
-        hipDeviceAttributeManagedMemory => p.managedMemory,
-        hipDeviceAttributeMaxBlocksPerMultiProcessor => p.maxBlocksPerMultiProcessor,
         hipDeviceAttributeMaxBlockDimX => p.maxThreadsDim[0],
         hipDeviceAttributeMaxBlockDimY => p.maxThreadsDim[1],
         hipDeviceAttributeMaxBlockDimZ => p.maxThreadsDim[2],
         hipDeviceAttributeMaxGridDimX => p.maxGridSize[0],
         hipDeviceAttributeMaxGridDimY => p.maxGridSize[1],
         hipDeviceAttributeMaxGridDimZ => p.maxGridSize[2],
-        hipDeviceAttributeMaxThreadsPerBlock => p.maxThreadsPerBlock,
-        hipDeviceAttributeMaxThreadsPerMultiProcessor => p.maxThreadsPerMultiProcessor,
-        hipDeviceAttributeMaxPitch => p.memPitch as c_int,
-        hipDeviceAttributeMemoryBusWidth => p.memoryBusWidth,
+        hipDeviceAttributeMaxSurface1D => p.maxSurface1D,
+        hipDeviceAttributeMaxSharedMemoryPerBlock => clamp(p.sharedMemPerBlock),
+        hipDeviceAttributeSharedMemPerBlockOptin => clamp(p.sharedMemPerBlockOptin),
+        hipDeviceAttributeSharedMemPerMultiprocessor => clamp(p.sharedMemPerMultiprocessor),
+        hipDeviceAttributeStreamPrioritiesSupported => p.streamPrioritiesSupported,
+        hipDeviceAttributeSurfaceAlignment => clamp(p.surfaceAlignment),
+        hipDeviceAttributeTotalConstantMemory => clamp(p.totalConstMem),
+        hipDeviceAttributeTotalGlobalMem => clamp(p.totalGlobalMem),
+        hipDeviceAttributeWarpSize => p.warpSize,
+        hipDeviceAttributeMaxRegistersPerBlock => p.regsPerBlock,
+        hipDeviceAttributeClockRate => p.clockRate,
+        // s_memrealtime's clock (crates/zlocm-ptx), in kHz.
+        hipDeviceAttributeWallClockRate => 100_000,
         hipDeviceAttributeMemoryClockRate => p.memoryClockRate,
-        hipDeviceAttributeMultiprocessorCount => p.multiProcessorCount,
+        hipDeviceAttributeMemoryBusWidth => p.memoryBusWidth,
+        hipDeviceAttributeMultiprocessorCount | hipDeviceAttributePhysicalMultiProcessorCount => p.multiProcessorCount,
+        hipDeviceAttributeComputeMode => p.computeMode,
+        hipDeviceAttributeComputePreemptionSupported => p.computePreemptionSupported,
+        hipDeviceAttributeL2CacheSize => p.l2CacheSize,
+        hipDeviceAttributeLocalL1CacheSupported => p.localL1CacheSupported,
+        hipDeviceAttributeLuidDeviceNodeMask => p.luidDeviceNodeMask as c_int,
+        hipDeviceAttributeMaxThreadsPerMultiProcessor => p.maxThreadsPerMultiProcessor,
+        hipDeviceAttributeComputeCapabilityMajor => p.major,
+        hipDeviceAttributeComputeCapabilityMinor => p.minor,
+        hipDeviceAttributeMultiGpuBoardGroupID => p.multiGpuBoardGroupID,
         hipDeviceAttributePciBusId => p.pciBusID,
+        hipDeviceAttributeConcurrentKernels => p.concurrentKernels,
         hipDeviceAttributePciDeviceId => p.pciDeviceID,
         hipDeviceAttributePciDomainID => p.pciDomainID,
-        hipDeviceAttributeMaxRegistersPerBlock => p.regsPerBlock,
-        hipDeviceAttributeMaxSharedMemoryPerBlock => p.sharedMemPerBlock as c_int,
-        hipDeviceAttributeSharedMemPerBlockOptin => p.sharedMemPerBlockOptin as c_int,
-        hipDeviceAttributeMaxSharedMemoryPerMultiprocessor => p.maxSharedMemoryPerMultiProcessor as c_int,
-        hipDeviceAttributeStreamPrioritiesSupported => p.streamPrioritiesSupported,
-        hipDeviceAttributeTotalConstantMemory => p.totalConstMem as c_int,
-        hipDeviceAttributeUnifiedAddressing => p.unifiedAddressing,
-        hipDeviceAttributeWarpSize => p.warpSize,
-        hipDeviceAttributeMemoryPoolsSupported => p.memoryPoolsSupported,
+        hipDeviceAttributePciChipId => device.pci_chip_id.unwrap_or(0) as c_int,
+        hipDeviceAttributePersistingL2CacheMaxSize => p.persistingL2CacheMaxSize,
+        hipDeviceAttributeMaxRegistersPerMultiprocessor => p.regsPerMultiprocessor,
+        hipDeviceAttributeReservedSharedMemPerBlock => clamp(p.reservedSharedMemPerBlock),
+        hipDeviceAttributeMaxSharedMemoryPerMultiprocessor => clamp(p.maxSharedMemoryPerMultiProcessor),
+        hipDeviceAttributeIsMultiGpuBoard => p.isMultiGpuBoard,
+        hipDeviceAttributeCooperativeLaunch => p.cooperativeLaunch,
+        hipDeviceAttributeHostRegisterSupported => 1,
+        hipDeviceAttributeDeviceOverlap => p.deviceOverlap,
+        hipDeviceAttributeCooperativeMultiDeviceLaunch => p.cooperativeMultiDeviceLaunch,
         hipDeviceAttributeIntegrated => p.integrated,
+        hipDeviceAttributeMaxTexture1DWidth => p.maxTexture1D,
+        hipDeviceAttributeMaxTexture1DLinear => p.maxTexture1DLinear,
+        hipDeviceAttributeMaxTexture1DMipmap => p.maxTexture1DMipmap,
+        hipDeviceAttributeMaxTextureCubemap => p.maxTextureCubemap,
+        hipDeviceAttributeMaxTexture2DWidth => p.maxTexture2D[0],
+        hipDeviceAttributeMaxTexture2DHeight => p.maxTexture2D[1],
+        hipDeviceAttributeMaxTexture3DWidth => p.maxTexture3D[0],
+        hipDeviceAttributeMaxTexture3DHeight => p.maxTexture3D[1],
+        hipDeviceAttributeMaxTexture3DDepth => p.maxTexture3D[2],
+        hipDeviceAttributeMaxPitch => clamp(p.memPitch),
+        hipDeviceAttributeTextureAlignment => clamp(p.textureAlignment),
+        hipDeviceAttributeTexturePitchAlignment => clamp(p.texturePitchAlignment),
+        hipDeviceAttributeKernelExecTimeout => p.kernelExecTimeoutEnabled,
+        hipDeviceAttributeCanMapHostMemory => p.canMapHostMemory,
+        hipDeviceAttributeCanUseHostPointerForRegisteredMem => p.canUseHostPointerForRegisteredMem,
+        hipDeviceAttributeEccEnabled => p.ECCEnabled,
+        hipDeviceAttributeCooperativeMultiDeviceUnmatchedFunc => p.cooperativeMultiDeviceUnmatchedFunc,
+        hipDeviceAttributeCooperativeMultiDeviceUnmatchedGridDim => p.cooperativeMultiDeviceUnmatchedGridDim,
+        hipDeviceAttributeCooperativeMultiDeviceUnmatchedBlockDim => p.cooperativeMultiDeviceUnmatchedBlockDim,
+        hipDeviceAttributeCooperativeMultiDeviceUnmatchedSharedMem => p.cooperativeMultiDeviceUnmatchedSharedMem,
+        hipDeviceAttributeAsicRevision => p.asicRevision,
+        hipDeviceAttributeManagedMemory => p.managedMemory,
+        hipDeviceAttributeMaxBlocksPerMultiProcessor => p.maxBlocksPerMultiProcessor,
+        hipDeviceAttributeDirectManagedMemAccessFromHost => p.directManagedMemAccessFromHost,
+        hipDeviceAttributeGlobalL1CacheSupported => p.globalL1CacheSupported,
+        hipDeviceAttributeHostNativeAtomicSupported => p.hostNativeAtomicSupported,
+        hipDeviceAttributeConcurrentManagedAccess => p.concurrentManagedAccess,
+        hipDeviceAttributePageableMemoryAccess => p.pageableMemoryAccess,
+        hipDeviceAttributePageableMemoryAccessUsesHostPageTables => p.pageableMemoryAccessUsesHostPageTables,
+        hipDeviceAttributeIsLargeBar => p.isLargeBar,
+        hipDeviceAttributeUnifiedAddressing => 1,
+        // hipStreamWaitValue* and hipStreamWriteValue* run on CUDA's stream memory operations.
+        hipDeviceAttributeCanUseStreamWaitValue => 1,
         // gfx950 and gfx1250 have no image instructions.
         hipDeviceAttributeImageSupport => 0,
-        _ => {
-            return crate::entry::unimplemented(&format!("hipDeviceGetAttribute({attr})"));
+        // Fine-grained allocations (hipExtMallocWithFlags) are CUDA managed memory.
+        hipDeviceAttributeFineGrainSupport => 1,
+        hipDeviceAttributeMemoryPoolsSupported => p.memoryPoolsSupported,
+        hipDeviceAttributeMemoryPoolSupportedHandleTypes => p.memoryPoolSupportedHandleTypes as c_int,
+        hipDeviceAttributeVirtualMemoryManagementSupported => {
+            tri!(cuda_attr(deviceId, attr::VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED))
         }
+        hipDeviceAttributeAccessPolicyMaxWindowSize => p.accessPolicyMaxWindowSize,
+        hipDeviceAttributeNumberOfXccs => device.xccs.unwrap_or(1) as c_int,
+        hipDeviceAttributeMaxAvailableVgprsPerThread => ctx::profile().vgprs as c_int,
+        hipDeviceAttributeHostNumaId => cuda_attr(deviceId, attr::HOST_NUMA_ID).unwrap_or(-1),
+        _ => return hipErrorInvalidValue,
     };
     *pi = v;
     hipSuccess

@@ -45,7 +45,9 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
 
 ## Known gaps
 
-- `hipDeviceGetAttribute` answers about 40 attributes; others are reported unimplemented.
+- `hipDeviceGetAttribute` answers every attribute of ROCm 7.2.4 as AMD's runtime does (`hipErrorInvalidValue`
+  for the ones it does not answer either); memory capabilities are CUDA's, as zlocm's memory functions are.
+- MI455X's XCC count and PCI device ID are not known; gfx1250 devices report 1 and 0.
 - MI455X's compute unit count is not known; gfx1250 devices report 256.
 - Every HIP function the image's libraries import is implemented: strided, 3D and array copies, managed and
   virtual memory, pools, IPC, peer access, stream operations and capture, graphs, cooperative launches, external

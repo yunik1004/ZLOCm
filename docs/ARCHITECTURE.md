@@ -135,6 +135,9 @@ matrix ISA from which builtins compile, `EF_AMDGPU_MACH` from compiled objects.
 | matrix instructions | MFMA | WMMA |
 | `EF_AMDGPU_MACH` | 0x4f | 0x49 |
 | compute units | 256 | unknown (reported as 256) |
+| VGPRs a lane addresses (comgr's ISA metadata) | 512 | 1024 |
+| XCCs | 8 | unknown (reported as 1) |
+| PCI device ID (pci.ids) | 0x75a3 | unknown (reported as 0) |
 
 ## The kernel path
 

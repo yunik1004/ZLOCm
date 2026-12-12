@@ -30,8 +30,31 @@ pub unsafe fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> hipError_t {
     hipSuccess
 }
 
-pub unsafe fn hipExtMallocWithFlags(ptr: *mut *mut c_void, sizeBytes: usize, _flags: c_uint) -> hipError_t {
-    unsafe { hipMalloc(ptr, sizeBytes) }
+/// Fine-grained memory (hipDeviceMallocFinegrained, the uncached form that includes its bit, signal memory), which
+/// the host sees coherently and system-scope atomics work on, is CUDA's managed memory; other flags allocate as
+/// hipMalloc does.
+pub unsafe fn hipExtMallocWithFlags(ptr: *mut *mut c_void, sizeBytes: usize, flags: c_uint) -> hipError_t {
+    let known =
+        hipDeviceMallocFinegrained | hipMallocSignalMemory | hipDeviceMallocUncached | hipDeviceMallocContiguous;
+    if flags & !known != 0 {
+        return hipErrorInvalidValue;
+    }
+    if flags & (hipDeviceMallocFinegrained | hipMallocSignalMemory) == 0 {
+        return unsafe { hipMalloc(ptr, sizeBytes) };
+    }
+    if ptr.is_null() {
+        return hipErrorInvalidValue;
+    }
+    if sizeBytes == 0 {
+        unsafe { ptr.write(std::ptr::null_mut()) };
+        return hipSuccess;
+    }
+    let d = tri!(ctx::bind());
+    let mut p = 0;
+    // CU_MEM_ATTACH_GLOBAL: any stream and the host may reach it.
+    cu!((d.cuMemAllocManaged)(&mut p, sizeBytes, 1));
+    unsafe { ptr.write(p as usize as *mut c_void) };
+    hipSuccess
 }
 
 pub unsafe fn hipFree(ptr: *mut c_void) -> hipError_t {

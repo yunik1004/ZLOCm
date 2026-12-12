@@ -483,3 +483,85 @@ fn textures_are_not_supported_as_on_amd() {
     assert_eq!(unsafe { hipDestroyTextureObject(std::ptr::null_mut()) }, hipSuccess);
     assert_eq!(unsafe { hipDestroySurfaceObject(std::ptr::null_mut()) }, hipSuccess);
 }
+
+/// Every attribute of ROCm 7.2.4's `hipDeviceAttribute_t` is answered as AMD's runtime answers it: a value, or
+/// `hipErrorInvalidValue` for the ones AMD's runtime does not answer either.
+#[test]
+fn device_attributes_answer_as_amd() {
+    if !have_device() {
+        return;
+    }
+    let get = |a: hipDeviceAttribute_t| {
+        let mut v = -7;
+        let r = unsafe { amdhip64::hipDeviceGetAttribute(&mut v, a, 0) };
+        (r, v)
+    };
+    // (CudaCompatibleBegin is EccEnabled's number, AmdSpecificBegin ClockInstructionRate's.)
+    let refused = [
+        hipDeviceAttributeLuid,
+        hipDeviceAttributeMaxSurface1DLayered,
+        hipDeviceAttributeMaxSurface2D,
+        hipDeviceAttributeMaxSurface2DLayered,
+        hipDeviceAttributeMaxSurface3D,
+        hipDeviceAttributeMaxSurfaceCubemap,
+        hipDeviceAttributeMaxSurfaceCubemapLayered,
+        hipDeviceAttributeMaxTexture1DLayered,
+        hipDeviceAttributeMaxTexture2DGather,
+        hipDeviceAttributeMaxTexture2DLayered,
+        hipDeviceAttributeMaxTexture2DLinear,
+        hipDeviceAttributeMaxTexture2DMipmap,
+        hipDeviceAttributeMaxTexture3DAlt,
+        hipDeviceAttributeMaxTextureCubemapLayered,
+        hipDeviceAttributeMaxThreadsDim,
+        hipDeviceAttributeUnused1,
+        hipDeviceAttributeSingleToDoublePrecisionPerfRatio,
+        hipDeviceAttributeTccDriver,
+        hipDeviceAttributeUnused2,
+        hipDeviceAttributeClockInstructionRate,
+        hipDeviceAttributeUnused3,
+        hipDeviceAttributeUnused4,
+        hipDeviceAttributeUnused5,
+        hipDeviceAttributeHdpMemFlushCntl,
+        hipDeviceAttributeHdpRegFlushCntl,
+    ];
+    for a in (0..=92).chain(10000..=10020) {
+        let (r, _) = get(a);
+        let want = if refused.contains(&a) { hipErrorInvalidValue } else { hipSuccess };
+        assert_eq!(r, want, "attribute {a}");
+    }
+    assert_eq!(get(hipDeviceAttributeCudaCompatibleEnd).0, hipErrorInvalidValue);
+
+    let mut p = hipDeviceProp_tR0600::default();
+    assert_eq!(unsafe { amdhip64::hipGetDevicePropertiesR0600(&mut p, 0) }, hipSuccess);
+    let arch = unsafe { CStr::from_ptr(p.gcnArchName.as_ptr()) }.to_str().unwrap();
+    let profile = zlocm_isa::profile(arch).unwrap();
+    assert_eq!(get(hipDeviceAttributeMaxAvailableVgprsPerThread), (hipSuccess, profile.vgprs as c_int));
+    assert_eq!(p.regsPerBlock, (profile.vgprs * 4 * profile.wave_size) as c_int);
+    assert_eq!(p.maxBlocksPerMultiProcessor, p.maxThreadsPerMultiProcessor / p.warpSize);
+    assert_eq!(get(hipDeviceAttributeWallClockRate), (hipSuccess, 100_000));
+    assert_eq!(get(hipDeviceAttributeTotalGlobalMem).1 as usize, p.totalGlobalMem.min(i32::MAX as usize));
+    let xccs = profile.device.xccs.unwrap_or(1) as c_int;
+    assert_eq!(get(hipDeviceAttributeNumberOfXccs), (hipSuccess, xccs));
+    let chip = profile.device.pci_chip_id.unwrap_or(0) as c_int;
+    assert_eq!(get(hipDeviceAttributePciChipId), (hipSuccess, chip));
+    assert_eq!(get(hipDeviceAttributeMaxTexture1DWidth), (hipSuccess, 0));
+}
+
+/// Fine-grained memory is reachable from the host as soon as the device's writes are done.
+#[test]
+fn fine_grained_memory_is_host_coherent() {
+    if !have_device() {
+        return;
+    }
+    for flags in [hipDeviceMallocFinegrained, hipMallocSignalMemory, hipDeviceMallocUncached] {
+        let mut p = null_mut();
+        assert_eq!(unsafe { amdhip64::hipExtMallocWithFlags(&mut p, 64 * 4, flags) }, hipSuccess);
+        ok!(hipMemsetD32(p.cast(), 0x1234_5678, 64));
+        ok!(hipDeviceSynchronize());
+        let host = unsafe { std::slice::from_raw_parts(p as *const u32, 64) };
+        assert!(host.iter().all(|&x| x == 0x1234_5678), "flags {flags}");
+        ok!(hipFree(p));
+    }
+    let mut p = null_mut();
+    assert_eq!(unsafe { amdhip64::hipExtMallocWithFlags(&mut p, 64, 0x100) }, hipErrorInvalidValue);
+}

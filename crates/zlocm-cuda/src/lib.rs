@@ -237,6 +237,17 @@ pub mod attr {
     pub const COMPUTE_CAPABILITY_MINOR: c_int = 76;
     pub const MULTIPROCESSOR_COUNT: c_int = 16;
     pub const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+    pub const KERNEL_EXEC_TIMEOUT: c_int = 17;
+    pub const INTEGRATED: c_int = 18;
+    pub const HOST_NATIVE_ATOMIC_SUPPORTED: c_int = 86;
+    pub const PAGEABLE_MEMORY_ACCESS: c_int = 88;
+    pub const CONCURRENT_MANAGED_ACCESS: c_int = 89;
+    pub const CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
+    pub const PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: c_int = 100;
+    pub const DIRECT_MANAGED_MEM_ACCESS_FROM_HOST: c_int = 101;
+    pub const VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+    pub const MEMPOOL_SUPPORTED_HANDLE_TYPES: c_int = 119;
+    pub const HOST_NUMA_ID: c_int = 134;
 }
 
 /// `CUjit_option` values zlocm passes.

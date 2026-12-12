@@ -33,6 +33,9 @@ pub struct Profile {
     pub wave_size: u32,
     /// LDS bytes one workgroup may allocate.
     pub lds_per_workgroup: u32,
+    /// VGPRs a lane can address and a SIMD holds per lane (comgr's ISA metadata: `AddressableNumVGPRs`,
+    /// `TotalNumVGPRs`).
+    pub vgprs: u32,
     pub matrix: MatrixIsa,
     /// The fake device this profile reports by default.
     pub device: DeviceInfo,
@@ -46,6 +49,10 @@ pub struct DeviceInfo {
     pub gcn_arch_name: &'static str,
     /// `None` where it is not known yet.
     pub compute_units: Option<u32>,
+    /// Accelerator complex dies (XCCs); `None` where not known yet.
+    pub xccs: Option<u32>,
+    /// The PCI device ID of the chip (pci.ids, vendor 1002); `None` where not known yet.
+    pub pci_chip_id: Option<u32>,
 }
 
 pub const PROFILES: &[Profile] = &[
@@ -55,11 +62,14 @@ pub const PROFILES: &[Profile] = &[
         family: Family::Gfx9,
         wave_size: 64,
         lds_per_workgroup: 160 * 1024,
+        vgprs: 512,
         matrix: MatrixIsa::Mfma,
         device: DeviceInfo {
             marketing_name: "AMD Instinct MI355X",
             gcn_arch_name: "gfx950:sramecc+:xnack-",
             compute_units: Some(256),
+            xccs: Some(8),
+            pci_chip_id: Some(0x75a3),
         },
     },
     Profile {
@@ -68,8 +78,15 @@ pub const PROFILES: &[Profile] = &[
         family: Family::Gfx12,
         wave_size: 32,
         lds_per_workgroup: 320 * 1024,
+        vgprs: 1024,
         matrix: MatrixIsa::Wmma,
-        device: DeviceInfo { marketing_name: "AMD Instinct MI455X", gcn_arch_name: "gfx1250", compute_units: None },
+        device: DeviceInfo {
+            marketing_name: "AMD Instinct MI455X",
+            gcn_arch_name: "gfx1250",
+            compute_units: None,
+            xccs: None,
+            pci_chip_id: None,
+        },
     },
 ];
 
