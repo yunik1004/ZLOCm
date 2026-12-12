@@ -1,0 +1,44 @@
+[package]
+name = "zlocm-sparse"
+description = "Drop-in libhipsparse.so.4 that runs on cuSPARSE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_sparse"
+# Linked by tools/build-math.sh into libhipsparse.so.4, exporting exactly exports-hipsparse.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-sparse-sys = { path = "../zlocm-sparse-sys" }
+zlocm-rocsparse-sys = { path = "../zlocm-rocsparse-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "sparse"
+path = "../../tests/integration/sparse.rs"
+
+[[test]]
+name = "sparse_convert"
+path = "../../tests/integration/sparse_convert.rs"
+
+[[test]]
+name = "sparse_generic"
+path = "../../tests/integration/sparse_generic.rs"
+
+[[test]]
+name = "sparse_solve"
+path = "../../tests/integration/sparse_solve.rs"

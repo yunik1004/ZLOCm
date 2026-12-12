@@ -306,6 +306,7 @@ driver! {
     cuDevicePrimaryCtxSetFlags_v2(CUdevice, c_uint);
     cuCtxSetCurrent(CUcontext);
     cuCtxGetCurrent(*mut CUcontext);
+    cuCtxGetDevice(*mut CUdevice);
     cuCtxPushCurrent_v2(CUcontext);
     cuCtxPopCurrent_v2(*mut CUcontext);
     cuCtxSynchronize();

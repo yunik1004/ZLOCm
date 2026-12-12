@@ -28,12 +28,26 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
   the code around an instruction may leave unknown is in "What fails" in [ARCHITECTURE.md](ARCHITECTURE.md).
 - hipBLAS: all 1191 functions, most on their cuBLAS counterparts; batched forms cuBLAS lacks loop over the
   unbatched function, and LAPACK-style ones (getrf, getrs, geqrf, gels, trtri) use cuBLAS's batched solvers.
-  rocBLAS itself stays ROCm's: its GEMMs go to zlocm's hipBLASLt (through `hipblaslt_ext`), its other kernels are
-  translated.
+- rocBLAS: all 1214 C functions, most on their cuBLAS counterparts; batched and `_64` forms cuBLAS lacks loop, the
+  mixed-type `_ex` functions, geam_ex, syrk_ex and int8 GEMMs run zlocm's kernels; gemm_ex's solution indices are
+  cuBLAS's algorithms; rocBLAS's device memory API, logging layers and numerics checks are its own.
+- rocSOLVER: all 965 C functions, on rocBLAS's handles through rocBLAS's public C API alone (ROCm's rocBLAS or
+  zlocm's); the drivers cuSOLVER has run on it (problems over 32, a problem at a time, a contiguous batch of syevd as
+  one batched call), the rest and small problems on zlocm's kernels, the sparse refactorization (cuSOLVER's Rf being
+  gone from CUDA 13) too.
 - hipBLASLt: every function of the C API and `hipblaslt_ext`. `getAllAlgos` lists the algorithms cuBLASLt finds for
   a 1024 x 1024 x 1024 problem, which callers check against theirs; `matmulIsTuned` is 0 for every problem, cuBLASLt
   having no tuned sizes; the benchmark client's values (`hipblasltGet*Granularity`, `hipblasltGetCUs`, ...) model the
   last matmul as TensileLite would when `HIPBLASLT_BENCH_PERF` asks for them.
+- hipSPARSE: all 546 functions, 370 on their cuSPARSE counterparts; those cuSPARSE 12 dropped on its generic API
+  (csrmv, csrmm, csrsv2, csrsm2, csrgemm, csrgemm2) and zlocm's kernels (level 1, gemmi, csrgeam, dense
+  conversions, the HYB format). hipSPARSELt: all 32 functions on cuSPARSELt, the activations cuSPARSELt lacks by a
+  kernel after the matmul.
+- MIOpen: all 271 C functions, on cuDNN where it has the operation (convolutions, batch normalization, RNNs, CTC,
+  softmax, pooling, LRN, reductions, the backend API) and zlocm's kernels for the rest (the newer operations,
+  attention, max pooling's indices, dropout, a direct convolution every problem can use); fusion plans run any chain
+  of their operators. torch's convolutions, batch normalization, RNNs and CTC loss agree with the CPU
+  (`torch_miopen.py`).
 - RCCL: NCCL's API on NCCL, all-to-all(-v), gather and scatter as grouped sends and receives, all-reduce with bias as
   NCCL's all-reduce and a bias kernel; MSCCL's deprecated calls succeed without effect and `rcclGetAlgoInfo` returns
   `ncclInvalidUsage`, as RCCL's release build does.
@@ -53,9 +67,10 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
 
 ## Open
 
-- Math libraries other than hipBLAS(Lt) and RCCL (MIOpen, rocFFT, rocSPARSE) are translated, not replaced by
-  cuDNN, cuFFT or cuSPARSE.
-- `zlocm-ir` and `zlocm-interp` (an IR and a CPU reference interpreter) are skeletons, used by nothing.
+Nothing. Every ROCm math library with an NVIDIA counterpart is a drop-in on it (hipBLAS(Lt), rocBLAS, hipSOLVER,
+rocSOLVER, hipSPARSE(Lt), rocSPARSE, MIOpen, hipFFT / hipFFTW / rocFFT, hipRAND / rocRAND, RCCL); the libraries
+without one (rocALUTION, hipTensor, MAGMA, AOTriton, composable_kernel's and aiter's kernels) run on them or run their
+kernels translated.
 
 ## Known gaps
 

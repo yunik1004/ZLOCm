@@ -1,0 +1,31 @@
+[package]
+name = "zlocm-sparselt"
+description = "Drop-in libhipsparselt.so.0 that runs on cuSPARSELt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_sparselt"
+# Linked by tools/build-math.sh into libhipsparselt.so.0, exporting exactly exports-hipsparselt.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-sparse-sys = { path = "../zlocm-sparse-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "sparselt"
+path = "../../tests/integration/sparselt.rs"

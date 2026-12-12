@@ -443,16 +443,17 @@ always does), as do `s_trap`, `v_illegal`, `s_sethalt 1`, `s_sendmsghalt`,
 `s_code_end`, a named barrier of id past 16 or expected count 0, and the tensor data mover's iteration and atomic
 barriers. Neither architecture has image (MIMG) instructions.
 
-`zlocm-interp`, the planned CPU reference, is not used: correctness is checked against hipcc-compiled feature
-kernels and torch's CPU results instead.
+Correctness is checked against hipcc-compiled feature kernels with CPU-computed results, and against torch's CPU
+results. There is no intermediate representation: each instruction becomes PTX directly.
 
 ## Math libraries
 
-ZLUDA does not translate cuBLAS's kernels; it replaces cuBLAS with a library forwarding to rocBLAS. zlocm does
-the same in reverse, which removes the hardest kernels to translate (hand-written MFMA assembly) and runs matrix
-multiplication at the native library's speed. Done: `libhipblaslt` to cuBLASLt, `libhipblas` to cuBLAS and
-`librccl` to NCCL. The other libraries (MIOpen, rocSOLVER, rocSPARSE, rocFFT, rocBLAS's own kernels) stay ROCm's,
-their kernels translated; replacing them with cuDNN, cuFFT or cuSPARSE is not started.
+ZLUDA does not translate cuBLAS's kernels; it replaces cuBLAS with a library forwarding to rocBLAS. zlocm does the same
+in reverse, which removes the hardest kernels to translate (hand-written MFMA assembly) and runs matrix multiplication
+at the native library's speed. Done: `libhipblaslt` to cuBLASLt, `libhipblas` and `librocblas` to cuBLAS, `librccl`
+to NCCL, `libhipsolver` and `librocsolver` to cuSOLVER, `libhipsparse` and `librocsparse` to cuSPARSE,
+`libhipsparselt` to cuSPARSELt, `libMIOpen` to cuDNN and rocFFT / hipFFT / hipFFTW to cuFFT. rocRAND / hipRAND are
+zlocm's own libraries running rocRAND's engines compiled for CUDA (cuRAND gives only Sobol's direction vectors).
 
 ### RCCL
 
@@ -527,6 +528,400 @@ The APIs mirror NVIDIA's, so most calls pass through:
   tile and split-K of the cuBLASLt algorithm that runs it and the compute units HIP reports; the
   `hipblasltGet*` getters read them (zero until then, as hipBLASLt's).
 
+### rocFFT, hipFFT and hipFFTW
+
+`crates/zlocm-fft` builds `librocfft.so.0`, `libhipfft.so.0` and `libhipfftw.so` (29, 50 and 52 C functions,
+`exports-*.txt` from `tools/bindgen.sh`) from one static library over cuFFT (`libcufft.so.12`). It keeps ROCm's
+layering: hipFFT and hipFFTW are ports of AMD's sources (`hipfft.cpp`, `hipfftw.cpp`) onto rocFFT's model of a
+transform, and only that model (`transform.rs`) talks to cuFFT.
+
+- **rocFFT's model.** A plan holds a placement, transform type, precision, up to three lengths and a batch, and a
+  description: array types, offsets, strides and distances, or fields of bricks, and a scale factor. Defaults,
+  array-type checks, dimension sorting and field validation are ported from rocFFT's `plan.cpp`.
+- **On cuFFT.** A plan whose two sides cuFFT can address runs as one `cufftXtExec` on the user's buffers. That means
+  interleaved data, no fields, and each stride a multiple of the previous one and at least its length. A scale
+  other than 1 adds a pass over the output. Any other plan runs staged, its packed buffers part of the work buffer:
+  `strided_copy` (`cu/fft.cu`) gathers the input into a packed buffer, cuFFT transforms it, and `strided_copy`
+  scatters the result with the scale. Planar data, any strides, offsets and bricks take this path. A half-precision
+  transform cuFFT cannot plan (lengths not powers of two) runs in single precision there. cuFFT plans are made with
+  `cufftXtMakePlanMany`, auto-allocation off, and shared by all plans of the same shape on a device. Each execution
+  sets the stream and work area under the cuFFT plan's lock.
+- **Devices.** A plan belongs to HIP's current device (`hipGetDevice`, from the loaded libamdhip64) and runs in that
+  device's primary context. A brick on another device is copied through a buffer on the plan's.
+- **Work buffers.** `rocfft_execute` without a work buffer allocates one on the stream (`cuMemAllocAsync`). A smaller
+  one is `rocfft_status_invalid_work_buffer`. hipFFT allocates the plan's work area unless auto-allocation is off.
+- **hipFFT.** A handle holds a rocFFT plan per placement and direction its type has, picked at execution by whether
+  input and output are the same buffer, as AMD's hipFFT does. `hipfftXtSetGPUs` splits the data into bricks along
+  the batch (else the slowest dimension), which `hipfftXtMalloc`, `hipfftXtMemcpy` and `hipfftXtExecDescriptor*`
+  address; several entries for one device are allowed. `hipfftGetVersion` is rocFFT 1.0.36's `10036`.
+- **hipFFTW.** FFTW's interface as AMD's hipFFTW gives it, also on cuFFT, not on cuFFTW. Its soname is unversioned.
+  - Host data, pageable or page-locked, is staged through device buffers the plan owns. Device and managed data
+    are used in place. The pointer kinds come from `cuPointerGetAttributes`.
+  - An execution returns once results on host-visible memory are complete.
+  - `fftw_malloc` gives page-locked memory within `HIPFFTW_BYTE_SIZE_LIMIT_PINNED_HOST_ALLOC`, then pageable
+    memory within `HIPFFTW_BYTE_SIZE_LIMIT_PAGEABLE_HOST_ALLOC`. `fftw_free` frees any kind.
+  - A failure gives a null plan or nothing, and is described on stderr when `HIPFFTW_LOG_EXCEPTIONS` is a positive
+    number.
+  - Planning flags are checked as hipFFTW checks them (`FFTW_WISDOM_ONLY` unsupported). The cost, flops, time limit,
+    printing and cleanup functions do nothing, as in hipFFTW.
+- **Callbacks.** rocFFT's load and store callbacks and hipFFT's `hipfftXtSetCallback` are device functions of the
+  program's own HIP code, which zlocm translates. An execution with one runs staged: a load pass calls the load
+  callback for each input element, `cb(buffer, offset, data, shared)`, into the packed buffer; cuFFT transforms it;
+  a store pass calls `cb(buffer, offset, element, data, shared)` for each output element, scaled. Without a load
+  (store) callback the gather (scatter) is `strided_copy`'s. The passes are the kernels of
+  `crates/zlocm-fft/hip/callbacks.hip`, an AMD code object for gfx950 and gfx1250 (`hip/build.sh`). zlocm-fft
+  launches them through `zlocmLaunchWithFunction`, an entry of zlocm's libamdhip64 for zlocm's own libraries that
+  `hipGetProcAddress` gives (no export: the export list is AMD's). It finds the program whose image on the current
+  device holds the callback's address, requires a function to start there, and translates the pass's code object
+  appended to that program's image, as one program (cached per program, code object and function). The pass's call
+  through the pointer then goes to the callback's translation with the AMD calling convention of every call, and
+  runs on the program's image in device memory. The callback's data is the first of the per-device array. A
+  half-precision transform cuFFT runs in single precision converts around the passes. Fields, planar data and
+  shared memory for callbacks are refused (`rocfft_status_failure`, `rocfft_status_invalid_arg_value`), and an
+  address where no function of a loaded program starts fails the execution.
+- **Other answers.** rocFFT's kernel cache does not exist: `rocfft_cache_serialize` gives an empty buffer and
+  `rocfft_cache_deserialize` accepts any. Communicators other than `rocfft_comm_none` fail, as in a rocFFT built
+  without MPI. A field of planar data, and more than one field per side, are `rocfft_status_failure`.
+
+### rocRAND and hipRAND
+
+`crates/zlocm-rand` builds `librocrand.so.1` and `libhiprand.so.1` (33 and 30 C functions) from one static library.
+A generator handle is a boxed `generator::Generator` in both APIs, as a hipRAND generator is a rocRAND one on AMD.
+hipRAND's functions convert the type, ordering or direction-vector set to rocRAND's (an unknown one is
+`HIPRAND_STATUS_TYPE_ERROR`), call the rocRAND function and convert its status, as hipRAND's `amd_detail` does; a
+hipRAND host generator is rocRAND's blocking one. Every function has rocRAND's semantics: the statuses of null and
+bad arguments, which orderings, offsets, seeds, dimensions and 64-bit outputs each type takes, its default seeds,
+when its state is made again, and Sobol's lengths in whole points.
+
+- **On cuRAND.** Only the Sobol direction vectors come from cuRAND (`curandGetDirectionVectors32/64` of
+  `libcurand.so.10`, loaded on first use): they are rocRAND's, byte for byte. No generation runs on cuRAND.
+- **On rocRAND's engines.** Every type runs on rocRAND 7.2.4's engine headers, unchanged (`cu/rocrand/`, MIT), its
+  distribution functors (`cu/rng/distributions.hpp`) and MT19937's octo engine (`cu/rng/mt19937_octo_engine.hpp`),
+  with the device paths of its generation and engine-initialization kernels (`cu/rand.cu`), launched with the grid
+  rocRAND takes on gfx950 (its tuning tables have no gfx950 entry, so every ordering takes the defaults) and with
+  rocRAND's seeding, offsets and bookkeeping between calls:
+  - XORWOW, MRG32K3A, MRG31K3P and LFSR113: 512 blocks of 256 threads, 131072 engines kept in the generator, made
+    from the seed with the offset spread over them, and the index of the next one;
+  - PHILOX4_32_10 and the four Threefry types: 1024 blocks of 256 threads, each thread's engine made from the seed and
+    the position of the generator's next number;
+  - MTGP32: 512 engines of one block each, made from the seed and MTGP32's 11213 parameter sets (vendored unchanged,
+    placed in device memory); the body of rocRAND's host-only `rocrand_make_state_mtgp32` runs as a kernel;
+  - MT19937: 8192 engines (256 blocks of 256 threads, eight threads an engine), each the seed's state jumped ahead by
+    rocRAND's jump-ahead kernel with its jump table (`cu/src/rocrand_mt19937_precomputed.cpp`, vendored unchanged,
+    turned into bytes by `build.rs`), and rocRAND's short and long generation kernels over the inputs left from the
+    last call;
+  - the four Sobol types: rocRAND's Sobol kernel and engines, scrambled ones with rocRAND's scrambling. rocRAND 7.2.4
+    gives that kernel the direction vectors in place of the scramble constants (its `sobol_generator_template` takes
+    both from `get_direction_vectors`), so dimension `d` of a scrambled generator is scrambled with word `d` of the
+    scrambled direction vectors; zlocm does the same.
+- **Host generators** generate on the device into scratch memory at the host buffer's address modulo 256, which
+  decides how rocRAND's kernels split the output, and copy back before returning.
+- **Tables.** Poisson and discrete tables are built on the host in rocRAND's order of floating-point operations with
+  glibc's `lgamma`; a `rocrand_discrete_distribution_st` and its arrays are in device memory. The direction vectors
+  are cuRAND's (rocRAND's, byte for byte); the scrambled ones and the scramble constants (`std::mt19937`) are made on
+  the host on first use.
+- **Bit for bit with rocRAND** (checked against real rocRAND's outputs, device and host generators): every type
+  (XORWOW, MRG32K3A, MRG31K3P, LFSR113, MTGP32, MT19937, PHILOX4_32_10, the four Threefry types, Sobol32, Sobol64 and
+  their scrambled types), for integers, uniforms and Poisson, at offsets, at unaligned outputs and across millions of
+  values; the direction vectors and scramble constants. **Not bit for bit:** normals and log-normals of every type
+  differ in the last bits (CUDA's `logf`, `__sincosf` and `sincospi` against AMD's; half ones are computed in single
+  precision, as rocRAND's host generators do), and Poisson above lambda 4000 is within one.
+- **Other answers.** Where rocRAND or hipRAND would crash or terminate (a null output pointer for a generator,
+  distribution, table or constants; an unknown hipRAND direction-vector set), zlocm returns
+  `ROCRAND_STATUS_OUT_OF_RANGE` or `HIPRAND_STATUS_TYPE_ERROR`; a NaN lambda is out of range.
+
+### hipSPARSE and hipSPARSELt
+
+`crates/zlocm-sparse` builds `libhipsparse.so.4` on cuSPARSE 12 (`libcusparse.so.12`) and `crates/zlocm-sparselt`
+builds `libhipsparselt.so.0` on cuSPARSELt 0.10 (`libcusparseLt.so.0`), both linked by `tools/build-math.sh` from
+the `math_libs` list of `tools/lib.sh`. `zlocm-bindgen` generates `crates/zlocm-sparse-sys` from the hipSPARSE and
+hipSPARSELt headers (`sparse.rs`) and cuSPARSELt's (`cusparselt.rs`), and uses zlocm-rocsparse-sys's cuSPARSE
+(`cusparse.rs`), both loaded at first use with `zlocm_entry::open_nvidia`; `sparse_entry_points!` defines every export of `exports-hipsparse.txt` (546 functions)
+and `exports-hipsparselt.txt` (32) from its declaration, calling the crate's `hipsparse` or `hipsparselt` module.
+
+- **Passed through.** hipSPARSE's NVIDIA backend is a thin layer over cuSPARSE, and its enums have cuSPARSE's values
+  (`tools/gen-hipsparse.py` checks every pair), so a hipSPARSE handle, matrix descriptor and every info or generic
+  descriptor cuSPARSE has is cuSPARSE's. The generator pairs each hipSPARSE function with the cuSPARSE function of
+  the same name and argument types in `libcusparse.so.12`'s exports and writes `forward.rs`, one `forward!` line
+  each (370 functions); `csr2cscEx2`'s algorithm, the one enum hipSPARSE numbers differently, is converted.
+- **Dropped by cuSPARSE 12, written by hand** on its generic API: `csrmv`, `csrmm`, `csrmm2` (SpMV, SpMM; general
+  matrices only), `csrsv2` and `csrsm2` (SpSV, SpSM: the analysis runs with the solve, in the caller's buffer; the
+  analysis finds the first zero pivot with a kernel for `zeroPivot`), `csrgemm` and `csrgemm2` (SpGEMM into
+  zlocm's memory, then a merge kernel computes `alpha A B + beta D`; the `Nnz` step runs SpGEMM on the structure with
+  every value one), the COO array-of-structures format (split into row and column arrays around each call that
+  reads it), and the strided-batch setters, whose strides it records.
+- **zlocm's kernels** (`kernels/sparse.cu`, built by `zlocm-kernels-build`): sparse level 1 (`axpyi`, `doti`,
+  `dotci`, `gthr`, `gthrz`, `roti`, `sctr`), `gemmi`, `csrgeam`, conversions between dense and CSR or CSC, and the
+  HYB format, which cuSPARSE lacks: an ELL part (column-major, padded with column -1) of rocSPARSE's width for each
+  partition type and a COO part for the rest, with `hybmv`, `csr2hyb` and `hyb2csr`.
+- **Values cuSPARSE has differently:** `csr2gebsr_bufferSize` and `gebsr2gebsc_bufferSize` widen cuSPARSE's `int`,
+  the double-precision pruning by percentage narrows its percentage to cuSPARSE's float, and `_bufferSize` forms
+  cuSPARSE has only as `_bufferSizeExt` call those. Version, revision and status names are hipSPARSE's 4.2.0 and
+  rocSPARSE's strings.
+- **hipSPARSELt.** Its opaque structures (11024 bytes) hold cuSPARSELt's (512 bytes) first, as hipSPARSELt's own
+  NVIDIA backend keeps them; zlocm records after them each matrix's layout and each matmul descriptor's and plan's
+  activation. Compute types and split-K modes are converted; FNUZ 8-bit types are `HIPSPARSE_STATUS_NOT_SUPPORTED`.
+  hipSPARSELt has one activation where cuSPARSELt has ReLU and GELU switches: those two are cuSPARSELt's, and abs,
+  leaky ReLU, sigmoid and tanh (rocSPARSELt's definitions) a kernel (`kernels/sparselt.cu`) applies to D after the
+  matmul, on its first stream. A bias type other than the one hipSPARSELt gives by default is not supported.
+  `hipsparselt_abort`, which the real library exports undeclared, flushes C's streams and aborts.
+
+### hipSOLVER
+
+`crates/zlocm-solver` builds `libhipsolver.so.1` (`tools/build-math.sh`, as listed in `math_libs` of `tools/lib.sh`)
+over cuSOLVER, with cuBLAS and cuSPARSE where cuSOLVER needs them. Its 528 functions are the real library's exports
+(`exports-hipsolver.txt`, declarations in `crates/zlocm-solver-sys` from the hipSOLVER headers); every one is
+implemented. hipSOLVER's semantics are those of AMD's build (rocSOLVER), where the NVIDIA build differs:
+
+- **Three dense APIs, one implementation.** The regular API (`hipsolverSgetrf`, with `hipsolverHandle_t`) is generic
+  over the element type in `dense.rs`, on the trait `Lapack` of cuSOLVER's and cuBLAS's typed functions. The
+  hipsolverDn functions call the regular function of their name, as hipSOLVER does, or the generic one when there is
+  none (`gesvdaStridedBatched`); the 64-bit API (`hipsolverDnXgetrf` and the parameter objects) passes to cuSOLVER's
+  (`dn64.rs`). `tools/gen-hipsolver.py` writes the NVIDIA tables and `Lapack` (`nvidia.rs`) and every function that
+  only forwards (`forward.rs`).
+- **Workspaces.** A workspace is optional, as on AMD: without one, or one smaller than the size function asks for,
+  the function takes device memory of its own on the handle's stream (`cuMemAllocAsync`). Sizes are in elements of
+  the matrix type, gels's and gesv's in bytes; a hipsolverDn function that takes a workspace without its size trusts
+  it to be what the size function asked for.
+- **Composed where cuSOLVER does less.** gesvd and gebrd of wide matrices work on the conjugate transpose (gebrd's
+  Householder vectors and scalars exchanged back); gesvdaStridedBatched of wide matrices too, exchanging U and V, and
+  with a stride of S below min(m, n) through scratch (cuSOLVER reads and writes min(m, n) values per matrix).
+  gesvdjBatched and syevjBatched of matrices over cuSOLVER's batched limit (32) loop over the batch. potrsBatched of
+  several right-hand sides is two batched cuBLAS triangular solves; gels is QR (least squares, or for wide matrices
+  the minimum-norm solution through the conjugate transpose's QR) and gesv LU, any shape, `X` over `B` allowed,
+  `niters` untouched. getrf without pivots (null `devIpiv`) is cuSOLVER's getrf without pivoting; potrsBatched sets
+  its infos to 0.
+- **Handles.** A hipSOLVER handle owns a cuSOLVER and a cuBLAS handle, and is a real rocBLAS handle when rocBLAS is
+  loaded: torch casts it to one for rocBLAS's workspace and for rocSOLVER's strided-batched syevd.
+  `hipsolverSetStream` sets all three. The gesvdj and syevj parameter objects are cuSOLVER's.
+- **Converted:** fill modes, operations, sides, eigen modes, types and ranges, deterministic modes and statuses; an
+  unknown enum is `HIPSOLVER_STATUS_INVALID_ENUM`, a null or unknown handle `HIPSOLVER_STATUS_NOT_INITIALIZED`.
+- **Sparse API** (`sparse.rs`): cuSOLVER's `csrlsvchol` and `csrlsvqr`. A matrix descriptor is hipSPARSE's: its type,
+  base, fill mode and diagonal are read through the getters of the hipSPARSE the process loaded and set on a
+  cuSPARSE descriptor for the call; with none loaded the matrix is general and 0-based.
+- **Refactorization API** (`refactor.rs`): cuSOLVER's, whose enums have hipSOLVER's values, solving any number of
+  right-hand sides (cuSOLVER's one at a time). cuSOLVER's batched analysis faults (it writes a device structure
+  from the host), so a batch is one cuSOLVER handle per matrix set up like the caller's, and
+  `hipsolverRfBatchZeroPivot` reads the first zero of U's diagonal from the factors. AMD's build refuses the batched
+  functions and the setters (`HIPSOLVER_STATUS_NOT_SUPPORTED`); zlocm implements them.
+
+### rocBLAS
+
+`crates/zlocm-rocblas` builds `librocblas.so.5` (`tools/build-math.sh`, `math_libs` of `tools/lib.sh`) over cuBLAS. Its
+1214 functions are the real library's C exports (`exports-rocblas.txt`; declarations in `crates/zlocm-rocblas-sys`,
+read from rocBLAS's C header with its beta features, the solution queries); `math_entry_points!` defines each through
+`entry::call`, and every one is implemented. Semantics are rocBLAS 7.2.4's, read from its source: argument checks and
+their order, quick returns, pointer modes, the device memory protocol.
+
+- **Generated forwarding.** `tools/gen-rocblas.py` writes `src/forward.rs`, as `tools/gen-hipblas.py` does for
+  hipBLAS: one macro line per function. 396 pass to their cuBLAS counterpart (`_v2`, `_64`) with the enums converted
+  (`convert.rs`: operations 111.. to 0.., fill modes, diagonals, sides, data types; statuses back). 628 batched,
+  strided-batched and `_64` forms cuBLAS lacks loop over the unbatched cuBLAS call (a device pointer array read back
+  first), 80 over one of zlocm's own (the `_ex` level-1 functions, trtri, gemmt, spr), and 6 32-bit forms widen to
+  their `_64` core. The other 104 are written by hand.
+- **Handles** (`handle.rs`, `aux.rs`). A handle owns a cuBLAS handle on the current context and device and a 32 MiB
+  cuBLAS workspace (so its calls on a stream are capturable). It keeps rocBLAS's state: stream, pointer mode, atomics
+  mode (set on cuBLAS: `ROCBLAS_DEFAULT_ATOMICS_MODE`, not allowed by default), math mode (xf32 is gfx942's alone, so
+  it stays the default), performance metric, solution fitness query, start and stop events recorded around each call,
+  check-numerics mode (`ROCBLAS_CHECK_NUMERICS`). `rocblas_pointer_to_mode` asks CUDA for the pointer's memory type
+  and device address.
+- **Device memory** (`memory.rs`): rocBLAS's protocol, which rocSOLVER and hipBLAS's callers use on the handles. A
+  handle allocates its memory at creation (`ROCBLAS_DEVICE_MEMORY_SIZE`, else
+  `rocblas_device_malloc_set_default_memory_size`'s, else 128 MiB; on the stream with
+  `ROCBLAS_STREAM_ORDER_ALLOC`), grows it on demand while it manages it, keeps a size set by
+  `rocblas_set_device_memory_size`, and uses the caller's from `rocblas_set_workspace`. Borrowing
+  (`rocblas_device_malloc_alloc`, freed last in first out) hands out 64-byte aligned pieces. A size query
+  (`rocblas_start_device_memory_size_query`) makes each function return `rocblas_status_size_increased` or
+  `size_unchanged` with what it would borrow, doing nothing. The variadic C functions are written in C
+  (`csrc/variadic.c`, compiled by the `cc` crate) and pass their sizes as an array to Rust.
+- **GEMM with types** (`gemm.rs`): `rocblas_gemm_ex`, its batched and strided-batched forms and their `_64` forms
+  check their arguments as rocBLAS does, copy C to D when they differ, and run `cublasGemm{Batched,StridedBatched}Ex_64`
+  with rocBLAS's compute type for the combination. A solution index names a cuBLAS algorithm: solutions 1 to 24 are
+  `CUBLAS_GEMM_ALGO0` to `ALGO23` (each runs on sm_86), 0 or less the default; `rocblas_gemm_ex_get_solutions` and
+  `_by_type` list 1 to 24, and `rocblas_gemm_flags_check_solution_index` checks an index without computing. int8
+  products cuBLAS refuses (its int8 GemmEx wants A transposed) run on zlocm's kernel. `rocblas_gemm_ex3` (fp8) is not
+  among this library's exports.
+- **zlocm's kernels** (`kernels/rocblas.cu`, through `zlocm-kernels`): the mixed-type `_ex` level-1 functions (axpy,
+  scal, rot, dot, dotc, nrm2: each pair of rocBLAS's type combinations, computed in the execution type), geam_ex's
+  min-plus and plus-min products, packed complex spr, syrk_ex's combinations, int8 GEMM, gemmt's triangle copy, and
+  the numerics checks. The rest by hand (`own.rs`) composes cuBLAS: gemmt as a full product into borrowed memory and
+  its triangle copied, trtri as a triangular solve against the identity, trsm_ex as trsm (its inverse argument,
+  rocBLAS's speed-up, unused).
+- **Numerics checks** (`check.rs`): with a check-numerics mode set, a function's matrix and vector arguments (by name
+  and shape) are scanned before and after the call for NaN, infinity, zero and denormal values; rocBLAS's messages,
+  and `rocblas_status_check_numerics_fail` in fail mode.
+- **Logging** (`log.rs`): `ROCBLAS_LAYER`'s trace (each call and its arguments), bench (rocblas-bench command lines)
+  and profile (call counts, written at exit) layers, to the files `ROCBLAS_LOG_TRACE_PATH`, `_BENCH_PATH`,
+  `_PROFILE_PATH` or `ROCBLAS_LOG_PATH` name, else standard error; the internal layer (8) notes where zlocm departs
+  from cuBLAS's path (the int8 kernel, unsupported math modes).
+- **Not C:** rocBLAS also exports `rocblas_internal_*` C++ functions (its kernels' templates), which the image's
+  rocSOLVER imports. They are not part of the C API and are not exported; rocSOLVER is replaced in turn.
+### rocSPARSE
+
+`crates/zlocm-rocsparse` builds `librocsparse.so.1` (rocSPARSE 4.2 of ROCm 7.2) on cuSPARSE 12 (`libcusparse.so.12`,
+loaded at the first handle through `open_nvidia`) and its own CUDA kernels (`cu/*.cu`, compiled by nvcc at build time
+through zlocm-kernels). It exports the real library's 711 C functions (`exports-rocsparse.txt`): the 700 its header
+declares, defined by `rocsparse_entry_points!` from the generated declarations, and 11 written by hand (`extra.rs`):
+the argument descriptor functions (`rocsparse_argdescr_*`) and `rocsparse_create_csr_descr_SWDEV_453599`, the CSR
+constructor hipSPARSE calls, which takes null arrays for an empty matrix. rocALUTION's HIP backend, the image's other
+consumer, takes 202 of them. `crates/zlocm-rocsparse-sys` holds both generated bindings: rocSPARSE's and cuSPARSE's
+(the latter a table of function pointers loaded with libloading).
+
+- **Objects.** Handles, matrix descriptors, `mat_info`, HYB matrices, color infos and the generic API's descriptors
+  (sparse and dense vectors and matrices of every format, the SpMV, SpGEAM, SpTRSV, SpTRSM, sparse-to-sparse and
+  extract descriptors) are Rust boxes behind rocSPARSE's opaque pointers, with rocSPARSE's argument checks and
+  statuses (`rocsparse_status_invalid_size` for `nnz > m * n`, `invalid_value` for an unknown enum, in rocSPARSE's
+  order). A handle holds its stream, pointer mode and a cuSPARSE handle, given the stream and
+  pointer mode before each forwarded call. `rocsparse_copy_mat_info` shares the analyses of the info it copies.
+- **Forwarded to cuSPARSE** where it has the operation with rocSPARSE's meaning: `csrmv` of general and
+  triangular matrices and `csrmm` (SpMV, SpMM), `bsrmv`, `bsrxmv`, `bsrmm`, the generic level 1 (`axpby`,
+  `gather`, `scatter`, `rot`), triangular solves and incomplete factorizations on the BSR routines cuSPARSE 12
+  keeps (`bsrsv2`, `bsrsm2`, `bsrilu02`, `bsric02`, `csrilu02`, `csric02`; CSR as BSR of block size 1, since
+  cuSPARSE 12 dropped `csrsv2` and `csrsm2`; `spsv` and `spsm` of 64-bit indices and COO on SpSV and SpSM),
+  tridiagonal and pentadiagonal solvers (`gtsv2*`, `gpsvInterleavedBatch`; systems of 2 rows, which cuSPARSE
+  refuses, on a kernel), and conversions (`csr2csc` by `Csr2cscEx2`, `coo2csr`, `csr2coo`, `csr2bsr`, `bsr2csr`,
+  `gebsr2csr`, `csr2gebsr`, `gebsr2gebsr`, `gebsr2gebsc`, `nnz`, the sorts).
+- **Own kernels** (`cu/*.cu`) for the rest: level 1 (`axpyi`, `doti`, `gthr`, `sctr`, `roti`, `spvv`); symmetric
+  `csrmv`, `coomv`, `ellmv`, `gebsrmv`, `gemvi`, `gemmi`, `gebsrmm`; ELL and HYB formats and their conversions;
+  dense to and from sparse; `csrgeam`, `csrgemm`, `bsrgeam`, `bsrgemm` with rocSPARSE's stages; the generic API
+  (SpMV in both versions, SpMM, SpGEMM, SpGEAM, SDDMM, dense / sparse / sparse-to-sparse conversion, extract) over
+  every format as (row, column, value position) triples, reading and writing values through a run-time type switch,
+  so rocSPARSE's mixed-precision combinations (f16, bf16, i8 into i32 or f32) need no code per type; `csritsv` and
+  `csritilu0` (rocSPARSE's iterations); compression, pruning, `check_matrix_*`, `bsrpad_value`, permutations; and
+  `csrcolor` (rocSPARSE's coloring rounds, the reordering finished on the host). The kernels are templates over the
+  four value types (and 32/64-bit indices) instantiated under `extern "C"` names (`axpyi_d`) and launched by name;
+  a scalar comes as `Scal<T>` (a device pointer or the value), so one kernel serves both pointer modes. Where
+  rocSPARSE returns `not_implemented` (a Hermitian `csrmv`, an ELL `spsm`, integer SpGEMM), so does zlocm.
+- **Analyses and pivots.** A `mat_info` keeps each analysis by key (fill mode, operation, diagonal type), so
+  rocALUTION's ILU analysis and its two triangular ones share one info; `*_clear` removes them. Zero pivots come from
+  a check of the diagonal (missing entries at analysis, zero values at solve) or from cuSPARSE, singular pivots from
+  the tolerance set on the info, and `*_zero_pivot` answers them as rocSPARSE does, by pointer mode.
+- **Buffers.** cuSPARSE's work buffers are allocated inside the call (`cuMemAllocAsync` on the handle's stream), so
+  most `*_buffer_size` functions report a small fixed size (256 bytes) instead of rocSPARSE's; `csritilu0` keeps
+  its state in the caller's buffer, as rocSPARSE does.
+- **Not quite rocSPARSE.** `csric0` of an indefinite matrix gives NaN (cuSPARSE) where rocSPARSE takes the square
+  root of the absolute value; the row is reported as a singular pivot. `csritilu0` sweeps Jacobi-style (all entries
+  from the previous iterate) instead of in place; both converge to the same factors.
+- **Debugging switches** (`rocsparse_enable_debug*`, `rocsparse_state_roctx`, ...) hold what rocSPARSE's do, read
+  from the same `ROCSPARSE_DEBUG*` and `ROCSPARSE_ROCTX` variables; zlocm logs through `ZLOCM_LOG`.
+
+### MIOpen
+
+`crates/zlocm-dnn` builds `libMIOpen.so.1` (MIOpen 3.5.1 of ROCm 7.2.4) on cuDNN 9 (`libcudnn.so.9`, loaded at first
+use like the other NVIDIA libraries). Its 271 functions are the real library's C exports, each with the real symbol
+version `MIOPEN_HIP_1`, which torch's references name (`exports-MIOpen.txt`; declarations in `crates/zlocm-dnn-sys`,
+from MIOpen's header with its beta API; `tools/lib.sh`'s version script and `check_exports.sh` take an export list's
+second column as the symbol's version). `dnn_entry_points!` defines each through `entry::call`, and every one is
+implemented; the five the header does not declare (`miopenGetTensorCastType`, `miopenHiddenSetConvolutionFindMode` and
+its getter, `miopenConvolutionABBackwardWeightsGetWorkSpaceSize`, `miopen_sqlite3_memvfs_init`) are written by hand.
+Semantics are MIOpen 7.2.4's, read from its source: argument checks, statuses, defaults, layouts.
+
+- **Objects.** Handles, descriptors, problems, solutions, plans and backend descriptors are tagged Rust boxes behind
+  MIOpen's opaque pointers (`object.rs`), so a null or mistaken pointer is `miopenStatusBadParm`. A handle holds its
+  stream (a CUDA stream), a cuDNN handle made on first use, the program's allocator, and profiling's last time.
+- **On cuDNN** where it has the operation with MIOpen's meaning: convolutions, batch normalization, softmax, pooling
+  (average), LRN (cross-channel within cuDNN's limits), activations cuDNN computes with MIOpen's formula, OpTensor,
+  reductions, tensor set, scale and transform, RNNs (cuDNN's v8 API) and CTC loss.
+- **Convolutions** (`conv/`). Forward, backward data and backward weights, 1- to 3-dimensional (1-D as 2-D),
+  grouped, transposed (MIOpen's transposed forward is cuDNN's backward data with the roles exchanged, and back),
+  in any strides (a filter cuDNN cannot take is copied packed into the workspace). A solution or algorithm is a cuDNN
+  algorithm (`solution_id` 1000 + 100 × direction + algorithm, its MIOpen class by kind: GEMM, direct, FFT,
+  Winograd, implicit GEMM), or zlocm's direct kernels (`kernels/conv.cu`, any type, int8 into int32 among them),
+  which every problem has, needing no workspace. Find benchmarks cuDNN's algorithms (`cudnnFind*AlgorithmEx`) in
+  normal and trust-verify find modes, under exhaustive search or a searching tuning policy, else ranks them by
+  cuDNN's heuristics (MIOpen's fast and hybrid modes do not run kernels either); a run uses Find's choice for the
+  algorithm class it is given when it fits the workspace, else the best that fits. Workspace queries return what
+  cuDNN's best algorithms want (at most 256 MiB). FP32 never uses TF32, as MIOpen's results would not.
+- **Find 2.0** (`find.rs`, `ops_find.rs`). Problems hold copies of their operator descriptors and tensors by
+  argument id; fused problems propagate descriptors as MIOpen's. Convolution problems find and benchmark cuDNN's
+  algorithms and the direct kernels; softmax and attention problems have one solution each; activation, bias and
+  batch normalization problems (which MIOpen's Find refuses unless fused) and fused problems run as fusion plans.
+  Solutions save to zlocm's own binary format (magic `zlocmSol`); `miopenLoadSolution` reads it and MIOpen 7.2.4's
+  own MessagePack solutions (`miopen_ser.rs`): the problem as MIOpen's `to_json` wrote it, AMD code objects and
+  tuning skipped, a convolution solver's name mapped to its MIOpen algorithm class, whose fastest cuDNN algorithm
+  fitting the workspace given (else another, else the direct kernels) runs.
+- **Fusion plans** (`fusion.rs`). A plan runs its operators one after another on the stream, scratch tensors
+  between them: convolution (cuDNN or the direct kernels, of the class `SetAlgo` chose), bias, activation, batch
+  normalization inference and training, and, for backward plans, in reverse: batch normalization backward then
+  activation backward runs as MIOpen's fused kernel, recomputing the activation's input. MIOpen compiles only the
+  chains its fused kernels implement; zlocm runs any chain whose tensors match. `miopenConvolutionBiasActivationForward`
+  is such a plan with z added when given, for any activation mode (MIOpen's: ReLU only).
+- **RNNs** (`rnn.rs`, `rnn/run.rs`). MIOpen's parameter layout (all matrices, then all biases; gate order i, f, o, g
+  for LSTM and z, r, n for GRU) is copied to and from cuDNN's weight space each call, so torch's offsets through
+  `miopenGetRNNLayerParamOffset` and its siblings address what MIOpen's would. The workspace MIOpen's size queries
+  report holds cuDNN's workspace, weight space and weight gradients, which backward weights reads where backward data
+  left them, as torch passes it; inter-layer dropout uses the MIOpen dropout descriptor's cuDNN twin.
+- **Own kernels** (`kernels/*.cu`, compiled by nvcc at build time) for what cuDNN lacks or computes differently:
+  activations outside cuDNN's set, max pooling with MIOpen's index workspace, within-channel LRN, dropout (MIOpen's
+  mask in the reserve space), batch normalization where cuDNN refuses the types, the CTC loss's blank label and
+  probability input, the newer operations (layer, T5, add-layer and group normalization, cat, getitem, RoPE, PReLU,
+  GLU, kthvalue, margin losses, reductions, the fused Adam and AdamW variants), and multi-head attention
+  (`mha.rs`): forward and backward in float and FNUZ fp8 with MIOpen's descales, scales and amaxes, dropout
+  reproducing MIOpen's generator (rocRAND XORWOW in its wave64 layout), and the causal mask.
+- **Backend (graph) API** (`backend/`). Descriptors with MIOpen's attribute rules; a finalized operation graph is
+  built again as cuDNN backend descriptors (names and values translated by `names.rs`, checked against both
+  headers), its engines cuDNN's heuristic ones (TF32 ones dropped for 32-bit graphs) and then zlocm's engine, which
+  runs the graph an operation at a time (convolutions through `conv/`, the rest on `kernels/graph.cu`): the
+  convolution + bias + residual + activation graph and attention built from basic operations, which cuDNN has no
+  engine for on every GPU, and FNUZ fp8 conversions. A graph matching MIOpen's 8-bit attention patterns
+  (`MHA_Fwd_F8_Pattern`, `MHA_Bwd_F8_Pattern`) has zlocm's engine alone, which runs it as MIOpen does, as the MHA
+  problem whose tensors the pattern maps (`mha.rs`). A plan's JSON representation is MIOpen's MessagePack envelope (header,
+  engine configuration, intermediate ids) under zlocm's magic number, its engine configuration the engine and the
+  descriptors that make the graph, which reading makes again through the same attribute rules (`serial.rs`).
+  Plans MIOpen 7.2.4 wrote (its magic number) are read too and run without a graph, as MIOpen's executors: a find
+  2.0 solution with its tensor id map, or the convolution + bias + residual add + ReLU pattern; their bytes are
+  given back as read.
+- **SQLite.** `miopen_sqlite3_memvfs_init` is MIOpen's in-memory SQLite VFS (`memvfs.rs`), taking SQLite's
+  functions from the routine table SQLite passes.
+- **Refused or different.** FNUZ data types are refused by cuDNN-backed operations (`miopenStatusUnsupportedOp`);
+  workspace and reserve sizes are cuDNN's needs, not MIOpen's formulas; `miopenGetConvolutionDescriptor` of a
+  non-2-D descriptor is `miopenStatusUnknownError`, as MIOpen's. MIOpenDriver, which links MIOpen's C++ internals,
+  cannot run on the replacement (`internal_consumers` of `tools/lib.sh`).
+
+### rocSOLVER
+
+`crates/zlocm-rocsolver` builds `librocsolver.so.0` (`tools/build-math.sh`, `math_libs` of `tools/lib.sh`) over
+cuSOLVER and cuBLAS, with its own CUDA kernels (`kernels/*.cu`, through `zlocm-kernels`) for what they lack. Its 965
+functions are the real library's C exports (`exports-rocsolver.txt`; declarations in `crates/zlocm-rocsolver-sys`,
+generated from rocSOLVER's header, plus `src/extra.rs` for the exports the header does not declare);
+`rocsolver_entry_points!` defines each through `entry::call`, converting the arguments of every precision and form
+(plain, batched with pointer arrays, strided batched, `_64`, `info32`) to one generic implementation per routine
+(`src/imp`), and every one is implemented. Semantics are rocSOLVER 3.32's (ROCm 7.2.4): argument checks in its
+order (handle, values, sizes, pointers), info values, LAPACK's output layouts.
+
+- **rocBLAS's handles, public C API only.** A rocSOLVER handle is a rocBLAS handle. The library resolves the rocBLAS
+  functions it uses from the process (`src/rocblas.rs`: the loaded `librocblas.so.5`, else the process's symbols, else
+  loading it): handles, streams, vector and matrix copies, and the device memory protocol
+  (`rocblas_is_device_memory_size_query`, `rocblas_set_optimal_device_memory_size_impl`,
+  `rocblas_device_malloc_*`). So it runs on ROCm's rocBLAS or zlocm's, and needs none of rocBLAS's
+  `rocblas_internal_*` C++ functions, which the real rocSOLVER imports. Each thread keeps a cuSOLVER and a cuBLAS
+  handle per context, set to the rocBLAS handle's stream for each call.
+- **Workspace.** Each function sizes its device workspace first: in a size query it reports the size to rocBLAS and
+  returns; otherwise it borrows the memory from the handle (`rocblas_device_malloc_alloc`). cuSOLVER's own
+  workspaces, whose size cuSOLVER gives only once called, are allocated on the stream (`cuMemAllocAsync`) and freed
+  after the call.
+- **cuSOLVER where it has the routine,** one problem at a time (pointer arrays read to the host), for problems over 32
+  (`SMALL`): getrf (with and without pivots), getrs, potrf, potrs, geqrf, syevd / heevd (and syev, syevdj),
+  syevdx, sygvd, sygvdx, syevj, sygvj, gesvd, gesdd and gesvdj, the Jacobi ones with rocSOLVER's tolerance, sweeps
+  and residual. A contiguous strided batch of syevd (torch's call: `lda = n`, strides n² and n) is one
+  `cusolverDnXsyevBatched`. syevx, sygvx and their forms use syevdx / sygvdx (abstol is not used); the
+  `_inplace` forms return nev on the host. gesvdx selects from the full SVD.
+- **Kernels for the rest and for small problems** (one 256-thread block per problem, the whole batch in one launch):
+  the unblocked factorizations (getf2, potf2, LQ, QL, RQ, sytf2 / sytrf with Bunch-Kaufman pivots, the block
+  tridiagonal geblttrf / geblttrs and their interleaved forms), generation and application of Q (org* / ung*,
+  orm* / unm*, larf, larfg, larft, larfb), bidiagonal and tridiagonal reductions (gebrd, labrd, sytrd, latrd),
+  sygst, inverses (getri, trtri, potri, lauum), laswp, lasr, lacgv, gels (QR or LQ, B kept when A is rank
+  deficient), and the tridiagonal and bidiagonal solvers: sterf, steqr, stedc and stedcj (implicit QL with shifts),
+  stedcx, stebz (bisection), stein (inverse iteration), bdsqr and bdsvdx (one-sided Jacobi on the bidiagonal).
+  gesv and posv keep B of a singular problem, as rocSOLVER does.
+- **Sparse refactorization** (`csrrf_*`, `kernels/rf.cu`): cuSOLVER's Rf is gone from CUDA 13, so sumlu, splitlu,
+  the LU and Cholesky refactorizations on the analysed pattern (P A Q' = L U, Q' A Q = L L') and the solves are
+  kernels; the rfinfo records the mode and the analysis, and a refactorization or solve before an analysis in its
+  mode is `rocblas_status_internal_error`.
+- **Extras:** the version (`3.32.0.dabb6df2b9`), algorithm modes per handle (kept and reported; they choose no
+  algorithm here), and the logger: `rocsolver_log_begin` reads `ROCSOLVER_LAYER`, `ROCSOLVER_LEVELS` and the log
+  paths; trace and bench lines name each call, the profile counts calls and their host time.
+
 ## Relation to ZLUDA
 
 | ZLUDA | zlocm |
@@ -536,7 +931,9 @@ The APIs mirror NVIDIA's, so most calls pass through:
 | `zluda` (libcuda over HIP) | `zlocm-hip` (libamdhip64 over CUDA) |
 | `ptx` compiler: PTX ─▶ LLVM ─▶ AMD GPU | kernel path: AMD GPU machine code ─▶ PTX, decoded instructions translated directly |
 | `zluda_blas`, `zluda_blaslt` (cuBLAS(Lt) over hipBLAS(Lt)) | `zlocm-blas` (hipBLAS(Lt) over cuBLAS(Lt)) |
-| `zluda_dnn`, `zluda_fft`, ... | not started |
+| `zluda_dnn` (cuDNN over MIOpen) | `zlocm-dnn` (MIOpen over cuDNN) |
+| `zluda_fft` (cuFFT over rocFFT) | `zlocm-fft` (rocFFT, hipFFT, hipFFTW over cuFFT) |
+| `zluda_...` (others) | not started |
 | `zluda_trace` | `ZLOCM_LOG=trace` (calls), `ZLOCM_DUMP` (code objects, PTX), `ZLOCM_TRACE` (registers) |
 | `zluda_cache` | `ZLOCM_CACHE`: cubins by PTX hash (translation itself still runs on each process's first use) |
 | `zluda_precompile` | `zlocm precompile` (functions kernels share); `zlocm extract` finds the code objects |

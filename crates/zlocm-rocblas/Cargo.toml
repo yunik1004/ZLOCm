@@ -1,0 +1,36 @@
+[package]
+name = "zlocm-rocblas"
+description = "Drop-in librocblas that runs on cuBLAS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_rocblas"
+# Linked by tools/build-math.sh into librocblas.so.5, exporting exactly exports-rocblas.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-rocblas-sys = { path = "../zlocm-rocblas-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+cc = "1"
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "rocblas_blas"
+path = "../../tests/integration/rocblas_blas.rs"
+
+[[test]]
+name = "rocblas"
+path = "../../tests/integration/rocblas.rs"

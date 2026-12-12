@@ -1,0 +1,10 @@
+[package]
+name = "zlocm-kernels-build"
+description = "Build-script helper: compiles a crate's CUDA C++ kernels with nvcc into fat binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

@@ -1,10 +1,10 @@
 # ZLOCm
 
 Run ROCm programs, container images included, on NVIDIA GPUs: ZLUDA the other way round. zlocm's
-`libamdhip64.so.7`, `libhipblas.so.3`, `libhipblaslt.so.1` and `librccl.so.1` are mounted over ROCm's (or linked
-in their place in a Python environment), so the image itself stays unchanged: its host code runs as is, HIP calls
-run on the CUDA driver, its AMD GPU kernels are translated to PTX, BLAS calls run on cuBLAS and cuBLASLt, and
-collectives on NCCL.
+`libamdhip64.so.7`, `libhipblas.so.3`, `libhipblaslt.so.1`, `librccl.so.1`, `librocsparse.so.1`, `libhipsparse.so.4`
+and `libhipsparselt.so.0` are mounted over ROCm's (or linked in their place in a Python environment), so the image itself stays unchanged: its host code runs as
+is, HIP calls run on the CUDA driver, its AMD GPU kernels are translated to PTX, BLAS calls run on cuBLAS and
+cuBLASLt, sparse calls on cuSPARSE, and collectives on NCCL.
 
 It is for testing a ROCm stack where there is no AMD GPU. It checks that a program runs and computes the right
 results, not how fast it would be on AMD hardware.
@@ -39,9 +39,19 @@ back on host tensor([1., 2., 3.])
   - rocBLAS's GEMMs (torch's `preferred_blas_library("cublas")`), through zlocm's `hipblaslt_ext` on cuBLASLt.
 - All 1191 hipBLAS functions are implemented, and every function of hipBLASLt's C API and `hipblaslt_ext` C++
   classes.
+- torch.sparse runs on cuSPARSE through zlocm's hipSPARSE: CSR, COO and BSR products with dense matrices and
+  vectors, `addmm`, sparse-sparse products and sums, triangular solves, `sampled_addmm` and layout conversions, in
+  fp32, fp64, complex64 and complex128 (CSR products in fp16 and bf16 too). All 546 hipSPARSE functions and all 32
+  hipSPARSELt functions (on cuSPARSELt) are implemented.
+  - through zlocm's rocBLAS on cuBLAS: fp16 and bf16 GEMMs torch sends to rocBLAS (`preferred_blas_library("cublas")`,
+    `TORCH_BLAS_PREFER_HIPBLASLT=0`), and TunableOp's rocBLAS solutions, which are cuBLAS's algorithms.
+- All 1191 hipBLAS functions are implemented, all 1214 C functions of rocBLAS, and every function of hipBLASLt's C
+  API and `hipblaslt_ext` C++ classes.
 - The libraries' own kernels are translated too, MFMA and buffer instructions included: convolutions run MIOpen's
-  kernels (hand-written Winograd assembly, and rocBLAS's Tensile GEMMs), attention runs AOTriton's (fp32, causal,
-  bf16), and SVD, QR, eigh, Cholesky and inverse run rocSOLVER's.
+  kernels (hand-written Winograd assembly), attention runs AOTriton's (fp32, causal,
+  bf16).
+- All 965 C functions of rocSOLVER are implemented, on cuSOLVER, cuBLAS and zlocm's kernels, on rocBLAS's handles
+  (ROCm's or zlocm's): torch's batched `torch.linalg.eigh` runs rocSOLVER's strided-batched syevd on cuSOLVER.
 - torch.distributed's `nccl` backend runs on NVIDIA's NCCL through zlocm's RCCL: all-reduce, broadcast,
   all-gather, reduce-scatter, all-to-all and send/receive; RCCL's all-reduce with bias too. NCCL comes from the `nvidia-nccl-cu13` wheel in the
   environment, or `ZLOCM_NCCL`.
@@ -87,17 +97,33 @@ hold: [docs/ROADMAP.md](docs/ROADMAP.md).
 |---|---|
 | `crates/zlocm-hip` | `libamdhip64.so.7`: HIP entry points over the CUDA driver |
 | `crates/zlocm-hip-sys` | HIP declarations and the real library's export list, generated from ROCm 7.2.4 |
-| `crates/zlocm-hip-macros` | emits libamdhip64's, libhipblas's and libhipblaslt's entry points from their declarations |
+| `crates/zlocm-hip-macros` | emits libamdhip64's, libhipblas's, libhipblaslt's, libhipsolver's, librocblas's, librocsolver's, librocsparse's, libhipsparse's and libhipsparselt's entry points from their declarations |
 | `crates/zlocm-blas` | `libhipblas.so.3` and `libhipblaslt.so.1`: hipBLAS and hipBLASLt entry points over cuBLAS and cuBLASLt |
 | `crates/zlocm-rccl` | `librccl.so.1`: RCCL entry points over NCCL |
+| `crates/zlocm-fft` | `librocfft.so.0`, `libhipfft.so.0` and `libhipfftw.so`: rocFFT, hipFFT and hipFFTW entry points over cuFFT |
+| `crates/zlocm-fft-sys` | rocFFT, hipFFT and hipFFTW declarations, generated from ROCm 7.2.4 |
+| `crates/zlocm-rand` | `librocrand.so.1` and `libhiprand.so.1`: rocRAND and hipRAND entry points over rocRAND's engines compiled for CUDA (Sobol direction vectors from cuRAND) |
+| `crates/zlocm-rand-sys` | rocRAND and hipRAND declarations, generated from ROCm 7.2.4 |
+| `crates/zlocm-solver` | `libhipsolver.so.1`: hipSOLVER entry points over cuSOLVER, cuBLAS and cuSPARSE |
+| `crates/zlocm-solver-sys` | hipSOLVER declarations, generated from ROCm 7.2.4 |
+| `crates/zlocm-rocblas` | `librocblas.so.5`: rocBLAS entry points over cuBLAS and zlocm's kernels |
+| `crates/zlocm-rocblas-sys` | rocBLAS declarations, generated from ROCm 7.2.4 |
+| `crates/zlocm-rocsolver` | `librocsolver.so.0`: rocSOLVER entry points over cuSOLVER, cuBLAS and zlocm's kernels, on rocBLAS's handles |
+| `crates/zlocm-rocsolver-sys` | rocSOLVER declarations, generated from ROCm 7.2.4 |
+| `crates/zlocm-rocsparse` | `librocsparse.so.1`: rocSPARSE entry points over cuSPARSE and its own CUDA kernels |
+| `crates/zlocm-dnn` | `libMIOpen.so.1`: MIOpen entry points over cuDNN and its own CUDA kernels |
+| `crates/zlocm-dnn-sys` | MIOpen declarations, generated from ROCm 7.2.4 (the export list: `zlocm-dnn/exports-MIOpen.txt`) |
+| `crates/zlocm-rocsparse-sys` | rocSPARSE and cuSPARSE declarations, generated from ROCm 7.2.4 and CUDA 13 (the export list: `zlocm-rocsparse/exports-rocsparse.txt`) |
 | `crates/zlocm-blas-sys` | hipBLAS and hipBLASLt declarations and the real libraries' export lists, generated from ROCm 7.2.4 |
+| `crates/zlocm-sparse` | `libhipsparse.so.4`: hipSPARSE entry points over cuSPARSE 12 and zlocm's kernels |
+| `crates/zlocm-sparselt` | `libhipsparselt.so.0`: hipSPARSELt entry points over cuSPARSELt |
+| `crates/zlocm-sparse-sys` | hipSPARSE and hipSPARSELt declarations (from ROCm 7.2.4) and cuSPARSELt's; cuSPARSE's are zlocm-rocsparse-sys's |
 | `crates/zlocm-bindgen` | the generator, run inside a ROCm image |
 | `crates/zlocm-cuda` | the CUDA driver API, loaded from `libcuda.so.1` at run time: one table libamdhip64 and the BLAS libraries call through |
 | `crates/zlocm-entry` | what every library's entry points share: logging (`ZLOCM_LOG`), panics as errors, unimplemented functions, library search |
 | `crates/zlocm-isa` | supported AMD architectures (gfx950, gfx1250) as data; their instruction decoders |
 | `crates/zlocm-loader` | AMD GPU code objects: fat binaries, offload bundles (plain and zstd-compressed), ELF, kernels and their metadata |
 | `crates/zlocm-ptx` | kernel translation: gfx950 and gfx1250 machine code to PTX |
-| `crates/zlocm-ir`, `zlocm-interp` | an IR and a CPU reference interpreter: skeletons, used by nothing |
 | `crates/zlocm-tools` | `zlocm` command line: code object extraction, kernel translation, coverage, cache filling |
 | `tools/` | build, run, test and generation scripts |
 | `tests/` | all tests: unit (`unit/<crate>/`), integration, image ([tests/README.md](tests/README.md)) |

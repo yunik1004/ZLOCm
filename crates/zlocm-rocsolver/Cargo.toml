@@ -1,0 +1,56 @@
+[package]
+name = "zlocm-rocsolver"
+description = "Drop-in librocsolver over NVIDIA's cuSOLVER and cuBLAS, with CUDA kernels for what they lack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_rocsolver"
+# Linked by tools/build-math.sh into librocsolver.so.0, exporting exactly exports-rocsolver.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-rocsolver-sys = { path = "../zlocm-rocsolver-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[dev-dependencies]
+# The rocBLAS of tests/integration/rocsolver_on_rocblas.rs.
+zlocm-rocblas = { path = "../zlocm-rocblas" }
+zlocm-rocblas-sys = { path = "../zlocm-rocblas-sys" }
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "rocsolver_fact"
+path = "../../tests/integration/rocsolver_fact.rs"
+
+[[test]]
+name = "rocsolver_qr"
+path = "../../tests/integration/rocsolver_qr.rs"
+
+[[test]]
+name = "rocsolver_eig"
+path = "../../tests/integration/rocsolver_eig.rs"
+
+[[test]]
+name = "rocsolver_svd"
+path = "../../tests/integration/rocsolver_svd.rs"
+
+[[test]]
+name = "rocsolver_aux"
+path = "../../tests/integration/rocsolver_aux.rs"
+
+[[test]]
+name = "rocsolver_on_rocblas"
+path = "../../tests/integration/rocsolver_on_rocblas.rs"

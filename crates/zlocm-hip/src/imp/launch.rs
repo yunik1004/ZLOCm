@@ -823,6 +823,10 @@ pub unsafe fn hipLaunchByPtr(func: *const c_void) -> hipError_t {
 /// `_spt` form, the one using the per-thread default stream, comes first when there is one.
 fn proc_address(symbol: *const c_char, old: bool, flags: u64) -> Option<*mut c_void> {
     let name = kernel::c_name(symbol).ok()?;
+    // zlocm's own libraries' entry into HIP, which is no export.
+    if name == crate::callback::NAME {
+        return Some(crate::callback::launch_with_function as *mut c_void);
+    }
     let versioned = format!("{name}{}", if old { "R0000" } else { "R0600" });
     let per_thread = flags & hipEnablePerThreadDefaultStream as u64 != 0;
     [versioned, name]

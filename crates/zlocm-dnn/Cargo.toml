@@ -1,0 +1,75 @@
+[package]
+name = "zlocm-dnn"
+description = "Drop-in libMIOpen that runs on NVIDIA's cuDNN and zlocm's CUDA kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_dnn"
+# Linked by tools/build-math.sh into libMIOpen.so.1, exporting exactly exports-MIOpen.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-dnn-sys = { path = "../zlocm-dnn-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "handle"
+path = "../../tests/integration/dnn_handle.rs"
+
+[[test]]
+name = "conv"
+path = "../../tests/integration/dnn_conv.rs"
+
+[[test]]
+name = "rnn"
+path = "../../tests/integration/dnn_rnn.rs"
+
+[[test]]
+name = "memvfs"
+path = "../../tests/integration/dnn_memvfs.rs"
+
+[[test]]
+name = "find"
+path = "../../tests/integration/dnn_find.rs"
+
+[[test]]
+name = "miopen_formats"
+path = "../../tests/integration/dnn_miopen_formats.rs"
+
+[[test]]
+name = "mha"
+path = "../../tests/integration/dnn_mha.rs"
+
+[[test]]
+name = "ops"
+path = "../../tests/integration/dnn_ops.rs"
+
+[[test]]
+name = "ops_nn"
+path = "../../tests/integration/dnn_ops_nn.rs"
+
+[[test]]
+name = "newops"
+path = "../../tests/integration/dnn_newops.rs"
+
+[[test]]
+name = "fusion"
+path = "../../tests/integration/dnn_fusion.rs"
+
+[[test]]
+name = "backend"
+path = "../../tests/integration/dnn_backend.rs"

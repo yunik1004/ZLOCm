@@ -57,11 +57,25 @@ more mounts, and the variables it does not pass on by itself (below).
 | `ZLOCM_DUMP` | libamdhip64 | a directory to write each code object and each kernel's PTX to (in `tools/run.sh`, a host directory) |
 | `ZLOCM_TRACE` | libamdhip64, `zlocm` | `[KERNEL_PART@]PC:REG,REG;...`: registers printed before instructions (see Kernels) |
 | `ZLOCM_CUBLAS`, `ZLOCM_CUBLASLT` | libhipblas, libhipblaslt; `tools/run.sh` | the libcublas and libcublasLt to load; for `tools/run.sh`, the host's to mount (`/usr/local/cuda/lib64` by default) |
+| `ZLOCM_NVIDIA_LIBS` | libhipsolver, librocsparse, libMIOpen, libhipsparselt and the other math libraries; set by `tools/run.sh`; read by `tools/bindgen.sh` | colon-separated directories searched first for NVIDIA's libraries (cuSOLVER, cuSPARSE, cuDNN, cuSPARSELt, cuFFT, cuRAND, ...), before the loader's path and `/usr/local/cuda/lib64`; cuDNN and cuSPARSELt are not in the CUDA toolkit, so libMIOpen and libhipsparselt are replaced only when it names their directories (`tools/bindgen.sh` reads cuSPARSELt's header from the `include` beside its directory) |
+| `MIOPEN_FIND_MODE` | libMIOpen | new convolution descriptors' find mode, as MIOpen's: `NORMAL`/`1`, `FAST`/`2`, `HYBRID`/`3`, `DYNAMIC_HYBRID`/`5` (the default), `TRUST_VERIFY`/`6`, `TRUST_VERIFY_FULL`/`7`; normal and trust-verify modes benchmark cuDNN's algorithms in Find |
 | `ZLOCM_NCCL` | librccl; `tools/run.sh`, `tools/test.sh` | the libnccl.so.2 to load (else the `nvidia-nccl` wheel beside torch, else the loader's path); for the scripts, the host's to mount (none by default: then RCCL calls fail, saying so) |
-| `ZLOCM_IMAGE` | `tools/bindgen.sh`, `tools/gen-isa.sh`, `tests/data/build.sh` | the ROCm image, where none is given |
+| `ROCSPARSE_DEBUG`, `ROCSPARSE_DEBUG_ARGUMENTS_VERBOSE`, `ROCSPARSE_DEBUG_KERNEL_LAUNCH`, `ROCSPARSE_DEBUG_FORCE_HOST_ASSERT`, `ROCSPARSE_DEBUG_WARNINGS`, `ROCSPARSE_ROCTX` | librocsparse | `1`: the switch's start value, as rocSPARSE's (`rocsparse_state_debug*`, `rocsparse_state_roctx`); zlocm logs by `ZLOCM_LOG` alone |
+| `ZLOCM_IMAGE` | `tools/bindgen.sh`, `tools/gen-isa.sh`, `tests/data/build.sh`, `crates/zlocm-fft/hip/build.sh` | the ROCm image, where none is given |
 | `ZLOCM_DOCKER_ARGS` | `tools/run.sh` | more `docker run` arguments |
 | `ZLOCM_MODEL` | `tools/test.sh --image` | a Hugging Face model's directory sglang decodes with (Qwen2.5-0.5B-Instruct) |
 | `HIPBLASLT_BENCH_PERF`, `HIPBLASLT_BENCH_PERF_ALL` | libhipblaslt | set: each matmul records the benchmark client's values (`hipblasltGet*Granularity`, `hipblasltGetCUs`, ...), as hipBLASLt's do |
+| `HIPFFTW_BYTE_SIZE_LIMIT_PINNED_HOST_ALLOC`, `HIPFFTW_BYTE_SIZE_LIMIT_PAGEABLE_HOST_ALLOC` | libhipfftw | bytes up to which `fftw_malloc` gives page-locked, then pageable, host memory (unlimited by default), as hipFFTW's |
+| `HIPFFTW_LOG_EXCEPTIONS` | libhipfftw | a positive number: each failure described on stderr, as hipFFTW's |
+| `ROCBLAS_LAYER` | librocblas | rocBLAS's logging layers, added: 1 trace, 2 bench, 4 profile, 8 zlocm's internal notes |
+| `ROCBLAS_LOG_PATH`, `ROCBLAS_LOG_TRACE_PATH`, `ROCBLAS_LOG_BENCH_PATH`, `ROCBLAS_LOG_PROFILE_PATH` | librocblas | the files the layers write to (the layer's own, else `ROCBLAS_LOG_PATH`), else standard error |
+| `ROCBLAS_DEVICE_MEMORY_SIZE` | librocblas | a handle's device memory in bytes, which it then does not grow (128 MiB by default, growing) |
+| `ROCBLAS_STREAM_ORDER_ALLOC` | librocblas | `1`: handles allocate their device memory on their stream |
+| `ROCBLAS_DEFAULT_ATOMICS_MODE` | librocblas | `1`: new handles allow atomics (cuBLAS's atomics mode) |
+| `ROCBLAS_CHECK_NUMERICS` | librocblas | new handles' numerics checks, added: 1 info, 2 warn, 4 fail, 8 NaN and infinity only |
+| `ROCSOLVER_LAYER`, `ROCSOLVER_LEVELS` | librocsolver, read by `rocsolver_log_begin` | rocSOLVER's logging layers, added (1 trace, 2 bench, 4 profile), and its maximum depth (1) |
+| `ROCSOLVER_LOG_PATH`, `ROCSOLVER_LOG_TRACE_PATH`, `ROCSOLVER_LOG_BENCH_PATH`, `ROCSOLVER_LOG_PROFILE_PATH` | librocsolver | the files the layers write to (the layer's own, else `ROCSOLVER_LOG_PATH`), else standard error |
+| `ZLOCM_ROCSOLVER_TEST_CALLS` | zlocm-rocsolver's tests | a file each test appends the names of the rocSOLVER functions it calls to (to check that the tests call every one) |
 | `ZLOCM_FAULT_TESTS` | the tests | `1`: also run the trap test, which faults the GPU (on a GPU nothing else uses) |
 | `ZLOCM_THREADS` | `zlocm coverage`, `check`, `precompile` | threads to work on (one per core by default) |
 | `ZLOCM_VERBOSE` | `zlocm coverage`, `check` | print failing kernels and where translation time goes |
@@ -115,12 +129,48 @@ function is written in `hipblaslt.rs` with the generated signature and listed in
 (`crates/zlocm-blas/src/lib.rs`); a `hipblaslt_ext` C++ function is written in `ext.rs` under its mangled name,
 listed in the macro's last list. Tests go to `tests/integration/blas.rs` or `blaslt.rs`.
 
+### hipSPARSE and hipSPARSELt
+
+hipSPARSE functions that forward to cuSPARSE are generated (see Regenerate); a function the generator cannot pair is
+written by hand in a module of `crates/zlocm-sparse/src/` (`level1.rs`, `level23.rs`, `other.rs`, `extra.rs`,
+`generic.rs`, `auxiliary.rs`), kernels in `kernels/sparse.cu`, and the generator then leaves it out (a hand-written
+module must not name a forwarded function). hipSPARSELt's functions are in `crates/zlocm-sparselt/src/hipsparselt.rs`.
+Tests go to `tests/integration/sparse*.rs` and `sparselt.rs`.
+
+### rocSPARSE
+
+A function of `crates/zlocm-rocsparse/exports-rocsparse.txt` is written in the module of its family (`level1.rs`,
+`level2.rs`, `solve.rs`, `precond.rs`, `conversion.rs`, `generic.rs`, `gdescr.rs`, ...) with the generated signature's
+argument types (references for pointers it writes, as `FromC` converts) and listed in that module's
+`rocsparse_entry_points!`; one not declared by the header is written by hand in `extra.rs`. Kernels go to
+`cu/<family>.cu` (one fat binary each, listed in `fatbins!` of `src/kernels.rs`), instantiated per type with the
+`INST_*` macros of `cu/common.cuh`; nvcc compiles the changed files only, in parallel. Tests go to
+`tests/integration/rocsparse_<family>.rs`, with the helpers of `common/sparse.rs` (random CSR matrices, CPU references,
+one test body for the four value types).
+
 ### RCCL
 
 `crates/zlocm-rccl/exports-rccl.txt` (written by hand) lists librccl's exports; each is defined in
 `crates/zlocm-rccl/src/lib.rs`, most as `forward!` to NCCL's function of the same name (all-reduce with bias in
 `bias.rs`). Tests go to
 `tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
+
+### rocFFT, hipFFT and hipFFTW
+
+Each function is written with its generated signature in `crates/zlocm-fft/src/rocfft.rs`, `hipfft.rs` or
+`hipfftw.rs` and listed in that library's `library_entry_points!` (`crates/zlocm-fft/src/lib.rs`); the transforms
+themselves are `transform.rs`'s (rocFFT's model on cuFFT, `cufft.rs`), its kernels in `cu/fft.cu`. Tests go to
+`tests/integration/fft_rocfft.rs`, `fft_hipfft.rs`, `fft_hipfftw.rs`, `fft_callbacks.rs` and
+`tests/image/torch_fft.py`. The callback passes are `crates/zlocm-fft/hip/callbacks.hip`, whose code object
+`callbacks.co` is checked in; rebuild it with `crates/zlocm-fft/hip/build.sh [IMAGE]` after changing it.
+
+### rocRAND and hipRAND
+
+rocRAND's functions are `crates/zlocm-rand/src/rocrand.rs`, hipRAND's `hiprand.rs` (converting to rocRAND's), each
+listed in its library's `library_entry_points!` (`src/lib.rs`); generators are `generator.rs`'s, on rocRAND's
+engines and kernels compiled for NVIDIA (`cu/rocrand/`, `cu/rng/`, `cu/rand.cu`), with only Sobol's direction vectors
+from cuRAND (`curand.rs`). Tests go to `tests/integration/rand.rs` (against
+real rocRAND's outputs in `tests/data/rand/`), `rand_curand.rs`, `rand_api.rs` and `tests/image/torch_rand.py`.
 
 ## Without Docker
 
@@ -186,9 +236,15 @@ Generated files are never edited by hand; rerun their generator.
 
 | command | rewrites | from |
 |---|---|---|
-| `tools/bindgen.sh [IMAGE]` | `crates/zlocm-hip-sys`: `src/hip.rs`, `exports.txt`, `api-names.txt`; `crates/zlocm-blas-sys`: `src/blas.rs`, `exports-hipblas.txt`, `exports-hipblaslt.txt` | the image's ROCm headers and libraries |
+| `tools/bindgen.sh [IMAGE]` | `crates/zlocm-hip-sys`: `src/hip.rs`, `exports.txt`, `api-names.txt`; `crates/zlocm-blas-sys`: `src/blas.rs`, `exports-hipblas.txt`, `exports-hipblaslt.txt`; `crates/zlocm-fft-sys/src/fft.rs` and `crates/zlocm-fft/exports-{hipfft,hipfftw,rocfft}.txt`; `crates/zlocm-rand-sys/src/rand.rs` and `crates/zlocm-rand/exports-{hiprand,rocrand}.txt`; `crates/zlocm-solver-sys/src/solver.rs` and `crates/zlocm-solver/exports-hipsolver.txt`; `crates/zlocm-rocblas-sys/src/rocblas.rs` and `crates/zlocm-rocblas/exports-rocblas.txt`; `crates/zlocm-rocsparse-sys`: `src/rocsparse.rs`, `src/cusparse.rs` (from the CUDA toolkit's `cusparse.h`), and `crates/zlocm-rocsparse/exports-rocsparse.txt`; `crates/zlocm-sparse-sys`: `src/sparse.rs` and `src/cusparselt.rs` (from cuSPARSELt's header), with `crates/zlocm-sparse/exports-hipsparse.txt` and `crates/zlocm-sparselt/exports-hipsparselt.txt`; `crates/zlocm-rocsolver-sys/src/rocsolver.rs` and `crates/zlocm-rocsolver/exports-rocsolver.txt` |
+| `tools/gen-hipsparse.py [LIBCUSPARSE]` | `crates/zlocm-sparse/src/forward.rs` and the `hipsparse` list of `sparse_entry_points!` | `sparse.rs`, zlocm-rocsparse-sys's `cusparse.rs` and the functions `libcusparse.so.12` exports; checks that every enum hipSPARSE and cuSPARSE share has the same values |
 | `tools/gen-hipblas.py` | `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of `blas_entry_points!` | `blas.rs` and the CUDA toolkit's `cublas_api.h` |
+| `tools/gen-hipsolver.py` | `crates/zlocm-solver/src/nvidia.rs` (the NVIDIA tables and the trait `Lapack`), `src/forward.rs` (the hipSOLVER functions that forward) and `tests/integration/common/solver_api.rs` | `crates/zlocm-solver-sys/src/solver.rs`, the export list, the hand-written functions of `crates/zlocm-solver/src`, and the CUDA toolkit's cuSOLVER, cuBLAS and cuSPARSE headers |
+| `tools/gen-rocblas.py` | `crates/zlocm-rocblas/src/forward.rs` (the rocBLAS functions that forward to cuBLAS, loop over a batch or narrow to a `_64` form) | `crates/zlocm-rocblas-sys/src/rocblas.rs`, the export list, the hand-written functions of `crates/zlocm-rocblas/src` and `csrc`, and the CUDA toolkit's `cublas_api.h` |
+| `tools/gen-rocblas-tests.py` | `tests/integration/rocblas_blas.rs` (a test per BLAS function) | `crates/zlocm-rocblas-sys/src/rocblas.rs` and the export list |
 | `tools/gen-isa.sh [IMAGE]` | the gfx950 and gfx1250 opcode tables, `crates/zlocm-isa/src/tables/`; the census lists `tests/data/<arch>/opcodes.txt` (one instruction of each opcode) and `forms.txt` (every form the opcodes' encodings reach) | every opcode disassembled by the image's `llvm-mc` (`tools/gen-isa.py`, `--encodings` and `--variants` for the lists) |
+| `crates/zlocm-fft/hip/build.sh [IMAGE]` | `crates/zlocm-fft/hip/callbacks.co` (gfx950 and gfx1250 in one bundle) | `crates/zlocm-fft/hip/callbacks.hip`, with the image's hipcc |
+| `tests/data/rand/gen.sh IMAGE` | `tests/data/rand/*.txt` | real rocRAND's host generators (`gen.cpp`) run on the CPU in the image, with `hipstub.c` in place of the HIP runtime |
 | `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s` (a source whose first line is `// arch: A B` only for those) | `tests/data/kernels/*.hip`, with the image's hipcc |
 
 After a ROCm upgrade, check what changed in the export lists, and run the census tests on the new `opcodes.txt` and
@@ -205,8 +261,10 @@ ZLOCM_FAULT_TESTS=1 tools/test.sh           # also the trap test, on a GPU nothi
 `tools/test.sh` runs, stopping at the first failure:
 
 1. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`;
-2. with an NVIDIA GPU, zlocm-hip's and zlocm-blas's tests under `compute-sanitizer --tool memcheck` (not the trap
-   test; not RCCL's, as NCCL makes CUDA calls that fail by design);
+2. with an NVIDIA GPU, zlocm-hip's, zlocm-blas's, zlocm-fft's, zlocm-rand's, zlocm-solver's, zlocm-rocblas's and
+   zlocm-rocsparse's tests under `compute-sanitizer --tool memcheck`, one test thread at a time (under the sanitizer
+   two threads loading modules at once deadlock in libcuda; not the trap test; not RCCL's, as NCCL makes CUDA calls
+   that fail by design);
 3. every crate's tests (`cargo test`);
 4. zlocm-hip's kernel, feature, runtime and trap tests and the instruction tests (`valu`, `valu12`, `convert`,
    `scalar`, `memory`, `matrix2`) as gfx1250;
@@ -214,7 +272,7 @@ ZLOCM_FAULT_TESTS=1 tools/test.sh           # also the trap test, on a GPU nothi
    (`ZLOCM_SPLIT_BYTES=0`, when the CUDA toolkit has it; gfx950), then the kernel, feature and instruction tests cut
    in pieces of 7 lines and with LDS in global memory, on both architectures (`hip_matrix.rs` on gfx950 only);
 6. `tests/image/check_exports.sh`: the linked libraries' symbols (and libamdhip64's versions);
-7. with `--image`: in the image, torch (smoke, operations, every OpInfo operator: hours the first time, while
+7. with `--image`: in the image, torch (smoke, operations, torch.fft, every OpInfo operator: hours the first time, while
    their kernels compile into the cache; results in `target/opinfo.jsonl`), Triton, torch.compile, aiter's
    kernels (its modules kept in `target/aiter-jit`), `hipblaslt_ext`'s C++ API and `hipLink` as gfx950 and
    gfx1250; torch.distributed when `ZLOCM_NCCL` is set and sglang's decode when `ZLOCM_MODEL` is.

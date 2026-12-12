@@ -133,6 +133,16 @@ pub fn open_first(paths: impl IntoIterator<Item = String>) -> Result<libloading:
     Err(errors.join("; "))
 }
 
+/// An NVIDIA library by its soname (`libcudnn.so.9`): from each directory of `ZLOCM_NVIDIA_LIBS` (colon-separated;
+/// `tools/run.sh` mounts the host's libraries in one), then by name from the loader's path, then from the CUDA
+/// toolkit (`/usr/local/cuda/lib64`).
+pub fn open_nvidia(soname: &str) -> Result<libloading::Library, String> {
+    let dirs = std::env::var("ZLOCM_NVIDIA_LIBS").unwrap_or_default();
+    let places = dirs.split(':').filter(|d| !d.is_empty()).map(|d| format!("{d}/{soname}"));
+    open_first(places.chain([soname.to_string(), format!("/usr/local/cuda/lib64/{soname}")]))
+        .map_err(|e| format!("{soname} not found ({e})"))
+}
+
 /// The path the library holding this code (the zlocm library linked with this crate) was loaded by.
 pub fn own_path() -> Option<String> {
     #[repr(C)]

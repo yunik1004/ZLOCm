@@ -26,11 +26,14 @@ pub fn context() -> bool {
 /// Device memory holding `data`.
 pub fn upload<T: Copy>(data: &[T]) -> u64 {
     let d = driver().unwrap();
-    let bytes = size_of_val(data).max(1);
+    let bytes = size_of_val(data);
     let mut p = 0;
     unsafe {
-        assert_eq!((d.cuMemAlloc_v2)(&mut p, bytes), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(p, data.as_ptr() as u64, bytes), CUDA_SUCCESS);
+        // At least a byte allocated, so that empty data has an address too; only the data's bytes copied.
+        assert_eq!((d.cuMemAlloc_v2)(&mut p, bytes.max(1)), CUDA_SUCCESS);
+        if bytes > 0 {
+            assert_eq!((d.cuMemcpy)(p, data.as_ptr() as u64, bytes), CUDA_SUCCESS);
+        }
     }
     p
 }

@@ -1,0 +1,22 @@
+[package]
+name = "zlocm-kernels"
+description = "CUDA C++ kernels of zlocm's libraries: compiled by nvcc at build time, loaded per context at run time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zlocm-cuda = { path = "../zlocm-cuda" }
+
+[build-dependencies]
+# build.rs compiles the test kernels with the helper the crates that use this one call from their own build.rs.
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "kernels"
+path = "../../tests/integration/kernels_cu.rs"

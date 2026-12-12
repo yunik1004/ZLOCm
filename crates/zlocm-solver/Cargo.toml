@@ -1,0 +1,35 @@
+[package]
+name = "zlocm-solver"
+description = "Drop-in libhipsolver over NVIDIA's cuSOLVER"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_solver"
+# Linked by tools/build-math.sh into libhipsolver.so.1, exporting exactly exports-hipsolver.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-solver-sys = { path = "../zlocm-solver-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "solver"
+path = "../../tests/integration/solver.rs"
+
+[[test]]
+name = "solver_sparse"
+path = "../../tests/integration/solver_sparse.rs"

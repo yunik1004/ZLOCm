@@ -169,6 +169,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,11 +304,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "zlocm-dnn"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-dnn-sys",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+]
+
+[[package]]
+name = "zlocm-dnn-sys"
+version = "0.1.0"
+
+[[package]]
 name = "zlocm-entry"
 version = "0.1.0"
 dependencies = [
  "libloading",
 ]
+
+[[package]]
+name = "zlocm-fft"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-fft-sys",
+ "zlocm-hip",
+ "zlocm-hip-macros",
+ "zlocm-hip-sys",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+]
+
+[[package]]
+name = "zlocm-fft-sys"
+version = "0.1.0"
 
 [[package]]
 name = "zlocm-hip"
@@ -332,21 +374,19 @@ name = "zlocm-hip-sys"
 version = "0.1.0"
 
 [[package]]
-name = "zlocm-interp"
-version = "0.1.0"
-dependencies = [
- "zlocm-ir",
-]
-
-[[package]]
-name = "zlocm-ir"
-version = "0.1.0"
-dependencies = [
- "zlocm-isa",
-]
-
-[[package]]
 name = "zlocm-isa"
+version = "0.1.0"
+
+[[package]]
+name = "zlocm-kernels"
+version = "0.1.0"
+dependencies = [
+ "zlocm-cuda",
+ "zlocm-kernels-build",
+]
+
+[[package]]
+name = "zlocm-kernels-build"
 version = "0.1.0"
 
 [[package]]
@@ -367,12 +407,138 @@ dependencies = [
 ]
 
 [[package]]
+name = "zlocm-rand"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-rand-sys",
+]
+
+[[package]]
+name = "zlocm-rand-sys"
+version = "0.1.0"
+
+[[package]]
 name = "zlocm-rccl"
 version = "0.1.0"
 dependencies = [
  "libloading",
  "zlocm-cuda",
  "zlocm-entry",
+]
+
+[[package]]
+name = "zlocm-rocblas"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-rocblas-sys",
+]
+
+[[package]]
+name = "zlocm-rocblas-sys"
+version = "0.1.0"
+
+[[package]]
+name = "zlocm-rocsolver"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-rocblas",
+ "zlocm-rocblas-sys",
+ "zlocm-rocsolver-sys",
+]
+
+[[package]]
+name = "zlocm-rocsolver-sys"
+version = "0.1.0"
+
+[[package]]
+name = "zlocm-rocsparse"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "paste",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-rocsparse-sys",
+]
+
+[[package]]
+name = "zlocm-rocsparse-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
+name = "zlocm-solver"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-solver-sys",
+]
+
+[[package]]
+name = "zlocm-solver-sys"
+version = "0.1.0"
+
+[[package]]
+name = "zlocm-sparse"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-rocsparse-sys",
+ "zlocm-sparse-sys",
+]
+
+[[package]]
+name = "zlocm-sparse-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
+name = "zlocm-sparselt"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+ "zlocm-entry",
+ "zlocm-hip-macros",
+ "zlocm-kernels",
+ "zlocm-kernels-build",
+ "zlocm-sparse-sys",
 ]
 
 [[package]]

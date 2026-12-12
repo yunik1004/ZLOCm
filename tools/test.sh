@@ -28,10 +28,13 @@ step clippy; cargo clippy -q --all-targets -- -D warnings
 # The GPU tests first under compute-sanitizer, which fails them on any bad memory access or CUDA API error (an
 # error a test expects is one zlocm returns itself, never one CUDA reports), before anything runs on the GPU bare.
 # Not the RCCL test: NCCL itself makes CUDA calls that fail by design (probing the driver's entry points).
+# One test thread: under the sanitizer, two threads loading modules at once (cuFFT's lazily loaded kernels and
+# zlocm's own) deadlock inside libcuda and the sanitizer's module hooks, which never happens without it.
 sanitizer=$(command -v compute-sanitizer || echo /usr/local/cuda/bin/compute-sanitizer)
 if [[ -x $sanitizer ]] && nvidia-smi -L >/dev/null 2>&1; then
   step "GPU tests under compute-sanitizer"
-  cargo test -q --no-run --message-format=json -p zlocm-hip -p zlocm-blas 2>/dev/null |
+  cargo test -q --no-run --message-format=json -p zlocm-hip -p zlocm-blas -p zlocm-fft -p zlocm-rand -p zlocm-solver \
+    -p zlocm-rocblas -p zlocm-rocsparse -p zlocm-rocsolver 2>/dev/null |
     python3 -c 'import json, sys
 for l in sys.stdin:
     m = json.loads(l)
@@ -64,8 +67,19 @@ ZLOCM_ARCH=gfx1250 ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features "
 ZLOCM_GLOBAL_LDS=1 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test features
 step exports; tests/image/check_exports.sh
 if [[ -n $image ]]; then
+  step "library consumers in $image"; tests/image/check_consumers.sh "$image"
   step "torch smoke in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_smoke.py
   step "torch ops in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_ops.py
+  step "torch.fft in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_fft.py
+  step "torch random numbers in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_rand.py
+  step "torch.sparse in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_sparse.py
+  step "hipSOLVER's sparse solves on hipSPARSE in $image"; tools/run.sh "$image" bash -c '/opt/rocm/llvm/bin/clang++ \
+    -std=c++17 -O1 -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include /zlocm/tests/image/hipsolver_sparse.cpp -L/opt/rocm/lib \
+    -lhipsolver -lhipsparse -lamdhip64 -Wl,-rpath,/opt/rocm/lib -o /tmp/hipsolver_sparse && /tmp/hipsolver_sparse'
+  step "torch.linalg in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_linalg.py
+  step "torch on rocBLAS in $image"
+  ZLOCM_LOG=off tools/run.sh -e TORCH_BLAS_PREFER_HIPBLASLT=0 "$image" python /zlocm/tests/image/torch_rocblas.py
+  step "torch on rocSOLVER in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_rocsolver.py
   # Each operator's result a line of target/opinfo.jsonl.
   step "torch OpInfo in $image"; : > target/opinfo.jsonl
   ZLOCM_LOG=off tools/run.sh -v "$root/target/opinfo.jsonl:/zlocm/opinfo.jsonl" "$image" bash -c \
@@ -92,6 +106,9 @@ if [[ -n $image ]]; then
   step "hipblaslt_ext in $image"; tools/run.sh "$image" bash -c '/opt/rocm/llvm/bin/clang++ -std=c++17 -O1 \
     -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include /zlocm/tests/image/hipblaslt_ext.cpp -L/opt/rocm/lib -lhipblaslt \
     -lamdhip64 -Wl,-rpath,/opt/rocm/lib -o /tmp/hipblaslt_ext && /tmp/hipblaslt_ext'
+  step "rocALUTION on rocSPARSE in $image"; tools/run.sh "$image" bash -c '/opt/rocm/llvm/bin/clang++ -std=c++17 -O1 \
+    -I/opt/rocm/include /zlocm/tests/image/rocalution_solve.cpp -L/opt/rocm/lib -lrocalution -Wl,-rpath,/opt/rocm/lib \
+    -o /tmp/rocalution_solve && /tmp/rocalution_solve'
   for arch in gfx950 gfx1250; do
     step "hipLink as $arch in $image"; ZLOCM_ARCH=$arch tools/run.sh "$image" bash -c "set -e; cd /tmp
       for p in kernel device; do /opt/rocm/bin/hipcc -O3 -fgpu-rdc --cuda-device-only -emit-llvm -c \\

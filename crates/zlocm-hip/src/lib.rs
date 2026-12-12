@@ -4,6 +4,7 @@
 
 /// The kernel cache, public for `zlocm precompile` (zlocm-tools), which fills it.
 pub mod cache;
+mod callback;
 mod entry;
 mod extra;
 mod imp;

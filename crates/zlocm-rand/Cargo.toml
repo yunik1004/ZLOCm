@@ -1,0 +1,39 @@
+[package]
+name = "zlocm-rand"
+description = "Drop-in libhiprand and librocrand that run rocRAND's engines on NVIDIA GPUs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_rand"
+# Linked twice by tools/build-math.sh: into libhiprand.so.1 and librocrand.so.1, each exporting exactly its list
+# (exports-hiprand.txt, exports-rocrand.txt).
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-rand-sys = { path = "../zlocm-rand-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "rand"
+path = "../../tests/integration/rand.rs"
+
+[[test]]
+name = "rand_curand"
+path = "../../tests/integration/rand_curand.rs"
+
+[[test]]
+name = "rand_api"
+path = "../../tests/integration/rand_api.rs"

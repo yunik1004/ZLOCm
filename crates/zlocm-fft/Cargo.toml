@@ -1,0 +1,49 @@
+[package]
+name = "zlocm-fft"
+description = "Drop-in libhipfft, libhipfftw and librocfft that run on NVIDIA's cuFFT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_fft"
+# Linked three times by tools/build-math.sh: into libhipfft.so.0, libhipfftw.so and librocfft.so.0, each exporting
+# exactly its list (exports-hipfft.txt, exports-hipfftw.txt, exports-rocfft.txt).
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-fft-sys = { path = "../zlocm-fft-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+
+[dev-dependencies]
+# The callback tests load their HIP code object with zlocm's HIP runtime, linked in (build.rs exports its symbols).
+zlocm-hip = { path = "../zlocm-hip" }
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "fft_rocfft"
+path = "../../tests/integration/fft_rocfft.rs"
+
+[[test]]
+name = "fft_hipfft"
+path = "../../tests/integration/fft_hipfft.rs"
+
+[[test]]
+name = "fft_hipfftw"
+path = "../../tests/integration/fft_hipfftw.rs"
+
+[[test]]
+name = "fft_callbacks"
+path = "../../tests/integration/fft_callbacks.rs"

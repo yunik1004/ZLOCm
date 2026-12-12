@@ -1,0 +1,84 @@
+[package]
+name = "zlocm-rocsparse"
+description = "Drop-in librocsparse that runs on cuSPARSE and zlocm's CUDA kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_rocsparse"
+# Linked by tools/build-math.sh into librocsparse.so.1, exporting exactly exports-rocsparse.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+zlocm-rocsparse-sys = { path = "../zlocm-rocsparse-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-kernels = { path = "../zlocm-kernels" }
+libloading = "0.8"
+paste = "1"
+
+[build-dependencies]
+zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+paste = "1"
+
+# Tests live under the repository's tests/ (see tests/README.md).
+
+[[test]]
+name = "aux"
+path = "../../tests/integration/rocsparse_aux.rs"
+
+[[test]]
+name = "level1"
+path = "../../tests/integration/rocsparse_level1.rs"
+
+[[test]]
+name = "level2"
+path = "../../tests/integration/rocsparse_level2.rs"
+
+[[test]]
+name = "level3"
+path = "../../tests/integration/rocsparse_level3.rs"
+
+[[test]]
+name = "conversion"
+path = "../../tests/integration/rocsparse_conversion.rs"
+
+[[test]]
+name = "util"
+path = "../../tests/integration/rocsparse_util.rs"
+
+[[test]]
+name = "prune"
+path = "../../tests/integration/rocsparse_prune.rs"
+
+[[test]]
+name = "extra"
+path = "../../tests/integration/rocsparse_extra.rs"
+
+[[test]]
+name = "generic"
+path = "../../tests/integration/rocsparse_generic.rs"
+
+[[test]]
+name = "solve"
+path = "../../tests/integration/rocsparse_solve.rs"
+
+[[test]]
+name = "precond"
+path = "../../tests/integration/rocsparse_precond.rs"
+
+[[test]]
+name = "gtsv"
+path = "../../tests/integration/rocsparse_gtsv.rs"
+
+[[test]]
+name = "spsv"
+path = "../../tests/integration/rocsparse_spsv.rs"

@@ -10,7 +10,6 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 zlocm-isa = { path = "crates/zlocm-isa" }
-zlocm-ir = { path = "crates/zlocm-ir" }
 zlocm-loader = { path = "crates/zlocm-loader" }
 object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"] }
 zstd = "0.13"

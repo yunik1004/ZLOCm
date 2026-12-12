@@ -40,6 +40,11 @@ pub struct Program {
     loaded: Mutex<HashMap<(String, c_int), Arc<Loaded>>>,
     /// The modules handle of the fat binary it is the program of, whose managed variables it points at.
     fat_binary: std::sync::OnceLock<usize>,
+    /// For a program made of another's image and code of zlocm's own (`with_code`): that program, whose image in
+    /// device memory it runs on.
+    parent: Option<Weak<Program>>,
+    /// The programs made of this one's image and code of zlocm's own, by that code's hash and the function it calls.
+    derived: Mutex<HashMap<(u64, u64), Arc<Program>>>,
 }
 
 /// A code object's image in one device's memory: its segments copied, relocations applied. Freed on drop.
@@ -184,7 +189,70 @@ impl Program {
             copies: Mutex::default(),
             loaded: Mutex::default(),
             fat_binary: Default::default(),
+            parent: None,
+            derived: Mutex::default(),
         })
+    }
+
+    /// The program whose image on the current device holds the device address `at`, and the offset of `at` in its
+    /// image: among the fat binaries' and the modules' programs.
+    pub fn containing(at: u64) -> Option<(Arc<Program>, u64)> {
+        let device = ctx::current();
+        let fat = FAT_BINARY_PROGRAMS.lock().unwrap().as_ref().map(|m| m.values().cloned().collect::<Vec<_>>());
+        let modules = MODULES.lock().unwrap().as_ref().map(|m| m.values().cloned().collect::<Vec<_>>());
+        fat.into_iter().chain(modules).flatten().find_map(|p| {
+            let base = p.copies.lock().unwrap().get(&device)?.base;
+            (base <= at && at < base + p.image.size).then(|| (p.clone(), at - base))
+        })
+    }
+
+    /// Whether a function symbol of the image starts at `offset`.
+    pub fn has_function(&self, offset: u64) -> bool {
+        self.image.functions.contains(&offset)
+    }
+
+    /// This program's image with the kernels of the code object `code` (one of zlocm's own, which reads no memory
+    /// of its own) placed past it, to be translated as one program: their calls through a pointer may go to the
+    /// function at `target` in this image, as to any whose address the image holds. It runs on this program's image
+    /// in device memory.
+    pub fn with_code(self: &Arc<Self>, code: &[u8], target: u64) -> Result<Arc<Program>, hipError_t> {
+        let mut h = DefaultHasher::new();
+        code.hash(&mut h);
+        let key = (h.finish(), target);
+        if let Some(p) = self.derived.lock().unwrap().get(&key) {
+            return Ok(p.clone());
+        }
+        let own = Program::new(code)?;
+        let shift = self.image.size.next_multiple_of(0x1_0000);
+        let mut image = self.image.clone();
+        image.segments.extend(own.image.segments.iter().map(|(a, d)| (a + shift, d.clone())));
+        image.functions.extend(own.image.functions.iter().map(|f| f + shift));
+        // Not loaded (the program's own image is): the relocation only names the target as a function whose address
+        // the code may hold.
+        image.relative.push((u64::MAX, target as i64));
+        image.size = shift + own.image.size;
+        let kernels = own
+            .kernels
+            .iter()
+            .map(|(name, k)| {
+                let mut k = Kernel::clone(k);
+                k.entry += shift;
+                (name.clone(), Arc::new(k))
+            })
+            .collect();
+        let mut h = DefaultHasher::new();
+        (self.hash, key).hash(&mut h);
+        let p = Arc::new(Program {
+            kernels,
+            hash: h.finish(),
+            image,
+            copies: Mutex::default(),
+            loaded: Mutex::default(),
+            fat_binary: Default::default(),
+            parent: Some(Arc::downgrade(self)),
+            derived: Mutex::default(),
+        });
+        Ok(self.derived.lock().unwrap().entry(key).or_insert(p).clone())
     }
 
     /// Registers a program loaded as a module; its handle is the program's address.
@@ -211,6 +279,9 @@ impl Program {
     /// The address of the image on the current device, copied there on first use. Kernels read constant data through it; global
     /// variables live in it.
     fn device_image(&self) -> Result<u64, hipError_t> {
+        if let Some(parent) = &self.parent {
+            return parent.upgrade().ok_or(hipErrorInvalidResourceHandle)?.device_image();
+        }
         let d = ctx::bind()?;
         let device = ctx::current();
         let mut copies = self.copies.lock().unwrap();

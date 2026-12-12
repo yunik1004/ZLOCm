@@ -1,0 +1,13 @@
+[package]
+name = "zlocm-sparse-sys"
+description = "hipSPARSE and hipSPARSELt C API declarations generated from ROCm 7.2.4 headers, and cuSPARSE's and cuSPARSELt's loaded at run time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libloading = "0.8"
+
+[lints]
+workspace = true

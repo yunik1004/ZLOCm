@@ -23,9 +23,14 @@ target/release/zlocm check FILE    # translate every kernel of FILE and assemble
 
 - Generated files are never edited by hand; rerun their generator ("Regenerate" in DEVELOPMENT.md):
   `src/hip.rs`, `exports.txt` and `api-names.txt` of `crates/zlocm-hip-sys`, `src/blas.rs` and the export lists
-  of `crates/zlocm-blas-sys` (`tools/bindgen.sh`), `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of
-  `blas_entry_points!` (`tools/gen-hipblas.py`), `crates/zlocm-isa/src/tables/` and `tests/data/<arch>/opcodes.txt`
-  and `forms.txt` (`tools/gen-isa.sh`), and the rest of `tests/data/<arch>/` (`tests/data/build.sh`).
+  of `crates/zlocm-blas-sys`, `crates/zlocm-solver-sys/src/solver.rs` and `crates/zlocm-solver/exports-hipsolver.txt`,
+  `crates/zlocm-rocblas-sys/src/rocblas.rs` and `crates/zlocm-rocblas/exports-rocblas.txt` (`tools/bindgen.sh`),
+  `crates/zlocm-rocblas/src/forward.rs` (`tools/gen-rocblas.py`), `tests/integration/rocblas_blas.rs`
+  (`tools/gen-rocblas-tests.py`), `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of `blas_entry_points!`
+  (`tools/gen-hipblas.py`), `src/nvidia.rs` and `src/forward.rs` of `crates/zlocm-solver` and
+  `tests/integration/common/solver_api.rs` (`tools/gen-hipsolver.py`), `crates/zlocm-isa/src/tables/` and
+  `tests/data/<arch>/opcodes.txt` and `forms.txt` (`tools/gen-isa.sh`), and the rest of `tests/data/<arch>/`
+  (`tests/data/build.sh`).
 - A HIP function is implemented in `crates/zlocm-hip/src/imp/<area>.rs` with the generated signature, then listed
   with `tools/implement.py`. A pointer argument it only reads or writes one value through, and must not be null, is
   taken as `Option<&T>` / `Option<&mut T>` instead (`entry::FromC`), so the body needs no unsafe code; the function
