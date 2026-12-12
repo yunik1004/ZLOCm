@@ -1,21 +1,16 @@
 //! Unit tests of `zlocm-ptx/src/gfx9.rs`, compiled as its `tests` module (private items in reach).
 
 use super::*;
+use crate::tests::common;
 
 fn setreg_imm(hwreg: u32, offset: u32, size: u32, value: u32) -> Inst {
-    Inst {
-        offset: 0,
-        len: 8,
-        format: Format::Sopk,
-        op: 0,
-        name: "s_setreg_imm32_b32",
-        dst: Operand::None,
-        sdst: Operand::None,
-        src: [Operand::Lit(value), Operand::None, Operand::None],
-        imm: (hwreg | offset << 6 | (size - 1) << 11) as i32,
-        mods: Default::default(),
-        dual: None,
-    }
+    let i = common::inst(
+        Format::Sopk,
+        "s_setreg_imm32_b32",
+        Operand::None,
+        [Operand::Lit(value), Operand::None, Operand::None],
+    );
+    Inst { imm: (hwreg | offset << 6 | (size - 1) << 11) as i32, ..i }
 }
 
 #[test]

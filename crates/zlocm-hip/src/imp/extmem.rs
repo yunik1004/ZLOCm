@@ -30,7 +30,7 @@ pub unsafe fn hipExternalMemoryGetMappedBuffer(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuExternalMemoryGetMappedBuffer)(&mut p, extMem, bufferDesc.cast()));
-    *devPtr = p as usize as *mut c_void;
+    *devPtr = super::conv::hip_ptr(p);
     hipSuccess
 }
 

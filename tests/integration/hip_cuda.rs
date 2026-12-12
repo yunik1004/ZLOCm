@@ -1,28 +1,18 @@
 //! zlocm's HIP API on the CUDA driver of this machine. Each test returns early, passing, when no CUDA device is
 //! present (`hipGetDeviceCount` reports none), so the suite also runs where there is no NVIDIA GPU.
 
+#![allow(clippy::macro_metavars_in_unsafe)]
+
+mod common;
+
 use amdhip64::*;
+use common::have_device;
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
 use zlocm_hip_sys::{
     hipDeviceAttributeWarpSize, hipDeviceProp_tR0600, hipErrorInvalidDevice, hipEvent_t, hipMemcpyDefault,
     hipMemoryTypeDevice, hipMemoryTypeHost, hipPointerAttribute_t, hipStream_t, hipSuccess,
 };
-
-fn have_device() -> bool {
-    let mut n = 0;
-    let found = unsafe { hipGetDeviceCount(&mut n) } == hipSuccess && n > 0;
-    if !found {
-        eprintln!("no CUDA device: skipped");
-    }
-    found
-}
-
-macro_rules! ok {
-    ($e:expr) => {
-        assert_eq!(unsafe { $e }, hipSuccess, "{}", stringify!($e))
-    };
-}
 
 #[test]
 fn device_reports_the_gfx950_profile() {

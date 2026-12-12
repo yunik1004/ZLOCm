@@ -33,12 +33,9 @@ const MATH: [(u32, u32); 6] = [
 
 pub unsafe fn hipblasSetMathMode(handle: hipblasHandle_t, mode: hipblasMath_t::Type) -> hipblasStatus_t::Type {
     static F: OnceLock<Option<unsafe extern "C" fn(Cu, u32) -> nv::Status>> = OnceLock::new();
-    let (cu, h) = match prepare(handle) {
-        Ok(p) => p,
-        Err(s) => return s,
-    };
+    let (cu, h) = or_return!(prepare(handle));
     let Some(m) = MATH.iter().find(|p| p.0 == mode).map(|p| p.1) else { return HIPBLAS_STATUS_INVALID_ENUM };
-    match cu.function(&F, c"cublasSetMathMode") {
+    match cu.function(&F, b"cublasSetMathMode\0") {
         // SAFETY: the handle's cuBLAS handle.
         Some(f) => convert::status(unsafe { f(h, m) }),
         None => HIPBLAS_STATUS_NOT_SUPPORTED,
@@ -47,11 +44,8 @@ pub unsafe fn hipblasSetMathMode(handle: hipblasHandle_t, mode: hipblasMath_t::T
 
 pub unsafe fn hipblasGetMathMode(handle: hipblasHandle_t, mode: *mut hipblasMath_t::Type) -> hipblasStatus_t::Type {
     static F: OnceLock<Option<unsafe extern "C" fn(Cu, *mut u32) -> nv::Status>> = OnceLock::new();
-    let (cu, h) = match prepare(handle) {
-        Ok(p) => p,
-        Err(s) => return s,
-    };
-    let Some(f) = cu.function(&F, c"cublasGetMathMode") else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+    let (cu, h) = or_return!(prepare(handle));
+    let Some(f) = cu.function(&F, b"cublasGetMathMode\0") else { return HIPBLAS_STATUS_NOT_SUPPORTED };
     let mut m = 0;
     // SAFETY: the handle's cuBLAS handle; cuBLAS writes the mode.
     let s = convert::status(unsafe { f(h, &mut m) });
@@ -254,13 +248,7 @@ pub unsafe fn hipblasGemmStridedBatchedExWithFlags_64(
 /// alpha as an f32 on the host, whichever pointer mode the handle is in: cuBLAS's half axpy takes its scalar in
 /// the f32 it computes in.
 fn alpha_f32(cu: &Cublas, h: Cu, alpha: *const hipblasHalf) -> Result<f32, u32> {
-    let mut mode = 0;
-    // SAFETY: the handle's cuBLAS handle; cuBLAS writes the mode.
-    let s = convert::status(unsafe { (cu.cublasGetPointerMode_v2)(h, &mut mode) });
-    if s != HIPBLAS_STATUS_SUCCESS {
-        return Err(s);
-    }
-    let bits = if mode == 0 {
+    let bits = if pointer_mode(cu, h)? == 0 {
         // SAFETY: the caller's host scalar.
         unsafe { alpha.read() }
     } else {
@@ -294,14 +282,8 @@ macro_rules! haxpy {
                 y: *mut hipblasHalf,
                 incy: $int,
             ) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
-                let a = match alpha_f32(cu, h, alpha) {
-                    Ok(a) => a,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
+                let a = or_return!(alpha_f32(cu, h, alpha));
                 let (x, y, f, r) = (x.cast(), y.cast(), HIP_R_16F, HIP_R_32F);
                 let pa = (&a as *const f32).cast();
                 // SAFETY: the caller's vectors, typed; alpha on the host while the call reads it.
@@ -363,7 +345,7 @@ impl Scratch {
         let d = driver().ok_or(HIPBLAS_STATUS_NOT_INITIALIZED)?;
         let mut p = 0;
         // SAFETY: the driver writes the allocation.
-        match unsafe { (d.alloc)(&mut p, bytes.max(1)) } {
+        match unsafe { (d.cuMemAlloc_v2)(&mut p, bytes.max(1)) } {
             0 => Ok(Scratch(p)),
             _ => Err(HIPBLAS_STATUS_ALLOC_FAILED),
         }
@@ -374,18 +356,8 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(d) = driver() {
             // SAFETY: the allocation `new` made, no longer used.
-            unsafe { (d.free)(self.0) };
+            unsafe { (d.cuMemFree_v2)(self.0) };
         }
-    }
-}
-
-/// The handle's stream.
-fn stream_of(cu: &Cublas, h: Cu) -> Result<*mut c_void, u32> {
-    let mut s = std::ptr::null_mut();
-    // SAFETY: the handle's cuBLAS handle; cuBLAS writes the stream.
-    match convert::status(unsafe { (cu.cublasGetStream_v2)(h, &mut s) }) {
-        HIPBLAS_STATUS_SUCCESS => Ok(s),
-        e => Err(e),
     }
 }
 
@@ -398,13 +370,13 @@ fn with_arrays(cu: &Cublas, h: Cu, ptrs: &[u64], call: impl FnOnce(&[u64]) -> u3
         let mem = Scratch::new(8 * ptrs.len())?;
         // SAFETY: the pointers into the new device memory, on the stream; the copy from pageable memory is done
         // with the host buffer when it returns.
-        if unsafe { (d.upload)(mem.0, ptrs.as_ptr().cast(), 8 * ptrs.len(), stream) } != 0 {
+        if unsafe { (d.cuMemcpyHtoDAsync_v2)(mem.0, ptrs.as_ptr().cast(), 8 * ptrs.len(), stream) } != 0 {
             return Err(HIPBLAS_STATUS_EXECUTION_FAILED);
         }
         let arrays: Vec<u64> = (0..ptrs.len() as u64).map(|k| mem.0 + 8 * k).collect();
         let s = call(&arrays);
         // SAFETY: the stream the call queued its work on.
-        unsafe { (d.sync)(stream) };
+        unsafe { (d.cuStreamSynchronize)(stream) };
         Ok(s)
     };
     run().unwrap_or_else(|e| e)
@@ -422,10 +394,7 @@ macro_rules! lapack {
                 ipiv: *mut c_int,
                 info: *mut c_int,
             ) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 with_arrays(cu, h, &[a as u64], |d| {
                     // SAFETY: an array of one matrix, the caller's pivots and info.
                     convert::status(unsafe { (cu.$cgetrf)(h, n, d[0] as *const *mut $t, lda, ipiv, info, 1) })
@@ -444,10 +413,7 @@ macro_rules! lapack {
                 ldb: c_int,
                 info: *mut c_int,
             ) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 let Some(trans) = operation(trans) else { return HIPBLAS_STATUS_INVALID_ENUM };
                 with_arrays(cu, h, &[a as u64, b as u64], |d| {
                     let (a, b) = (d[0] as *const *mut $t, d[1] as *const *mut $t);
@@ -465,10 +431,7 @@ macro_rules! lapack {
                 tau: *mut $t,
                 info: *mut c_int,
             ) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 with_arrays(cu, h, &[a as u64, tau as u64], |d| {
                     let (a, tau) = (d[0] as *const *mut $t, d[1] as *const *mut $t);
                     // SAFETY: arrays of one matrix and one vector, the caller's (host) info.
@@ -489,10 +452,7 @@ macro_rules! lapack {
                 info: *mut c_int,
                 device_info: *mut c_int,
             ) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 let Some(trans) = operation(trans) else { return HIPBLAS_STATUS_INVALID_ENUM };
                 with_arrays(cu, h, &[a as u64, b as u64], |d| {
                     let (a, b) = (d[0] as *const *mut $t, d[1] as *const *mut $t);
@@ -519,12 +479,7 @@ lapack! {
 
 /// Runs `call` with the handle's pointer mode set to host (for constants zlocm passes), and restores the mode.
 fn host_pointers(cu: &Cublas, h: Cu, call: impl FnOnce() -> u32) -> u32 {
-    let mut mode = 0;
-    // SAFETY: the handle's cuBLAS handle; cuBLAS writes the mode.
-    let s = convert::status(unsafe { (cu.cublasGetPointerMode_v2)(h, &mut mode) });
-    if s != HIPBLAS_STATUS_SUCCESS {
-        return s;
-    }
+    let mode = or_return!(pointer_mode(cu, h));
     // SAFETY: the handle's cuBLAS handle.
     unsafe { (cu.cublasSetPointerMode_v2)(h, 0) };
     let s = call();
@@ -547,10 +502,7 @@ macro_rules! trtri {
                 inv: *mut $t,
                 ldinv: c_int,
             ) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 let (Some(fill), Some(unit)) = (fill_mode(uplo), diag_type(diag)) else {
                     return HIPBLAS_STATUS_INVALID_ENUM;
                 };
@@ -564,7 +516,7 @@ macro_rules! trtri {
                     return HIPBLAS_STATUS_NOT_INITIALIZED;
                 };
                 static SET: OnceLock<Option<SetVector>> = OnceLock::new();
-                let Some(set) = cu.function(&SET, c"cublasSetVectorAsync") else {
+                let Some(set) = cu.function(&SET, b"cublasSetVectorAsync\0") else {
                     return HIPBLAS_STATUS_NOT_SUPPORTED;
                 };
                 let size = size_of::<$t>();
@@ -574,7 +526,7 @@ macro_rules! trtri {
                 // stride ldinv + 1) set from `ones`, which lives until the stream is waited for below.
                 unsafe {
                     let words = n as usize * size / 4;
-                    if (d.memset)(inv as u64, ldinv as usize * size, 0, words, n as usize, stream) != 0 {
+                    if (d.cuMemsetD2D32Async)(inv as u64, ldinv as usize * size, 0, words, n as usize, stream) != 0 {
                         return HIPBLAS_STATUS_EXECUTION_FAILED;
                     }
                     let (src, step) = (ones.as_ptr().cast(), ldinv + 1);
@@ -589,7 +541,7 @@ macro_rules! trtri {
                     convert::status(unsafe { (cu.$trsm)(h, left, fill, n_op, unit, n, n, &one, a, lda, inv, ldinv) })
                 });
                 // SAFETY: the stream that read `ones`.
-                unsafe { (d.sync)(stream) };
+                unsafe { (d.cuStreamSynchronize)(stream) };
                 s
             }
         )*
@@ -628,10 +580,7 @@ macro_rules! spr {
                 static TPTTR: OnceLock<Option<Tpttr<$t>>> = OnceLock::new();
                 static SYR: OnceLock<Option<Syr<$t>>> = OnceLock::new();
                 static TRTTP: OnceLock<Option<Trttp<$t>>> = OnceLock::new();
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 let Some(fill) = fill_mode(uplo) else { return HIPBLAS_STATUS_INVALID_ENUM };
                 if n < 0 || incx == 0 {
                     return HIPBLAS_STATUS_INVALID_VALUE;
@@ -647,10 +596,7 @@ macro_rules! spr {
                 let (Some(d), Ok(stream)) = (driver(), stream_of(cu, h)) else {
                     return HIPBLAS_STATUS_NOT_INITIALIZED;
                 };
-                let full = match Scratch::new(n as usize * n as usize * size_of::<$t>()) {
-                    Ok(m) => m,
-                    Err(s) => return s,
-                };
+                let full = or_return!(Scratch::new(n as usize * n as usize * size_of::<$t>()));
                 let a = full.0 as *mut $t;
                 // SAFETY: the caller's AP and x, the n x n scratch matrix between them.
                 let s = unsafe {
@@ -663,7 +609,7 @@ macro_rules! spr {
                     }
                 };
                 // SAFETY: the stream that used the scratch matrix.
-                unsafe { (d.sync)(stream) };
+                unsafe { (d.cuStreamSynchronize)(stream) };
                 s
             }
 
@@ -687,8 +633,8 @@ macro_rules! spr {
 }
 
 spr! {
-    hipblasCspr, hipblasCspr_64: C32 = c"cublasCtpttr", c"cublasCsyr_v2", c"cublasCtrttp";
-    hipblasZspr, hipblasZspr_64: C64 = c"cublasZtpttr", c"cublasZsyr_v2", c"cublasZtrttp";
+    hipblasCspr, hipblasCspr_64: C32 = b"cublasCtpttr\0", b"cublasCsyr_v2\0", b"cublasCtrttp\0";
+    hipblasZspr, hipblasZspr_64: C64 = b"cublasZtpttr\0", b"cublasZsyr_v2\0", b"cublasZtrttp\0";
 }
 
 // trsm with an untyped interface: the type is computeType; invA (rocBLAS's precomputed inverse blocks) is a
@@ -747,14 +693,8 @@ pub unsafe fn hipblasTrsmEx(
     _inv_size: c_int,
     compute: Ty,
 ) -> hipblasStatus_t::Type {
-    let (cu, h) = match prepare(handle) {
-        Ok(p) => p,
-        Err(s) => return s,
-    };
-    let (s, f, t, d) = match trsm_modes(side, uplo, trans, diag) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
+    let (cu, h) = or_return!(prepare(handle));
+    let (s, f, t, d) = or_return!(trsm_modes(side, uplo, trans, diag));
     by_type!(compute, |T, trsm, _batched| {
         // SAFETY: the caller's operands, of type T.
         convert::status(unsafe {
@@ -781,14 +721,8 @@ pub unsafe fn hipblasTrsmBatchedEx(
     _inv_size: c_int,
     compute: Ty,
 ) -> hipblasStatus_t::Type {
-    let (cu, h) = match prepare(handle) {
-        Ok(p) => p,
-        Err(s) => return s,
-    };
-    let (s, f, t, d) = match trsm_modes(side, uplo, trans, diag) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
+    let (cu, h) = or_return!(prepare(handle));
+    let (s, f, t, d) = or_return!(trsm_modes(side, uplo, trans, diag));
     by_type!(compute, |T, _trsm, batched| {
         let (a, b) = (a as *const *const T, b as *const *mut T);
         // SAFETY: the caller's arrays of operands, of type T.
@@ -817,16 +751,13 @@ pub unsafe fn hipblasTrsmStridedBatchedEx(
     _stride_inv: hipblasStride,
     compute: Ty,
 ) -> hipblasStatus_t::Type {
-    let (cu, h) = match prepare(handle) {
-        Ok(p) => p,
-        Err(s) => return s,
-    };
-    let (s, f, t, d) = match trsm_modes(side, uplo, trans, diag) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
+    let (cu, h) = or_return!(prepare(handle));
+    let (s, f, t, d) = or_return!(trsm_modes(side, uplo, trans, diag));
+    if count < 0 {
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    }
     by_type!(compute, |T, trsm, _batched| {
-        for k in 0..count.max(0) as isize {
+        for k in 0..count as isize {
             let (ak, bk) = (
                 a.cast::<T>().wrapping_offset(k * stride_a as isize),
                 b.cast::<T>().wrapping_offset(k * stride_b as isize),

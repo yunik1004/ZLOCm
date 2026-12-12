@@ -2,8 +2,8 @@
 //! (one of 590,000 lines took it over 50 GB, even at -O0), so regions of a few thousand lines become functions of
 //! their own, called with the state they name.
 
-use super::{Em, Reg, call_sequence, move_state, registers, state_bytes};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use super::{Em, Reg, call_sequence, move_state, registers, state_bytes, state_regs, vgpr_regs, vgprs};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Where the translation may cut: between instructions.
@@ -151,10 +151,10 @@ impl<'a> Region<'a> {
 /// Out-of-line blocks are first moved next to their branch (`place`). A region is entered at its start, and at the
 /// labels between instructions (`entry_label`) branched to from outside it, its entries (a label at its start stays
 /// in the caller, before the call); any other label it defines is branched to only from inside it. Its branches out
-/// are its exits: the piece returns which it took, and the caller branches there. A region holds nothing of the kernel's or function's start (before `BEGIN`), no return and no
-/// `FOREIGN` word, and its braces balance and its temporaries are named nowhere else. Each piece starts as a called
-/// function does and ends writing its state back; the caller then derives its exec predicates again (EXEC may have
-/// changed in the piece).
+/// are its exits: the piece returns which it took, and the caller branches there. A region holds nothing of the
+/// kernel's or function's start (before `BEGIN`), no return and no `FOREIGN` word, and its braces balance and its
+/// temporaries are named nowhere else. Each piece starts as a called function does and ends writing its state back;
+/// the caller then derives its exec predicates again (EXEC may have changed in the piece).
 pub(crate) fn split(body: &str, entry: u32, em: &mut Em, run_lines: usize) -> (String, String) {
     if body.lines().count() < run_lines {
         let mut out = String::with_capacity(body.len());
@@ -249,13 +249,14 @@ pub(crate) fn place(body: &str, most: usize) -> String {
             k += 1;
             continue;
         }
-        if label_of(l).is_some() && last.is_some_and(|p: usize| transfers(lines[p])) {
-            if let Some(end) = (k..lines.len()).find(|&j| !mark(lines[j]) && transfers(lines[j])) {
-                chains.push((k, end));
-                last = Some(end);
-                k = end + 1;
-                continue;
-            }
+        if label_of(l).is_some()
+            && last.is_some_and(|p: usize| transfers(lines[p]))
+            && let Some(end) = (k..lines.len()).find(|&j| !mark(lines[j]) && transfers(lines[j]))
+        {
+            chains.push((k, end));
+            last = Some(end);
+            k = end + 1;
+            continue;
         }
         last = Some(k);
         k += 1;
@@ -378,7 +379,10 @@ fn cut(run: &Region, body: &Body, name: &str, em: &mut Em, out: &mut String) -> 
         let _ = writeln!(out, "\tmov.b32 %zxc, 0;\nZE_{name}:");
     }
     out.push_str(&call_sequence(name, &regs, em.halves, !exits.is_empty(), !entries.is_empty()));
+    // VSKIP is off at every cut (`Em::cut_point`), whatever it is at the end of the code.
+    let vskip = em.vskip.take();
     em.refresh_exec();
+    em.vskip = vskip;
     out.push_str(&std::mem::take(&mut em.body));
     for (k, e) in exits.iter().enumerate() {
         let _ = writeln!(out, "\tsetp.eq.u32 %pzx, %zxc, {};\n\t@%pzx bra.uni {e};", k + 1);
@@ -405,25 +409,12 @@ fn piece(name: &str, regs: &[Reg], text: &str, exits: usize, entries: &[&str], e
     let mut o = format!(
         ".func (.param .align 16 .b8 zo[{out}]) {name}(.param .align 16 .b8 zi[{input}], .param .b64 zc, .param .b64 zp0, .param .b64 zp1)\n{{\n"
     );
-    o.push_str("\t.reg .b32 %s<128>;\n\t.reg .pred %scc, %pze;\n");
-    o.push_str("\t.reg .b32 %lane, %lmask, %lmasklt, %wave, %ldsbase, %ldsend, %sccw, %zx;\n");
-    o.push_str("\t.reg .b64 %codebase, %zpg, %ldsg;\n\t.reg .pred %ex<2>;\n");
-    let vregs: BTreeSet<u16> = regs.iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
-    for n in vregs {
-        let names: Vec<String> = (0..em.halves).map(|h| format!("%v{n}_{h}")).collect();
-        let _ = writeln!(o, "\t.reg .b32 {};", names.join(", "));
-    }
-    let _ = writeln!(
-        o,
-        "\t.reg .b32 %t<{}>;\n\t.reg .b64 %d<{}>;\n\t.reg .pred %p<{}>;\n\t.reg .b64 %priv<{}>;",
-        em.t32.max(1),
-        em.t64.max(1),
-        em.tp.max(1),
-        em.halves
-    );
+    o.push_str(&state_regs("%scc, %pze", "%ldsbase, %ldsend, %sccw, %zx"));
+    o.push_str(&vgpr_regs(&vgprs(regs), em.halves));
+    o.push_str(&em.temp_regs());
+    let _ = writeln!(o, "\t.reg .b64 %priv<{}>;", em.halves);
     o.push_str(&move_state(regs, "zi", true));
-    let mut values = Em::new(em.halves);
-    values.global_lds = em.global_lds;
+    let mut values = em.like(em.halves);
     values.called_values();
     o.push_str(&values.body);
     for h in 0..em.halves {

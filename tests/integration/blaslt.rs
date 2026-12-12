@@ -16,7 +16,14 @@ use zlocm_blas_sys::{
     hipDataType, hipblasLtHandle_t, hipblasLtMatmulAlgo_t, hipblasLtMatmulDesc_t, hipblasLtMatmulDescAttributes_t,
     hipblasLtMatmulHeuristicResult_t, hipblasLtMatrixLayout_t,
 };
-use zlocm_cuda::{CUDA_SUCCESS, driver};
+
+#[path = "common/cuda.rs"]
+mod cuda;
+#[path = "common/num.rs"]
+mod num;
+
+use cuda::*;
+use num::*;
 
 macro_rules! ok {
     ($e:expr) => {
@@ -27,18 +34,8 @@ macro_rules! ok {
 /// A hipBLASLt handle with the device's primary context current, or `None` (and the reason printed) without a
 /// device or cuBLASLt.
 fn setup() -> Option<hipblasLtHandle_t> {
-    let Ok(d) = driver() else {
-        eprintln!("no CUDA driver: skipped");
+    if !context() {
         return None;
-    };
-    let (mut n, mut ctx) = (0, null_mut());
-    unsafe {
-        if (d.cuInit)(0) != CUDA_SUCCESS || (d.cuDeviceGetCount)(&mut n) != CUDA_SUCCESS || n == 0 {
-            eprintln!("no CUDA device: skipped");
-            return None;
-        }
-        assert_eq!((d.cuDevicePrimaryCtxRetain)(&mut ctx, 0), CUDA_SUCCESS);
-        assert_eq!((d.cuCtxSetCurrent)(ctx), CUDA_SUCCESS);
     }
     let mut h = null_mut();
     match unsafe { hipblasLtCreate(&mut h) } {
@@ -48,49 +45,6 @@ fn setup() -> Option<hipblasLtHandle_t> {
             None
         }
     }
-}
-
-/// Device memory holding `data`.
-fn upload<T: Copy>(data: &[T]) -> u64 {
-    let d = driver().unwrap();
-    let bytes = std::mem::size_of_val(data).max(1);
-    let mut p = 0;
-    unsafe {
-        assert_eq!((d.cuMemAlloc_v2)(&mut p, bytes), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(p, data.as_ptr() as u64, bytes), CUDA_SUCCESS);
-    }
-    p
-}
-
-fn download<T: Copy + Default>(p: u64, n: usize) -> Vec<T> {
-    let d = driver().unwrap();
-    let mut out = vec![T::default(); n];
-    unsafe {
-        assert_eq!((d.cuCtxSynchronize)(), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(out.as_mut_ptr() as u64, p, std::mem::size_of_val(out.as_slice())), CUDA_SUCCESS);
-        assert_eq!((d.cuMemFree_v2)(p), CUDA_SUCCESS);
-    }
-    out
-}
-
-fn bf16(x: f32) -> u16 {
-    let b = x.to_bits();
-    ((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16
-}
-
-fn from_bf16(x: u16) -> f32 {
-    f32::from_bits((x as u32) << 16)
-}
-
-/// Values in [-1, 1) from a small LCG, the same on every run.
-fn values(n: usize, seed: u32) -> Vec<f32> {
-    let mut s = seed;
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (s >> 8) as f32 / (1 << 23) as f32 - 1.0
-        })
-        .collect()
 }
 
 fn layout(ty: hipDataType::Type, rows: u64, cols: u64, ld: i64) -> hipblasLtMatrixLayout_t {
@@ -157,7 +111,7 @@ fn sgemm_with_transposed_a_matches_the_cpu() {
     let Some(h) = setup() else { return };
     // Column-major: A is k x m (used transposed), B k x n, C m x n.
     let (m, n, k) = (67usize, 45usize, 33usize);
-    let (a, b, c) = (values(k * m, 1), values(k * n, 2), values(m * n, 3));
+    let (a, b, c) = (values_f32(k * m, 1), values_f32(k * n, 2), values_f32(m * n, 3));
     let (alpha, beta) = (1.5f32, 0.5f32);
     let mut desc = null_mut();
     ok!(hipblasLtMatmulDescCreate(&mut desc, HIPBLAS_COMPUTE_32F, HIP_R_32F));
@@ -189,7 +143,8 @@ fn bf16_strided_batch_with_bias_matches_the_cpu() {
     let Some(h) = setup() else { return };
     let (m, n, k, batch) = (40usize, 24usize, 32usize, 3usize);
     let round = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
-    let (a, b, bias) = (round(values(m * k * batch, 4)), round(values(k * n * batch, 5)), round(values(m, 6)));
+    let (a, b, bias) =
+        (round(values_f32(m * k * batch, 4)), round(values_f32(k * n * batch, 5)), round(values_f32(m, 6)));
     let mut desc = null_mut();
     ok!(hipblasLtMatmulDescCreate(&mut desc, HIPBLAS_COMPUTE_32F, HIP_R_32F));
     let dbias = upload(&bias);
@@ -248,6 +203,23 @@ fn attributes_read_back_in_hipblaslt_values() {
     assert_eq!(s, HIPBLAS_STATUS_NOT_SUPPORTED);
     let s = unsafe { hipblasLtMatmulDescCreate(&mut desc, HIPBLAS_COMPUTE_32F_FAST_8F_FNUZ, HIP_R_32F) };
     assert_eq!(s, HIPBLAS_STATUS_NOT_SUPPORTED);
+    let a = 1.0f32;
+    let s = unsafe {
+        hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_EPILOGUE_ACT_ARG0_EXT, (&raw const a).cast(), 4)
+    };
+    assert_eq!(s, HIPBLAS_STATUS_NOT_SUPPORTED);
+    // What hipBLASLt does not know either is an invalid value, as hipBLASLt answers.
+    let v = 0u32;
+    let s = unsafe { hipblasLtMatmulDescSetAttribute(desc, 9999, (&raw const v).cast(), 4) };
+    assert_eq!(s, HIPBLAS_STATUS_INVALID_VALUE);
+    let s = unsafe { hipblasLtMatrixLayoutSetAttribute(l, 9999, (&raw const v).cast(), 4) };
+    assert_eq!(s, HIPBLAS_STATUS_INVALID_VALUE);
+    let mut other = null_mut();
+    let s = unsafe { hipblasLtMatmulDescCreate(&mut other, 12345, HIP_R_32F) };
+    assert_eq!(s, HIPBLAS_STATUS_INVALID_VALUE);
+    let mut fnuz = null_mut();
+    let s = unsafe { hipblasLtMatrixLayoutCreate(&mut fnuz, HIP_R_8F_E4M3_FNUZ, 8, 8, 8) };
+    assert_eq!(s, HIPBLAS_STATUS_NOT_SUPPORTED);
     let foreign = hipblasLtMatmulAlgo_t::default();
     let s = unsafe {
         hipblasLtMatmul(
@@ -277,8 +249,8 @@ fn attributes_read_back_in_hipblaslt_values() {
 fn matrix_transform_adds_a_transposed_matrix() {
     let Some(h) = setup() else { return };
     let (m, n) = (24usize, 40usize);
-    let a = values(m * n, 7);
-    let b = values(m * n, 8);
+    let a = values_f32(m * n, 7);
+    let b = values_f32(m * n, 8);
     // C = 2 A^T + 0.5 B, A stored n x m.
     let mut desc = null_mut();
     ok!(hipblasLtMatrixTransformDescCreate(&mut desc, HIP_R_32F));
@@ -322,7 +294,7 @@ fn matrix_transform_adds_a_transposed_matrix() {
 fn extension_softmax_layer_norm_and_amax() {
     let Some(_) = setup() else { return };
     let (m, n) = (5usize, 200usize);
-    let x: Vec<f32> = values(m * n, 9).iter().map(|v| v * 4.0).collect();
+    let x: Vec<f32> = values_f32(m * n, 9).iter().map(|v| v * 4.0).collect();
 
     let (pin, pout) = (upload(&x), upload(&vec![0f32; m * n]));
     ok!(hipblasltExtSoftmax(HIP_R_32F, m as u32, n as u32, 1, pout as *mut c_void, pin as *mut c_void, null_mut()));
@@ -341,8 +313,8 @@ fn extension_softmax_layer_norm_and_amax() {
         HIPBLAS_STATUS_INVALID_VALUE
     );
 
-    let gamma = values(n, 10);
-    let beta = values(n, 11);
+    let gamma = values_f32(n, 10);
+    let beta = values_f32(n, 11);
     let (pout, pmean, pinv, pg, pb) =
         (upload(&vec![0f32; m * n]), upload(&vec![0f32; m]), upload(&vec![0f32; m]), upload(&gamma), upload(&beta));
     let eps = 1e-5f32;
@@ -390,13 +362,5 @@ fn extension_softmax_layer_norm_and_amax() {
     let (ph, pmax) = (upload(&halves), upload(&[0u16]));
     ok!(hipblasltExtAMax(HIP_R_16F, HIP_R_16F, pmax as *mut c_void, ph as *mut c_void, 2, 2, null_mut()));
     assert_eq!(download::<u16>(pmax, 1)[0], half(3.0));
-    assert_eq!(unsafe { (driver().unwrap().cuMemFree_v2)(pin) }, CUDA_SUCCESS);
-}
-
-/// The half nearest a small float that has an exact half.
-fn half(x: f32) -> u16 {
-    let b = x.to_bits();
-    let sign = (b >> 16) & 0x8000;
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    (sign | ((exp as u32) << 10) | ((b >> 13) & 0x3ff)) as u16
+    free(pin);
 }

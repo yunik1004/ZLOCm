@@ -6,13 +6,9 @@
 # linked against for the entry, never shipped.
 # usage: tools/build-rccl.sh [--debug]
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
-profile=release; flag=--release
-[[ ${1:-} == --debug ]] && { profile=debug; flag=; }
-cargo build $flag -q -p zlocm-rccl --manifest-path "$root/Cargo.toml"
-out=$root/target/zlocm; mkdir -p "$out"
-{ echo "{"; echo "  global:"; grep -v '^#' "$root/crates/zlocm-rccl/exports-rccl.txt" | sed 's/.*/    &;/'
-  echo "  local: *;"; echo "};"; } > "$out/librccl.map"
+source "$(dirname "$0")/lib.sh"
+build_crate zlocm-rccl "${1:-}"
+version_script "$root/crates/zlocm-rccl/exports-rccl.txt" > "$out/librccl.map"
 stub=$out/rccl-stub; mkdir -p "$stub"
 echo 'void zlocm_rocm_smi_stub(void) {}' | cc -shared -x c -o "$stub/librocm_smi64.so" -Wl,-soname,librocm_smi64.so -
 cc -shared -o "$out/librccl.so.1" -Wl,-soname,librccl.so.1 -Wl,--version-script="$out/librccl.map" \

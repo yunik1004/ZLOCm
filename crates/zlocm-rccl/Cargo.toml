@@ -12,6 +12,7 @@ name = "zlocm_rccl"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+zlocm-entry = { path = "../zlocm-entry" }
 libloading = "0.8"
 
 [dev-dependencies]

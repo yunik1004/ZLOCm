@@ -1,21 +1,16 @@
 //! Unit tests of `zlocm-ptx/src/buffer.rs`, compiled as its `tests` module.
 
 use super::*;
+use crate::tests::common;
 
 fn load(flags: u8) -> Inst {
-    Inst {
-        offset: 0,
-        len: 8,
-        format: Format::Mubuf,
-        op: 0,
-        name: "buffer_load_dword",
-        dst: Operand::V(16),
-        sdst: Operand::None,
-        src: [Operand::V(1), Operand::S(24), Operand::S(7)],
-        imm: 0,
-        mods: zlocm_isa::gfx9::Mods { flags, ..Default::default() },
-        dual: None,
-    }
+    let i = common::inst(
+        Format::Mubuf,
+        "buffer_load_dword",
+        Operand::V(16),
+        [Operand::V(1), Operand::S(24), Operand::S(7)],
+    );
+    Inst { mods: zlocm_isa::gfx9::Mods { flags, ..Default::default() }, ..i }
 }
 
 /// The range check follows idxen, not the stride (CDNA 4 ISA, 9.1.5.1): aiter's paged attention reads with

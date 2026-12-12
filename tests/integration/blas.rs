@@ -13,7 +13,14 @@ use zlocm_blas_sys::hipblasOperation_t::*;
 use zlocm_blas_sys::hipblasSideMode_t::*;
 use zlocm_blas_sys::hipblasStatus_t::*;
 use zlocm_blas_sys::{hipDoubleComplex, hipblasHandle_t};
-use zlocm_cuda::{CUDA_SUCCESS, driver};
+
+#[path = "common/cuda.rs"]
+mod cuda;
+#[path = "common/num.rs"]
+mod num;
+
+use cuda::*;
+use num::*;
 
 macro_rules! ok {
     ($e:expr) => {
@@ -24,18 +31,8 @@ macro_rules! ok {
 /// A hipBLAS handle with the device's primary context current, or `None` (and the reason printed) without a device
 /// or cuBLAS.
 fn setup() -> Option<hipblasHandle_t> {
-    let Ok(d) = driver() else {
-        eprintln!("no CUDA driver: skipped");
+    if !context() {
         return None;
-    };
-    let (mut n, mut ctx) = (0, null_mut());
-    unsafe {
-        if (d.cuInit)(0) != CUDA_SUCCESS || (d.cuDeviceGetCount)(&mut n) != CUDA_SUCCESS || n == 0 {
-            eprintln!("no CUDA device: skipped");
-            return None;
-        }
-        assert_eq!((d.cuDevicePrimaryCtxRetain)(&mut ctx, 0), CUDA_SUCCESS);
-        assert_eq!((d.cuCtxSetCurrent)(ctx), CUDA_SUCCESS);
     }
     let mut h = null_mut();
     match unsafe { hipblasCreate(&mut h) } {
@@ -45,39 +42,6 @@ fn setup() -> Option<hipblasHandle_t> {
             None
         }
     }
-}
-
-fn upload<T: Copy>(data: &[T]) -> u64 {
-    let d = driver().unwrap();
-    let bytes = std::mem::size_of_val(data).max(1);
-    let mut p = 0;
-    unsafe {
-        assert_eq!((d.cuMemAlloc_v2)(&mut p, bytes), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(p, data.as_ptr() as u64, bytes), CUDA_SUCCESS);
-    }
-    p
-}
-
-fn download<T: Copy + Default>(p: u64, n: usize) -> Vec<T> {
-    let d = driver().unwrap();
-    let mut out = vec![T::default(); n];
-    unsafe {
-        assert_eq!((d.cuCtxSynchronize)(), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(out.as_mut_ptr() as u64, p, std::mem::size_of_val(out.as_slice())), CUDA_SUCCESS);
-        assert_eq!((d.cuMemFree_v2)(p), CUDA_SUCCESS);
-    }
-    out
-}
-
-/// Values in [-1, 1) from a small LCG, the same on every run.
-fn values(n: usize, seed: u32) -> Vec<f64> {
-    let mut s = seed;
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (s >> 8) as f64 / (1 << 23) as f64 - 1.0
-        })
-        .collect()
 }
 
 #[test]
@@ -148,16 +112,11 @@ fn dgemm_and_zgemm_match_the_cpu() {
 fn gemm_ex_strided_batched_in_half_precision_accumulates_in_float() {
     let Some(h) = setup() else { return };
     let (m, n, k, batch) = (16usize, 8usize, 32usize, 2usize);
-    let f16 = |x: f64| {
-        // Values are multiples of 1/16 below 2 in magnitude: exact in f16.
-        let x = (x * 16.0).round() / 16.0;
-        let bits = (x as f32).to_bits();
-        let (sign, exp, man) = ((bits >> 16) & 0x8000, ((bits >> 23) & 0xFF) as i32, bits & 0x7F_FFFF);
-        if x == 0.0 { sign as u16 } else { (sign | (((exp - 112) as u32) << 10) | (man >> 13)) as u16 }
-    };
-    let (a, b): (Vec<f64>, Vec<f64>) = (values(m * k * batch, 3), values(k * n * batch, 4));
-    let (ha, hb): (Vec<u16>, Vec<u16>) = (a.iter().map(|&x| f16(x)).collect(), b.iter().map(|&x| f16(x)).collect());
+    // Values are multiples of 1/16 below 2 in magnitude: exact in f16.
     let round = |x: f64| (x * 16.0).round() / 16.0;
+    let (a, b): (Vec<f64>, Vec<f64>) = (values(m * k * batch, 3), values(k * n * batch, 4));
+    let f16 = |v: &[f64]| v.iter().map(|&x| half(round(x) as f32)).collect::<Vec<u16>>();
+    let (ha, hb) = (f16(&a), f16(&b));
     let (da, db, dc) = (upload(&ha), upload(&hb), upload(&vec![0f32; m * n * batch]));
     let (alpha, beta) = (1.0f32, 0.0f32);
     ok!(hipblasGemmStridedBatchedEx(

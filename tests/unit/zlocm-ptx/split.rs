@@ -272,3 +272,18 @@ fn out_of_line_blocks_move_to_their_branch() {
     // Not moved when the branch is near enough already.
     assert_eq!(place(&body, 100), body);
 }
+
+/// After a piece the caller derives its exec predicates from EXEC alone, whatever VSKIP is at the end of the code:
+/// no cut is made where VSKIP may be set (`Em::cut_point`).
+#[test]
+fn exec_after_a_piece_ignores_a_later_vskip() {
+    let mut em = Em::new(1);
+    em.vskip = Some("%p9".into());
+    let mut body = format!("{BEGIN}\n");
+    for n in 0..8 {
+        body += &format!("\tadd.u32 %s{n}, %s{n}, 1;\n{CUT}\n");
+    }
+    let (out, pieces) = split(&body, 0, &mut em, 4);
+    assert!(!pieces.is_empty(), "{out}");
+    assert!(out.contains("setp.ne.b32 %ex0") && !out.contains("%p9"), "{out}");
+}

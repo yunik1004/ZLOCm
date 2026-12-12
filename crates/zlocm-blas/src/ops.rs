@@ -130,7 +130,7 @@ fn kernels() -> Result<Kernels, u32> {
     let d = driver().ok_or(HIPBLAS_STATUS_NOT_INITIALIZED)?;
     let mut ctx = std::ptr::null_mut();
     // SAFETY: the driver writes the current context.
-    if unsafe { (d.context)(&mut ctx) } != 0 || ctx.is_null() {
+    if unsafe { (d.cuCtxGetCurrent)(&mut ctx) } != 0 || ctx.is_null() {
         return Err(HIPBLAS_STATUS_NOT_INITIALIZED);
     }
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
@@ -141,13 +141,16 @@ fn kernels() -> Result<Kernels, u32> {
     let text = CString::new(ptx()).map_err(|_| HIPBLAS_STATUS_INTERNAL_ERROR)?;
     let mut module = std::ptr::null_mut();
     // SAFETY: PTX text, which the driver compiles into the current context.
-    if unsafe { (d.load)(&mut module, text.as_ptr().cast()) } != 0 {
+    if unsafe {
+        (d.cuModuleLoadDataEx)(&mut module, text.as_ptr().cast(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+    } != 0
+    {
         return Err(HIPBLAS_STATUS_INTERNAL_ERROR);
     }
     let function = |name: &std::ffi::CStr| {
         let mut f = std::ptr::null_mut();
         // SAFETY: a function of the module just loaded.
-        match unsafe { (d.function)(&mut f, module, name.as_ptr()) } {
+        match unsafe { (d.cuModuleGetFunction)(&mut f, module, name.as_ptr()) } {
             0 => Ok(f as usize),
             _ => Err(HIPBLAS_STATUS_INTERNAL_ERROR),
         }
@@ -162,7 +165,7 @@ unsafe fn launch(f: usize, grid: u32, stream: hipStream_t, params: &mut [*mut c_
     let Some(d) = driver() else { return HIPBLAS_STATUS_NOT_INITIALIZED };
     // SAFETY: a kernel of this module with its parameters; the stream is CUDA's, as libamdhip64 passes it.
     let r = unsafe {
-        (d.launch)(
+        (d.cuLaunchKernel)(
             f as *mut c_void,
             grid,
             1,
@@ -202,10 +205,7 @@ pub unsafe fn hipblasltExtSoftmax(
     if m == 0 || n == 0 {
         return HIPBLAS_STATUS_SUCCESS;
     }
-    let k = match kernels() {
-        Ok(k) => k,
-        Err(s) => return s,
-    };
+    let k = or_return!(kernels());
     // SAFETY: the kernel's parameters: the caller's tensors of m rows of n.
     unsafe { launch(k.softmax, m, stream, &mut [arg(&output), arg(&input), arg(&n)]) }
 }
@@ -229,10 +229,7 @@ pub unsafe fn hipblasltExtLayerNorm(
     if m > 4096 || m == 0 || n == 0 || output.is_null() || input.is_null() {
         return HIPBLAS_STATUS_INVALID_VALUE;
     }
-    let k = match kernels() {
-        Ok(k) => k,
-        Err(s) => return s,
-    };
+    let k = or_return!(kernels());
     let params =
         &mut [arg(&output), arg(&mean), arg(&invvar), arg(&input), arg(&gamma), arg(&beta), arg(&n), arg(&eps)];
     // SAFETY: the kernel's parameters: the caller's tensors of m rows of n, and vectors of m (statistics) and n.
@@ -259,10 +256,7 @@ pub unsafe fn hipblasltExtAMax(
     if m == 0 || n == 0 || output.is_null() || input.is_null() {
         return HIPBLAS_STATUS_INVALID_VALUE;
     }
-    let k = match kernels() {
-        Ok(k) => k,
-        Err(s) => return s,
-    };
+    let k = or_return!(kernels());
     let count = u64::from(m) * u64::from(n);
     // SAFETY: the kernel's parameters: the caller's tensor of m * n and its one-element output.
     unsafe { launch(k.amax, 1, stream, &mut [arg(&output), arg(&input), arg(&count), arg(&in_half), arg(&out_half)]) }

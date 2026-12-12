@@ -4,9 +4,10 @@
 //! CUDA's descriptors. CUDA copies kernel parameters when it takes a node's, so the HIP parameters of kernel and
 //! memcpy nodes are kept to be read back.
 
-use super::copy::{parms_3d, per_thread};
+use super::conv::{dptr, hip_ptr, per_thread};
+use super::copy::parms_3d;
 use super::ctx::{self, cu, tri};
-use crate::kernel::{self, Args, Function, Prepared};
+use crate::kernel::{self, Args, Prepared};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::sync::Mutex;
@@ -33,6 +34,15 @@ fn saved(node: hipGraphNode_t) -> Option<Saved> {
     SAVED.lock().unwrap().as_ref()?.get(&(node as usize)).copied()
 }
 
+/// Drops what was saved of `nodes`: they are gone, or their parameters were set another way.
+fn forget(nodes: &[CUgraphNode]) {
+    if let Some(m) = SAVED.lock().unwrap().as_mut() {
+        for node in nodes {
+            m.remove(&(*node as usize));
+        }
+    }
+}
+
 /// A kernel node's CUDA parameters, with what they point at.
 struct KernelNode {
     prepared: Prepared,
@@ -43,19 +53,10 @@ struct KernelNode {
 impl KernelNode {
     fn new(p: &hipKernelNodeParams) -> Result<KernelNode, hipError_t> {
         // The function is a host stub, or (as HIP also takes) a module function handle.
-        let l = match Function::of_handle(p.func) {
-            Some(f) => f.program.load(&f.name)?,
-            None => {
-                let (program, name) = kernel::find(p.func)?;
-                program.load(&name)?
-            }
-        };
-        let args = match (p.kernelParams.is_null(), p.extra.is_null()) {
-            (false, _) => Args::Pointers(p.kernelParams),
-            (true, false) => Args::Extra(p.extra),
-            (true, true) => Args::Pointers(std::ptr::null_mut()),
-        };
+        let l = kernel::loaded(p.func)?;
+        let args = Args::new(p.kernelParams, p.extra);
         let prepared = kernel::prepare(&l, p.gridDim, p.blockDim, p.sharedMemBytes, args, 0)?;
+        prepared.pin();
         Ok(KernelNode { prepared, params: [std::ptr::null_mut(); 4] })
     }
 
@@ -79,7 +80,7 @@ impl KernelNode {
 
 fn memset_params(p: &hipMemsetParams) -> MemsetNodeParams {
     MemsetNodeParams {
-        dst: p.dst as usize as u64,
+        dst: dptr(p.dst),
         pitch: p.pitch,
         value: p.value,
         element_size: p.elementSize,
@@ -100,17 +101,9 @@ fn copy_1d(dst: *mut c_void, src: *const c_void, count: usize, kind: hipMemcpyKi
     }
 }
 
-/// The device address `offset` bytes into a symbol's variable, with `count` bytes in range.
-fn symbol_at(symbol: *const c_void, count: usize, offset: usize) -> Result<*mut c_void, hipError_t> {
-    let (addr, size) = kernel::symbol(symbol)?;
-    if offset.checked_add(count).is_none_or(|end| end > size) {
-        return Err(hipErrorInvalidValue);
-    }
-    Ok((addr as usize + offset) as *mut c_void)
-}
-
-fn current_context(d: &zlocm_cuda::Driver) -> Result<zlocm_cuda::CUcontext, hipError_t> {
-    ctx::primary(d, ctx::current())
+/// The context a node's copy or fill runs in: `ctx` when given, else the current device's primary context.
+fn node_context(d: &zlocm_cuda::Driver, ctx: hipCtx_t) -> Result<zlocm_cuda::CUcontext, hipError_t> {
+    if ctx.is_null() { ctx::primary(d, ctx::current()) } else { Ok(ctx.cast()) }
 }
 
 pub unsafe fn hipGraphCreate(pGraph: Option<&mut hipGraph_t>, flags: c_uint) -> hipError_t {
@@ -128,11 +121,7 @@ pub unsafe fn hipGraphDestroy(graph: hipGraph_t) -> hipError_t {
     let mut nodes = vec![std::ptr::null_mut(); n];
     cu!((d.cuGraphGetNodes)(graph.cast(), nodes.as_mut_ptr(), &mut n));
     cu!((d.cuGraphDestroy)(graph.cast()));
-    if let Some(m) = SAVED.lock().unwrap().as_mut() {
-        for node in &nodes[..n] {
-            m.remove(&(*node as usize));
-        }
-    }
+    forget(&nodes[..n]);
     hipSuccess
 }
 
@@ -259,7 +248,7 @@ pub unsafe fn hipGraphAddMemcpyNode(
 ) -> hipError_t {
     let Some(p) = pCopyParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    let c = tri!(current_context(d));
+    let c = tri!(node_context(d, std::ptr::null_mut()));
     cu!((d.cuGraphAddMemcpyNode)(
         pGraphNode.cast(),
         graph.cast(),
@@ -297,7 +286,7 @@ pub unsafe fn hipGraphAddMemcpyNodeFromSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let src = tri!(symbol_at(symbol, count, offset));
+    let src = tri!(kernel::symbol_range(symbol, offset, count));
     unsafe { hipGraphAddMemcpyNode1D(pGraphNode, graph, pDependencies, numDependencies, dst, src, count, kind) }
 }
 
@@ -312,7 +301,7 @@ pub unsafe fn hipGraphAddMemcpyNodeToSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let dst = tri!(symbol_at(symbol, count, offset));
+    let dst = tri!(kernel::symbol_range(symbol, offset, count));
     unsafe { hipGraphAddMemcpyNode1D(pGraphNode, graph, pDependencies, numDependencies, dst, src, count, kind) }
 }
 
@@ -358,7 +347,7 @@ pub unsafe fn hipGraphMemcpyNodeSetParamsFromSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let src = tri!(symbol_at(symbol, count, offset));
+    let src = tri!(kernel::symbol_range(symbol, offset, count));
     unsafe { hipGraphMemcpyNodeSetParams1D(node, dst, src, count, kind) }
 }
 
@@ -370,7 +359,7 @@ pub unsafe fn hipGraphMemcpyNodeSetParamsToSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let dst = tri!(symbol_at(symbol, count, offset));
+    let dst = tri!(kernel::symbol_range(symbol, offset, count));
     unsafe { hipGraphMemcpyNodeSetParams1D(node, dst, src, count, kind) }
 }
 
@@ -381,7 +370,7 @@ pub unsafe fn hipGraphExecMemcpyNodeSetParams(
 ) -> hipError_t {
     let Some(p) = (unsafe { pNodeParams.as_ref() }) else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    let c = tri!(current_context(d));
+    let c = tri!(node_context(d, std::ptr::null_mut()));
     cu!((d.cuGraphExecMemcpyNodeSetParams)(hGraphExec.cast(), node.cast(), &parms_3d(p), c));
     hipSuccess
 }
@@ -407,7 +396,7 @@ pub unsafe fn hipGraphExecMemcpyNodeSetParamsFromSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let src = tri!(symbol_at(symbol, count, offset));
+    let src = tri!(kernel::symbol_range(symbol, offset, count));
     unsafe { hipGraphExecMemcpyNodeSetParams1D(hGraphExec, node, dst, src, count, kind) }
 }
 
@@ -420,7 +409,7 @@ pub unsafe fn hipGraphExecMemcpyNodeSetParamsToSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
-    let dst = tri!(symbol_at(symbol, count, offset));
+    let dst = tri!(kernel::symbol_range(symbol, offset, count));
     unsafe { hipGraphExecMemcpyNodeSetParams1D(hGraphExec, node, dst, src, count, kind) }
 }
 
@@ -430,11 +419,11 @@ pub unsafe fn hipDrvGraphAddMemcpyNode(
     dependencies: *const hipGraphNode_t,
     numDependencies: usize,
     copyParams: Option<&HIP_MEMCPY3D>,
-    _ctx: hipCtx_t,
+    ctx: hipCtx_t,
 ) -> hipError_t {
     let Some(p) = copyParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    let c = tri!(current_context(d));
+    let c = tri!(node_context(d, ctx));
     let copy = super::copy::drv_3d(p);
     cu!((d.cuGraphAddMemcpyNode)(phGraphNode.cast(), hGraph.cast(), dependencies.cast(), numDependencies, &copy, c));
     hipSuccess
@@ -455,6 +444,8 @@ pub unsafe fn hipDrvGraphMemcpyNodeSetParams(hNode: hipGraphNode_t, nodeParams: 
     let Some(p) = nodeParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuGraphMemcpyNodeSetParams)(hNode.cast(), &super::copy::drv_3d(p)));
+    // The runtime-style parameters saved before are not the node's any more.
+    forget(&[hNode.cast()]);
     hipSuccess
 }
 
@@ -462,11 +453,11 @@ pub unsafe fn hipDrvGraphExecMemcpyNodeSetParams(
     hGraphExec: hipGraphExec_t,
     hNode: hipGraphNode_t,
     copyParams: Option<&HIP_MEMCPY3D>,
-    _ctx: hipCtx_t,
+    ctx: hipCtx_t,
 ) -> hipError_t {
     let Some(p) = copyParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    let c = tri!(current_context(d));
+    let c = tri!(node_context(d, ctx));
     cu!((d.cuGraphExecMemcpyNodeSetParams)(hGraphExec.cast(), hNode.cast(), &super::copy::drv_3d(p), c));
     hipSuccess
 }
@@ -478,9 +469,22 @@ pub unsafe fn hipGraphAddMemsetNode(
     numDependencies: usize,
     pMemsetParams: Option<&hipMemsetParams>,
 ) -> hipError_t {
+    unsafe {
+        hipDrvGraphAddMemsetNode(pGraphNode, graph, pDependencies, numDependencies, pMemsetParams, std::ptr::null_mut())
+    }
+}
+
+pub unsafe fn hipDrvGraphAddMemsetNode(
+    pGraphNode: *mut hipGraphNode_t,
+    graph: hipGraph_t,
+    pDependencies: *const hipGraphNode_t,
+    numDependencies: usize,
+    pMemsetParams: Option<&hipMemsetParams>,
+    ctx: hipCtx_t,
+) -> hipError_t {
     let Some(p) = pMemsetParams else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    let c = tri!(current_context(d));
+    let c = tri!(node_context(d, ctx));
     cu!((d.cuGraphAddMemsetNode)(
         pGraphNode.cast(),
         graph.cast(),
@@ -492,17 +496,6 @@ pub unsafe fn hipGraphAddMemsetNode(
     hipSuccess
 }
 
-pub unsafe fn hipDrvGraphAddMemsetNode(
-    phGraphNode: *mut hipGraphNode_t,
-    hGraph: hipGraph_t,
-    dependencies: *const hipGraphNode_t,
-    numDependencies: usize,
-    memsetParams: Option<&hipMemsetParams>,
-    _ctx: hipCtx_t,
-) -> hipError_t {
-    unsafe { hipGraphAddMemsetNode(phGraphNode, hGraph, dependencies, numDependencies, memsetParams) }
-}
-
 pub unsafe fn hipGraphMemsetNodeGetParams(node: hipGraphNode_t, pNodeParams: *mut hipMemsetParams) -> hipError_t {
     let Some(out) = (unsafe { pNodeParams.as_mut() }) else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
@@ -510,7 +503,7 @@ pub unsafe fn hipGraphMemsetNodeGetParams(node: hipGraphNode_t, pNodeParams: *mu
     let mut c: MemsetNodeParams = unsafe { std::mem::zeroed() };
     cu!((d.cuGraphMemsetNodeGetParams)(node.cast(), &mut c));
     *out = hipMemsetParams {
-        dst: c.dst as usize as *mut c_void,
+        dst: hip_ptr(c.dst),
         elementSize: c.element_size,
         height: c.height,
         pitch: c.pitch,
@@ -532,20 +525,20 @@ pub unsafe fn hipGraphExecMemsetNodeSetParams(
     node: hipGraphNode_t,
     pNodeParams: Option<&hipMemsetParams>,
 ) -> hipError_t {
-    let Some(p) = pNodeParams else { return hipErrorInvalidValue };
-    let d = tri!(ctx::bind());
-    let c = tri!(current_context(d));
-    cu!((d.cuGraphExecMemsetNodeSetParams)(hGraphExec.cast(), node.cast(), &memset_params(p), c));
-    hipSuccess
+    unsafe { hipDrvGraphExecMemsetNodeSetParams(hGraphExec, node, pNodeParams, std::ptr::null_mut()) }
 }
 
 pub unsafe fn hipDrvGraphExecMemsetNodeSetParams(
     hGraphExec: hipGraphExec_t,
     hNode: hipGraphNode_t,
     memsetParams: Option<&hipMemsetParams>,
-    _ctx: hipCtx_t,
+    ctx: hipCtx_t,
 ) -> hipError_t {
-    unsafe { hipGraphExecMemsetNodeSetParams(hGraphExec, hNode, memsetParams) }
+    let Some(p) = memsetParams else { return hipErrorInvalidValue };
+    let d = tri!(ctx::bind());
+    let c = tri!(node_context(d, ctx));
+    cu!((d.cuGraphExecMemsetNodeSetParams)(hGraphExec.cast(), hNode.cast(), &memset_params(p), c));
+    hipSuccess
 }
 
 /// Host node parameters are `CUDA_HOST_NODE_PARAMS`: a function and its argument.
@@ -760,7 +753,7 @@ pub unsafe fn hipGraphAddMemFreeNode(
         graph.cast(),
         pDependencies.cast(),
         numDependencies,
-        dev_ptr as usize as u64
+        dptr(dev_ptr)
     ));
     hipSuccess
 }
@@ -1001,9 +994,7 @@ pub unsafe fn hipGraphRemoveDependencies(
 pub unsafe fn hipGraphDestroyNode(node: hipGraphNode_t) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphDestroyNode)(node.cast()));
-    if let Some(m) = SAVED.lock().unwrap().as_mut() {
-        m.remove(&(node as usize));
-    }
+    forget(&[node.cast()]);
     hipSuccess
 }
 

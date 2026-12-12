@@ -2,10 +2,11 @@
 //! and flags are CUDA's. Copies to and from arrays are CUDA 2D copies with an array side; array offsets and widths
 //! are in bytes, as in CUDA's runtime API.
 
-use super::copy::{per_thread, place, sync_per_thread};
+use super::conv::{per_thread, sync_per_thread};
+use super::copy::{End, copy_2d, copy_3d};
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
-use zlocm_cuda::{CUarray, Memcpy2D, Memcpy3D, memory_type};
+use zlocm_cuda::{CUarray, Memcpy2D};
 use zlocm_hip_sys::*;
 
 /// The array format and channel count of a channel description.
@@ -59,10 +60,8 @@ pub(crate) fn descriptor(array: hipArray_const_t) -> Result<HIP_ARRAY3D_DESCRIPT
     let d = ctx::bind()?;
     let mut desc = HIP_ARRAY3D_DESCRIPTOR::default();
     // SAFETY: CUDA_ARRAY3D_DESCRIPTOR is HIP_ARRAY3D_DESCRIPTOR.
-    match unsafe { (d.cuArray3DGetDescriptor_v2)((&raw mut desc).cast(), array as CUarray) } {
-        0 => Ok(desc),
-        r => Err(ctx::hip(r)),
-    }
+    ctx::check(unsafe { (d.cuArray3DGetDescriptor_v2)((&raw mut desc).cast(), array as CUarray) })?;
+    Ok(desc)
 }
 
 pub unsafe fn hipArrayCreate(
@@ -249,53 +248,14 @@ pub unsafe fn hipGetMipmappedArrayLevel(
     unsafe { hipMipmappedArrayGetLevel(levelArray, mipmappedArray.cast_mut(), level) }
 }
 
-/// One side of a 2D copy: an array at a byte offset and row, or memory with a pitch.
-#[derive(Clone, Copy)]
-enum Side {
-    Array(hipArray_const_t, usize, usize),
-    Memory(*const c_void, usize),
+/// A memory end of a 2D copy: rows `pitch` bytes apart.
+fn mem_end(p: *const c_void, pitch: usize) -> End {
+    End::memory(p, pitch, 0)
 }
 
-/// A 2D copy of `width` bytes by `height` rows.
-fn copy(src: Side, dst: Side, width: usize, height: usize) -> Memcpy2D {
-    let mut c = Memcpy2D {
-        src_x_in_bytes: 0,
-        src_y: 0,
-        src_memory_type: 0,
-        src_host: std::ptr::null(),
-        src_device: 0,
-        src_array: std::ptr::null_mut(),
-        src_pitch: 0,
-        dst_x_in_bytes: 0,
-        dst_y: 0,
-        dst_memory_type: 0,
-        dst_host: std::ptr::null_mut(),
-        dst_device: 0,
-        dst_array: std::ptr::null_mut(),
-        dst_pitch: 0,
-        width_in_bytes: width,
-        height,
-    };
-    match src {
-        Side::Array(a, x, y) => {
-            (c.src_memory_type, c.src_array, c.src_x_in_bytes, c.src_y) = (memory_type::ARRAY, a as CUarray, x, y)
-        }
-        Side::Memory(p, pitch) => {
-            (c.src_memory_type, c.src_host, c.src_device) = place(p);
-            c.src_pitch = pitch;
-        }
-    }
-    match dst {
-        Side::Array(a, x, y) => {
-            (c.dst_memory_type, c.dst_array, c.dst_x_in_bytes, c.dst_y) = (memory_type::ARRAY, a as CUarray, x, y)
-        }
-        Side::Memory(p, pitch) => {
-            let (t, h, dv) = place(p);
-            (c.dst_memory_type, c.dst_host, c.dst_device) = (t, h.cast_mut(), dv);
-            c.dst_pitch = pitch;
-        }
-    }
-    c
+/// An array end of a 2D copy: from byte `x` of row `y`.
+fn array_end(a: hipArray_const_t, x: usize, y: usize) -> End {
+    End::array(a as CUarray, x, y, 0)
 }
 
 fn run(c: &Memcpy2D, stream: Option<zlocm_cuda::CUstream>) -> hipError_t {
@@ -317,7 +277,7 @@ pub unsafe fn hipMemcpy2DToArray(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
-    run(&copy(Side::Memory(src, spitch), Side::Array(dst, wOffset, hOffset), width, height), None)
+    run(&copy_2d(mem_end(src, spitch), array_end(dst, wOffset, hOffset), width, height), None)
 }
 
 pub unsafe fn hipMemcpy2DToArrayAsync(
@@ -331,7 +291,7 @@ pub unsafe fn hipMemcpy2DToArrayAsync(
     _kind: hipMemcpyKind,
     stream: hipStream_t,
 ) -> hipError_t {
-    run(&copy(Side::Memory(src, spitch), Side::Array(dst, wOffset, hOffset), width, height), Some(stream.cast()))
+    run(&copy_2d(mem_end(src, spitch), array_end(dst, wOffset, hOffset), width, height), Some(stream.cast()))
 }
 
 pub unsafe fn hipMemcpy2DFromArray(
@@ -344,7 +304,7 @@ pub unsafe fn hipMemcpy2DFromArray(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
-    run(&copy(Side::Array(src, wOffset, hOffset), Side::Memory(dst, dpitch), width, height), None)
+    run(&copy_2d(array_end(src, wOffset, hOffset), mem_end(dst, dpitch), width, height), None)
 }
 
 pub unsafe fn hipMemcpy2DFromArrayAsync(
@@ -358,7 +318,7 @@ pub unsafe fn hipMemcpy2DFromArrayAsync(
     _kind: hipMemcpyKind,
     stream: hipStream_t,
 ) -> hipError_t {
-    run(&copy(Side::Array(src, wOffset, hOffset), Side::Memory(dst, dpitch), width, height), Some(stream.cast()))
+    run(&copy_2d(array_end(src, wOffset, hOffset), mem_end(dst, dpitch), width, height), Some(stream.cast()))
 }
 
 /// The `_spt` copies run on the per-thread stream and wait for it.
@@ -376,7 +336,7 @@ pub unsafe fn hipMemcpy2DToArray_spt(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
-    on_per_thread(&copy(Side::Memory(src, spitch), Side::Array(dst, wOffset, hOffset), width, height))
+    on_per_thread(&copy_2d(mem_end(src, spitch), array_end(dst, wOffset, hOffset), width, height))
 }
 
 pub unsafe fn hipMemcpy2DToArrayAsync_spt(
@@ -390,7 +350,7 @@ pub unsafe fn hipMemcpy2DToArrayAsync_spt(
     _kind: hipMemcpyKind,
     stream: hipStream_t,
 ) -> hipError_t {
-    run(&copy(Side::Memory(src, spitch), Side::Array(dst, wOffset, hOffset), width, height), Some(per_thread(stream)))
+    run(&copy_2d(mem_end(src, spitch), array_end(dst, wOffset, hOffset), width, height), Some(per_thread(stream)))
 }
 
 pub unsafe fn hipMemcpy2DFromArray_spt(
@@ -403,7 +363,7 @@ pub unsafe fn hipMemcpy2DFromArray_spt(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
-    on_per_thread(&copy(Side::Array(src, wOffset, hOffset), Side::Memory(dst, dpitch), width, height))
+    on_per_thread(&copy_2d(array_end(src, wOffset, hOffset), mem_end(dst, dpitch), width, height))
 }
 
 pub unsafe fn hipMemcpy2DFromArrayAsync_spt(
@@ -417,7 +377,7 @@ pub unsafe fn hipMemcpy2DFromArrayAsync_spt(
     _kind: hipMemcpyKind,
     stream: hipStream_t,
 ) -> hipError_t {
-    run(&copy(Side::Array(src, wOffset, hOffset), Side::Memory(dst, dpitch), width, height), Some(per_thread(stream)))
+    run(&copy_2d(array_end(src, wOffset, hOffset), mem_end(dst, dpitch), width, height), Some(per_thread(stream)))
 }
 
 pub unsafe fn hipMemcpy2DArrayToArray(
@@ -431,7 +391,7 @@ pub unsafe fn hipMemcpy2DArrayToArray(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
-    run(&copy(Side::Array(src, wOffsetSrc, hOffsetSrc), Side::Array(dst, wOffsetDst, hOffsetDst), width, height), None)
+    run(&copy_2d(array_end(src, wOffsetSrc, hOffsetSrc), array_end(dst, wOffsetDst, hOffsetDst), width, height), None)
 }
 
 /// Copies `count` bytes between memory and an array starting at (`x`, `y`), row after row: the deprecated 1D
@@ -456,9 +416,9 @@ fn copy_linear(
         let n = (row - x).min(count - done);
         let p = (memory as usize + done) as *const c_void;
         let c = if to_array {
-            copy(Side::Memory(p, n), Side::Array(array, x, y), n, 1)
+            copy_2d(mem_end(p, n), array_end(array, x, y), n, 1)
         } else {
-            copy(Side::Array(array, x, y), Side::Memory(p, n), n, 1)
+            copy_2d(array_end(array, x, y), mem_end(p, n), n, 1)
         };
         let r = run(&c, stream);
         if r != hipSuccess {
@@ -522,7 +482,7 @@ pub unsafe fn hipMemcpyAtoD(
     ByteCount: usize,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyAtoD_v2)(dstDevice as usize as u64, srcArray.cast(), srcOffset, ByteCount));
+    cu!((d.cuMemcpyAtoD_v2)(super::conv::dptr(dstDevice), srcArray.cast(), srcOffset, ByteCount));
     hipSuccess
 }
 
@@ -533,7 +493,7 @@ pub unsafe fn hipMemcpyDtoA(
     ByteCount: usize,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyDtoA_v2)(dstArray.cast(), dstOffset, srcDevice as usize as u64, ByteCount));
+    cu!((d.cuMemcpyDtoA_v2)(dstArray.cast(), dstOffset, super::conv::dptr(srcDevice), ByteCount));
     hipSuccess
 }
 
@@ -625,7 +585,7 @@ pub unsafe fn hipGraphicsResourceGetMappedPointer(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuGraphicsResourceGetMappedPointer_v2)(&mut p, size, resource.cast()));
-    *devPtr = p as usize as *mut c_void;
+    *devPtr = super::conv::hip_ptr(p);
     hipSuccess
 }
 
@@ -635,24 +595,20 @@ pub unsafe fn hipGraphicsUnregisterResource(resource: hipGraphicsResource_t) -> 
     hipSuccess
 }
 
-/// One operand of a batched 3D copy, as (memory type, host, device, array, x in bytes, y, z, pitch, height).
-type Operand = (c_uint, *const c_void, u64, CUarray, usize, usize, usize, usize, usize);
-
-fn operand(o: &hipMemcpy3DOperand, element: usize, extent: &hipExtent) -> Result<Operand, hipError_t> {
+/// One operand of a batched 3D copy, whose elements are `element` bytes.
+fn operand(o: &hipMemcpy3DOperand, element: usize, extent: &hipExtent) -> Result<End, hipError_t> {
     // SAFETY: the type says which member of the union is set.
     unsafe {
         match o.type_ {
             hipMemcpyOperandTypePointer => {
                 let p = o.op.ptr;
-                let (t, h, dv) = place(p.ptr);
                 let row = if p.rowLength == 0 { extent.width } else { p.rowLength };
                 let layer = if p.layerHeight == 0 { extent.height } else { p.layerHeight };
-                Ok((t, h, dv, std::ptr::null_mut(), 0, 0, 0, row * element, layer))
+                Ok(End::memory(p.ptr, row * element, layer))
             }
             hipMemcpyOperandTypeArray => {
                 let a = o.op.array;
-                let (x, y, z) = (a.offset.x * element, a.offset.y, a.offset.z);
-                Ok((memory_type::ARRAY, std::ptr::null(), 0, a.array.cast(), x, y, z, 0, 0))
+                Ok(End::array(a.array.cast(), a.offset.x * element, a.offset.y, a.offset.z))
             }
             _ => Err(hipErrorInvalidValue),
         }
@@ -691,33 +647,8 @@ pub unsafe fn hipMemcpy3DBatchAsync(
             (Ok(s), Ok(t)) => (s, t),
             _ => return fail(hipErrorInvalidValue),
         };
-        let c = Memcpy3D {
-            src_x_in_bytes: s.4,
-            src_y: s.5,
-            src_z: s.6,
-            src_lod: 0,
-            src_memory_type: s.0,
-            src_host: s.1,
-            src_device: s.2,
-            src_array: s.3,
-            reserved0: std::ptr::null_mut(),
-            src_pitch: s.7,
-            src_height: s.8,
-            dst_x_in_bytes: t.4,
-            dst_y: t.5,
-            dst_z: t.6,
-            dst_lod: 0,
-            dst_memory_type: t.0,
-            dst_host: t.1.cast_mut(),
-            dst_device: t.2,
-            dst_array: t.3,
-            reserved1: std::ptr::null_mut(),
-            dst_pitch: t.7,
-            dst_height: t.8,
-            width_in_bytes: op.extent.width * element,
-            height: op.extent.height.max(1),
-            depth: op.extent.depth.max(1),
-        };
+        let e = &op.extent;
+        let c = copy_3d(s, t, e.width * element, e.height.max(1), e.depth.max(1));
         let r = unsafe { (d.cuMemcpy3DAsync_v2)(&c, stream.cast()) };
         if r != 0 {
             return fail(ctx::hip(r));

@@ -32,7 +32,7 @@ pub unsafe extern "C" fn __hipRegisterFatBinary(data: *const c_void) -> *mut *mu
     })
 }
 
-impl crate::entry::Ret for *mut *mut c_void {
+impl zlocm_entry::Ret<crate::entry::Hip> for *mut *mut c_void {
     fn unimplemented() -> Self {
         std::ptr::null_mut()
     }
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn __hipUnregisterFatBinary(modules: *mut *mut c_void) {
 
 thread_local! {
     /// Launch configurations of `<<<>>>` launches in flight: pushed by the call site, popped by the kernel stub.
-    static CALL_CONFIG: RefCell<Vec<(dim3, dim3, usize, hipStream_t)>> = const { RefCell::new(Vec::new()) };
+    static CALL_CONFIG: RefCell<Vec<crate::imp::CallConfig>> = const { RefCell::new(Vec::new()) };
 }
 
 /// # Safety

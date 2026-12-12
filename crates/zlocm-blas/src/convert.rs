@@ -32,6 +32,11 @@ pub fn status(s: lt::Status) -> u32 {
     }
 }
 
+/// `Err` of a hipBLAS status other than success, for `?`.
+pub fn ok(s: u32) -> Result<(), u32> {
+    if s == HIPBLAS_STATUS_SUCCESS { Ok(()) } else { Err(s) }
+}
+
 const OPS: [(u32, u32); 3] = [(HIPBLAS_OP_N, lt::op::N), (HIPBLAS_OP_T, lt::op::T), (HIPBLAS_OP_C, lt::op::C)];
 
 const COMPUTE: [(u32, u32); 11] = [
@@ -58,6 +63,16 @@ fn from(table: &[(u32, u32)], v: u32) -> Option<u32> {
 
 pub fn compute_type(c: u32) -> Option<u32> {
     to(&COMPUTE, c)
+}
+
+/// Whether `c` is one of hipBLASLt's FNUZ compute types, which cuBLASLt has no counterpart of.
+pub fn fnuz_compute(c: u32) -> bool {
+    (HIPBLAS_COMPUTE_32F_FAST_8F_FNUZ..=HIPBLAS_COMPUTE_32F_FAST_8BF8F_FNUZ).contains(&c)
+}
+
+/// The status of a compute type `compute_type` refuses: hipBLASLt knows the FNUZ ones, which cuBLASLt cannot take.
+pub fn refused_compute(c: u32) -> u32 {
+    if fnuz_compute(c) { HIPBLAS_STATUS_NOT_SUPPORTED } else { HIPBLAS_STATUS_INVALID_VALUE }
 }
 
 pub fn operation(o: u32) -> Option<u32> {
@@ -98,6 +113,16 @@ pub fn data_type(t: u32) -> Option<u32> {
     (t <= HIP_R_4F_E2M1).then_some(t)
 }
 
+/// Whether `t` is one of AMD's FNUZ 8-bit floats, which hipBLASLt knows and cuBLASLt has no counterpart of.
+pub fn fnuz_data_type(t: u32) -> bool {
+    t == HIP_R_8F_E4M3_FNUZ || t == HIP_R_8F_E5M2_FNUZ
+}
+
+/// The status of a data type `data_type` refuses: hipBLASLt knows the FNUZ ones, which cuBLASLt cannot take.
+pub fn refused_data_type(t: u32) -> u32 {
+    if fnuz_data_type(t) { HIPBLAS_STATUS_NOT_SUPPORTED } else { HIPBLAS_STATUS_INVALID_VALUE }
+}
+
 /// An epilogue cuBLASLt has: all but hipBLASLt's `_EXT` ones.
 fn epilogue(e: u32) -> Option<u32> {
     (e <= HIPBLASLT_EPILOGUE_BGRADB).then_some(e)
@@ -124,6 +149,31 @@ impl Value {
             Value::Order => (v <= 1).then_some(v),
         }
     }
+    /// The status of a value `lt_value` refuses: `HIPBLAS_STATUS_NOT_SUPPORTED` for one hipBLASLt has and cuBLASLt
+    /// lacks (`_EXT` epilogues, FNUZ types, AMD's orders), `HIPBLAS_STATUS_INVALID_VALUE` for one hipBLASLt lacks too.
+    pub fn refused(self, v: u32) -> u32 {
+        let known = match self {
+            Value::Epilogue => [
+                HIPBLASLT_EPILOGUE_SWISH_EXT,
+                HIPBLASLT_EPILOGUE_SWISH_BIAS_EXT,
+                HIPBLASLT_EPILOGUE_CLAMP_EXT,
+                HIPBLASLT_EPILOGUE_CLAMP_BIAS_EXT,
+                HIPBLASLT_EPILOGUE_CLAMP_AUX_EXT,
+                HIPBLASLT_EPILOGUE_CLAMP_AUX_BIAS_EXT,
+                HIPBLASLT_EPILOGUE_SIGMOID_EXT,
+                HIPBLASLT_EPILOGUE_SIGMOID_BIAS_EXT,
+            ]
+            .contains(&v),
+            Value::DataType => fnuz_data_type(v),
+            Value::Order => {
+                use zlocm_blas_sys::hipblasLtOrder_t::*;
+                (HIPBLASLT_ORDER_COL16_4R16..=HIPBLASLT_ORDER_COL16_4R2).contains(&v)
+            }
+            Value::Same | Value::Operation => false,
+        };
+        if known { HIPBLAS_STATUS_NOT_SUPPORTED } else { HIPBLAS_STATUS_INVALID_VALUE }
+    }
+
     /// The hipBLASLt value of a 4-byte cuBLASLt one.
     pub fn hip_value(self, v: u32) -> Option<u32> {
         match self {

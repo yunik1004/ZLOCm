@@ -282,6 +282,7 @@ dependencies = [
  "libloading",
  "zlocm-blas-sys",
  "zlocm-cuda",
+ "zlocm-entry",
  "zlocm-hip-macros",
 ]
 
@@ -297,11 +298,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zlocm-entry"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "zlocm-hip"
 version = "0.1.0"
 dependencies = [
  "libloading",
  "zlocm-cuda",
+ "zlocm-entry",
  "zlocm-hip-macros",
  "zlocm-hip-sys",
  "zlocm-isa",
@@ -363,6 +372,7 @@ version = "0.1.0"
 dependencies = [
  "libloading",
  "zlocm-cuda",
+ "zlocm-entry",
 ]
 
 [[package]]

@@ -15,10 +15,9 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 zlocm-blas-sys = { path = "../zlocm-blas-sys" }
 zlocm-hip-macros = { path = "../zlocm-hip-macros" }
-libloading = "0.8"
-
-[dev-dependencies]
+zlocm-entry = { path = "../zlocm-entry" }
 zlocm-cuda = { path = "../zlocm-cuda" }
+libloading = "0.8"
 
 [lints]
 workspace = true

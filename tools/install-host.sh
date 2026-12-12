@@ -10,31 +10,21 @@
 # loader's path (ZLOCM_NCCL overrides it).
 # usage: tools/install-host.sh [--undo] DIR...
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+source "$(dirname "$0")/lib.sh"
 undo=false
 if [[ ${1:-} == --undo ]]; then undo=true; shift; fi
 (($#)) || { echo "usage: tools/install-host.sh [--undo] DIR..." >&2; exit 2; }
 if $undo; then
-  find "$@" -name "*.rocm" \( -name "libamdhip64.so*" -o -name "libhipblas.so*" -o -name "libhipblaslt.so*" \
-    -o -name "librccl.so*" \) -type f -print0 | while IFS= read -r -d '' moved; do
+  find "$@" -name "*.rocm" \( "${rocm_libs[@]}" \) -type f -print0 | while IFS= read -r -d '' moved; do
     mv -f "$moved" "${moved%.rocm}"
     echo "restored ${moved%.rocm}"
   done
   exit 0
 fi
-hip=$("$root/tools/build-hip.sh")
-{ read -r blas; read -r blaslt; } < <("$root/tools/build-blas.sh")
-rccl=$("$root/tools/build-rccl.sh")
-find "$@" \( -name "libamdhip64.so*" -o -name "libhipblas.so*" -o -name "libhipblaslt.so*" -o -name "librccl.so*" \) \
-  ! -name "*.rocm" -type f -print0 | while IFS= read -r -d '' real; do
-  case $real in
-    */libamdhip64.so*) ours=$hip ;;
-    */libhipblaslt.so*) ours=$blaslt ;;
-    */librccl.so*) ours=$rccl ;;
-    *) ours=$blas ;;
-  esac
+build_all
+find "$@" \( "${rocm_libs[@]}" \) ! -name "*.rocm" -type f -print0 | while IFS= read -r -d '' real; do
   mv "$real" "$real.rocm"
-  ln -s "$ours" "$real"
+  ln -s "${zlocm[$(lib_kind "$real")]}" "$real"
   echo "linked $real"
 done
 "$root/tools/build-ptxcompiler.sh"

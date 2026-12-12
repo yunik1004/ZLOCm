@@ -1,41 +1,38 @@
 # AGENTS.md
 
-zlocm runs unchanged ROCm images on NVIDIA GPUs: a drop-in `libamdhip64.so.7` over the CUDA driver, with AMD GPU
-kernels translated to PTX, drop-in `libhipblas.so.3` / `libhipblaslt.so.1` over cuBLAS / cuBLASLt, and drop-in
-`librccl.so.1` over NCCL. Read
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing structure and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
-for the workflows below in full.
+zlocm runs unchanged ROCm images on NVIDIA GPUs: a drop-in `libamdhip64.so.7` over the CUDA driver, with AMD GPU kernels
+translated to PTX, drop-in `libhipblas.so.3` / `libhipblaslt.so.1` over cuBLAS / cuBLASLt, and drop-in `librccl.so.1`
+over NCCL. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing structure and
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the workflows below in full.
 
 ## Commands
 
 ```
 tools/test.sh                      # before finishing any change: fmt, clippy -D warnings, tests, export check
-tools/test.sh --image IMAGE        # also after changing HIP behaviour: torch smoke test in a ROCm image
-tools/run.sh IMAGE CMD...          # run CMD in a ROCm image on zlocm; ZLOCM_LOG=trace logs every HIP call
-tools/install-host.sh VENV         # zlocm in place of a Python environment's ROCm libraries, no Docker (--undo)
-tools/check-compat.sh VENV         # zlocm exports every symbol of that environment's ROCm libraries
+tools/test.sh --image IMAGE        # also after changing what programs see: the tests in a ROCm image
+tools/run.sh IMAGE CMD...          # run CMD in a ROCm image on zlocm; ZLOCM_LOG=trace logs every call
 tools/sig.py hipFoo                # generated signature of a HIP function
 tools/implement.py hipFoo          # mark it implemented in crates/zlocm-hip/src/lib.rs
-tools/bindgen.sh [IMAGE]           # regenerate crates/zlocm-hip-sys and zlocm-blas-sys from an image's ROCm
-tools/gen-hipblas.py               # regenerate the hipBLAS functions that forward to cuBLAS (zlocm-blas/src/forward.rs)
 target/release/zlocm check FILE    # translate every kernel of FILE and assemble each with ptxas (no GPU)
 ```
 
-`IMAGE` is a ROCm 7.2.4 image with torch 2.11; the scripts that need one take it as an argument or from
-`ZLOCM_IMAGE`.
+`IMAGE` is a ROCm 7.2.4 image with torch 2.11. Every command, script and environment variable:
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Rules
 
-- `src/*.rs` and `exports.txt` of `crates/zlocm-hip-sys` and `crates/zlocm-blas-sys` are generated. Never edit
-  them; rerun `tools/bindgen.sh`. Likewise `crates/zlocm-blas/src/forward.rs` (`tools/gen-hipblas.py`) and the
-  opcode tables of `crates/zlocm-isa` (`tools/gen-isa.sh`).
+- Generated files are never edited by hand; rerun their generator ("Regenerate" in DEVELOPMENT.md):
+  `src/hip.rs`, `exports.txt` and `api-names.txt` of `crates/zlocm-hip-sys`, `src/blas.rs` and the export lists
+  of `crates/zlocm-blas-sys` (`tools/bindgen.sh`), `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of
+  `blas_entry_points!` (`tools/gen-hipblas.py`), `crates/zlocm-isa/src/tables/` (`tools/gen-isa.sh`) and
+  `tests/data/<arch>/` (`tests/data/build.sh`).
 - A HIP function is implemented in `crates/zlocm-hip/src/imp/<area>.rs` with the generated signature, then listed
   with `tools/implement.py`. A pointer argument it only reads or writes one value through, and must not be null, is
   taken as `Option<&T>` / `Option<&mut T>` instead (`entry::FromC`), so the body needs no unsafe code; the function
   is `pub fn` when no argument is a raw pointer or a handle (`hipStream_t` and the like are pointers), `pub unsafe
-  fn` otherwise. Exports without a header declaration go in
-  `crates/zlocm-hip/src/extra.rs`. Every entry point goes through `entry::call` or `entry::unimplemented`: no
-  panic may unwind into C.
+  fn` otherwise. Exports without a header declaration go in `crates/zlocm-hip/src/extra.rs`.
+- Every entry point of every library goes through its `entry::call` or `entry::unimplemented` (`zlocm-entry`):
+  no panic may unwind into C. The CUDA driver is called through `zlocm-cuda`'s table only.
 - HIP handles pass through as CUDA handles (pointers, streams, events, contexts) and CUDA error codes pass through
   as HIP's. Keep it so unless a value really differs; then convert at the call and say why.
 - What a device is (name, arch, wave size, CUs, LDS) comes from the `zlocm-isa` profile; what it has (memory,
@@ -48,10 +45,11 @@ target/release/zlocm check FILE    # translate every kernel of FILE and assemble
   are root's: `chown` them from the container or delete them through one.
 - Tests live under `tests/` ([tests/README.md](tests/README.md)): unit tests in `tests/unit/<crate>/`, linked to their
   module by `#[cfg(test)] #[path] mod tests;`; no inline test modules. Tests that need a GPU return early when
-  `hipGetDeviceCount` finds none, so `cargo test` passes anywhere.
+  they find no device, so `cargo test` passes anywhere.
 - A translation change that moves state or addresses (calls, cut pieces, memory accesses) is checked without the
   GPU first: the unit tests (`tests/unit/zlocm-ptx/`) and `zlocm check`, then the kernel tests under
-  `compute-sanitizer --tool memcheck`. A bad address faults the whole GPU, and the GPU may be shared.
+  `compute-sanitizer --tool memcheck`. A bad address faults the whole GPU, and the GPU may be shared. The trap test
+  faults the GPU too; it runs only with `ZLOCM_FAULT_TESTS=1`.
 - Commit only when asked.
 
 ## Style

@@ -12,10 +12,8 @@
 //! (`ZLOCM_LOG`, as in libamdhip64) and returns `ncclInvalidUsage`.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
 
-use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 pub type ncclResult_t = c_int;
 pub type ncclComm_t = *mut c_void;
@@ -57,44 +55,29 @@ pub fn element_bytes(t: c_int) -> Option<usize> {
     }
 }
 
-/// `ZLOCM_LOG`: `off`, `unimplemented` (the default: each unimplemented function once), or `trace` (every call).
-fn log_level() -> u8 {
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("ZLOCM_LOG").as_deref() {
-        Ok("off") => 0,
-        Ok("trace") => 2,
-        _ => 1,
-    })
-}
+/// librccl, the library whose return values its `zlocm_entry::Ret` gives.
+struct Rccl;
 
-/// `message`, once per process (every time with `ZLOCM_LOG=trace`, never with `off`).
-fn warn_once(message: &str) {
-    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    let first = SEEN.lock().map(|mut s| s.get_or_insert_with(HashSet::new).insert(message.into())).unwrap_or(true);
-    if log_level() >= 2 || (log_level() >= 1 && first) {
-        eprintln!("zlocm: {message}");
+impl zlocm_entry::Ret<Rccl> for ncclResult_t {
+    fn unimplemented() -> Self {
+        result::INVALID_USAGE
+    }
+    fn panicked() -> Self {
+        result::INTERNAL_ERROR
+    }
+    fn failure(&self) -> Option<i64> {
+        (*self != result::SUCCESS).then_some(i64::from(*self))
     }
 }
 
 /// Runs an entry point, panics turned into `ncclInternalError` instead of unwinding into C.
 fn call(name: &str, f: impl FnOnce() -> ncclResult_t) -> ncclResult_t {
-    if log_level() >= 2 {
-        eprintln!("zlocm: {name}");
-    }
-    let r = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        eprintln!("zlocm: {name} panicked");
-        result::INTERNAL_ERROR
-    });
-    if r != result::SUCCESS && log_level() >= 2 {
-        eprintln!("zlocm: {name} -> {r}");
-    }
-    r
+    zlocm_entry::call::<Rccl, _>(name, f)
 }
 
 /// An entry point zlocm does not implement: logged once, `ncclInvalidUsage`.
 fn unimplemented(name: &str) -> ncclResult_t {
-    warn_once(&format!("unimplemented {name}"));
-    result::INVALID_USAGE
+    zlocm_entry::unimplemented::<Rccl, _>(name)
 }
 
 /// NCCL, loaded once; `Err` says why it could not be.
@@ -105,49 +88,12 @@ fn nccl() -> Result<&'static libloading::Library, &'static str> {
 
 fn open() -> Result<libloading::Library, String> {
     let named = std::env::var("ZLOCM_NCCL").ok().filter(|p| !p.is_empty());
-    let wheel = beside().map(|dir| format!("{dir}/../../nvidia/nccl/lib/libnccl.so.2"));
-    let mut errors = Vec::new();
-    for path in named.into_iter().chain(wheel).chain(["libnccl.so.2".to_string()]) {
-        // SAFETY: loading NVIDIA's library runs its initializers, which is what using it means.
-        match unsafe { libloading::Library::new(&path) } {
-            Ok(lib) => return Ok(lib),
-            Err(e) => errors.push(e.to_string()),
-        }
-    }
-    Err(format!(
-        "NCCL not found ({}): install it (pip install nvidia-nccl-cu13) or name libnccl.so.2 in ZLOCM_NCCL",
-        errors.join("; ")
-    ))
-}
-
-#[repr(C)]
-struct DlInfo {
-    fname: *const c_char,
-    fbase: *mut c_void,
-    sname: *const c_char,
-    saddr: *mut c_void,
-}
-
-unsafe extern "C" {
-    fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
-}
-
-/// The directory of the path this library was loaded by (torch's `torch/lib`, for its `librccl.so`).
-fn beside() -> Option<String> {
-    let mut info = DlInfo {
-        fname: std::ptr::null(),
-        fbase: std::ptr::null_mut(),
-        sname: std::ptr::null(),
-        saddr: std::ptr::null_mut(),
-    };
-    // SAFETY: `info` is written by the call; `fname`, when set, is a NUL-terminated path the loader keeps.
-    let path = unsafe {
-        if dladdr(beside as *const c_void, &mut info) == 0 || info.fname.is_null() {
-            return None;
-        }
-        CStr::from_ptr(info.fname).to_str().ok()?
-    };
-    Some(path.rsplit_once('/')?.0.to_string())
+    // The directory this library was loaded from: torch's `torch/lib`, for its `librccl.so`.
+    let beside = zlocm_entry::own_path().and_then(|p| Some(p.rsplit_once('/')?.0.to_string()));
+    let wheel = beside.map(|dir| format!("{dir}/../../nvidia/nccl/lib/libnccl.so.2"));
+    zlocm_entry::open_first(named.into_iter().chain(wheel).chain(["libnccl.so.2".to_string()])).map_err(|e| {
+        format!("NCCL not found ({e}): install it (pip install nvidia-nccl-cu13) or name libnccl.so.2 in ZLOCM_NCCL")
+    })
 }
 
 /// NCCL's function `name` (NUL-terminated), resolved once into `slot`; None when NCCL or the function is missing,
@@ -157,7 +103,7 @@ fn symbol(slot: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
         let lib = match nccl() {
             Ok(lib) => lib,
             Err(e) => {
-                warn_once(&format!("librccl: {e}"));
+                zlocm_entry::warn_once(&format!("librccl: {e}"));
                 return None;
             }
         };
@@ -165,7 +111,10 @@ fn symbol(slot: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
         match unsafe { lib.get::<unsafe extern "C" fn()>(name.to_bytes_with_nul()) } {
             Ok(f) => Some(*f as usize),
             Err(_) => {
-                warn_once(&format!("librccl: this NCCL has no {}: a newer one does", name.to_string_lossy()));
+                zlocm_entry::warn_once(&format!(
+                    "librccl: this NCCL has no {}: a newer one does",
+                    name.to_string_lossy()
+                ));
                 None
             }
         }
@@ -310,6 +259,48 @@ fn at(base: *const c_void, at: usize, datatype: c_int) -> *mut c_void {
     base.cast::<u8>().wrapping_add(at * element_bytes(datatype).unwrap_or(0)).cast_mut().cast()
 }
 
+/// A send of `count` elements from a buffer to `peer`, or a receive of them from it into a buffer.
+enum Transfer {
+    Send(*const c_void, usize, c_int),
+    Recv(*mut c_void, usize, c_int),
+}
+
+/// The transfers `plan` lists for the communicator's number of ranks and this rank, posted in one group: their
+/// first failure, else the group's result.
+///
+/// # Safety
+/// `comm` and `stream` are the caller's, and each transfer's buffer holds its elements, as the API requires.
+unsafe fn exchange(
+    datatype: c_int,
+    comm: ncclComm_t,
+    stream: Stream,
+    plan: impl FnOnce(c_int, c_int) -> Vec<Transfer>,
+) -> ncclResult_t {
+    if element_bytes(datatype).is_none() {
+        return result::INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller's communicator.
+    let transfers = match unsafe { ranks(comm) } {
+        Ok((n, me)) => plan(n, me),
+        Err(r) => return r,
+    };
+    // SAFETY: as the caller promises.
+    unsafe {
+        grouped(|| {
+            for t in transfers {
+                let r = match t {
+                    Transfer::Send(buf, count, peer) => ncclSend(buf, count, datatype, peer, comm, stream),
+                    Transfer::Recv(buf, count, peer) => ncclRecv(buf, count, datatype, peer, comm, stream),
+                };
+                if r != result::SUCCESS {
+                    return r;
+                }
+            }
+            result::SUCCESS
+        })
+    }
+}
+
 /// Each rank's `count` elements from `sendbuff` (rank r's at r × count) to that rank, and each rank's into `recvbuff`
 /// (at r × count): sends and receives in a group.
 #[unsafe(no_mangle)]
@@ -322,30 +313,18 @@ pub unsafe extern "C" fn ncclAllToAll(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclAllToAll", || {
-        if element_bytes(datatype).is_none() {
-            return result::INVALID_ARGUMENT;
-        }
-        // SAFETY: the caller's communicator.
-        let n = match unsafe { ranks(comm) } {
-            Ok((n, _)) => n,
-            Err(r) => return r,
-        };
         // SAFETY: the buffers hold n × count elements each, as the API requires; the rest is the caller's.
         unsafe {
-            grouped(|| {
-                for p in 0..n {
-                    let k = p as usize * count;
-                    let r = ncclSend(at(sendbuff, k, datatype), count, datatype, p, comm, stream);
-                    let r = if r == result::SUCCESS {
-                        ncclRecv(at(recvbuff, k, datatype), count, datatype, p, comm, stream)
-                    } else {
-                        r
-                    };
-                    if r != result::SUCCESS {
-                        return r;
-                    }
-                }
-                result::SUCCESS
+            exchange(datatype, comm, stream, |n, _| {
+                (0..n)
+                    .flat_map(|p| {
+                        let k = p as usize * count;
+                        [
+                            Transfer::Send(at(sendbuff, k, datatype), count, p),
+                            Transfer::Recv(at(recvbuff, k, datatype), count, p),
+                        ]
+                    })
+                    .collect()
             })
         }
     })
@@ -366,32 +345,23 @@ pub unsafe extern "C" fn ncclAllToAllv(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclAllToAllv", || {
-        if element_bytes(datatype).is_none() || [sendcounts, sdispls, recvcounts, rdispls].iter().any(|p| p.is_null()) {
+        if [sendcounts, sdispls, recvcounts, rdispls].iter().any(|p| p.is_null()) {
             return result::INVALID_ARGUMENT;
         }
-        // SAFETY: the caller's communicator.
-        let n = match unsafe { ranks(comm) } {
-            Ok((n, _)) => n as usize,
-            Err(r) => return r,
-        };
         // SAFETY: each array holds a value per rank and the buffers what they say, as the API requires.
         unsafe {
-            let (sc, sd) = (std::slice::from_raw_parts(sendcounts, n), std::slice::from_raw_parts(sdispls, n));
-            let (rc, rd) = (std::slice::from_raw_parts(recvcounts, n), std::slice::from_raw_parts(rdispls, n));
-            grouped(|| {
-                for p in 0..n {
-                    let peer = p as c_int;
-                    let r = ncclSend(at(sendbuff, sd[p], datatype), sc[p], datatype, peer, comm, stream);
-                    let r = if r == result::SUCCESS {
-                        ncclRecv(at(recvbuff, rd[p], datatype), rc[p], datatype, peer, comm, stream)
-                    } else {
-                        r
-                    };
-                    if r != result::SUCCESS {
-                        return r;
-                    }
-                }
-                result::SUCCESS
+            exchange(datatype, comm, stream, |n, _| {
+                let n = n as usize;
+                let (sc, sd) = (std::slice::from_raw_parts(sendcounts, n), std::slice::from_raw_parts(sdispls, n));
+                let (rc, rd) = (std::slice::from_raw_parts(recvcounts, n), std::slice::from_raw_parts(rdispls, n));
+                (0..n)
+                    .flat_map(|p| {
+                        [
+                            Transfer::Send(at(sendbuff, sd[p], datatype), sc[p], p as c_int),
+                            Transfer::Recv(at(recvbuff, rd[p], datatype), rc[p], p as c_int),
+                        ]
+                    })
+                    .collect()
             })
         }
     })
@@ -409,33 +379,15 @@ pub unsafe extern "C" fn ncclGather(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclGather", || {
-        if element_bytes(datatype).is_none() {
-            return result::INVALID_ARGUMENT;
-        }
-        // SAFETY: the caller's communicator.
-        let (n, me) = match unsafe { ranks(comm) } {
-            Ok(r) => r,
-            Err(r) => return r,
-        };
         // SAFETY: the buffers hold what the API requires of them.
         unsafe {
-            grouped(|| {
-                if me == root {
-                    for p in 0..n {
-                        let r = ncclRecv(
-                            at(recvbuff, p as usize * sendcount, datatype),
-                            sendcount,
-                            datatype,
-                            p,
-                            comm,
-                            stream,
-                        );
-                        if r != result::SUCCESS {
-                            return r;
-                        }
-                    }
-                }
-                ncclSend(sendbuff, sendcount, datatype, root, comm, stream)
+            exchange(datatype, comm, stream, |n, me| {
+                // The root receives from every rank, itself included.
+                let senders = if me == root { 0..n } else { 0..0 };
+                senders
+                    .map(|p| Transfer::Recv(at(recvbuff, p as usize * sendcount, datatype), sendcount, p))
+                    .chain([Transfer::Send(sendbuff, sendcount, root)])
+                    .collect()
             })
         }
     })
@@ -453,33 +405,15 @@ pub unsafe extern "C" fn ncclScatter(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclScatter", || {
-        if element_bytes(datatype).is_none() {
-            return result::INVALID_ARGUMENT;
-        }
-        // SAFETY: the caller's communicator.
-        let (n, me) = match unsafe { ranks(comm) } {
-            Ok(r) => r,
-            Err(r) => return r,
-        };
         // SAFETY: the buffers hold what the API requires of them.
         unsafe {
-            grouped(|| {
-                if me == root {
-                    for p in 0..n {
-                        let r = ncclSend(
-                            at(sendbuff, p as usize * recvcount, datatype),
-                            recvcount,
-                            datatype,
-                            p,
-                            comm,
-                            stream,
-                        );
-                        if r != result::SUCCESS {
-                            return r;
-                        }
-                    }
-                }
-                ncclRecv(recvbuff, recvcount, datatype, root, comm, stream)
+            exchange(datatype, comm, stream, |n, me| {
+                // The root sends to every rank, itself included.
+                let receivers = if me == root { 0..n } else { 0..0 };
+                receivers
+                    .map(|p| Transfer::Send(at(sendbuff, p as usize * recvcount, datatype), recvcount, p))
+                    .chain([Transfer::Recv(recvbuff, recvcount, root)])
+                    .collect()
             })
         }
     })

@@ -9,6 +9,7 @@
 //! are libstdc++'s, allocated with the process's `operator new`.
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
+use crate::convert::{ok, refused_compute};
 use crate::hipblaslt::*;
 use std::ffi::{c_int, c_void};
 use std::ptr::{null, null_mut};
@@ -26,26 +27,6 @@ use zlocm_blas_sys::{
 
 type Status = u32;
 type Stream = *mut c_void;
-
-/// Returns the status of a hipBLASLt call that failed.
-macro_rules! tri {
-    ($e:expr) => {
-        match $e {
-            HIPBLAS_STATUS_SUCCESS => {}
-            s => return Err(s),
-        }
-    };
-}
-
-/// Returns the status of a hipBLASLt call that failed, from a function returning a status.
-macro_rules! tri_status {
-    ($e:expr) => {
-        match $e {
-            HIPBLAS_STATUS_SUCCESS => {}
-            s => return s,
-        }
-    };
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // libstdc++ objects
@@ -450,8 +431,7 @@ ctor!(
     "_ZN13hipblaslt_ext15GemmProblemType",
     "E18hipblasOperation_tS1_11hipDataTypeS2_S2_S2_20hipblasComputeType_t",
     fn(this: Pimpl<ProblemType>, op_a: u32, op_b: u32, a: u32, b: u32, c: u32, d: u32, compute: u32) {
-        let t = ProblemType { op_a, op_b, ty: [a, b, c, d], compute, ..Default::default() };
-        unsafe { this.write(boxed(t)) }
+        unsafe { this.write(boxed(problem_type(op_a, op_b, a, b, c, d, compute))) }
     }
 );
 
@@ -512,9 +492,17 @@ struct Sizes {
 impl Sizes {
     /// The sizes of packed matrices.
     fn packed(t: &ProblemType, m: i64, n: i64, k: i64, batch: i64) -> Self {
-        let (ra, ca) = if t.op_a == HIPBLAS_OP_N { (m, k) } else { (k, m) };
-        let (rb, cb) = if t.op_b == HIPBLAS_OP_N { (k, n) } else { (n, k) };
-        Self { m, n, k, batch, ld: [ra, rb, m, m], stride: [ra * ca, rb * cb, m * n, m * n] }
+        let shapes = t.shapes(m, n, k);
+        Self { m, n, k, batch, ld: shapes.map(|(rows, _)| rows), stride: shapes.map(|(rows, cols)| rows * cols) }
+    }
+}
+
+impl ProblemType {
+    /// The rows and columns of A, B, C and D, as stored, for an `m x n x k` problem.
+    fn shapes(&self, m: i64, n: i64, k: i64) -> [(i64, i64); 4] {
+        let a = if self.op_a == HIPBLAS_OP_N { (m, k) } else { (k, m) };
+        let b = if self.op_b == HIPBLAS_OP_N { (k, n) } else { (n, k) };
+        [a, b, (m, n), (m, n)]
     }
 }
 
@@ -534,13 +522,13 @@ enum Problem {
     Raw(Raw),
 }
 
-/// The type of alpha and beta for a compute type.
+/// The type of alpha and beta for a compute type cuBLASLt has (`convert::compute_type`).
 fn scale_type(compute: u32) -> Option<(u32, usize)> {
     Some(match compute {
         HIPBLAS_COMPUTE_16F | HIPBLAS_COMPUTE_16F_PEDANTIC => (HIP_R_16F, 2),
         HIPBLAS_COMPUTE_64F | HIPBLAS_COMPUTE_64F_PEDANTIC => (HIP_R_64F, 8),
         HIPBLAS_COMPUTE_32I | HIPBLAS_COMPUTE_32I_PEDANTIC => (HIP_R_32I, 4),
-        HIPBLAS_COMPUTE_32F..=HIPBLAS_COMPUTE_32F_FAST_TF32 | HIPBLAS_COMPUTE_32F_FAST_8F_FNUZ..=103 => (HIP_R_32F, 4),
+        HIPBLAS_COMPUTE_32F..=HIPBLAS_COMPUTE_32F_FAST_TF32 => (HIP_R_32F, 4),
         _ => return None,
     })
 }
@@ -598,20 +586,18 @@ impl Drop for Built {
 /// Sets a descriptor attribute to `v`.
 unsafe fn set_desc<T>(desc: hipblasLtMatmulDesc_t, attr: u32, v: T) -> Result<(), Status> {
     // SAFETY: a live descriptor; `v` is the attribute's value.
-    tri!(unsafe { hipblasLtMatmulDescSetAttribute(desc, attr, (&raw const v).cast(), size_of::<T>()) });
-    Ok(())
+    ok(unsafe { hipblasLtMatmulDescSetAttribute(desc, attr, (&raw const v).cast(), size_of::<T>()) })
 }
 
 /// Sets a layout attribute to `v`.
 unsafe fn set_layout<T>(layout: hipblasLtMatrixLayout_t, attr: u32, v: T) -> Result<(), Status> {
     // SAFETY: a live layout; `v` is the attribute's value.
-    tri!(unsafe { hipblasLtMatrixLayoutSetAttribute(layout, attr, (&raw const v).cast(), size_of::<T>()) });
-    Ok(())
+    ok(unsafe { hipblasLtMatrixLayoutSetAttribute(layout, attr, (&raw const v).cast(), size_of::<T>()) })
 }
 
 /// The descriptors of an extension problem.
 unsafe fn build(s: &Sizes, t: &ProblemType, e: &Epilogue, i: &Inputs) -> Result<Built, Status> {
-    let Some((scale_ty, scale_size)) = scale_type(t.compute) else { return Err(HIPBLAS_STATUS_NOT_SUPPORTED) };
+    let Some((scale_ty, scale_size)) = scale_type(t.compute) else { return Err(refused_compute(t.compute)) };
     if !i.scale_alpha_vec.is_null() || e.scaling_a != 0 || e.scaling_b != 0 {
         return Err(HIPBLAS_STATUS_NOT_SUPPORTED);
     }
@@ -622,13 +608,11 @@ unsafe fn build(s: &Sizes, t: &ProblemType, e: &Epilogue, i: &Inputs) -> Result<
         alpha: unsafe { scale(i.alpha, scale_size, one(scale_ty)) },
         beta: unsafe { scale(i.beta, scale_size, [0; 16]) },
     };
-    let (ra, ca) = if t.op_a == HIPBLAS_OP_N { (s.m, s.k) } else { (s.k, s.m) };
-    let (rb, cb) = if t.op_b == HIPBLAS_OP_N { (s.k, s.n) } else { (s.n, s.k) };
-    let shapes = [(ra, ca, t.order_a), (rb, cb, t.order_b), (s.m, s.n, 0), (s.m, s.n, 0)];
-    for (k, (rows, cols, order)) in shapes.into_iter().enumerate() {
+    let orders = [t.order_a, t.order_b, 0, 0];
+    for (k, ((rows, cols), order)) in t.shapes(s.m, s.n, s.k).into_iter().zip(orders).enumerate() {
         // SAFETY: creating a layout; the attributes have their documented types.
         unsafe {
-            tri!(hipblasLtMatrixLayoutCreate(&mut b.layouts[k], t.ty[k], rows as u64, cols as u64, s.ld[k]));
+            ok(hipblasLtMatrixLayoutCreate(&mut b.layouts[k], t.ty[k], rows as u64, cols as u64, s.ld[k]))?;
             set_layout(b.layouts[k], HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, s.batch as i32)?;
             set_layout(b.layouts[k], HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, s.stride[k])?;
             if order != 0 {
@@ -638,7 +622,7 @@ unsafe fn build(s: &Sizes, t: &ProblemType, e: &Epilogue, i: &Inputs) -> Result<
     }
     // SAFETY: creating a descriptor; the attributes have their documented types.
     unsafe {
-        tri!(hipblasLtMatmulDescCreate(&mut b.desc, t.compute, scale_ty));
+        ok(hipblasLtMatmulDescCreate(&mut b.desc, t.compute, scale_ty))?;
         set_desc(b.desc, HIPBLASLT_MATMUL_DESC_TRANSA, t.op_a)?;
         set_desc(b.desc, HIPBLASLT_MATMUL_DESC_TRANSB, t.op_b)?;
         if e.mode != hipblasLtEpilogue_t::HIPBLASLT_EPILOGUE_DEFAULT {
@@ -675,16 +659,38 @@ unsafe fn build(s: &Sizes, t: &ProblemType, e: &Epilogue, i: &Inputs) -> Result<
     Ok(b)
 }
 
-/// A problem's descriptors: its own, or built (and destroyed when the `Built` is dropped).
-unsafe fn descriptors(
-    p: &Problem,
-) -> Result<(hipblasLtMatmulDesc_t, [hipblasLtMatrixLayout_t; 4], Option<Built>), Status> {
+/// A problem as `hipblasLtMatmul` takes it: the caller's descriptors, or descriptors built from values (and
+/// destroyed with it).
+struct Described {
+    desc: hipblasLtMatmulDesc_t,
+    layouts: [hipblasLtMatrixLayout_t; 4],
+    alpha: *const c_void,
+    beta: *const c_void,
+    /// A, B, C and D.
+    data: [*const c_void; 4],
+    /// The descriptors and scalars built, boxed so that `alpha` and `beta` stay valid as this moves.
+    _built: Option<Box<Built>>,
+}
+
+/// A problem's descriptors, scalars and data.
+unsafe fn described(p: &Problem) -> Result<Described, Status> {
     match p {
-        Problem::Raw(r) => Ok((r.desc, r.layouts, None)),
-        Problem::Ext { sizes, ty, epilogue, inputs } => {
+        Problem::Raw(r) => {
+            Ok(Described { desc: r.desc, layouts: r.layouts, alpha: r.alpha, beta: r.beta, data: r.data, _built: None })
+        }
+        Problem::Ext { sizes, ty, epilogue, inputs: i } => {
             // SAFETY: building descriptors from values.
-            let b = unsafe { build(sizes, ty, epilogue, inputs) }?;
-            Ok((b.desc, b.layouts, Some(b)))
+            let b = Box::new(unsafe { build(sizes, ty, epilogue, i) }?);
+            // Without C, D is read with beta.
+            let c = if i.c.is_null() { i.d } else { i.c };
+            Ok(Described {
+                desc: b.desc,
+                layouts: b.layouts,
+                alpha: b.alpha.as_ptr().cast(),
+                beta: b.beta.as_ptr().cast(),
+                data: [i.a, i.b, c, i.d],
+                _built: Some(b),
+            })
         }
     }
 }
@@ -700,58 +706,28 @@ unsafe fn matmul(
 ) -> Status {
     let algo = algo.map_or(null(), std::ptr::from_ref);
     let workspace_size = if workspace.is_null() { 0 } else { workspace_size };
-    match p {
-        // SAFETY: the caller's descriptors and data.
-        Problem::Raw(r) => unsafe {
-            hipblasLtMatmul(
-                handle,
-                r.desc,
-                r.alpha,
-                r.data[0],
-                r.layouts[0],
-                r.data[1],
-                r.layouts[1],
-                r.beta,
-                r.data[2],
-                r.layouts[2],
-                r.data[3].cast_mut(),
-                r.layouts[3],
-                algo,
-                workspace,
-                workspace_size,
-                stream.cast(),
-            )
-        },
-        Problem::Ext { sizes, ty, epilogue, inputs: i } => {
-            // SAFETY: building descriptors from values.
-            let b = match unsafe { build(sizes, ty, epilogue, i) } {
-                Ok(b) => b,
-                Err(s) => return s,
-            };
-            // Without C, D is read with beta.
-            let c = if i.c.is_null() { i.d } else { i.c };
-            // SAFETY: the caller's data, described by the descriptors.
-            unsafe {
-                hipblasLtMatmul(
-                    handle,
-                    b.desc,
-                    b.alpha.as_ptr().cast(),
-                    i.a,
-                    b.layouts[0],
-                    i.b,
-                    b.layouts[1],
-                    b.beta.as_ptr().cast(),
-                    c,
-                    b.layouts[2],
-                    i.d.cast_mut(),
-                    b.layouts[3],
-                    algo,
-                    workspace,
-                    workspace_size,
-                    stream.cast(),
-                )
-            }
-        }
+    // SAFETY: descriptors from values or the caller's.
+    let Described { desc, layouts: l, alpha, beta, data: [a, b, c, d], _built } = or_return!(unsafe { described(p) });
+    // SAFETY: the caller's data, described by the descriptors.
+    unsafe {
+        hipblasLtMatmul(
+            handle,
+            desc,
+            alpha,
+            a,
+            l[0],
+            b,
+            l[1],
+            beta,
+            c,
+            l[2],
+            d.cast_mut(),
+            l[3],
+            algo,
+            workspace,
+            workspace_size,
+            stream.cast(),
+        )
     }
 }
 
@@ -763,11 +739,11 @@ unsafe fn heuristics(
     max_workspace: usize,
 ) -> Result<Vec<hipblasLtMatmulHeuristicResult_t>, Status> {
     // SAFETY: descriptors from values or the caller's.
-    let (desc, [la, lb, lc, ld], _built) = unsafe { descriptors(p) }?;
+    let Described { desc, layouts: [la, lb, lc, ld], _built, .. } = unsafe { described(p) }?;
     let mut pref = null_mut();
     // SAFETY: a preference this makes and destroys.
     unsafe {
-        tri!(hipblasLtMatmulPreferenceCreate(&mut pref));
+        ok(hipblasLtMatmulPreferenceCreate(&mut pref))?;
         let w = max_workspace as u64;
         let attr = hipblasLtMatmulPreferenceAttributes_t::HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES;
         let s = hipblasLtMatmulPreferenceSetAttribute(pref, attr, (&raw const w).cast(), 8);
@@ -790,7 +766,7 @@ unsafe fn heuristics(
             s
         };
         hipblasLtMatmulPreferenceDestroy(pref);
-        tri!(s);
+        ok(s)?;
         out.truncate(n.max(0) as usize);
         Ok(out)
     }
@@ -805,8 +781,8 @@ unsafe fn workspace_for(
     let mut need = 0;
     for p in problems {
         // SAFETY: descriptors from values or the caller's.
-        let (desc, layouts, _built) = unsafe { descriptors(p) }?;
-        need = need.max(unsafe { algo_check(handle, desc, layouts, algo) }?);
+        let d = unsafe { described(p) }?;
+        need = need.max(unsafe { algo_check(handle, d.desc, d.layouts, algo) }?);
     }
     Ok(need)
 }
@@ -1029,21 +1005,30 @@ fn problem_type(op_a: u32, op_b: u32, a: u32, b: u32, c: u32, d: u32, compute: u
     ProblemType { op_a, op_b, ty: [a, b, c, d], compute, ..Default::default() }
 }
 
-ctor!(
-    "_ZN13hipblaslt_ext4Gemm",
-    "EPv18hipblasOperation_tS2_11hipDataTypeS3_S3_S3_20hipblasComputeType_t",
-    fn(this: *mut Instance, h: hipblasLtHandle_t, op_a: u32, op_b: u32, a: u32, b: u32, c: u32, d: u32, cp: u32) {
-        unsafe { instance_new(this, h, GEMM, problem_type(op_a, op_b, a, b, c, d, cp)) }
-    }
-);
+/// `Gemm`'s and `GroupedGemm`'s constructors from a problem type's values.
+macro_rules! typed_ctors {
+    ($($name:literal => $gemm_type:expr),*) => {$(
+        ctor!(
+            concat!("_ZN13hipblaslt_ext", $name),
+            "EPv18hipblasOperation_tS2_11hipDataTypeS3_S3_S3_20hipblasComputeType_t",
+            fn(
+                this: *mut Instance,
+                h: hipblasLtHandle_t,
+                op_a: u32,
+                op_b: u32,
+                a: u32,
+                b: u32,
+                c: u32,
+                d: u32,
+                compute: u32
+            ) {
+                unsafe { instance_new(this, h, $gemm_type, problem_type(op_a, op_b, a, b, c, d, compute)) }
+            }
+        );
+    )*};
+}
 
-ctor!(
-    "_ZN13hipblaslt_ext11GroupedGemm",
-    "EPv18hipblasOperation_tS2_11hipDataTypeS3_S3_S3_20hipblasComputeType_t",
-    fn(this: *mut Instance, h: hipblasLtHandle_t, op_a: u32, op_b: u32, a: u32, b: u32, c: u32, d: u32, cp: u32) {
-        unsafe { instance_new(this, h, GROUPED_GEMM, problem_type(op_a, op_b, a, b, c, d, cp)) }
-    }
-);
+typed_ctors!("4Gemm" => GEMM, "11GroupedGemm" => GROUPED_GEMM);
 
 /// Sets an instance's problems.
 unsafe fn set_problems(this: *mut Instance, problems: Vec<Problem>) -> Status {
@@ -1258,10 +1243,7 @@ fn grouped_set(
     e: *const Vector<*mut Epilogue>,
     i: *const Vector<*mut Inputs>,
 ) -> Status {
-    match grouped(this, [m, n, k, b], None, e, i, None) {
-        Ok(p) => set_problems(this, p),
-        Err(s) => s,
-    }
+    set_problems(this, or_return!(grouped(this, [m, n, k, b], None, e, i, None)))
 }}
 
 export! { "_ZN13hipblaslt_ext11GroupedGemm10setProblemERSt6vectorIlSaIlEES4_S4_S4_S4_S4_S4_S4_S4_S4_S4_S4_RS1_INS_12GemmEpilogueESaIS5_EERS1_INS_10GemmInputsESaIS9_EERNS_15GemmProblemTypeE"
@@ -1283,13 +1265,9 @@ fn grouped_set_strided(
     i: *const Vector<*mut Inputs>,
     t: Pimpl<ProblemType>,
 ) -> Status {
-    match grouped(this, [m, n, k, b], Some([lda, ldb, ldc, ldd, sa, sb, sc, sd]), e, i, Some(t)) {
-        Ok(p) => {
-            state(this).ty = *imp(t);
-            set_problems(this, p)
-        }
-        Err(s) => s,
-    }
+    let p = or_return!(grouped(this, [m, n, k, b], Some([lda, ldb, ldc, ldd, sa, sb, sc, sd]), e, i, Some(t)));
+    state(this).ty = *imp(t);
+    set_problems(this, p)
 }}
 
 type Descs = *const Vector<hipblasLtMatmulDesc_t>;
@@ -1344,10 +1322,7 @@ fn grouped_set_raw(
     d: Ptrs,
     ld: Layouts,
 ) -> Status {
-    match grouped_raw(desc, alpha, a, la, b, lb, beta, c, lc, d, ld) {
-        Ok(p) => set_problems(this, p),
-        Err(s) => s,
-    }
+    set_problems(this, or_return!(grouped_raw(desc, alpha, a, la, b, lb, beta, c, lc, d, ld)))
 }}
 
 ctor!(
@@ -1471,10 +1446,7 @@ unsafe fn run_all(this: *mut Instance, problems: &[Problem], stream: Stream) -> 
     unsafe {
         let s = state(this);
         for p in problems {
-            match matmul((*this).handle, p, s.algo.as_ref(), s.workspace, s.workspace_size, stream) {
-                HIPBLAS_STATUS_SUCCESS => {}
-                e => return e,
-            }
+            or_return!(ok(matmul((*this).handle, p, s.algo.as_ref(), s.workspace, s.workspace_size, stream)));
         }
     }
     HIPBLAS_STATUS_SUCCESS
@@ -1487,7 +1459,7 @@ unsafe fn record(event: *mut c_void, stream: Stream) -> Result<(), Status> {
     }
     let d = crate::hipblas::driver().ok_or(HIPBLAS_STATUS_NOT_INITIALIZED)?;
     // SAFETY: the caller's event and stream (CUDA's, as libamdhip64 passes them).
-    match unsafe { (d.record)(event, stream) } {
+    match unsafe { (d.cuEventRecord)(event, stream) } {
         0 => Ok(()),
         _ => Err(HIPBLAS_STATUS_EXECUTION_FAILED),
     }
@@ -1495,17 +1467,11 @@ unsafe fn record(event: *mut c_void, stream: Stream) -> Result<(), Status> {
 
 export! { "_ZN13hipblaslt_ext12GemmInstance3runEP12ihipStream_tP11ihipEvent_tS4_"
 fn instance_run(this: *mut Instance, stream: Stream, start: *mut c_void, stop: *mut c_void) -> Status {
-    if let Err(s) = record(start, stream) {
-        return s;
-    }
+    or_return!(record(start, stream));
     let problems = state(this).problems.clone();
-    match run_all(this, &problems, stream) {
-        HIPBLAS_STATUS_SUCCESS => match record(stop, stream) {
-            Ok(()) => HIPBLAS_STATUS_SUCCESS,
-            Err(s) => s,
-        },
-        s => s,
-    }
+    or_return!(ok(run_all(this, &problems, stream)));
+    or_return!(record(stop, stream));
+    HIPBLAS_STATUS_SUCCESS
 }}
 
 /// hipBLASLt's `UserArguments`: one grouped problem's sizes and data, as kernels read them.
@@ -1541,7 +1507,7 @@ fn grouped_defaults(this: *mut Instance, out: *mut c_void) -> Status {
     let out = out.cast::<UserArguments>();
     for (x, p) in state(this).problems.iter().enumerate() {
         let Problem::Ext { sizes: s, ty, epilogue: e, inputs: i } = p else { return HIPBLAS_STATUS_NOT_SUPPORTED };
-        let Some((scale_ty, size)) = scale_type(ty.compute) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+        let Some((scale_ty, size)) = scale_type(ty.compute) else { return refused_compute(ty.compute) };
         let args = UserArguments {
             m: s.m as u32,
             n: s.n as u32,
@@ -1577,7 +1543,7 @@ fn grouped_run(this: *mut Instance, device_args: *mut c_void, stream: Stream) ->
     let Some(d) = crate::hipblas::driver() else { return HIPBLAS_STATUS_NOT_INITIALIZED };
     // The arguments as the work before on the stream leaves them.
     let mut args = vec![0u8; n * size_of::<UserArguments>()];
-    if (d.copy)(args.as_mut_ptr().cast(), device_args as u64, args.len(), stream) != 0 || (d.sync)(stream) != 0 {
+    if (d.cuMemcpyDtoHAsync_v2)(args.as_mut_ptr().cast(), device_args as u64, args.len(), stream) != 0 || (d.cuStreamSynchronize)(stream) != 0 {
         return HIPBLAS_STATUS_EXECUTION_FAILED;
     }
     let mut run = Vec::with_capacity(n);
@@ -1798,7 +1764,7 @@ fn copy_matmul(src: hipblasLtMatmulDesc_t, dst: hipblasLtMatmulDesc_t) -> Status
         {
             continue;
         }
-        tri_status!(hipblasLtMatmulDescSetAttribute(dst, attr, buf.as_ptr().cast(), n));
+        or_return!(ok(hipblasLtMatmulDescSetAttribute(dst, attr, buf.as_ptr().cast(), n)));
     }
     HIPBLAS_STATUS_SUCCESS
 }}

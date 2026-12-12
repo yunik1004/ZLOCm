@@ -1,6 +1,7 @@
 //! Unit tests of `zlocm-ptx/src/mfma.rs`, compiled as its `tests` module.
 
 use super::*;
+use crate::tests::common;
 
 const NAMES: &[&str] = &[
     "v_mfma_f32_32x32x1_2b_f32",
@@ -107,19 +108,12 @@ fn f8f6f4_eight_bit_operands_are_chunked() {
 #[test]
 fn every_lane_is_written() {
     let mut em = Em::new(2);
-    let i = Inst {
-        offset: 0,
-        len: 8,
-        format: zlocm_isa::gfx9::Format::Vop3p,
-        op: 0,
-        name: "v_mfma_f32_4x4x1_16b_f32",
-        dst: Operand::V(0),
-        sdst: Operand::None,
-        src: [Operand::V(8), Operand::V(9), Operand::V(0)],
-        imm: 0,
-        mods: Default::default(),
-        dual: None,
-    };
+    let i = common::inst(
+        zlocm_isa::gfx9::Format::Vop3p,
+        "v_mfma_f32_4x4x1_16b_f32",
+        Operand::V(0),
+        [Operand::V(8), Operand::V(9), Operand::V(0)],
+    );
     mfma(&mut em, &i).unwrap();
     let writes: Vec<_> = em.pending.iter().filter(|l| l.contains("mov.b32 %v")).collect();
     assert!(!writes.is_empty(), "{:?}", em.pending);

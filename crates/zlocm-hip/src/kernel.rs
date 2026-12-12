@@ -1,16 +1,16 @@
 //! Kernels: from a host stub or a module function to the AMD GPU kernel (of the architecture `ZLOCM_ARCH` picks),
 //! its PTX translation loaded into the CUDA context, and its launch. A program is one code object's kernels;
-//! translations are made on first launch and kept per program, kernel and device. `ZLOCM_DUMP=DIR` writes each code
-//! object a launch needed to `DIR/<hash>.co`, and the PTX of each kernel translated to
-//! `DIR/<hash>-<name prefix>-<name hash>.ptx`.
+//! translations are made on first launch and kept per program, kernel and device, until the program is dropped
+//! (its module unloaded, its fat binary unregistered). `ZLOCM_DUMP=DIR` writes each code object a launch needed to
+//! `DIR/<hash>.co`, and the PTX of each kernel translated to `DIR/<hash>-<name prefix>-<name hash>.ptx`.
 
 use crate::extra::REGISTRY;
 use crate::imp::ctx;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex};
-use zlocm_cuda::{CUfunction, CUmodule, CUstream};
+use std::sync::{Arc, Mutex, Weak};
+use zlocm_cuda::{CUfunction, CUmodule, CUstream, Driver};
 use zlocm_hip_sys::*;
 use zlocm_loader::kernel::{Arg, Kernel};
 
@@ -26,50 +26,108 @@ struct FatBinaryWrapper {
 /// "HIPF".
 const WRAPPER_MAGIC: u32 = 0x4849_5046;
 
-/// The kernels of one code object, for the reported architecture, and the code object's copy in device memory.
+/// The kernels of one code object, for the reported architecture, its copies in device memory and its kernels
+/// loaded so far. Dropping it frees what no launch holds any more; fields drop in order, so the copies are freed
+/// first, and cuMemFree waits for the device's work: launches made have finished when the modules are unloaded.
 pub struct Program {
     pub kernels: HashMap<String, Arc<Kernel>>,
     /// Hash of the code object.
     hash: u64,
     image: zlocm_loader::kernel::Image,
-    /// Load address of the image on each device it was needed on.
-    loaded: Mutex<HashMap<c_int, u64>>,
+    /// The image on each device it was needed on.
+    copies: Mutex<HashMap<c_int, DeviceImage>>,
+    /// Kernels translated and loaded, by name and device.
+    loaded: Mutex<HashMap<(String, c_int), Arc<Loaded>>>,
+}
+
+/// A code object's image in one device's memory: its segments copied, relocations applied. Freed on drop.
+struct DeviceImage {
+    device: c_int,
+    base: u64,
+}
+
+impl Drop for DeviceImage {
+    fn drop(&mut self) {
+        // SAFETY: allocated on `device` by `Program::device_image`, freed with its program. cuMemFree waits
+        // for the device's work, launches already made included.
+        ctx::on_device(self.device, |d| unsafe {
+            (d.cuMemFree_v2)(self.base);
+        });
+    }
+}
+
+/// A CUDA module loaded on one device, unloaded on drop.
+struct Module {
+    module: CUmodule,
+    device: c_int,
+}
+
+// SAFETY: a CUDA module handle may be used from any thread.
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: loaded on `device` and unloaded once, here; the functions taken from it go with their owner.
+        ctx::on_device(self.device, |d| unsafe {
+            (d.cuModuleUnload)(self.module);
+        });
+    }
 }
 
 /// A kernel translated and loaded on one device.
+/// Its program holds it, and the program's image it runs on; the LDS pools are a field before the module, freed
+/// (waiting for the device) before it is unloaded.
 pub struct Loaded {
+    /// The translation with LDS in global memory, made at the first launch needing more LDS than a block can have.
+    global: Mutex<Option<Arc<GlobalLds>>>,
+    /// The address of the program's code object in device memory: the entry's `codebase` parameter.
+    code_base: u64,
     func: CUfunction,
-    _module: CUmodule,
+    /// The module of `func`, loaded while the kernel is.
+    _module: Arc<Module>,
     kernel: Arc<Kernel>,
     kernarg_bytes: u32,
     group_segment_bytes: u32,
     threads_per_wave: u32,
     wave_size: u32,
-    /// Where the kernel's code object is in device memory: the entry's `codebase` parameter.
-    code_base: u64,
-    program: Arc<Program>,
-    /// The translation with LDS in global memory, made at the first launch needing more LDS than a block can have.
-    global: Mutex<Option<Arc<GlobalLds>>>,
+    /// The program, for the translation with LDS in global memory.
+    program: Weak<Program>,
 }
 
 /// A kernel translated with its LDS in global memory (`zlocm_ptx::Module::global_lds`), and the pools of LDS slots
 /// (`zlocm_ptx::LDS_POOL_FLAGS`) its launches take: (device address, slots, bytes per slot), the last the
-/// largest. Earlier pools are kept, as launches still running may use them.
+/// largest. Earlier pools are kept, as launches still running may use them; all are freed on drop.
 struct GlobalLds {
     func: CUfunction,
-    _module: CUmodule,
+    module: Arc<Module>,
     pools: Mutex<Vec<(u64, u32, u32)>>,
 }
 
-// SAFETY: CUDA module and function handles may be used from any thread.
+// SAFETY: CUDA function handles may be used from any thread.
 unsafe impl Send for Loaded {}
 unsafe impl Sync for Loaded {}
 // SAFETY: as for `Loaded`.
 unsafe impl Send for GlobalLds {}
 unsafe impl Sync for GlobalLds {}
 
+impl Drop for GlobalLds {
+    fn drop(&mut self) {
+        let pools = std::mem::take(self.pools.get_mut().unwrap());
+        // SAFETY: allocated on the module's device by `pool`; cuMemFree waits for the launches using them.
+        ctx::on_device(self.module.device, |d| {
+            for (at, _, _) in pools {
+                unsafe { (d.cuMemFree_v2)(at) };
+            }
+        });
+    }
+}
+
 /// The program of each registered fat binary, by its modules handle.
 static FAT_BINARY_PROGRAMS: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
+
+/// Programs loaded as modules (`hipModule_t`, `hipLibrary_t`), by handle, until unloaded.
+static MODULES: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
 
 impl Program {
     /// The kernels of the code object for the reported architecture among those in `image` (a code object,
@@ -95,17 +153,38 @@ impl Program {
             .map(|k| (k.name.clone(), Arc::new(k)))
             .collect();
         let image = zlocm_loader::kernel::image(&co.data).map_err(|e| invalid("segments", &e))?;
-        Ok(Program { kernels, hash, image, loaded: Mutex::new(HashMap::new()) })
+        Ok(Program { kernels, hash, image, copies: Mutex::default(), loaded: Mutex::default() })
     }
 
-    /// The device address the code object is loaded at on the current device: its segments copied, relocations
-    /// applied. Kernels read constant data through it; global variables live in it.
-    pub fn base(&self) -> Result<u64, hipError_t> {
+    /// Registers a program loaded as a module; its handle is the program's address.
+    pub fn into_module(self) -> *mut c_void {
+        let p = Arc::new(self);
+        let handle = Arc::as_ptr(&p) as usize;
+        MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(handle, p);
+        handle as *mut c_void
+    }
+
+    /// The program of a module handle; `hipErrorInvalidResourceHandle` for null or one not loaded, as CUDA's
+    /// module functions answer `CUDA_ERROR_INVALID_HANDLE`.
+    pub fn of_module(module: *const c_void) -> Result<Arc<Program>, hipError_t> {
+        let all = MODULES.lock().unwrap();
+        all.as_ref().and_then(|m| m.get(&(module as usize))).cloned().ok_or(hipErrorInvalidResourceHandle)
+    }
+
+    /// Unloads a module: its program is dropped once no function or launch holds it.
+    pub fn unload(module: *const c_void) -> Result<(), hipError_t> {
+        let p = MODULES.lock().unwrap().as_mut().and_then(|m| m.remove(&(module as usize)));
+        p.map(drop).ok_or(hipErrorInvalidResourceHandle)
+    }
+
+    /// The address of the image on the current device, copied there on first use. Kernels read constant data through it; global
+    /// variables live in it.
+    fn device_image(&self) -> Result<u64, hipError_t> {
         let d = ctx::bind()?;
-        let dev = ctx::current();
-        let mut loaded = self.loaded.lock().unwrap();
-        if let Some(&b) = loaded.get(&dev) {
-            return Ok(b);
+        let device = ctx::current();
+        let mut copies = self.copies.lock().unwrap();
+        if let Some(c) = copies.get(&device) {
+            return Ok(c.base);
         }
         if !self.image.unsupported_relocations.is_empty() {
             eprintln!(
@@ -120,10 +199,9 @@ impl Program {
         let _relaxed = ctx::RelaxedCapture::new(d);
         let mut base = 0;
         // SAFETY: plain allocation of the image's size.
-        let r = unsafe { (d.cuMemAlloc_v2)(&mut base, bytes.len()) };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        ctx::check(unsafe { (d.cuMemAlloc_v2)(&mut base, bytes.len()) })?;
+        // Freed on drop, should the copy fail.
+        let copy = DeviceImage { device, base };
         for &(off, addend) in &self.image.relative {
             let v = base.wrapping_add(addend as u64);
             if let Some(w) = bytes.get_mut(off as usize..off as usize + 8) {
@@ -133,7 +211,7 @@ impl Program {
         // On a stream of its own that does not synchronize with the legacy stream, which may be capturing.
         let mut stream = std::ptr::null_mut();
         // SAFETY: `base` holds `bytes.len()` bytes; the copy has finished when the stream is synchronized.
-        let r = unsafe {
+        ctx::check(unsafe {
             match (d.cuStreamCreate)(&mut stream, 1) {
                 0 => {
                     let r = match (d.cuMemcpyAsync)(base, bytes.as_ptr() as u64, bytes.len(), stream) {
@@ -145,20 +223,15 @@ impl Program {
                 }
                 r => r,
             }
-        };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            // SAFETY: allocated above, and not handed out.
-            unsafe { (d.cuMemFree_v2)(base) };
-            return Err(ctx::hip(r));
-        }
-        loaded.insert(dev, base);
+        })?;
+        copies.insert(device, copy);
         Ok(base)
     }
 
     /// Device address and size of the global variable `name` on the current device.
     pub fn global(&self, name: &str) -> Result<(u64, usize), hipError_t> {
         let &(_, addr, size) = self.image.symbols.iter().find(|(n, _, _)| n == name).ok_or(hipErrorNotFound)?;
-        Ok((self.base()? + addr, size as usize))
+        Ok((self.device_image()? + addr, size as usize))
     }
 
     /// The program of the fat binary registered as `modules` (the handle `__hipRegisterFatBinary` returned).
@@ -174,33 +247,33 @@ impl Program {
         }
         let image = unsafe { image_at(wrapper.binary) }?;
         let p = Arc::new(Program::new(image)?);
-        FAT_BINARY_PROGRAMS.lock().unwrap().get_or_insert_with(HashMap::new).insert(modules, p.clone());
-        Ok(p)
+        // A thread that got here first keeps its program, which addresses may already point into.
+        let mut all = FAT_BINARY_PROGRAMS.lock().unwrap();
+        Ok(all.get_or_insert_with(HashMap::new).entry(modules).or_insert(p).clone())
     }
 
-    /// Drops the program of the fat binary registered as `modules`, which is being unregistered (its handle may be
-    /// reused for another).
+    /// Forgets the program of the fat binary registered as `modules`, which is being unregistered (its handle may
+    /// be reused for another). Its device memory and modules are kept: unregistering runs at exit, when other
+    /// threads may still launch its kernels and freeing would wait for the device.
     pub fn forget(modules: usize) {
-        if let Some(c) = FAT_BINARY_PROGRAMS.lock().unwrap().as_mut() {
-            c.remove(&modules);
-        }
+        let p = FAT_BINARY_PROGRAMS.lock().unwrap().as_mut().and_then(|c| c.remove(&modules));
+        std::mem::forget(p);
     }
 
     /// Translates and loads kernel `name` on the current device, once.
     pub fn load(self: &Arc<Self>, name: &str) -> Result<Arc<Loaded>, hipError_t> {
-        type Key = (usize, String, c_int);
-        static LOADED: Mutex<Option<HashMap<Key, Arc<Loaded>>>> = Mutex::new(None);
         let d = ctx::bind()?;
-        let key = (Arc::as_ptr(self) as usize, name.to_string(), ctx::current());
-        if let Some(l) = LOADED.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        let key = (name.to_string(), ctx::current());
+        if let Some(l) = self.loaded.lock().unwrap().get(&key) {
             return Ok(l.clone());
         }
         let kernel = self.kernels.get(name).ok_or(hipErrorNotFound)?.clone();
-        let base = self.base()?;
+        let code_base = self.device_image()?;
         // A kernel whose own LDS is more than a block can have is only made with LDS in global memory.
-        let global = kernel.group_segment_fixed_size.max(kernel.descriptor.group_segment_fixed_size) > block_shared(d)?;
+        let global = kernel.group_segment_fixed_size.max(kernel.descriptor.group_segment_fixed_size) > block_shared()?;
         let (module, func, m) = self.function(d, &kernel, global)?;
-        let made = global.then(|| Arc::new(GlobalLds { func, _module: module, pools: Mutex::new(Vec::new()) }));
+        let module = Arc::new(module);
+        let made = global.then(|| Arc::new(GlobalLds { func, module: module.clone(), pools: Mutex::default() }));
         let l = Arc::new(Loaded {
             func,
             _module: module,
@@ -209,98 +282,132 @@ impl Program {
             group_segment_bytes: m.group_segment_bytes,
             threads_per_wave: m.threads_per_wave,
             wave_size: m.wave_size,
-            code_base: base,
-            program: self.clone(),
+            code_base,
+            program: Arc::downgrade(self),
             global: Mutex::new(made),
         });
-        LOADED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, l.clone());
-        Ok(l)
+        // A kernel another thread loaded meanwhile is kept; this one is unloaded after the lock is released.
+        let kept = self.loaded.lock().unwrap().entry(key).or_insert_with(|| l.clone()).clone();
+        drop(l);
+        Ok(kept)
     }
 
     /// `kernel` translated (with its LDS in global memory when `global_lds`), compiled (or taken from the cache)
     /// and loaded on the current device: its module, entry and translation.
     fn function(
         &self,
-        d: &'static zlocm_cuda::Driver,
+        d: &'static Driver,
         kernel: &Kernel,
         global_lds: bool,
-    ) -> Result<(CUmodule, CUfunction, zlocm_ptx::Module), hipError_t> {
-        let name = &kernel.name;
+    ) -> Result<(Module, CUfunction, zlocm_ptx::Module), hipError_t> {
         let _relaxed = ctx::RelaxedCapture::new(d);
-        let sm = sm(d)?;
+        let sm = sm()?;
         let started = std::time::Instant::now();
-        let translate = if global_lds { zlocm_ptx::translate_global_lds } else { zlocm_ptx::translate };
-        let m = match translate(kernel, &self.image, ctx::profile(), sm) {
-            Ok(m) => m,
-            Err(e) => {
-                return Err(crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {e}")));
-            }
-        };
-        let suffix = if global_lds { "-global-lds" } else { "" };
-        dump(&format!("{:016x}-{}{suffix}.ptx", self.hash, short(name)), format!("// {name}\n{}", m.ptx).as_bytes());
-        let entry = match m.ptx.is_empty() {
-            true => crate::cache::parts_key(&m.parts, sm, driver_version(d)),
-            false => crate::cache::key(&m.ptx, sm, driver_version(d)),
-        };
-        let module = match crate::cache::load(&entry).and_then(|cubin| load_image(d, &cubin).ok()) {
-            Some(module) => module,
-            None => {
-                let translated = started.elapsed();
-                let lines: usize = match m.ptx.is_empty() {
-                    true => m.parts.iter().map(|p| p.lines().count()).sum(),
-                    false => m.ptx.lines().count(),
-                };
-                let cubin = match crate::ptxc::get().filter(|_| !m.parts.is_empty()) {
-                    Some(c) => compile_parts(d, c, name, &m.parts, sm)?,
-                    None if m.ptx.is_empty() => {
-                        let why = "too large to compile whole; ZLOCM_PTXCOMPILER compiles it in parts";
-                        return Err(crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {why}")));
-                    }
-                    None => compile(d, name, m.ptx.clone())?,
-                };
-                crate::cache::store(&entry, &cubin);
-                let compiled = started.elapsed() - translated;
-                if compiled.as_secs() >= 10 {
-                    // Minutes of ptxas look like a hang otherwise.
-                    eprintln!(
-                        "zlocm: kernel {name}: translated in {:.1} s, {lines} PTX lines compiled by CUDA in {:.1} s (cached)",
-                        translated.as_secs_f64(),
-                        compiled.as_secs_f64()
-                    );
-                }
-                load_image(d, &cubin).map_err(ctx::hip)?
-            }
-        };
+        let m = self.translate(kernel, global_lds, sm)?;
+        let module = Module { module: cubin_module(d, &kernel.name, &m, sm, started)?, device: ctx::current() };
         let mut func = std::ptr::null_mut();
         let entry = CString::new(zlocm_ptx::ENTRY).unwrap();
         // SAFETY: `module` was just loaded; the entry name is NUL-terminated.
-        let r = unsafe { (d.cuModuleGetFunction)(&mut func, module, entry.as_ptr()) };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        ctx::check(unsafe { (d.cuModuleGetFunction)(&mut func, module.module, entry.as_ptr()) })?;
         Ok((module, func, m))
     }
+
+    /// The PTX translation of `kernel` for `sm`, dumped with `ZLOCM_DUMP`.
+    fn translate(&self, kernel: &Kernel, global_lds: bool, sm: u32) -> Result<zlocm_ptx::Module, hipError_t> {
+        let name = &kernel.name;
+        let translate = if global_lds { zlocm_ptx::translate_global_lds } else { zlocm_ptx::translate };
+        let m = translate(kernel, &self.image, ctx::profile(), sm)
+            .map_err(|e| crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {e}")))?;
+        let suffix = if global_lds { "-global-lds" } else { "" };
+        dump(&format!("{:016x}-{}{suffix}.ptx", self.hash, short(name)), format!("// {name}\n{}", m.ptx).as_bytes());
+        Ok(m)
+    }
+}
+
+/// The translation `m` of kernel `name` loaded as a CUDA module: its cubin from the cache, or compiled (whole, or
+/// in parts by nvPTXCompiler) and cached. Compiles of 10 s or more are reported.
+fn cubin_module(
+    d: &Driver,
+    name: &str,
+    m: &zlocm_ptx::Module,
+    sm: u32,
+    started: std::time::Instant,
+) -> Result<CUmodule, hipError_t> {
+    let entry = match m.ptx.is_empty() {
+        true => crate::cache::parts_key(&m.parts, sm, driver_version(d)),
+        false => crate::cache::key(&m.ptx, sm, driver_version(d)),
+    };
+    if let Some(module) = crate::cache::load(&entry).and_then(|cubin| load_image(d, &cubin).ok()) {
+        return Ok(module);
+    }
+    let translated = started.elapsed();
+    let cubin = match crate::ptxc::get().filter(|_| !m.parts.is_empty()) {
+        Some(c) => compile_parts(d, c, name, &m.parts, sm)?,
+        None if m.ptx.is_empty() => {
+            let why = "too large to compile whole; ZLOCM_PTXCOMPILER compiles it in parts";
+            return Err(crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {why}")));
+        }
+        None => compile(d, name, m.ptx.clone())?,
+    };
+    crate::cache::store(&entry, &cubin);
+    let compiled = started.elapsed() - translated;
+    if compiled.as_secs() >= 10 {
+        // Minutes of ptxas look like a hang otherwise.
+        let lines: usize = match m.ptx.is_empty() {
+            true => m.parts.iter().map(|p| p.lines().count()).sum(),
+            false => m.ptx.lines().count(),
+        };
+        eprintln!(
+            "zlocm: kernel {name}: translated in {:.1} s, {lines} PTX lines compiled by CUDA in {:.1} s (cached)",
+            translated.as_secs_f64(),
+            compiled.as_secs_f64()
+        );
+    }
+    load_image(d, &cubin)
 }
 
 /// The program and kernel name registered for `host_stub`.
 pub fn find(host_stub: *const c_void) -> Result<(Arc<Program>, String), hipError_t> {
-    let (modules, name) = {
-        let r = REGISTRY.lock().unwrap();
-        let (m, _, n) =
-            r.functions.iter().find(|(_, h, _)| *h == host_stub as usize).ok_or(hipErrorInvalidDeviceFunction)?;
-        (*m, n.clone())
-    };
-    Ok((Program::of_fat_binary(modules)?, name))
+    // The registry stays locked until the program is found: its fat binary is not unregistered meanwhile.
+    let r = REGISTRY.lock().unwrap();
+    let (m, _, n) =
+        r.functions.iter().find(|(_, h, _)| *h == host_stub as usize).ok_or(hipErrorInvalidDeviceFunction)?;
+    Ok((Program::of_fat_binary(*m)?, n.clone()))
+}
+
+/// The kernel `f` names: a function handle (`hipFunction_t`, `hipKernel_t`), or a host stub registered by
+/// `__hipRegisterFunction`, as HIP takes either where a kernel's address is asked for.
+pub fn kernel_of(f: *const c_void) -> Result<(Arc<Program>, String), hipError_t> {
+    match Function::of_handle(f) {
+        Some(func) => Ok((func.program()?, func.name.clone())),
+        None => find(f),
+    }
+}
+
+/// The kernel `f` names (`kernel_of`), loaded on the current device.
+pub fn loaded(f: *const c_void) -> Result<Arc<Loaded>, hipError_t> {
+    let (program, name) = kernel_of(f)?;
+    program.load(&name)
 }
 
 /// Device address and size of the variable whose host shadow is `symbol`.
 pub fn symbol(symbol: *const c_void) -> Result<(u64, usize), hipError_t> {
-    let (modules, name) = {
+    // The registry stays locked until the program is found: its fat binary is not unregistered meanwhile.
+    let program = {
         let r = REGISTRY.lock().unwrap();
         let (m, _, n) = r.vars.iter().find(|(_, h, _)| *h == symbol as usize).ok_or(hipErrorInvalidSymbol)?;
-        (*m, n.clone())
+        (Program::of_fat_binary(*m)?, n.clone())
     };
-    Program::of_fat_binary(modules)?.global(&name)
+    program.0.global(&program.1)
+}
+
+/// The device address `offset` bytes into the variable whose host shadow is `symbol`, with `bytes` of it there.
+pub fn symbol_range(symbol: *const c_void, offset: usize, bytes: usize) -> Result<*mut c_void, hipError_t> {
+    let (addr, size) = self::symbol(symbol)?;
+    if offset.checked_add(bytes).is_none_or(|end| end > size) {
+        return Err(hipErrorInvalidValue);
+    }
+    Ok((addr + offset as u64) as usize as *mut c_void)
 }
 
 /// The bytes of the code object, offload bundle or compressed bundle at `p`, whose size is in its own headers.
@@ -341,9 +448,64 @@ pub enum Args {
     Extra(*mut *mut c_void),
 }
 
+impl Args {
+    /// The arguments of a launch given both ways: the pointers when there are any, else `extra`.
+    pub fn new(params: *mut *mut c_void, extra: *mut *mut c_void) -> Args {
+        if params.is_null() && !extra.is_null() { Args::Extra(extra) } else { Args::Pointers(params) }
+    }
+
+    /// Writes the explicit arguments of `k` into `kernarg`.
+    fn write(&self, k: &Kernel, kernarg: &mut [u8]) -> Result<(), hipError_t> {
+        match *self {
+            Args::Pointers(p) => {
+                if p.is_null() && k.args.iter().any(|a| !a.hidden()) {
+                    return Err(hipErrorInvalidValue);
+                }
+                for (i, a) in k.args.iter().filter(|a| !a.hidden()).enumerate() {
+                    // SAFETY: HIP's contract: `args[i]` points at explicit argument `i`, of the kernel's size for it.
+                    let src = unsafe { *p.add(i) } as *const u8;
+                    let dst = &mut kernarg[a.offset as usize..(a.offset + a.size) as usize];
+                    dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src, a.size as usize) });
+                }
+            }
+            Args::Extra(e) => {
+                let (mut buf, mut size) = (std::ptr::null::<u8>(), 0usize);
+                let mut i = 0;
+                loop {
+                    // SAFETY: `extra` is a key/value list ending with HIP_LAUNCH_PARAM_END.
+                    let key = unsafe { *e.add(i) } as usize;
+                    match key {
+                        LAUNCH_PARAM_BUFFER_POINTER => buf = unsafe { *e.add(i + 1) } as *const u8,
+                        // SAFETY: the value points at the buffer's size.
+                        LAUNCH_PARAM_BUFFER_SIZE => size = unsafe { *(*e.add(i + 1) as *const usize) },
+                        LAUNCH_PARAM_END => break,
+                        _ => return Err(hipErrorInvalidValue),
+                    }
+                    i += 2;
+                }
+                let explicit =
+                    k.args.iter().filter(|a| a.hidden()).map(|a| a.offset as usize).min().unwrap_or(kernarg.len());
+                let n = size.min(explicit);
+                if !buf.is_null() {
+                    kernarg[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(buf, n) });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A `dim3`.
+pub fn dim(x: u32, y: u32, z: u32) -> dim3 {
+    dim3 { x, y, z }
+}
+
 /// A launch of a translated kernel, ready for CUDA: the entry's three parameters (kernarg bytes, dispatch packet,
 /// code base) and its CUDA dimensions.
 pub struct Prepared {
+    loaded: Arc<Loaded>,
+    /// The kernel's program, which holds the image `code_base` points into, held until the launch is made.
+    program: Arc<Program>,
     pub func: CUfunction,
     pub grid: dim3,
     /// Threads of the CUDA block: whole waves of the workgroup.
@@ -357,6 +519,18 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// Keeps the kernel loaded for the rest of the process: a CUDA graph holds its function (a node, a launch
+    /// captured), and graphs copy nodes into clones and instances whose lifetimes zlocm does not follow.
+    pub fn pin(&self) {
+        /// A kernel pinned, with its program, which holds the image it runs on.
+        type Pinned = (Arc<Loaded>, Arc<Program>);
+        static PINNED: Mutex<Vec<Pinned>> = Mutex::new(Vec::new());
+        let mut pinned = PINNED.lock().unwrap();
+        if !pinned.iter().any(|(l, _)| Arc::ptr_eq(l, &self.loaded)) {
+            pinned.push((self.loaded.clone(), self.program.clone()));
+        }
+    }
+
     /// The kernel parameters, pointing into `self`; CUDA copies what they point at when it takes them, and reads
     /// as many as the entry has (three, or four with LDS in global memory).
     pub fn params(&mut self) -> [*mut c_void; 4] {
@@ -374,37 +548,20 @@ impl Prepared {
             Ok(d) => d,
             Err(e) => return e,
         };
-        let (func, grid, threads, lds) = (self.func, self.grid, self.threads, self.lds);
+        let mut capturing = 0;
+        // SAFETY: a stream of the current context, or a null or special one, which CUDA answers for.
+        if unsafe { (d.cuStreamIsCapturing)(stream, &mut capturing) } == 0 && capturing != 0 {
+            self.pin();
+        }
+        let (func, g, threads, lds) = (self.func, self.grid, self.threads, self.lds);
         let mut params = self.params();
+        let p = params.as_mut_ptr();
         // SAFETY: the parameters match the entry's; CUDA copies them at launch.
         let r = unsafe {
             if cooperative {
-                (d.cuLaunchCooperativeKernel)(
-                    func,
-                    grid.x,
-                    grid.y,
-                    grid.z,
-                    threads,
-                    1,
-                    1,
-                    lds,
-                    stream,
-                    params.as_mut_ptr(),
-                )
+                (d.cuLaunchCooperativeKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, stream, p)
             } else {
-                (d.cuLaunchKernel)(
-                    func,
-                    grid.x,
-                    grid.y,
-                    grid.z,
-                    threads,
-                    1,
-                    1,
-                    lds,
-                    stream,
-                    params.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                )
+                (d.cuLaunchKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, stream, p, std::ptr::null_mut())
             }
         };
         ctx::hip(r)
@@ -412,7 +569,7 @@ impl Prepared {
 }
 
 /// Launches `l` with a grid of `grid` workgroups of `block` work-items.
-pub fn launch(l: &Loaded, grid: dim3, block: dim3, shared: u32, stream: CUstream, args: Args) -> hipError_t {
+pub fn launch(l: &Arc<Loaded>, grid: dim3, block: dim3, shared: u32, stream: CUstream, args: Args) -> hipError_t {
     match prepare(l, grid, block, shared, args, 0) {
         Ok(mut p) => p.launch(stream, false),
         Err(e) => e,
@@ -424,9 +581,18 @@ pub fn wants_grid_sync(l: &Loaded) -> bool {
     l.kernel.args.iter().any(|a| a.kind == "hidden_multigrid_sync_arg")
 }
 
+/// The most work-items a workgroup of `k` can have: its own bound (`amdgpu-flat-work-group-size`, 0 when it has
+/// none) within the device's 1024.
+pub fn max_threads(k: &Kernel) -> u32 {
+    match k.max_flat_workgroup_size {
+        0 => 1024,
+        n => n.min(1024),
+    }
+}
+
 /// The CUDA launch of `l`; `grid_sync` is the device address `hidden_multigrid_sync_arg` gets.
 pub fn prepare(
-    l: &Loaded,
+    l: &Arc<Loaded>,
     grid: dim3,
     block: dim3,
     shared: u32,
@@ -434,6 +600,8 @@ pub fn prepare(
     grid_sync: u64,
 ) -> Result<Prepared, hipError_t> {
     let d = ctx::bind()?;
+    // A module unloaded meanwhile is a handle no longer valid, not a launch on freed memory.
+    let program = l.program.upgrade().ok_or(hipErrorInvalidResourceHandle)?;
     let k = &l.kernel;
     if crate::entry::tracing() {
         eprintln!(
@@ -442,62 +610,57 @@ pub fn prepare(
         );
     }
     let threads = block.x as u64 * block.y as u64 * block.z as u64;
-    // The kernel's own bound (its `amdgpu-flat-work-group-size`), within the device's 1024.
-    let limit = match k.max_flat_workgroup_size {
-        0 => 1024,
-        n => n.min(1024),
-    };
     // The grid in work-items, which the dispatch packet holds in 32 bits.
     let items = [grid.x as u64 * block.x as u64, grid.y as u64 * block.y as u64, grid.z as u64 * block.z as u64];
-    if threads == 0 || threads > limit as u64 || items.contains(&0) || items.iter().any(|&n| n > u32::MAX as u64) {
+    if threads == 0
+        || threads > max_threads(k) as u64
+        || items.contains(&0)
+        || items.iter().any(|&n| n > u32::MAX as u64)
+    {
         return Err(hipErrorInvalidConfiguration);
     }
     let mut kernarg = vec![0u8; l.kernarg_bytes as usize];
-    let put = |b: &mut [u8], a: &Arg, v: u64| {
-        let n = a.size.min(8) as usize;
-        b[a.offset as usize..a.offset as usize + n].copy_from_slice(&v.to_le_bytes()[..n]);
-    };
-    match args {
-        Args::Pointers(p) => {
-            if p.is_null() && k.args.iter().any(|a| !a.hidden()) {
-                return Err(hipErrorInvalidValue);
-            }
-            for (i, a) in k.args.iter().filter(|a| !a.hidden()).enumerate() {
-                // SAFETY: HIP's contract: `args[i]` points at explicit argument `i`, of the kernel's size for it.
-                let src = unsafe { *p.add(i) } as *const u8;
-                let dst = &mut kernarg[a.offset as usize..(a.offset + a.size) as usize];
-                dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src, a.size as usize) });
-            }
-        }
-        Args::Extra(e) => {
-            let (mut buf, mut size) = (std::ptr::null::<u8>(), 0usize);
-            let mut i = 0;
-            loop {
-                // SAFETY: `extra` is a key/value list ending with HIP_LAUNCH_PARAM_END.
-                let key = unsafe { *e.add(i) } as usize;
-                match key {
-                    LAUNCH_PARAM_BUFFER_POINTER => buf = unsafe { *e.add(i + 1) } as *const u8,
-                    // SAFETY: the value points at the buffer's size.
-                    LAUNCH_PARAM_BUFFER_SIZE => size = unsafe { *(*e.add(i + 1) as *const usize) },
-                    LAUNCH_PARAM_END => break,
-                    _ => return Err(hipErrorInvalidValue),
-                }
-                i += 2;
-            }
-            let explicit =
-                k.args.iter().filter(|a| a.hidden()).map(|a| a.offset as usize).min().unwrap_or(kernarg.len());
-            let n = size.min(explicit);
-            if !buf.is_null() {
-                kernarg[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(buf, n) });
-            }
-        }
+    args.write(k, &mut kernarg)?;
+    write_hidden(k, &mut kernarg, grid, block, shared, grid_sync);
+    let lds = l.group_segment_bytes + shared;
+    // As AMD's runtime: no more LDS than the architecture's.
+    if lds > ctx::profile().lds_per_workgroup {
+        return Err(hipErrorInvalidValue);
     }
+    let cuda_threads = l.cuda_threads(threads as u32);
+    let (func, shared, global) = l.entry(d, lds)?;
+    let lds_pool = match global {
+        Some(g) => g.pool(lds, cuda_threads)?,
+        None => 0,
+    };
+    let packet = packet(block, items, lds);
+    let code_base = l.code_base;
+    Ok(Prepared {
+        loaded: l.clone(),
+        program,
+        func,
+        grid,
+        threads: cuda_threads,
+        lds: shared,
+        kernarg,
+        packet,
+        code_base,
+        lds_pool,
+    })
+}
+
+/// Writes the hidden arguments of `k` a launch of `grid` workgroups of `block` work-items sets.
+fn write_hidden(k: &Kernel, kernarg: &mut [u8], grid: dim3, block: dim3, shared: u32, grid_sync: u64) {
     let dims = if grid.z > 1 || block.z > 1 {
         3
     } else if grid.y > 1 || block.y > 1 {
         2
     } else {
         1
+    };
+    let put = |b: &mut [u8], a: &Arg, v: u64| {
+        let n = a.size.min(8) as usize;
+        b[a.offset as usize..a.offset as usize + n].copy_from_slice(&v.to_le_bytes()[..n]);
     };
     for a in k.args.iter().filter(|a| a.hidden()) {
         let v = match a.kind.as_str() {
@@ -512,14 +675,12 @@ pub fn prepare(
             "hidden_multigrid_sync_arg" => grid_sync,
             _ => 0,
         };
-        put(&mut kernarg, a, v);
+        put(kernarg, a, v);
     }
-    let lds = l.group_segment_bytes + shared;
-    // As AMD's runtime: no more LDS than the architecture's.
-    if lds > ctx::profile().lds_per_workgroup {
-        return Err(hipErrorInvalidValue);
-    }
-    // HSA kernel dispatch packet: workgroup size, grid size in work-items, group segment size.
+}
+
+/// The HSA kernel dispatch packet of a launch: workgroup size, grid size in work-items, group segment size.
+fn packet(block: dim3, items: [u64; 3], lds: u32) -> [u8; zlocm_ptx::PACKET_BYTES] {
     let mut packet = [0u8; zlocm_ptx::PACKET_BYTES];
     for (o, v) in [(4, block.x), (6, block.y), (8, block.z)] {
         packet[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
@@ -527,40 +688,21 @@ pub fn prepare(
     for (o, v) in [(12, items[0] as u32), (16, items[1] as u32), (20, items[2] as u32), (28, lds)] {
         packet[o..o + 4].copy_from_slice(&v.to_le_bytes());
     }
-    let waves = threads.div_ceil(l.wave_size as u64) as u32;
-    let cuda_threads = waves * l.threads_per_wave;
-    let (func, shared, lds_pool) = if lds > l.shared_limit(d)? {
-        let g = l.global_lds(d)?;
-        (g.func, zlocm_ptx::LDS_SHARED_BYTES, g.pool(d, lds, cuda_threads)?)
-    } else {
-        l.allow_shared(d, lds)?;
-        (l.func, lds, 0)
-    };
-    Ok(Prepared { func, grid, threads: cuda_threads, lds: shared, kernarg, packet, code_base: l.code_base, lds_pool })
+    packet
 }
 
 impl GlobalLds {
     /// A pool with a slot of `lds` bytes for each workgroup of `threads` CUDA threads that can be resident on the
     /// device at once: the last made, or a new one.
-    fn pool(&self, d: &'static zlocm_cuda::Driver, lds: u32, threads: u32) -> Result<u64, hipError_t> {
-        let (mut per_sm, mut sms) = (0, 0);
-        // SAFETY: plain queries of a loaded function and the current device.
-        let r = unsafe {
-            match (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(
-                &mut per_sm,
-                self.func,
-                threads as c_int,
-                zlocm_ptx::LDS_SHARED_BYTES as usize,
-            ) {
-                zlocm_cuda::CUDA_SUCCESS => {
-                    (d.cuDeviceGetAttribute)(&mut sms, zlocm_cuda::attr::MULTIPROCESSOR_COUNT, ctx::current())
-                }
-                r => r,
-            }
-        };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+    fn pool(&self, lds: u32, threads: u32) -> Result<u64, hipError_t> {
+        let d = ctx::bind()?;
+        let mut per_sm = 0;
+        let shared = zlocm_ptx::LDS_SHARED_BYTES as usize;
+        // SAFETY: a plain query of a loaded function.
+        ctx::check(unsafe {
+            (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut per_sm, self.func, threads as c_int, shared)
+        })?;
+        let sms = ctx::attribute(ctx::current(), zlocm_cuda::attr::MULTIPROCESSOR_COUNT)?;
         let slots = (per_sm.max(1) * sms.max(1)) as u32;
         let stride = lds.next_multiple_of(256);
         let mut pools = self.pools.lock().unwrap();
@@ -575,7 +717,7 @@ impl GlobalLds {
         let mut at = 0;
         let header = [slots, stride, first];
         // SAFETY: a new allocation of `bytes`, its flags zeroed and its header written from `header`.
-        let r = unsafe {
+        ctx::check(unsafe {
             match (d.cuMemAlloc_v2)(&mut at, bytes) {
                 zlocm_cuda::CUDA_SUCCESS => match (d.cuMemsetD8_v2)(at, 0, first as usize) {
                     zlocm_cuda::CUDA_SUCCESS => (d.cuMemcpy)(at, header.as_ptr() as u64, size_of_val(&header)),
@@ -583,18 +725,32 @@ impl GlobalLds {
                 },
                 r => r,
             }
-        };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        })?;
         pools.push((at, slots, stride));
         Ok(at)
     }
 }
 
 impl Loaded {
+    /// The CUDA threads of a workgroup of `threads` work-items: its waves', each `threads_per_wave`.
+    fn cuda_threads(&self, threads: u32) -> u32 {
+        threads.div_ceil(self.wave_size) * self.threads_per_wave
+    }
+
+    /// The function a launch with `lds` bytes of LDS runs, the shared memory it asks CUDA for, and the translation
+    /// with LDS in global memory when that is the one: the translation with LDS in shared memory while it fits
+    /// (allowed above 48 KiB), else the other.
+    fn entry(&self, d: &'static Driver, lds: u32) -> Result<(CUfunction, u32, Option<Arc<GlobalLds>>), hipError_t> {
+        if lds > self.shared_limit(d)? {
+            let g = self.global_lds(d)?;
+            return Ok((g.func, zlocm_ptx::LDS_SHARED_BYTES, Some(g)));
+        }
+        self.allow_shared(d, lds)?;
+        Ok((self.func, lds, None))
+    }
+
     /// The translation with LDS in global memory, made at the first call.
-    fn global_lds(&self, d: &'static zlocm_cuda::Driver) -> Result<Arc<GlobalLds>, hipError_t> {
+    fn global_lds(&self, d: &'static Driver) -> Result<Arc<GlobalLds>, hipError_t> {
         let mut g = self.global.lock().unwrap();
         if let Some(g) = &*g {
             return Ok(g.clone());
@@ -603,55 +759,46 @@ impl Loaded {
             "kernel {}: more LDS than a block can have on this GPU, so in global memory",
             self.kernel.name
         ));
-        let (module, func, _) = self.program.function(d, &self.kernel, true)?;
-        let made = Arc::new(GlobalLds { func, _module: module, pools: Mutex::new(Vec::new()) });
+        let program = self.program.upgrade().ok_or(hipErrorInvalidResourceHandle)?;
+        let (module, func, _) = program.function(d, &self.kernel, true)?;
+        let made = Arc::new(GlobalLds { func, module: Arc::new(module), pools: Mutex::default() });
         *g = Some(made.clone());
         Ok(made)
     }
 
     /// The LDS a workgroup can have in shared memory: what a block can have on the device (`block_shared`) besides
     /// the function's own shared variables. A launch needing more runs the translation with LDS in global memory.
-    fn shared_limit(&self, d: &zlocm_cuda::Driver) -> Result<u32, hipError_t> {
-        let most = block_shared(d)?;
+    fn shared_limit(&self, d: &Driver) -> Result<u32, hipError_t> {
+        let most = block_shared()?;
         let mut own = 0;
         // SAFETY: a plain query of a loaded function.
-        let r = unsafe { (d.cuFuncGetAttribute)(&mut own, zlocm_cuda::FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, self.func) };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        ctx::check(unsafe {
+            (d.cuFuncGetAttribute)(&mut own, zlocm_cuda::FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, self.func)
+        })?;
         Ok(most.saturating_sub(own.max(0) as u32))
     }
 
     /// Lets the function use `lds` bytes of shared memory: above 48 KiB CUDA wants it allowed explicitly, up to
     /// `shared_limit`. More is `hipErrorInvalidValue` (launches needing more run with LDS in global memory).
-    fn allow_shared(&self, d: &zlocm_cuda::Driver, lds: u32) -> Result<(), hipError_t> {
+    fn allow_shared(&self, d: &Driver, lds: u32) -> Result<(), hipError_t> {
         if lds <= 48 * 1024 {
             return Ok(());
         }
         if lds > self.shared_limit(d)? {
             return Err(hipErrorInvalidValue);
         }
+        let most = zlocm_cuda::FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
         // SAFETY: a loaded function.
-        let r = unsafe {
-            (d.cuFuncSetAttribute)(self.func, zlocm_cuda::FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, lds as c_int)
-        };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
-        Ok(())
+        ctx::check(unsafe { (d.cuFuncSetAttribute)(self.func, most, lds as c_int) })
     }
 
     /// The dynamic LDS a workgroup of `threads` work-items can have with `blocks` of them on one SM.
     pub fn available_dynamic(&self, blocks: c_int, threads: u32) -> Result<usize, hipError_t> {
         let d = ctx::bind()?;
-        let cuda_threads = threads.div_ceil(self.wave_size) * self.threads_per_wave;
         let mut n = 0;
+        let cuda_threads = self.cuda_threads(threads) as c_int;
         // SAFETY: a loaded function; plain query.
-        let r =
-            unsafe { (d.cuOccupancyAvailableDynamicSMemPerBlock)(&mut n, self.func, blocks, cuda_threads as c_int) };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        ctx::check(unsafe { (d.cuOccupancyAvailableDynamicSMemPerBlock)(&mut n, self.func, blocks, cuda_threads) })?;
         // The kernel's static LDS is part of CUDA's dynamic shared memory.
         Ok(n.saturating_sub(self.group_segment_bytes as usize))
     }
@@ -659,33 +806,20 @@ impl Loaded {
     /// How many workgroups of `threads` work-items, with `dynamic` bytes of dynamic LDS, fit on one SM at once.
     pub fn active_blocks(&self, threads: u32, dynamic: usize) -> Result<c_int, hipError_t> {
         let d = ctx::bind()?;
-        let lds = self.group_segment_bytes + dynamic as u32;
-        // With more LDS than a block can have, the translation with LDS in global memory runs.
-        let (func, lds) = if lds > self.shared_limit(d)? {
-            (self.global_lds(d)?.func, zlocm_ptx::LDS_SHARED_BYTES)
-        } else {
-            self.allow_shared(d, lds)?;
-            (self.func, lds)
-        };
-        let cuda_threads = threads.div_ceil(self.wave_size) * self.threads_per_wave;
+        let (func, lds, _) = self.entry(d, self.group_segment_bytes + dynamic as u32)?;
+        let cuda_threads = self.cuda_threads(threads) as c_int;
         let mut n = 0;
         // SAFETY: a loaded function; plain query.
-        let r = unsafe {
-            (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut n, func, cuda_threads as c_int, lds as usize)
-        };
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        ctx::check(unsafe {
+            (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut n, func, cuda_threads, lds as usize)
+        })?;
         Ok(n)
     }
 
     /// The grid that fills the device, and the workgroup size (a whole number of waves, at most `limit` when that is
     /// not 0) that keeps the most work-items resident, preferring the larger on ties.
     pub fn potential_block_size(&self, dynamic: usize, limit: c_int) -> Result<(c_int, c_int), hipError_t> {
-        let mut max = match self.kernel.max_flat_workgroup_size {
-            0 => 1024,
-            n => n.min(1024),
-        };
+        let mut max = max_threads(&self.kernel);
         if limit > 0 {
             max = max.min(limit as u32);
         }
@@ -698,45 +832,31 @@ impl Loaded {
             }
             b = if b + self.wave_size > max && b < max { max } else { b + self.wave_size };
         }
-        let d = ctx::bind()?;
-        let mut sms = 0;
-        // SAFETY: plain attribute query of the current device.
-        unsafe { (d.cuDeviceGetAttribute)(&mut sms, zlocm_cuda::attr::MULTIPROCESSOR_COUNT, ctx::current()) };
+        let sms = ctx::attribute(ctx::current(), zlocm_cuda::attr::MULTIPROCESSOR_COUNT)?;
         Ok((best_blocks * sms, best_block as c_int))
     }
 }
 
 /// The shared memory a block can have on the current device, or none with `ZLOCM_GLOBAL_LDS=1` (the tests' way
 /// to have every kernel's LDS in global memory).
-fn block_shared(d: &zlocm_cuda::Driver) -> Result<u32, hipError_t> {
+fn block_shared() -> Result<u32, hipError_t> {
     static ALL_GLOBAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ALL_GLOBAL.get_or_init(|| std::env::var("ZLOCM_GLOBAL_LDS").is_ok_and(|v| v == "1")) {
         return Ok(0);
     }
-    let mut most = 0;
-    // SAFETY: a plain attribute query of the current device.
-    let r = unsafe {
-        (d.cuDeviceGetAttribute)(&mut most, zlocm_cuda::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, ctx::current())
-    };
-    if r != zlocm_cuda::CUDA_SUCCESS {
-        return Err(ctx::hip(r));
-    }
+    let most = ctx::attribute(ctx::current(), zlocm_cuda::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
     Ok(most.max(0) as u32)
 }
 
 /// The current device's `sm_XY`.
-fn sm(d: &zlocm_cuda::Driver) -> Result<u32, hipError_t> {
-    let (mut major, mut minor) = (0, 0);
+fn sm() -> Result<u32, hipError_t> {
     let dev = ctx::current();
-    // SAFETY: plain attribute queries of a valid device.
-    unsafe {
-        (d.cuDeviceGetAttribute)(&mut major, zlocm_cuda::attr::COMPUTE_CAPABILITY_MAJOR, dev);
-        (d.cuDeviceGetAttribute)(&mut minor, zlocm_cuda::attr::COMPUTE_CAPABILITY_MINOR, dev);
-    }
+    let major = ctx::attribute(dev, zlocm_cuda::attr::COMPUTE_CAPABILITY_MAJOR)?;
+    let minor = ctx::attribute(dev, zlocm_cuda::attr::COMPUTE_CAPABILITY_MINOR)?;
     Ok((major * 10 + minor) as u32)
 }
 
-fn driver_version(d: &zlocm_cuda::Driver) -> i32 {
+fn driver_version(d: &Driver) -> i32 {
     static VERSION: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *VERSION.get_or_init(|| {
         let mut v = 0;
@@ -748,7 +868,7 @@ fn driver_version(d: &zlocm_cuda::Driver) -> i32 {
 
 /// The cubin CUDA's JIT makes of `ptx` for the current device; on failure ptxas's log is printed. PTX over 4 MB
 /// is compiled one at a time in the process: the JIT takes gigabytes for it (about 10 GB at 19 MB).
-fn compile(d: &zlocm_cuda::Driver, name: &str, ptx: String) -> Result<Vec<u8>, hipError_t> {
+fn compile(d: &Driver, name: &str, ptx: String) -> Result<Vec<u8>, hipError_t> {
     let _one = (ptx.len() > 4 << 20).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
     link(d, name, ptx, &[])
 }
@@ -760,7 +880,7 @@ static LARGE: Mutex<()> = Mutex::new(());
 /// made by nvPTXCompiler (and cached: other kernels call the same functions), linked with the kernel's PTX. The
 /// objects are made on up to `compile_threads()` threads, those of functions over 4 MB of PTX one at a time.
 fn compile_parts(
-    d: &zlocm_cuda::Driver,
+    d: &Driver,
     c: &crate::ptxc::Compiler,
     name: &str,
     parts: &[String],
@@ -828,7 +948,7 @@ fn compile_threads() -> usize {
 }
 
 /// The cubin of `ptx` compiled by CUDA's JIT and linked with the relocatable cubins `objects`.
-fn link(d: &zlocm_cuda::Driver, name: &str, ptx: String, objects: &[Vec<u8>]) -> Result<Vec<u8>, hipError_t> {
+fn link(d: &Driver, name: &str, ptx: String, objects: &[Vec<u8>]) -> Result<Vec<u8>, hipError_t> {
     let ptx = CString::new(ptx).map_err(|_| hipErrorInvalidImage)?;
     let mut log = vec![0u8; 16384];
     let mut opts = [zlocm_cuda::jit::ERROR_LOG_BUFFER, zlocm_cuda::jit::ERROR_LOG_BUFFER_SIZE_BYTES];
@@ -843,10 +963,7 @@ fn link(d: &zlocm_cuda::Driver, name: &str, ptx: String, objects: &[Vec<u8>]) ->
     // `objects` outlive the calls that read them; the cubin belongs to the state and is copied before the state is
     // destroyed.
     unsafe {
-        let r = (d.cuLinkCreate_v2)(2, opts.as_mut_ptr(), vals.as_mut_ptr(), &mut state);
-        if r != zlocm_cuda::CUDA_SUCCESS {
-            return Err(ctx::hip(r));
-        }
+        ctx::check((d.cuLinkCreate_v2)(2, opts.as_mut_ptr(), vals.as_mut_ptr(), &mut state))?;
         let add = |kind, bytes: &[u8], file: &std::ffi::CStr| {
             (d.cuLinkAddData_v2)(
                 state,
@@ -878,25 +995,17 @@ fn link(d: &zlocm_cuda::Driver, name: &str, ptx: String, objects: &[Vec<u8>]) ->
 }
 
 /// Loads a compiled module.
-fn load_image(d: &zlocm_cuda::Driver, cubin: &[u8]) -> Result<CUmodule, zlocm_cuda::CUresult> {
+fn load_image(d: &Driver, cubin: &[u8]) -> Result<CUmodule, hipError_t> {
     let mut module = std::ptr::null_mut();
+    let (none, values) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: `cubin` is a whole cubin; no options.
-    let r = unsafe {
-        (d.cuModuleLoadDataEx)(
-            &mut module,
-            cubin.as_ptr() as *const c_void,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if r == zlocm_cuda::CUDA_SUCCESS { Ok(module) } else { Err(r) }
+    ctx::check(unsafe { (d.cuModuleLoadDataEx)(&mut module, cubin.as_ptr() as *const c_void, 0, none, values) })?;
+    Ok(module)
 }
 
 /// A file-name-safe prefix of a kernel name, made unique by a hash of the whole name.
 fn short(name: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = DefaultHasher::new();
     name.hash(&mut h);
     let prefix: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(80).collect();
     format!("{prefix}-{:08x}", h.finish() as u32)
@@ -913,27 +1022,47 @@ fn dump(file: &str, data: &[u8]) {
     }
 }
 
-/// A `hipFunction_t`: a kernel of a program.
+/// A `hipFunction_t`: a kernel of a program, while the program is loaded.
 pub struct Function {
-    pub program: Arc<Program>,
+    program: Weak<Program>,
     pub name: String,
 }
 
 /// Addresses of the function handles handed out, which live for the rest of the process.
-static FUNCTIONS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static FUNCTIONS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
 impl Function {
-    /// A new function handle.
-    pub fn into_handle(self) -> hipFunction_t {
-        let p = Box::into_raw(Box::new(self));
-        FUNCTIONS.lock().unwrap().push(p as usize);
+    /// A new handle of kernel `name` of `program`.
+    pub fn handle(program: &Arc<Program>, name: String) -> hipFunction_t {
+        let p = Box::into_raw(Box::new(Function { program: Arc::downgrade(program), name }));
+        FUNCTIONS.lock().unwrap().get_or_insert_with(HashSet::new).insert(p as usize);
         p as hipFunction_t
     }
 
     /// The function of `p`, if it is a function handle.
     pub fn of_handle<'a>(p: *const c_void) -> Option<&'a Function> {
         // SAFETY: a recorded address is a Box of Function that is never freed.
-        FUNCTIONS.lock().unwrap().contains(&(p as usize)).then(|| unsafe { &*(p as *const Function) })
+        FUNCTIONS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|f| f.contains(&(p as usize)))
+            .then(|| unsafe { &*(p as *const Function) })
+    }
+
+    /// The program; `hipErrorInvalidResourceHandle` once its module is unloaded.
+    pub fn program(&self) -> Result<Arc<Program>, hipError_t> {
+        self.program.upgrade().ok_or(hipErrorInvalidResourceHandle)
+    }
+
+    /// The program's address: its module handle.
+    pub fn module(&self) -> *mut c_void {
+        self.program.as_ptr() as *mut c_void
+    }
+
+    /// The kernel loaded on the current device.
+    pub fn load(&self) -> Result<Arc<Loaded>, hipError_t> {
+        self.program()?.load(&self.name)
     }
 }
 

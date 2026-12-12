@@ -171,15 +171,7 @@ pub fn open(var: &str, name: &str) -> Result<libloading::Library, String> {
     let named = std::env::var(var).ok().filter(|p| !p.is_empty());
     let places =
         ["13", "12"].iter().flat_map(|v| [format!("{name}.so.{v}"), format!("/usr/local/cuda/lib64/{name}.so.{v}")]);
-    let mut errors = Vec::new();
-    for path in named.into_iter().chain(places) {
-        // SAFETY: loading NVIDIA's library runs its initializers, which is what using it means.
-        match unsafe { libloading::Library::new(&path) } {
-            Ok(lib) => return Ok(lib),
-            Err(e) => errors.push(e.to_string()),
-        }
-    }
-    Err(format!("{name} not found ({})", errors.join("; ")))
+    zlocm_entry::open_first(named.into_iter().chain(places)).map_err(|e| format!("{name} not found ({e})"))
 }
 
 /// cuBLASLt, loaded once; `Err` says why it could not be.

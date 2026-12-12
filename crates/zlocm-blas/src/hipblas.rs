@@ -72,10 +72,7 @@ pub unsafe fn hipblasCreate(handle: *mut hipblasHandle_t) -> hipblasStatus_t::Ty
     if handle.is_null() {
         return HIPBLAS_STATUS_HANDLE_IS_NULLPTR;
     }
-    let cu = match cublas() {
-        Ok(c) => c,
-        Err(s) => return s,
-    };
+    let cu = or_return!(cublas());
     let mut h = std::ptr::null_mut();
     // SAFETY: cuBLAS writes the new handle.
     let s = convert::status(unsafe { (cu.cublasCreate_v2)(&mut h) });
@@ -195,10 +192,10 @@ macro_rules! cublas {
         }
 
         impl Cublas {
-            /// The cuBLAS function `name`, resolved once into `cell`; `None` if this cuBLAS lacks it.
-            pub fn function<F: Copy + Send + Sync>(&self, cell: &OnceLock<Option<F>>, name: &std::ffi::CStr) -> Option<F> {
+            /// The cuBLAS function `name` (NUL-terminated), resolved once into `cell`; `None` if this cuBLAS lacks it.
+            pub fn function<F: Copy + Send + Sync>(&self, cell: &OnceLock<Option<F>>, name: &[u8]) -> Option<F> {
                 // SAFETY: the caller's F is the function's type, from cublas_api.h.
-                *cell.get_or_init(|| unsafe { self.lib.get::<F>(name.to_bytes_with_nul()).ok().map(|f| *f) })
+                *cell.get_or_init(|| unsafe { self.lib.get::<F>(name).ok().map(|f| *f) })
             }
 
             fn load() -> Result<Self, String> {
@@ -218,10 +215,7 @@ macro_rules! cublas {
 
         $(
             pub unsafe fn $hip(handle: hipblasHandle_t, $($arg: $ty),*) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 $(let Some($arg) = $conv($arg) else { return HIPBLAS_STATUS_INVALID_ENUM };)*
                 // SAFETY: the caller's arguments, which cuBLAS takes in the same order and checks as hipBLAS would.
                 convert::status(unsafe { (cu.$cu)(h, $($arg),*) })
@@ -311,11 +305,8 @@ macro_rules! forward {
         $(
             pub unsafe fn $hip(handle: hipblasHandle_t, $($arg: $ty),*) -> hipblasStatus_t::Type {
                 static F: OnceLock<Option<unsafe extern "C" fn(Cu, $($ty),*) -> nv::Status>> = OnceLock::new();
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
-                let Some(f) = cu.function(&F, &std::ffi::CString::new(stringify!($cu)).unwrap()) else {
+                let (cu, h) = or_return!(prepare(handle));
+                let Some(f) = cu.function(&F, concat!(stringify!($cu), "\0").as_bytes()) else {
                     return HIPBLAS_STATUS_NOT_SUPPORTED;
                 };
                 $(let Some($arg) = $conv($arg) else { return HIPBLAS_STATUS_INVALID_ENUM };)*
@@ -332,11 +323,8 @@ macro_rules! plain {
         $(
             pub unsafe fn $hip($($arg: $ty),*) -> hipblasStatus_t::Type {
                 static F: OnceLock<Option<unsafe extern "C" fn($($ty),*) -> nv::Status>> = OnceLock::new();
-                let cu = match cublas() {
-                    Ok(c) => c,
-                    Err(s) => return s,
-                };
-                let Some(f) = cu.function(&F, &std::ffi::CString::new(stringify!($cu)).unwrap()) else {
+                let cu = or_return!(cublas());
+                let Some(f) = cu.function(&F, concat!(stringify!($cu), "\0").as_bytes()) else {
                     return HIPBLAS_STATUS_NOT_SUPPORTED;
                 };
                 // SAFETY: the caller's arguments, which cuBLAS takes in the same order.
@@ -358,11 +346,8 @@ macro_rules! batched {
             #[allow(unused_variables, unused_mut, clippy::unnecessary_cast)]
             pub unsafe fn $hip(handle: hipblasHandle_t, $($arg: $ty),*) -> hipblasStatus_t::Type {
                 static F: OnceLock<Option<unsafe extern "C" fn(Cu, $($cty),*) -> nv::Status>> = OnceLock::new();
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
-                let Some(f) = cu.function(&F, &std::ffi::CString::new(stringify!($cu)).unwrap()) else {
+                let (cu, h) = or_return!(prepare(handle));
+                let Some(f) = cu.function(&F, concat!(stringify!($cu), "\0").as_bytes()) else {
                     return HIPBLAS_STATUS_NOT_SUPPORTED;
                 };
                 if $count < 0 {
@@ -370,10 +355,7 @@ macro_rules! batched {
                 }
                 $(let Some($conv) = $f($conv) else { return HIPBLAS_STATUS_INVALID_ENUM };)*
                 // SAFETY: device arrays of `count` pointers, as hipBLAS's batched functions take.
-                $(let $array = match unsafe { pointers(cu, h, $array, $count as usize) } {
-                    Ok(v) => v,
-                    Err(s) => return s,
-                };)*
+                $(let $array = or_return!(unsafe { pointers(cu, h, $array, $count as usize) });)*
                 for $b in 0..$count as isize {
                     // SAFETY: batch b's operands, which cuBLAS takes as the unbatched function's.
                     let s = convert::status(unsafe { f(h, $($e),*) });
@@ -396,18 +378,12 @@ macro_rules! batched_own {
         $(
             #[allow(unused_variables, clippy::unnecessary_cast)]
             pub unsafe fn $hip(handle: hipblasHandle_t, $($arg: $ty),*) -> hipblasStatus_t::Type {
-                let (cu, h) = match prepare(handle) {
-                    Ok(p) => p,
-                    Err(s) => return s,
-                };
+                let (cu, h) = or_return!(prepare(handle));
                 if $count < 0 {
                     return HIPBLAS_STATUS_INVALID_VALUE;
                 }
                 // SAFETY: device arrays of `count` pointers, as hipBLAS's batched functions take.
-                $(let $array = match unsafe { pointers(cu, h, $array, $count as usize) } {
-                    Ok(v) => v,
-                    Err(s) => return s,
-                };)*
+                $(let $array = or_return!(unsafe { pointers(cu, h, $array, $count as usize) });)*
                 for $b in 0..$count as isize {
                     // SAFETY: batch b's operands.
                     let s = unsafe { $base(handle, $($e),*) };
@@ -421,60 +397,26 @@ macro_rules! batched_own {
     };
 }
 
-/// The CUDA driver functions zlocm's BLAS libraries use: copies and scratch memory (batched calls read pointer
-/// arrays, unbatched LAPACK-like calls write them), events, and loading and launching their own kernels.
-pub(crate) struct Driver {
-    pub(crate) copy: unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> c_int,
-    pub(crate) upload: unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int,
-    pub(crate) memset: unsafe extern "C" fn(u64, usize, u32, usize, usize, *mut c_void) -> c_int,
-    pub(crate) alloc: unsafe extern "C" fn(*mut u64, usize) -> c_int,
-    pub(crate) free: unsafe extern "C" fn(u64) -> c_int,
-    pub(crate) sync: unsafe extern "C" fn(*mut c_void) -> c_int,
-    pub(crate) record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
-    pub(crate) context: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
-    pub(crate) load: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int,
-    pub(crate) function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int,
-    pub(crate) launch: unsafe extern "C" fn(
-        *mut c_void,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        *mut c_void,
-        *mut *mut c_void,
-        *mut *mut c_void,
-    ) -> c_int,
-    _lib: libloading::Library,
+/// The CUDA driver (zlocm-cuda's, which libamdhip64 runs on too): copies and scratch memory (batched calls read
+/// pointer arrays, unbatched LAPACK-like calls write them), events, and loading and launching its own kernels.
+pub(crate) fn driver() -> Option<&'static zlocm_cuda::Driver> {
+    zlocm_cuda::driver().ok()
 }
 
-pub(crate) fn driver() -> Option<&'static Driver> {
-    static DRIVER: OnceLock<Option<Driver>> = OnceLock::new();
-    DRIVER
-        .get_or_init(|| {
-            // SAFETY: the CUDA driver, which the process has loaded already (libamdhip64 runs on it).
-            let lib = unsafe { libloading::Library::new("libcuda.so.1") }.ok()?;
-            // SAFETY: cuda.h's signatures.
-            unsafe {
-                Some(Driver {
-                    copy: *lib.get(b"cuMemcpyDtoHAsync_v2\0").ok()?,
-                    upload: *lib.get(b"cuMemcpyHtoDAsync_v2\0").ok()?,
-                    memset: *lib.get(b"cuMemsetD2D32Async\0").ok()?,
-                    alloc: *lib.get(b"cuMemAlloc_v2\0").ok()?,
-                    free: *lib.get(b"cuMemFree_v2\0").ok()?,
-                    sync: *lib.get(b"cuStreamSynchronize\0").ok()?,
-                    record: *lib.get(b"cuEventRecord\0").ok()?,
-                    context: *lib.get(b"cuCtxGetCurrent\0").ok()?,
-                    load: *lib.get(b"cuModuleLoadData\0").ok()?,
-                    function: *lib.get(b"cuModuleGetFunction\0").ok()?,
-                    launch: *lib.get(b"cuLaunchKernel\0").ok()?,
-                    _lib: lib,
-                })
-            }
-        })
-        .as_ref()
+/// The handle's stream.
+fn stream_of(cu: &Cublas, h: Cu) -> Result<*mut c_void, u32> {
+    let mut s = std::ptr::null_mut();
+    // SAFETY: the handle's cuBLAS handle; cuBLAS writes the stream.
+    convert::ok(convert::status(unsafe { (cu.cublasGetStream_v2)(h, &mut s) }))?;
+    Ok(s)
+}
+
+/// The handle's pointer mode (host 0, device 1).
+fn pointer_mode(cu: &Cublas, h: Cu) -> Result<u32, u32> {
+    let mut mode = 0;
+    // SAFETY: the handle's cuBLAS handle; cuBLAS writes the mode.
+    convert::ok(convert::status(unsafe { (cu.cublasGetPointerMode_v2)(h, &mut mode) }))?;
+    Ok(mode)
 }
 
 /// The `n` pointers of the device array `array`, read on the handle's stream once the work before is done.
@@ -484,15 +426,12 @@ unsafe fn pointers<T: Copy>(cu: &Cublas, h: Cu, array: *const T, n: usize) -> Re
         return Ok(out);
     }
     let d = driver().ok_or(HIPBLAS_STATUS_NOT_INITIALIZED)?;
-    let mut stream = std::ptr::null_mut();
-    // SAFETY: the handle's cuBLAS handle; cuBLAS writes the stream.
-    let s = convert::status(unsafe { (cu.cublasGetStream_v2)(h, &mut stream) });
-    if s != HIPBLAS_STATUS_SUCCESS {
-        return Err(s);
-    }
+    let stream = stream_of(cu, h)?;
     // SAFETY: n elements of the device array into the vector's room, then waited for.
     unsafe {
-        if (d.copy)(out.as_mut_ptr().cast(), array as u64, n * size_of::<T>(), stream) != 0 || (d.sync)(stream) != 0 {
+        if (d.cuMemcpyDtoHAsync_v2)(out.as_mut_ptr().cast(), array as u64, n * size_of::<T>(), stream) != 0
+            || (d.cuStreamSynchronize)(stream) != 0
+        {
             return Err(HIPBLAS_STATUS_EXECUTION_FAILED);
         }
         out.set_len(n);

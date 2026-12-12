@@ -1,0 +1,13 @@
+[package]
+name = "zlocm-entry"
+description = "What the entry points of zlocm's libraries share: logging, panics turned into errors, loading"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libloading = "0.8"
+
+[lints]
+workspace = true

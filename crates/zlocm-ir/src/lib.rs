@@ -66,7 +66,7 @@ pub fn check_fits(kernel: &Kernel, caps: &TargetCaps) -> Result<()> {
             kernel.name, kernel.lds_bytes, caps.name, caps.max_shared_per_block
         )));
     }
-    if kernel.wave_size % caps.subgroup_size != 0 && caps.subgroup_size % kernel.wave_size != 0 {
+    if !kernel.wave_size.is_multiple_of(caps.subgroup_size) && !caps.subgroup_size.is_multiple_of(kernel.wave_size) {
         return Err(Error::Unsupported(format!(
             "{}: wave {} does not tile subgroup {}",
             kernel.name, kernel.wave_size, caps.subgroup_size

@@ -16,7 +16,7 @@ mod split;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
-use zlocm_isa::gfx9::{Inst, Operand};
+use zlocm_isa::gfx9::{EXEC, Inst, Operand};
 use zlocm_isa::{Family, Profile};
 use zlocm_loader::kernel::{Image, Kernel, UserSgpr};
 
@@ -280,8 +280,7 @@ fn translate_cut(
             if writes_exec(&em.body[start..]) {
                 em.refresh_exec();
             }
-            // Between instructions: where `split::split` may cut.
-            let _ = writeln!(em.body, "{}", split::CUT);
+            em.cut_point();
         }
         em.line("trap");
         if em.func {
@@ -363,8 +362,7 @@ fn translate_cut(
         let (body, pieces) = split::split(&body, units[k].entry, em, run_lines);
         em.body = body;
         let em = std::mem::replace(em, Em::new(em.halves));
-        let vregs: BTreeSet<u16> =
-            closure[k].iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
+        let vregs = vgprs(&closure[k]);
         if k == 0 {
             let head = format!(
                 ".visible .entry {ENTRY}(.param .align 16 .b8 kernarg[{kernarg_bytes}], .param .align 8 .b8 packet[{PACKET_BYTES}], .param .u64 codebase{})\n.maxntid {}, 1, 1",
@@ -544,6 +542,25 @@ fn needless_skips(insts: &[Inst]) -> BTreeSet<u32> {
     out
 }
 
+/// Declarations of the state registers of a function or piece: the SGPRs, the predicates `preds` (SCC's first),
+/// the lane values and the 32-bit ones `values`, the 64-bit ones and the exec predicates.
+fn state_regs(preds: &str, values: &str) -> String {
+    format!(
+        "\t.reg .b32 %s<128>;\n\t.reg .pred {preds};\n\t.reg .b32 %lane, %lmask, %lmasklt, %wave, {values};\n\
+         \t.reg .b64 %codebase, %zpg, %ldsg;\n\t.reg .pred %ex<2>;\n"
+    )
+}
+
+/// Declarations of the halves of the VGPRs `vregs`, `halves` per thread.
+fn vgpr_regs<'a>(vregs: impl IntoIterator<Item = &'a u16>, halves: usize) -> String {
+    let mut o = String::new();
+    for n in vregs {
+        let regs: Vec<String> = (0..halves).map(|h| format!("%v{n}_{h}")).collect();
+        let _ = writeln!(o, "\t.reg .b32 {};", regs.join(", "));
+    }
+    o
+}
+
 /// A register of the translation's state: SGPR, VGPR half, or SCC.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Reg {
@@ -561,6 +578,11 @@ impl Reg {
             Reg::Scc => "%sccw".into(),
         }
     }
+}
+
+/// The VGPRs of which `regs` holds a half.
+fn vgprs<'a>(regs: impl IntoIterator<Item = &'a Reg>) -> BTreeSet<u16> {
+    regs.into_iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect()
 }
 
 /// The state registers PTX `text` names.
@@ -673,23 +695,15 @@ struct Unit {
 /// The addresses `insts` compute from `s_getpc_b64` and constants, as far as each sequence goes, that are in the
 /// image's code.
 fn computed(insts: &[&Inst], image: &Image) -> BTreeSet<u32> {
-    let in_code = |t: u32| image.segments.iter().any(|(a, d)| *a <= t as u64 && (t as u64) < a + d.len() as u64);
     let mut out = BTreeSet::new();
     for (j, i) in insts.iter().enumerate() {
         let Operand::S(pair) = i.dst else { continue };
         if i.name != "s_getpc_b64" {
             continue;
         }
-        let mut k = j + 1;
-        while k < insts.len()
-            && !gfx9::is_branch(insts[k])
-            && matches!(insts[k].dst, Operand::S(d) if d == pair || d == pair + 1)
-        {
-            k += 1;
-        }
-        if let Some(t) = callee(insts, k, pair, image)
+        if let Some(t) = callee(insts, getpc_end(insts, j, pair), pair, image)
             && t != i.offset + 4
-            && in_code(t)
+            && in_code(image, t)
         {
             out.insert(t);
         }
@@ -697,11 +711,28 @@ fn computed(insts: &[&Inst], image: &Image) -> BTreeSet<u32> {
     out
 }
 
+/// Whether the code-object address `t` is in the image's code.
+fn in_code(image: &Image, t: u32) -> bool {
+    image.segments.iter().any(|(a, d)| *a <= t as u64 && (t as u64) < a + d.len() as u64)
+}
+
+/// The end of the sequence after the `s_getpc_b64` at `insts[getpc]` that writes `s[pair:pair+1]`: the first
+/// instruction past it that branches or writes elsewhere.
+fn getpc_end(insts: &[&Inst], getpc: usize, pair: u8) -> usize {
+    let mut k = getpc + 1;
+    while k < insts.len()
+        && !gfx9::is_branch(insts[k])
+        && matches!(insts[k].dst, Operand::S(d) if d == pair || d == pair + 1)
+    {
+        k += 1;
+    }
+    k
+}
+
 /// Every address the code computes into `s[pair:pair+1]` from `s_getpc_b64` and the arithmetic after it (up to
 /// the next branch or use of the pair), that is in the image's code: where a call through the pair may go when
 /// the code picks the address at run time (as Tensile picks its activation function).
 fn pair_definitions(insts: &[&Inst], pair: u8, image: &Image) -> BTreeSet<u32> {
-    let in_code = |t: u32| image.segments.iter().any(|(a, d)| *a <= t as u64 && (t as u64) < a + d.len() as u64);
     let mut out = BTreeSet::new();
     for (j, i) in insts.iter().enumerate() {
         if i.name != "s_getpc_b64" || i.dst != Operand::S(pair) {
@@ -713,7 +744,7 @@ fn pair_definitions(insts: &[&Inst], pair: u8, image: &Image) -> BTreeSet<u32> {
         };
         if let Some(Path::To(t)) = trace(insts, end, pair, image, false)
             && t != i.offset + 4
-            && in_code(t)
+            && in_code(image, t)
         {
             out.insert(t);
         }
@@ -730,13 +761,7 @@ fn only_definition(insts: &[&Inst], pair: u8, image: &Image) -> Option<u32> {
     if insts[first].name != "s_getpc_b64" || insts[first].dst != Operand::S(pair) {
         return None;
     }
-    let mut end = first + 1;
-    while end < insts.len()
-        && !gfx9::is_branch(insts[end])
-        && matches!(insts[end].dst, Operand::S(d) if d == pair || d == pair + 1)
-    {
-        end += 1;
-    }
+    let end = getpc_end(insts, first, pair);
     if writers.any(|j| j >= end) {
         return None;
     }
@@ -894,15 +919,13 @@ impl Shared {
             let _ = writeln!(o, ".extern .func (.param .b32 r) vprintf (.param .b64 f, .param .b64 v);");
         }
         for (k, fmt) in self.traces.iter().enumerate() {
-            let bytes: Vec<String> = fmt.bytes().chain([0]).map(|b| b.to_string()).collect();
-            let _ = writeln!(o, ".global .align 1 .b8 tracefmt{k}[{}] = {{{}}};", bytes.len(), bytes.join(","));
+            let _ = writeln!(o, "{}", c_string(&format!("tracefmt{k}"), fmt));
         }
         if self.uses_trap_print {
             let mut fmt = String::from("zlocm: kernel trap at %#x (workgroup %u, wave %u); s0-s23:");
             fmt.push_str(&" %08x".repeat(TRAP_SGPRS));
             fmt.push('\n');
-            let bytes: Vec<String> = fmt.bytes().chain([0]).map(|b| b.to_string()).collect();
-            let _ = writeln!(o, ".global .align 1 .b8 trapfmt[{}] = {{{}}};\n", bytes.len(), bytes.join(","));
+            let _ = writeln!(o, "{}\n", c_string("trapfmt", &fmt));
         }
         if self.uses_unaligned {
             o.push_str(UNALIGNED);
@@ -917,14 +940,22 @@ impl Shared {
     }
 }
 
-/// Whether PTX `text` writes the exec mask (`%s126`, `%s127`): its first operand, the destination, in some line.
+/// The global byte array `name` holding `text` as a C string.
+fn c_string(name: &str, text: &str) -> String {
+    let bytes: Vec<String> = text.bytes().chain([0]).map(|b| b.to_string()).collect();
+    format!(".global .align 1 .b8 {name}[{}] = {{{}}};", bytes.len(), bytes.join(","))
+}
+
+/// Whether PTX `text` writes the exec mask (`EXEC` and the next SGPR): its first operand, the destination, in some
+/// line.
 fn writes_exec(text: &str) -> bool {
+    let exec = [EXEC, EXEC + 1].map(|r| format!("%s{r}"));
     text.lines().any(|l| {
         let l = l.trim_start();
         let l = if l.starts_with('@') { l.split_once(' ').map_or("", |x| x.1) } else { l };
         let Some((_, ops)) = l.split_once(' ') else { return false };
         let dst = if ops.starts_with('{') { ops.split('}').next() } else { ops.split(',').next() };
-        dst.is_some_and(|d| d.contains("%s126") || d.contains("%s127"))
+        dst.is_some_and(|d| exec.iter().any(|r| d.contains(r.as_str())))
     })
 }
 
@@ -1322,17 +1353,33 @@ impl Em {
             self.line(format!("mov.u32 {t}, %ctaid.x; st.local.u32 [tracebuf+0], {t}; st.local.u32 [tracebuf+4], %wave; add.u32 {t}, %lane, {}; st.local.u32 [tracebuf+8], {t}", 32 * h));
             for (n, r) in regs.iter().enumerate() {
                 let v = match *r {
-                    "exec" => format!("%s{}", 126 + h),
-                    "vcc" => format!("%s{}", 106 + h),
+                    "exec" => format!("%s{}", EXEC as usize + h),
+                    "vcc" => format!("%s{}", zlocm_isa::gfx9::VCC as usize + h),
                     r if r.starts_with('v') => r[1..].parse().map(|n| self.v(n, h)).unwrap_or_else(|_| "0".into()),
                     r if r.starts_with('s') => format!("%s{}", r[1..].parse::<u32>().unwrap_or(0).min(127)),
                     _ => "0".into(),
                 };
                 self.line(format!("mov.b32 {t}, {v}; st.local.u32 [tracebuf+{}], {t}", 12 + 4 * n));
             }
-            self.line(format!("mov.u64 {fa}, tracefmt{k}; cvta.global.u64 {fa}, {fa}; mov.u64 {va}, tracebuf; cvta.local.u64 {va}, {va}"));
-            self.line(format!("{{ .param .b64 f; .param .b64 v; .param .b32 r; st.param.b64 [f], {fa}; st.param.b64 [v], {va}; call.uni (r), vprintf, (f, v); }}"));
+            self.print(&format!("tracefmt{k}"), "tracebuf", &fa, &va);
             let _ = writeln!(self.body, "{skip}:");
+        }
+    }
+
+    /// Prints with `vprintf` the global format `fmt` and the values in the local buffer `buf`, through the 64-bit
+    /// temporaries `fa` and `va`.
+    pub fn print(&mut self, fmt: &str, buf: &str, fa: &str, va: &str) {
+        self.line(format!(
+            "mov.u64 {fa}, {fmt}; cvta.global.u64 {fa}, {fa}; mov.u64 {va}, {buf}; cvta.local.u64 {va}, {va}"
+        ));
+        self.line(format!("{{ .param .b64 f; .param .b64 v; .param .b32 r; st.param.b64 [f], {fa}; st.param.b64 [v], {va}; call.uni (r), vprintf, (f, v); }}"));
+    }
+
+    /// Marks the end of an instruction as where `split::split` may cut, unless VSKIP may be set: a piece and its
+    /// caller derive their exec predicates from EXEC alone.
+    fn cut_point(&mut self) {
+        if self.vskip.is_none() {
+            let _ = writeln!(self.body, "{}", split::CUT);
         }
     }
 
@@ -1341,6 +1388,24 @@ impl Em {
         for w in std::mem::take(&mut self.pending) {
             self.line(w);
         }
+    }
+
+    /// An empty `Em` for code of `halves` lanes per thread, translated as this one's is (family, LDS place).
+    pub(crate) fn like(&self, halves: usize) -> Em {
+        let mut em = Em::new(halves);
+        em.family = self.family;
+        em.global_lds = self.global_lds;
+        em
+    }
+
+    /// Declarations of the temporaries the code takes.
+    pub(crate) fn temp_regs(&self) -> String {
+        format!(
+            "\t.reg .b32 %t<{}>;\n\t.reg .b64 %d<{}>;\n\t.reg .pred %p<{}>;\n",
+            self.t32.max(1),
+            self.t64.max(1),
+            self.tp.max(1)
+        )
     }
 
     fn new(halves: usize) -> Self {
@@ -1394,9 +1459,7 @@ impl Em {
         body: impl FnOnce(&mut Em) -> Result<Vec<String>>,
     ) -> Result<Vec<String>> {
         if !self.helpers.contains_key(name) {
-            let mut sub = Em::new(1);
-            sub.family = self.family;
-            sub.global_lds = self.global_lds;
+            let mut sub = self.like(1);
             let values = body(&mut sub)?;
             let ldsend = sub.body.contains("%ldsend");
             let exec = !guarded && exec.is_some() && sub.body.contains("%ex0");
@@ -1417,12 +1480,8 @@ impl Em {
             for v in (0..args.len() as u16).chain(sub.vregs.iter().copied()).collect::<BTreeSet<_>>() {
                 o.push_str(&format!("\t.reg .b32 %v{v}_0;\n"));
             }
-            o.push_str(&format!(
-                "\t.reg .b32 %t<{}>;\n\t.reg .b64 %d<{}>;\n\t.reg .pred %p<{}>;\n\tmov.u32 %lane, %laneid;\n",
-                sub.t32.max(1),
-                sub.t64.max(1),
-                sub.tp.max(1)
-            ));
+            o.push_str(&sub.temp_regs());
+            o.push_str("\tmov.u32 %lane, %laneid;\n");
             o.push_str(&params("ld", "zha", &inputs));
             o.push_str(if exec { "\tsetp.ne.u32 %ex0, %sccw, 0;\n" } else { "\tsetp.eq.u32 %ex0, 0, 0;\n" });
             o.push_str(&sub.body);
@@ -1475,6 +1534,10 @@ impl Em {
         self.t32 += 1;
         format!("%t{}", self.t32 - 1)
     }
+    /// A new 64-bit temporary if `wide`, else a 32-bit one.
+    pub fn temp(&mut self, wide: bool) -> String {
+        if wide { self.d() } else { self.t() }
+    }
     pub fn d(&mut self) -> String {
         self.t64 += 1;
         format!("%d{}", self.t64 - 1)
@@ -1490,12 +1553,12 @@ impl Em {
 
     /// Whether half `h`'s lane of this thread is active.
     pub fn exec(&mut self, h: usize) -> String {
-        self.bit(zlocm_isa::gfx9::EXEC, h)
+        self.bit(EXEC, h)
     }
     /// Half `h`'s lane bit of the lane mask in `s[base:base+1]`. Exec's are kept in `%ex<h>`, made again after
     /// each instruction that names exec (`refresh_exec`).
     pub fn bit(&mut self, base: u8, h: usize) -> String {
-        if base == zlocm_isa::gfx9::EXEC {
+        if base == EXEC {
             return format!("%ex{h}");
         }
         let (t, p) = (self.t(), self.p());
@@ -1506,7 +1569,7 @@ impl Em {
     pub fn refresh_exec(&mut self) {
         for h in 0..self.halves {
             let t = self.t();
-            let e = zlocm_isa::gfx9::EXEC as usize + h;
+            let e = EXEC as usize + h;
             self.line(format!("and.b32 {t}, %s{e}, %lmask; setp.ne.b32 %ex{h}, {t}, 0"));
             if let Some(p) = self.vskip.clone() {
                 self.line(format!("and.pred %ex{h}, %ex{h}, !{p}"));
@@ -1531,8 +1594,7 @@ impl Em {
         self.line("setp.ne.u32 %scc, 0, 0");
         // AMD work-item index of each half, the workgroup size from the dispatch packet, and the exec mask of
         // lanes inside the workgroup.
-        self.line("mov.u32 %lane, %laneid; shl.b32 %lmask, 1, %lane; sub.u32 %lmasklt, %lmask, 1");
-        self.line("mov.u32 %wave, %tid.x; shr.u32 %wave, %wave, 5");
+        self.lane_values();
         self.line("ld.param.u16 %bx, [packet+4]; ld.param.u16 %by, [packet+6]; ld.param.u16 %bz, [packet+8]");
         self.line("mul.lo.u32 %bsize, %bx, %by; mul.lo.u32 %bsize, %bsize, %bz");
         for h in 0..self.halves {
@@ -1540,7 +1602,7 @@ impl Em {
             let v0 = self.v(0, h);
             self.line(format!("mad.lo.u32 {i}, %wave, {}, %lane; add.u32 {i}, {i}, {}", 32 * self.halves, 32 * h));
             self.line(format!("setp.lt.u32 {p}, {i}, %bsize"));
-            self.line(format!("vote.sync.ballot.b32 %s{}, {p}, 0xffffffff", zlocm_isa::gfx9::EXEC as usize + h));
+            self.line(format!("vote.sync.ballot.b32 %s{}, {p}, 0xffffffff", EXEC as usize + h));
             // Packed work-item ids (GFX90A and later): x | y << 10 | z << 20.
             self.line(format!(
                 "rem.u32 {x}, {i}, %bx; div.u32 {q}, {i}, %bx; rem.u32 {y}, {q}, %by; div.u32 {z}, {q}, %by"
@@ -1576,8 +1638,6 @@ impl Em {
         s += preloaded;
         if self.family == Family::Gfx12 {
             (s..count as usize).for_each(|k| self.line(format!("mov.b32 %s{k}, 0")));
-        }
-        if self.family == Family::Gfx12 {
             // Architected workgroup ids: x in ttmp9, y | z << 16 in ttmp7; ttmp6 holds the cluster's shape and the
             // workgroup's place in it, zero for no clusters (as HW_REG_IB_STS2 reads); ttmp8[29:25] is the wave's
             // number in the workgroup.
@@ -1695,9 +1755,15 @@ impl Em {
         for h in 0..self.halves {
             self.line(format!("ld.param.u64 %priv{h}, [zp{h}]; cvta.to.local.u64 %priv{h}, %priv{h}"));
         }
+        self.lane_values();
+        self.lds_values();
+    }
+
+    /// `%lane` (the thread's lane in its warp), its bit `%lmask`, the bits below it `%lmasklt`, and `%wave`, the
+    /// warp's number in the workgroup.
+    fn lane_values(&mut self) {
         self.line("mov.u32 %lane, %laneid; shl.b32 %lmask, 1, %lane; sub.u32 %lmasklt, %lmask, 1");
         self.line("mov.u32 %wave, %tid.x; shr.u32 %wave, %wave, 5");
-        self.lds_values();
     }
 
     /// The function's PTX: `head`, then its registers (`vregs` the VGPRs it holds), its local memory (with
@@ -1705,25 +1771,13 @@ impl Em {
     fn function(self, head: &str, vregs: &BTreeSet<u16>, scratch: Option<u32>) -> String {
         let mut o = String::new();
         let _ = writeln!(o, "{head}\n{{");
-        let _ = writeln!(o, "\t.reg .b32 %s<128>;\n\t.reg .pred %scc;");
-        let _ =
-            writeln!(o, "\t.reg .b32 %lane, %lmask, %lmasklt, %wave, %bx, %by, %bz, %bsize, %ldsbase, %ldsend, %sccw;");
-        let _ = writeln!(o, "\t.reg .b64 %codebase, %zpg, %ldsg;\n\t.reg .pred %ex<2>;");
+        o.push_str(&state_regs("%scc", "%bx, %by, %bz, %bsize, %ldsbase, %ldsend, %sccw"));
         // The exit a piece (`split::split`) took, where one has exits.
         if self.body.contains("%zxc") {
             let _ = writeln!(o, "\t.reg .b32 %zxc;\n\t.reg .pred %pzx;");
         }
-        for n in vregs.iter().chain(self.vregs.difference(vregs)) {
-            let regs: Vec<String> = (0..self.halves).map(|h| format!("%v{n}_{h}")).collect();
-            let _ = writeln!(o, "\t.reg .b32 {};", regs.join(", "));
-        }
-        let _ = writeln!(
-            o,
-            "\t.reg .b32 %t<{}>;\n\t.reg .b64 %d<{}>;\n\t.reg .pred %p<{}>;",
-            self.t32.max(1),
-            self.t64.max(1),
-            self.tp.max(1)
-        );
+        o.push_str(&vgpr_regs(vregs.iter().chain(self.vregs.difference(vregs)), self.halves));
+        o.push_str(&self.temp_regs());
         if self.uses_trap_print {
             let _ = writeln!(o, "\t.local .align 4 .b8 trapbuf[{}];", 12 + 4 * TRAP_SGPRS);
         }
@@ -1745,7 +1799,7 @@ impl Em {
             // never loaded, of lanes past the end of K, to MFMA, which reads every lane), where PTX's are undefined.
             for n in vregs.iter().chain(self.vregs.difference(vregs)) {
                 for h in 0..self.halves {
-                    let _ = writeln!(o, "	mov.b32 %v{n}_{h}, 0;");
+                    let _ = writeln!(o, "\tmov.b32 %v{n}_{h}, 0;");
                 }
             }
         }

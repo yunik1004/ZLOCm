@@ -2,6 +2,7 @@
 
 pub mod gfx12;
 pub mod gfx9;
+mod inst;
 
 /// Instruction-encoding family; each has its own decoder namespace in LLVM's AMDGPU TableGen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

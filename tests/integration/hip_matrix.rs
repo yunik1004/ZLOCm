@@ -4,6 +4,7 @@
 
 mod common;
 
+use common::num::*;
 use common::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -48,35 +49,17 @@ impl El {
     }
     /// The value of `bits` (the element's low bits).
     fn value(self, bits: u64) -> f64 {
-        let f16 = |h: u64| {
-            let (s, e, m) = ((h >> 15) & 1, (h >> 10) & 31, h & 1023);
-            let v =
-                if e == 0 { m as f64 * 2f64.powi(-24) } else { (1.0 + m as f64 / 1024.0) * 2f64.powi(e as i32 - 15) };
-            if s == 1 { -v } else { v }
-        };
-        // A float of `width` bits: sign, exponent, `mbits` mantissa bits.
-        let small = |x: u64, width: u32, mbits: u32, bias: i32| {
-            let mag = x & ((1 << (width - 1)) - 1);
-            let (s, e, m) = ((x >> (width - 1)) & 1, mag >> mbits, x & ((1 << mbits) - 1));
-            let scale = (1u64 << mbits) as f64;
-            let v = if e == 0 {
-                m as f64 / scale * 2f64.powi(1 - bias)
-            } else {
-                (1.0 + m as f64 / scale) * 2f64.powi(e as i32 - bias)
-            };
-            if s == 1 { -v } else { v }
-        };
         match self {
             El::F32 => f32::from_bits(bits as u32) as f64,
-            El::F16 => f16(bits & 0xffff),
-            El::Bf16 => f32::from_bits((bits as u32) << 16) as f64,
+            El::F16 => from_f16(bits as u16) as f64,
+            El::Bf16 => from_bf16(bits as u16) as f64,
             El::I8 => bits as u8 as i8 as f64,
             El::F64 => f64::from_bits(bits),
-            El::Fp8 => small(bits & 0xff, 8, 3, 7),
-            El::Bf8 => small(bits & 0xff, 8, 2, 15),
-            El::Fp6 => small(bits & 0x3f, 6, 3, 1),
-            El::Bf6 => small(bits & 0x3f, 6, 2, 3),
-            El::Fp4 => small(bits & 0xf, 4, 1, 1),
+            El::Fp8 => minifloat(bits & 0xff, 8, 3, 7),
+            El::Bf8 => minifloat(bits & 0xff, 8, 2, 15),
+            El::Fp6 => minifloat(bits & 0x3f, 6, 3, 1),
+            El::Bf6 => minifloat(bits & 0x3f, 6, 2, 3),
+            El::Fp4 => minifloat(bits & 0xf, 4, 1, 1),
         }
     }
     /// Bits of a small value from `r`: exact in every type, and products and sums of them exact in f32.
@@ -96,15 +79,6 @@ impl El {
             El::Fp4 => (r & 0xf) as u64,
         }
     }
-}
-
-fn half(f: f32) -> u16 {
-    if f == 0.0 {
-        return 0;
-    }
-    let b = f.to_bits();
-    let (s, e, m) = ((b >> 16) & 0x8000, ((b >> 23) & 0xff) as i32 - 112, (b >> 13) & 0x3ff);
-    (s | (e as u32) << 10 | m) as u16
 }
 
 struct Shape {
@@ -179,15 +153,7 @@ fn element(regs: &[u32], per_lane: usize, lane: usize, e: usize, bits: usize) ->
 }
 
 fn random(n: usize, seed: u32) -> Vec<u32> {
-    let mut x = seed.wrapping_mul(2654435761) | 1;
-    (0..n)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            x
-        })
-        .collect()
+    xorshift(n, seed.wrapping_mul(2654435761) | 1)
 }
 
 /// Fills `n` lane registers with elements of `el` drawn from `seed`.
@@ -514,22 +480,13 @@ fn integer_dot_products() {
     }
 }
 
-/// Runs one wave of `name` on `a`, `b` (n = `a`'s length) and returns `out_len` dwords, `out` starting as 0xDEAD.
-fn run_wave(name: &str, a: &[u32], b: &[u32], out_len: usize) -> Vec<u32> {
-    let f = function_in(MATRIX, name);
-    let (mut po, mut pa, mut pb) = (upload(&vec![0xDEADu32; out_len]), upload(a), upload(b));
-    let mut ni = a.len() as i32;
-    run(f, [1, 1, 1], [64, 1, 1], &mut [arg(&mut po), arg(&mut pa), arg(&mut pb), arg(&mut ni)]);
-    download(po, out_len)
-}
-
 #[test]
 fn lane_swaps() {
     if !have_device() {
         return;
     }
     let (a, b) = (random(64, 21), random(64, 22));
-    let got = run_wave("lane_swaps", &a, &b, 256);
+    let got = run_kernel(MATRIX, "lane_swaps", 1, 64, &a, &b, 256);
     for l in 0..64 {
         // 32-swap: lanes 32-63 of x trade with lanes 0-31 of y.
         let (x, y) = if l >= 32 { (b[l - 32], b[l]) } else { (a[l], a[l + 32]) };
@@ -546,7 +503,7 @@ fn transpose_reads() {
         return;
     }
     let a = random(128, 23);
-    let got = run_wave("transpose_reads", &a, &[0], 256);
+    let got = run_kernel(MATRIX, "transpose_reads", 1, 64, &a, &[0], 256);
     // Lane `src`'s 8 bytes are a[2 src], a[2 src + 1]; element e of w bits of them.
     let elem = |src: usize, e: usize, w: usize| {
         ((a[2 * src] as u64 | (a[2 * src + 1] as u64) << 32) >> (e * w)) & ((1 << w) - 1)
@@ -575,10 +532,10 @@ fn bf16_pairs() {
     // Exact ties round to even.
     a[0] = 0x3f80_8000;
     a[1] = 0x3f81_8000;
-    let got = run_wave("bf16_pairs", &a, &b, 64);
-    let bf16 = |x: u32| ((x + 0x7FFF + (x >> 16 & 1)) >> 16) & 0xFFFF;
+    let got = run_kernel(MATRIX, "bf16_pairs", 1, 64, &a, &b, 64);
+    let pair = |x: u32, y: u32| bf16(f32::from_bits(x)) as u32 | (bf16(f32::from_bits(y)) as u32) << 16;
     for i in 0..64 {
-        assert_eq!(got[i], bf16(a[i]) | bf16(b[i]) << 16, "pair {i}");
+        assert_eq!(got[i], pair(a[i], b[i]), "pair {i}");
     }
 }
 
@@ -588,7 +545,7 @@ fn lds_past_the_allocation() {
         return;
     }
     let a = random(64, 26);
-    let got = run_wave("lds_bounds", &a, &[0], 64);
+    let got = run_kernel(MATRIX, "lds_bounds", 1, 64, &a, &[0], 64);
     for l in 0..64 {
         assert_eq!(got[l], if l % 2 == 1 { 0 } else { a[l] }, "lane {l}");
     }
@@ -600,7 +557,7 @@ fn subroutine_calls() {
         return;
     }
     let a = random(64, 27);
-    let got = run_wave("subroutine_calls", &a, &[0], 64);
+    let got = run_kernel(MATRIX, "subroutine_calls", 1, 64, &a, &[0], 64);
     for l in 0..64 {
         assert_eq!(got[l], a[l].wrapping_add(10), "lane {l}");
     }
@@ -612,7 +569,7 @@ fn disabled_buffers() {
         return;
     }
     let a = random(64, 28);
-    let got = run_wave("buffer_disabled", &a, &[0], 128);
+    let got = run_kernel(MATRIX, "buffer_disabled", 1, 64, &a, &[0], 128);
     assert_eq!(&got[..64], &[0u32; 64][..], "loads");
     assert_eq!(&got[64..], &[0xDEADu32; 64][..], "stores");
 }

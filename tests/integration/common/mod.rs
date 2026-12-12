@@ -6,8 +6,8 @@ use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
 use zlocm_hip_sys::{hipFunction_t, hipMemcpyDefault, hipModule_t, hipSuccess};
 
-pub const BASIC: &[u8] = include_bytes!("../../data/gfx950/basic.co");
-pub const FEATURES: &[u8] = include_bytes!("../../data/gfx950/features.co");
+pub mod num;
+
 pub const MATRIX: &[u8] = include_bytes!("../../data/gfx950/matrix.co");
 
 /// Whether the tests run as gfx1250 (`ZLOCM_ARCH=gfx1250`, which zlocm reads too): with its code objects, wave32.
@@ -22,12 +22,16 @@ pub fn lanes() -> usize {
 
 /// tests/data/kernels/basic.hip, compiled for the architecture the tests run as.
 pub fn basic() -> &'static [u8] {
-    if gfx1250() { include_bytes!("../../data/gfx1250/basic.co") } else { BASIC }
+    if gfx1250() { include_bytes!("../../data/gfx1250/basic.co") } else { include_bytes!("../../data/gfx950/basic.co") }
 }
 
 /// tests/data/kernels/features.hip, compiled for the architecture the tests run as.
 pub fn features() -> &'static [u8] {
-    if gfx1250() { include_bytes!("../../data/gfx1250/features.co") } else { FEATURES }
+    if gfx1250() {
+        include_bytes!("../../data/gfx1250/features.co")
+    } else {
+        include_bytes!("../../data/gfx950/features.co")
+    }
 }
 
 /// tests/data/kernels/cooperative.hip, compiled for the architecture the tests run as.
@@ -55,6 +59,7 @@ macro_rules! ok {
     };
 }
 
+/// Kernel `name` of `basic()`.
 pub fn function(name: &str) -> hipFunction_t {
     function_in(basic(), name)
 }
@@ -88,6 +93,12 @@ pub fn download<T: Copy + Default>(p: *mut c_void, n: usize) -> Vec<T> {
 
 /// Launches `f` with `args` (each a pointer to one argument's value) and waits for it.
 pub fn run(f: hipFunction_t, grid: [u32; 3], block: [u32; 3], args: &mut [*mut c_void]) {
+    launch(f, grid, block, args);
+    ok!(hipDeviceSynchronize());
+}
+
+/// Launches `f` with `args` (each a pointer to one argument's value).
+pub fn launch(f: hipFunction_t, grid: [u32; 3], block: [u32; 3], args: &mut [*mut c_void]) {
     ok!(hipModuleLaunchKernel(
         f,
         grid[0],
@@ -101,9 +112,18 @@ pub fn run(f: hipFunction_t, grid: [u32; 3], block: [u32; 3], args: &mut [*mut c
         args.as_mut_ptr(),
         null_mut()
     ));
-    ok!(hipDeviceSynchronize());
 }
 
 pub fn arg<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
+}
+
+/// Runs kernel `name` of `co` with `grid` blocks of `block` threads on (out, `a`, `b`, n = `a`'s length) and returns
+/// `out_len` dwords of out, each 0xDEAD before.
+pub fn run_kernel(co: &[u8], name: &str, grid: u32, block: u32, a: &[u32], b: &[u32], out_len: usize) -> Vec<u32> {
+    let f = function_in(co, name);
+    let (mut out, mut pa, mut pb) = (upload(&vec![0xDEADu32; out_len]), upload(a), upload(b));
+    let mut n = a.len() as i32;
+    run(f, [grid, 1, 1], [block, 1, 1], &mut [arg(&mut out), arg(&mut pa), arg(&mut pb), arg(&mut n)]);
+    download(out, out_len)
 }

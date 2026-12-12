@@ -11,25 +11,17 @@ fn le(ws: &[u32]) -> Vec<u8> {
 #[test]
 fn decodes_what_llvm_objdump_printed() {
     let mut n = 0;
-    for s in [
+    for listing in [
         include_str!("../../data/gfx1250/basic.s"),
         include_str!("../../data/gfx1250/features.s"),
         include_str!("../../data/gfx1250/cooperative.s"),
     ] {
-        for line in s.lines() {
-            let Some((asm, enc)) = line.trim().split_once("//") else { continue };
-            let Some((_, words)) = enc.split_once(": ") else { continue };
-            let words: Vec<u32> = words
-                .split_whitespace()
-                .take_while(|w| !w.starts_with('<'))
-                .map(|w| u32::from_str_radix(w, 16).unwrap())
-                .collect();
-            let strip = |m: &str| -> String {
-                ["_e64_dpp", "_dpp", "_e32", "_e64"].iter().fold(m.to_string(), |m, s| m.trim_end_matches(s).into())
-            };
-            let i = decode(&le(&words), 0).unwrap_or_else(|e| panic!("{line}: {e}"));
-            assert_eq!(i.name, strip(asm.split_whitespace().next().unwrap()), "{line}");
-            assert_eq!(i.len as usize, 4 * words.len(), "{line}");
+        for (line, asm, bytes) in crate::tests::objdump(listing) {
+            let mnemonic = asm.split_whitespace().next().unwrap();
+            let want = ["_e64_dpp", "_dpp", "_e32", "_e64"].iter().fold(mnemonic, |m, s| m.trim_end_matches(s));
+            let i = decode(&bytes, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(i.name, want, "{line}");
+            assert_eq!(i.len as usize, bytes.len(), "{line}");
             if let Some((_, y)) = asm.split_once("::") {
                 assert_eq!(i.dual.as_ref().map(|d| d.name), Some(y.split_whitespace().next().unwrap()), "{line}");
             }

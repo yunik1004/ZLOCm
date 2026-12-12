@@ -4,8 +4,12 @@
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use zlocm_cuda::{CUDA_SUCCESS, driver};
 use zlocm_rccl::*;
+
+#[path = "common/cuda.rs"]
+mod cuda;
+
+use cuda::*;
 
 macro_rules! ok {
     ($e:expr) => {
@@ -20,18 +24,8 @@ const SUM: i32 = 0;
 
 /// A one-rank communicator with the device's primary context current, or `None` (and the reason printed).
 fn setup() -> Option<ncclComm_t> {
-    let Ok(d) = driver() else {
-        eprintln!("no CUDA driver: skipped");
+    if !context() {
         return None;
-    };
-    let (mut n, mut ctx) = (0, null_mut());
-    unsafe {
-        if (d.cuInit)(0) != CUDA_SUCCESS || (d.cuDeviceGetCount)(&mut n) != CUDA_SUCCESS || n == 0 {
-            eprintln!("no CUDA device: skipped");
-            return None;
-        }
-        assert_eq!((d.cuDevicePrimaryCtxRetain)(&mut ctx, 0), CUDA_SUCCESS);
-        assert_eq!((d.cuCtxSetCurrent)(ctx), CUDA_SUCCESS);
     }
     let mut version = 0;
     if unsafe { ncclGetVersion(&mut version) } != result::SUCCESS {
@@ -41,28 +35,6 @@ fn setup() -> Option<ncclComm_t> {
     let mut comm = null_mut();
     ok!(ncclCommInitAll(&mut comm, 1, [0].as_ptr()));
     Some(comm)
-}
-
-fn upload(data: &[i32]) -> *mut c_void {
-    let d = driver().unwrap();
-    let bytes = size_of_val(data);
-    let mut p = 0;
-    unsafe {
-        assert_eq!((d.cuMemAlloc_v2)(&mut p, bytes), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(p, data.as_ptr() as u64, bytes), CUDA_SUCCESS);
-    }
-    p as *mut c_void
-}
-
-/// `n` values from device memory, once the default stream's work is done.
-fn download(p: *mut c_void, n: usize) -> Vec<i32> {
-    let d = driver().unwrap();
-    let mut out = vec![0i32; n];
-    unsafe {
-        assert_eq!((d.cuCtxSynchronize)(), CUDA_SUCCESS);
-        assert_eq!((d.cuMemcpy)(out.as_mut_ptr() as u64, p as u64, n * 4), CUDA_SUCCESS);
-    }
-    out
 }
 
 #[test]
@@ -77,12 +49,12 @@ fn collectives_of_one_rank_copy() {
     let data: Vec<i32> = (0..n as i32).collect();
     let floats: Vec<i32> = data.iter().map(|&v| (v as f32).to_bits() as i32).collect();
     let stream = null_mut();
-    let (src, fsrc) = (upload(&data), upload(&floats));
+    let (src, fsrc) = (upload(&data) as *mut c_void, upload(&floats) as *mut c_void);
     // Each collective into a cleared buffer: of one rank, each is a copy.
     let check = |name: &str, want: &[i32], run: &dyn Fn(*mut c_void)| {
-        let dst = upload(&vec![-1; want.len()]);
+        let dst = upload(&vec![-1; want.len()]) as *mut c_void;
         run(dst);
-        assert_eq!(download(dst, want.len()), want, "{name}");
+        assert_eq!(download::<i32>(dst as u64, want.len()), want, "{name}");
     };
     check("all-reduce", &floats, &|dst| ok!(ncclAllReduce(fsrc, dst, n, FLOAT32, SUM, comm, stream)));
     check("all-gather", &data, &|dst| ok!(ncclAllGather(src, dst, n, INT32, comm, stream)));

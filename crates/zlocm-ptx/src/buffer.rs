@@ -12,7 +12,7 @@
 //! A gfx1250 resource holds a 57-bit base address, a 45-bit `num_records` from bit 57 and the stride at bits
 //! 108-121, as its compiler builds them; ranges are checked as above.
 
-use super::{Access, Ty, access, atomic, mem_access, src32};
+use super::{Access, Ty, access, atomic, coherence, lds_destination, mem_access, src32, type_bytes};
 use crate::{Em, Result, unsupported};
 use zlocm_isa::gfx9::{Format, Inst, Operand};
 
@@ -103,11 +103,7 @@ pub(super) fn buffer(em: &mut Em, i: &Inst) -> Result<()> {
     if !matches!(i.src[0], Operand::V(_)) {
         return unsupported("buffer address");
     }
-    let space = if i.mods.cache & 0b101 != 0 {
-        if i.name.contains("load") { ".acquire.gpu.global" } else { ".release.gpu.global" }
-    } else {
-        ".global"
-    };
+    let space = coherence(i, i.name.contains("load")).map_or(".global".to_string(), |o| format!("{o}.global"));
     let res = resource(em, i)?;
     if i.name.contains("_atomic_") {
         // The data (and the result) register is the instruction's vdata.
@@ -121,11 +117,7 @@ pub(super) fn buffer(em: &mut Em, i: &Inst) -> Result<()> {
     }
     let Some(acc) = access(i.name) else { return unsupported("buffer instruction") };
     let Operand::V(d) = i.dst else { return unsupported("buffer data register") };
-    let size = match acc.ty {
-        "b32" => 4,
-        "u16" | "s16" | "b16" => 2,
-        _ => 1,
-    };
+    let size = type_bytes(acc.ty) as u32;
     let lds = i.mods.flags & 8 != 0;
     if lds && (size != 4 || !acc.load) {
         return unsupported("sub-dword buffer load to LDS");
@@ -133,22 +125,11 @@ pub(super) fn buffer(em: &mut Em, i: &Inst) -> Result<()> {
     for h in 0..em.halves {
         let (a, _, ok) = locate(em, i, &res, h, acc.n, size);
         let e = em.exec(h);
-        let lds_at = lds.then(|| {
-            let t = em.t();
-            em.line(format!(
-                "and.b32 {t}, %s124, 0x3FFFF; add.u32 {t}, {t}, %ldsbase; add.u32 {t}, {t}, {}; mad.lo.u32 {t}, %lane, {}, {t}",
-                i.imm & 0xFFF,
-                4 * acc.n
-            ));
-            if h == 1 {
-                em.line(format!("add.u32 {t}, {t}, {}", 32 * 4 * acc.n));
-            }
-            t
-        });
+        let lds_at = lds.then(|| lds_destination(em, i.imm & 0xFFF, acc.n, h));
         for (c, ok) in ok.iter().enumerate() {
             let (go, out) = (em.p(), em.p());
             em.line(format!("and.pred {go}, {e}, {ok}; and.pred {out}, {e}, !{ok}"));
-            piece(em, acc, space, &a, c, d, h, &go, &out, lds_at.as_deref())?;
+            piece(em, acc, &space, &a, c, d, h, &go, &out, lds_at.as_deref())?;
         }
     }
     Ok(())

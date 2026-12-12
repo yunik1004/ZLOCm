@@ -2,18 +2,11 @@
 //! handle types are CUDA's; `hipMemAllocationProp` has 4 bytes of allocation flags where CUDA has 8, so it is
 //! copied field by field.
 
+use super::conv::{dptr, hip_ptr, location};
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
-use zlocm_cuda::{IpcHandle, MemAccessDesc, MemAllocationProp, MemLocation, MemPoolProps};
+use zlocm_cuda::{IpcHandle, MemAccessDesc, MemAllocationProp, MemPoolProps};
 use zlocm_hip_sys::*;
-
-fn dptr<T>(p: *const T) -> zlocm_cuda::CUdeviceptr {
-    p as usize as zlocm_cuda::CUdeviceptr
-}
-
-fn location(l: hipMemLocation) -> MemLocation {
-    MemLocation { kind: l.type_ as c_int, id: l.id }
-}
 
 fn prop(p: &hipMemAllocationProp) -> MemAllocationProp {
     MemAllocationProp {
@@ -90,7 +83,7 @@ pub unsafe fn hipMemAddressReserve(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAddressReserve)(&mut p, size, alignment, dptr(addr), flags));
-    *ptr = p as usize as *mut c_void;
+    *ptr = hip_ptr(p);
     hipSuccess
 }
 
@@ -313,7 +306,7 @@ pub unsafe fn hipMemPoolImportPointer(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemPoolImportPointer)(&mut p, mem_pool.cast(), export_data.cast()));
-    *dev_ptr = p as usize as *mut c_void;
+    *dev_ptr = hip_ptr(p);
     hipSuccess
 }
 
@@ -327,7 +320,7 @@ pub unsafe fn hipMallocFromPoolAsync(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAllocFromPoolAsync)(&mut p, size, mem_pool.cast(), stream.cast()));
-    *dev_ptr = p as usize as *mut c_void;
+    *dev_ptr = hip_ptr(p);
     hipSuccess
 }
 
@@ -371,7 +364,7 @@ pub unsafe fn hipIpcOpenMemHandle(
     let mut p = 0;
     // hipIpcMemLazyEnablePeerAccess is CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS.
     cu!((d.cuIpcOpenMemHandle_v2)(&mut p, h, flags.max(1)));
-    *devPtr = p as usize as *mut c_void;
+    *devPtr = hip_ptr(p);
     hipSuccess
 }
 

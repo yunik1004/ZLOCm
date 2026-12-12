@@ -1,50 +1,78 @@
 # Development
 
+How the pieces fit is in [ARCHITECTURE.md](ARCHITECTURE.md); the rules every change follows are in
+[AGENTS.md](../AGENTS.md).
+
 ## Requirements
 
-- Rust 1.85 or newer, and a C compiler (`cc`) to link the library.
-- For the CUDA tests: an NVIDIA GPU and driver (`libcuda.so.1`). Without one they pass without testing anything.
+- Rust 1.88 or newer, a C compiler (`cc`), binutils (`nm`, `readelf`) and Python 3.
+- For the GPU tests: an NVIDIA GPU and driver (`libcuda.so.1`). Without one they pass without testing anything.
+- The CUDA toolkit (`/usr/local/cuda`), for cuBLAS and cuBLASLt, `ptxas` (`zlocm check`, `zlocm precompile`),
+  `compute-sanitizer` (`tools/test.sh`) and `libnvptxcompiler_static.a` (`tools/build-ptxcompiler.sh`). Each step
+  that lacks its part is skipped or says so.
 - For running ROCm images: Docker with the NVIDIA container toolkit's CDI devices (`--device nvidia.com/gpu=all`)
-  and a ROCm image. The examples call it `IMAGE` (one with ROCm 7.2.4 and torch 2.11);
-  scripts that need one take it as an argument or from `ZLOCM_IMAGE`.
+  and a ROCm image. The examples call it `IMAGE` (one with ROCm 7.2.4 and torch 2.11); scripts take it as an
+  argument, the generators also from `ZLOCM_IMAGE`.
 
 ## Build
 
 ```
-cargo build                    # every crate
-tools/build-hip.sh             # target/zlocm/libamdhip64.so.7 (release; --debug for a debug build)
-tools/build-blas.sh            # target/zlocm/libhipblas.so.3 and libhipblaslt.so.1
-tools/build-rccl.sh            # target/zlocm/librccl.so.1
-tools/build-ptxcompiler.sh     # target/zlocm/libnvptxcompiler.so (CUDA's static nvPTXCompiler made shared)
+cargo build                            # every crate
+tools/build-hip.sh                     # target/zlocm/libamdhip64.so.7 (release; --debug for a debug build)
+tools/build-blas.sh                    # target/zlocm/libhipblas.so.3 and libhipblaslt.so.1
+tools/build-rccl.sh                    # target/zlocm/librccl.so.1
+tools/build-ptxcompiler.sh             # target/zlocm/libnvptxcompiler.so (CUDA's static nvPTXCompiler made shared)
+cargo build --release -p zlocm-tools   # target/release/zlocm, the command line tool
 ```
 
-These scripts are the only way to get usable libraries: `cargo build` produces the static libraries they link
+The build scripts are the only way to get usable libraries: `cargo build` produces the static libraries they link
 (see "Symbols and versions" in [ARCHITECTURE.md](ARCHITECTURE.md)).
 
 ## Run a ROCm image on zlocm
 
 ```
+tools/run.sh [-v VOLUME | -e VAR[=VALUE]]... IMAGE COMMAND...
 tools/run.sh IMAGE python -c "import torch; print(torch.cuda.get_device_name())"
 ```
 
 `tools/run.sh` builds the libraries and mounts them over every `libamdhip64.so*`, `libhipblas.so*`,
-`libhipblaslt.so*` and `librccl.so*` in the image (ROCm's, torch's and triton's copies). It also mounts the host's cuBLAS and cuBLASLt
-and `tests/` (at `/zlocm/tests`), then runs the command with the GPU.
+`libhipblaslt.so*` and `librccl.so*` in the image (ROCm's, torch's and triton's copies), and `tools/rocminfo` and
+`tools/offload-arch` over the image's (which read the KFD driver a CUDA machine lacks). It also mounts the host's
+cuBLAS and cuBLASLt, NCCL when `ZLOCM_NCCL` names it, nvPTXCompiler when the CUDA toolkit has it, the kernel cache,
+and `tests/` (at `/zlocm/tests`), then runs the command with the GPU. `-v` and `-e` are passed to `docker run`:
+more mounts, and the variables it does not pass on by itself (below).
 
-| variable | values |
-|---|---|
-| `ZLOCM_LOG` | `unimplemented` (default): each unimplemented function once; `trace`: every call; `off` |
-| `ZLOCM_ARCH` | the architecture devices report: `gfx950` (default) or `gfx1250` |
-| `ZLOCM_CACHE` | the directory of compiled kernels (`~/.cache/zlocm` by default, mounted into the container), or `off` |
-| `ZLOCM_NCCL` | the host's libnccl.so.2 that `tools/run.sh` mounts (none by default: then RCCL calls fail, saying so); in the container or on the host, the NCCL librccl loads (else the `nvidia-nccl` wheel beside torch, else the loader's path) |
-| `ZLOCM_GLOBAL_LDS` | `1`: every kernel's LDS in global memory, as a kernel needing more than a block can have runs (for tests) |
-| `ZLOCM_MODEL` | for `tools/test.sh --image`: a Hugging Face model's directory sglang decodes with (Qwen2.5-0.5B-Instruct) |
-| `ZLOCM_COMPILE_THREADS` | threads compiling a kernel's functions at once (nvPTXCompiler), the cores up to 8 by default |
-| `ZLOCM_CUBLAS`, `ZLOCM_CUBLASLT` | the host's libcublas and libcublasLt that `tools/run.sh` mounts (from `/usr/local/cuda/lib64` by default); in the container, the paths libhipblas and libhipblaslt load |
+## Environment variables
 
-A kernel whose compilation takes more than 10 seconds says so on stderr (`zlocm: kernel ...: ... compiled by CUDA
-in ... s (cached)`); the next process loads it from the cache. Delete the directory to empty it; entries of old
-translations are not removed by themselves.
+| variable | read by | values |
+|---|---|---|
+| `ZLOCM_LOG` | every library | `unimplemented` (default): each unimplemented function and each warning once; `trace`: every call and every failure; `off` |
+| `ZLOCM_ARCH` | libamdhip64, libhipblaslt, `tools/rocminfo`, `tools/offload-arch`, `zlocm` | the architecture devices report and `zlocm` translates for: `gfx950` (default) or `gfx1250` |
+| `ZLOCM_CACHE` | libamdhip64, `zlocm precompile`; `tools/run.sh` | the directory of compiled kernels (`$XDG_CACHE_HOME/zlocm`, else `~/.cache/zlocm`), or `off`; for `tools/run.sh`, the host directory to mount (`~/.cache/zlocm` by default) |
+| `ZLOCM_PTXCOMPILER` | libamdhip64 | `libnvptxcompiler.so`: kernels with large functions compile in parts (`tools/run.sh` mounts it) |
+| `ZLOCM_COMPILE_THREADS` | libamdhip64 | threads compiling a kernel's parts at once: the cores up to 8 by default |
+| `ZLOCM_GLOBAL_LDS` | libamdhip64 | `1`: every kernel's LDS in global memory, the way a kernel that needs more LDS than a block can have runs (for tests) |
+| `ZLOCM_SPLIT_BYTES` | libamdhip64, `zlocm` | PTX of a kernel's functions above which it is made in parts (4 MiB; the tests set 0) |
+| `ZLOCM_RUN_LINES` | libamdhip64, `zlocm` | lines of PTX above which code is cut in pieces (16,000; the tests set 7) |
+| `ZLOCM_DUMP` | libamdhip64 | a directory to write each code object and each kernel's PTX to (in `tools/run.sh`, a host directory) |
+| `ZLOCM_TRACE` | libamdhip64, `zlocm` | `[KERNEL_PART@]PC:REG,REG;...`: registers printed before instructions (see Kernels) |
+| `ZLOCM_CUBLAS`, `ZLOCM_CUBLASLT` | libhipblas, libhipblaslt; `tools/run.sh` | the libcublas and libcublasLt to load; for `tools/run.sh`, the host's to mount (`/usr/local/cuda/lib64` by default) |
+| `ZLOCM_NCCL` | librccl; `tools/run.sh`, `tools/test.sh` | the libnccl.so.2 to load (else the `nvidia-nccl` wheel beside torch, else the loader's path); for the scripts, the host's to mount (none by default: then RCCL calls fail, saying so) |
+| `ZLOCM_IMAGE` | `tools/bindgen.sh`, `tools/gen-isa.sh`, `tests/data/build.sh` | the ROCm image, where none is given |
+| `ZLOCM_DOCKER_ARGS` | `tools/run.sh` | more `docker run` arguments |
+| `ZLOCM_MODEL` | `tools/test.sh --image` | a Hugging Face model's directory sglang decodes with (Qwen2.5-0.5B-Instruct) |
+| `ZLOCM_FAULT_TESTS` | the tests | `1`: also run the trap test, which faults the GPU (on a GPU nothing else uses) |
+| `ZLOCM_THREADS` | `zlocm coverage`, `check`, `precompile` | threads to work on (one per core by default) |
+| `ZLOCM_VERBOSE` | `zlocm coverage`, `check` | print failing kernels and where translation time goes |
+| `ZLOCM_PTXAS_MIB` | `zlocm check`, `precompile` | memory ptxas runs may use together (three quarters of the available by default) |
+| `ZLOCM_SM`, `ZLOCM_MAX_KIB`, `ZLOCM_LIST_ONLY` | `zlocm precompile` | target (86 by default); leave out larger functions; only list those left to compile, writing their PTX to a directory |
+
+`tools/run.sh` passes on `ZLOCM_LOG`, `ZLOCM_ARCH`, `ZLOCM_TRACE`, `ZLOCM_CACHE`, `ZLOCM_DUMP` and the libraries it
+mounts; any other variable needs `-e` (`tools/run.sh -e ZLOCM_GLOBAL_LDS=1 IMAGE ...`).
+
+A kernel whose compilation takes 10 seconds or more says so on stderr (`zlocm: kernel ...: translated in ... s, ... PTX
+lines compiled by CUDA in ... s (cached)`); the next process loads it from the cache. Delete the directory to empty it;
+entries of old translations are not removed by themselves.
 
 ## Find what to implement next
 
@@ -55,23 +83,41 @@ To see everything a workload calls:
 ZLOCM_LOG=trace tools/run.sh IMAGE python script.py 2>&1 | grep '^zlocm:' | sort | uniq -c | sort -rn
 ```
 
-## Implement a HIP function
+## Implement a function
+
+### HIP
 
 1. Print its generated signature: `tools/sig.py hipFoo`.
 2. Write `hipFoo(...)` with that signature in the module of its area under `crates/zlocm-hip/src/imp/` (`device`,
-   `context`, `memory`, `stream`, ...). A pointer to one value that must not be null (an output, or a struct read)
-   is taken as `Option<&mut T>` / `Option<&T>` (`entry::FromC` converts it): `let Some(p) = p else { return
-   hipErrorInvalidValue };`, then plain reads and writes. Without raw pointer or handle arguments left, it is a
-   `pub fn`; otherwise `pub unsafe fn`. Use the helpers in `imp/ctx.rs`:
-   `ctx::bind()` for the driver with the current device's context made current, `cu!` for a CUDA call whose
-   error is returned, `tri!` for a `Result<_, hipError_t>`.
+   `memory`, `stream`, `graph`, `launch`, ...). A pointer to one value that must not be null (an output, or a
+   struct read) is taken as `Option<&mut T>` / `Option<&T>` (`entry::FromC` converts it): `let Some(p) = p else {
+   return hipErrorInvalidValue };`, then plain reads and writes. Without raw pointer or handle arguments left, it
+   is a `pub fn`; otherwise `pub unsafe fn`. Use the helpers in `imp/ctx.rs` (`ctx::bind()` for the driver with
+   the current device's context made current, `cu!` for a CUDA call whose error is returned, `tri!` for a
+   `Result<_, hipError_t>`) and `imp/conv.rs` (pointers, streams, memory locations).
 3. Add the name to the list in `crates/zlocm-hip/src/lib.rs`: `tools/implement.py hipFoo`. The macro fails to
    compile if the name is not an exported declaration, and if the signatures differ (beyond those Options).
-4. Add a test to `tests/integration/hip_cuda.rs`, or to `tests/unit/zlocm-hip/` when no GPU is involved.
-5. A CUDA driver function not yet loaded goes into the `driver!` list in `crates/zlocm-cuda/src/lib.rs`, with
-   its exported symbol name (`cuMemAlloc_v2`, not the header's `cuMemAlloc`).
+4. Add a test: GPU behaviour in `tests/integration/hip_cuda.rs` (plain API) or `hip_runtime.rs` (copies, managed
+   and virtual memory, pools, streams, graphs, cooperative launches), or `tests/unit/zlocm-hip/` when no GPU is
+   involved.
+5. A CUDA driver function not yet loaded goes into the `driver!` list in `crates/zlocm-cuda/src/lib.rs`, with its
+   exported symbol name (`cuMemAlloc_v2`, not the header's `cuMemAlloc`).
 
 Exports no header declares are written by hand in `crates/zlocm-hip/src/extra.rs`.
+
+### hipBLAS and hipBLASLt
+
+hipBLAS functions that forward to cuBLAS are generated (see Regenerate); a function the generator cannot pair is
+written by hand in `crates/zlocm-blas/src/hipblas.rs` or `more.rs`, which the generator then leaves out. A hipBLASLt
+function is written in `hipblaslt.rs` with the generated signature and listed in `blas_entry_points!`
+(`crates/zlocm-blas/src/lib.rs`); a `hipblaslt_ext` C++ function is written in `ext.rs` under its mangled name,
+listed in the macro's last list. Tests go to `tests/integration/blas.rs` or `blaslt.rs`.
+
+### RCCL
+
+`crates/zlocm-rccl/exports-rccl.txt` (written by hand) lists librccl's exports; each is defined in
+`crates/zlocm-rccl/src/lib.rs`, most as `forward!` to NCCL's function of the same name. Tests go to
+`tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
 
 ## Without Docker
 
@@ -79,26 +125,25 @@ A Python environment with a ROCm torch wheel runs on zlocm too, with no ROCm ins
 
 ```
 uv venv VENV && uv pip install --python VENV/bin/python --index-url https://download.pytorch.org/whl/rocm7.2 torch
-tools/check-compat.sh VENV       # every symbol its ROCm libraries export, zlocm's builds of them do
+tools/check-compat.sh VENV       # every API symbol its ROCm libraries export, zlocm's builds of them do
 tools/install-host.sh VENV       # each of them moved to <file>.rocm and linked to zlocm's build
 export ZLOCM_PTXCOMPILER=...     # the path install-host.sh prints
 uv pip install --python VENV/bin/python nvidia-nccl-cu13    # NCCL, for torch.distributed
 VENV/bin/python tests/image/torch_ops.py
 ```
 
-Links, not `LD_LIBRARY_PATH` or `LD_PRELOAD`: torch finds its bundled copies through its RPATH first, and the
-loader would then load two. `tools/install-host.sh --undo VENV` puts ROCm's back. Checked so: torch 2.10 (ROCm 7.0),
-2.13 (7.1) and 2.14.1 (7.2). ROCm 6 is out of reach: its runtime and libraries predate gfx950.
+Links, not `LD_LIBRARY_PATH` or `LD_PRELOAD`: torch finds its bundled copies through its RPATH first, and the loader
+would then load two. `tools/install-host.sh --undo VENV` puts ROCm's back. Checked with torch 2.10 (ROCm 7.0), 2.13
+(7.1) and 2.14.1 (7.2). ROCm 6 is out of reach: its runtime and libraries predate gfx950.
 
 ## Kernels
 
 ```
-target/release/zlocm ptx FILE KERNEL [SM]     # the PTX of one gfx950 kernel in FILE (code object or binary)
+target/release/zlocm ptx FILE KERNEL [SM]     # the PTX of one kernel in FILE (code object or binary), for ZLOCM_ARCH
 target/release/zlocm coverage FILE...         # how many kernels translate, and why the others do not
 target/release/zlocm check FILE...            # coverage, plus each translation assembled by ptxas
 target/release/zlocm precompile FILE...       # compile the shared functions of FILE's kernels into the cache
-tools/gen-isa.sh [IMAGE]                      # regenerate the gfx950 opcode tables from the image's llvm-mc
-tests/data/build.sh [IMAGE]                   # recompile tests/data/kernels/*.hip with the image's hipcc
+target/release/zlocm extract OUT LIST         # the code objects of the files in LIST, once each, by content hash
 ```
 
 `zlocm coverage` translates on every core (`ZLOCM_THREADS` to limit it: a whole library needs about 2 GB of memory
@@ -106,21 +151,21 @@ per thread) and writes nothing. Over a whole library it runs inside the image (m
 copy of the library. `ZLOCM_VERBOSE=1` prints each failing kernel's name, and where translation time goes (a
 histogram and the slowest kernels, with their PTX size).
 
-`zlocm precompile` fills `~/.cache/zlocm` with the functions that kernels compile apart (torch's dtype-casting
-functions: about 600 MB for libtorch_hip.so, a few minutes of ptxas each), so that no process pays for them. It
-needs as much memory as ptxas does: run it in a memory-capped scope. `ZLOCM_MAX_KIB` leaves out larger functions;
-`ZLOCM_LIST_ONLY=DIR` lists those left to compile and writes their PTX to DIR.
+`zlocm precompile` fills the kernel cache (`ZLOCM_CACHE`) with the functions that kernels compile apart (torch's
+dtype-casting functions: about 600 MB for libtorch_hip.so, a few minutes of ptxas each), so that no process pays for
+them. It needs as much memory as ptxas does: run it in a memory-capped scope.
 
-Functions and kernels over 16,000 lines of PTX are cut into pieces (`ZLOCM_RUN_LINES` sets the length). After
-changing the translation, `cargo test -p zlocm-ptx` checks that every test kernel cut in pieces of 7 and 40 lines is
-the uncut code once the pieces are put back, and `tools/test.sh` runs the kernel tests with pieces of 7 lines. Run
-new kernel code on the GPU under `compute-sanitizer --tool memcheck` first (`ZLOCM_CACHE=off`): it reports a bad
-access as an error instead of faulting the GPU.
+Functions and kernels over 16,000 lines of PTX are cut into pieces. After changing the translation, `cargo test -p
+zlocm-ptx` checks that every test kernel cut in pieces of 7 and 40 lines is the uncut code once the pieces are put
+back, and `tools/test.sh` runs the kernel tests with pieces of 7 lines. Run new kernel code on the GPU under
+`compute-sanitizer --tool memcheck` first (`ZLOCM_CACHE=off`): it reports a bad access as an error instead of
+faulting the GPU.
 
 Debugging a kernel that runs but computes the wrong thing, in `tools/run.sh`:
 
-- `ZLOCM_DUMP=DIR` writes each code object (`<hash>.co`) and each kernel's PTX (`<hash>-<name prefix>-<name hash>.ptx`, the full
-  name on its first line). Disassemble with the image's `llvm-objdump -d`.
+- `ZLOCM_DUMP=DIR` writes each code object (`<hash>.co`) and each kernel's PTX (`<hash>-<name prefix>-<name hash>.ptx`,
+  `-global-lds` before `.ptx` for a translation with LDS in global memory; the full name on its first line). Disassemble
+  with the image's `llvm-objdump -d`.
 - `ZLOCM_TRACE='[KERNEL_PART@]PC:REG,REG;...'` prints the registers (`v<n>`, `s<n>`, `exec`, `vcc`) of every
   active lane before the instruction at code-object address `PC` (hex, as `llvm-objdump` shows it).
 - `ZLOCM_DOCKER_ARGS="-v /usr/local/cuda:/usr/local/cuda:ro"` lets the container run the host's
@@ -128,44 +173,44 @@ Debugging a kernel that runs but computes the wrong thing, in `tools/run.sh`:
 - A feature kernel in `tests/data/kernels/features.hip` with its test in `tests/integration/hip_features.rs`
   reproduces an instruction group in isolation.
 
-## Regenerate the bindings
+## Regenerate
 
-```
-tools/bindgen.sh [IMAGE]
-```
+Generated files are never edited by hand; rerun their generator.
 
-rewrites `src/hip.rs` and `exports.txt` of `crates/zlocm-hip-sys`, and `src/blas.rs` and the two export lists of
-`crates/zlocm-blas-sys`, from the image's ROCm. All are generated: do not edit them by hand. After a ROCm upgrade,
-check what changed in the export lists.
+| command | rewrites | from |
+|---|---|---|
+| `tools/bindgen.sh [IMAGE]` | `crates/zlocm-hip-sys`: `src/hip.rs`, `exports.txt`, `api-names.txt`; `crates/zlocm-blas-sys`: `src/blas.rs`, `exports-hipblas.txt`, `exports-hipblaslt.txt` | the image's ROCm headers and libraries |
+| `tools/gen-hipblas.py` | `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of `blas_entry_points!` | `blas.rs` and the CUDA toolkit's `cublas_api.h` |
+| `tools/gen-isa.sh [IMAGE]` | the gfx950 and gfx1250 opcode tables, `crates/zlocm-isa/src/tables/` | every opcode disassembled by the image's `llvm-mc` |
+| `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s` | `tests/data/kernels/*.hip`, with the image's hipcc |
 
-hipBLAS functions that forward to cuBLAS are generated: `tools/gen-hipblas.py` reads `blas.rs` and the CUDA
-toolkit's `cublas_api.h` and rewrites `crates/zlocm-blas/src/forward.rs` and the `hipblas` list of
-`blas_entry_points!` in `crates/zlocm-blas/src/lib.rs`. Do not edit `forward.rs`; a function the script cannot pair
-is written by hand in `hipblas.rs` or `more.rs` (which it then leaves out). A hipBLASLt function is written in
-`crates/zlocm-blas/src/hipblaslt.rs` with the generated signature and listed in its `blas_entry_points!`; a
-`hipblaslt_ext` C++ function is written in `ext.rs` under its mangled name, listed in the macro's last list.
+After a ROCm upgrade, check what changed in the export lists.
 
 ## Tests
 
 ```
-tools/test.sh                          # fmt, clippy -D warnings, unit + CUDA tests, export check
-tools/test.sh --image IMAGE            # also the torch tests and tests/image/hipblaslt_ext.cpp in IMAGE
+tools/test.sh                               # everything that needs no image
+tools/test.sh --image IMAGE                 # also the tests in a ROCm image
+ZLOCM_FAULT_TESTS=1 tools/test.sh           # also the trap test, on a GPU nothing else uses
 ```
 
-| where | what | needs |
-|---|---|---|
-| `tests/unit/<crate>/` | unit tests, each compiled as its module's `tests` module: profiles, bundle parsing, entry semantics, registration, error names | nothing |
-| `tests/integration/hip_cuda.rs` | the HIP API on this machine's CUDA driver: properties, copies, streams, events, pointers | NVIDIA GPU (else skipped) |
-| `tests/integration/hip_kernels.rs`, `hip_features.rs`, `hip_trap.rs` | hipcc-compiled kernels (`tests/data`) translated and run, against the CPU: indexing, divergence, shuffles, DPP, packed math, division, LDS atomics, occupancy, traps (`hip_trap.rs` faults the GPU, so it runs only with `ZLOCM_FAULT_TESTS=1`) | NVIDIA GPU (else skipped) |
-| `tests/integration/hip_matrix.rs` | gfx950 kernels (`tests/data/kernels/matrix.hip`) against the CPU: 24 MFMA forms and a chain, buffer loads / stores / atomics, integer dot products, lane swaps, transposing LDS reads, bf16 packing, LDS bounds, kernel subroutines, disabled buffers, large argument blocks | NVIDIA GPU (else skipped) |
-| `tests/integration/blas.rs` | zlocm's hipBLAS on this machine's cuBLAS against the CPU: double and complex GEMM, half-precision strided batched GemmEx, trsm, batched LU solve, handles and statuses, forwarded and looped batched functions, LAPACK-style functions, triangular inverses, half dots, math modes | NVIDIA GPU and cuBLAS (else skipped) |
-| `tests/integration/blaslt.rs` | zlocm's hipBLASLt on this machine's cuBLASLt against the CPU: fp32 with a transpose, bf16 strided batches with a bias epilogue, attribute conversions, matrix transforms, the extension operations | NVIDIA GPU and cuBLASLt (else skipped) |
-| `tests/image/check_exports.sh` | the linked libraries' symbols (and libamdhip64's versions) against their export lists | `cc`, binutils |
-| `tests/image/torch_smoke.py` | torch in a ROCm image: device discovery, host <-> device copies | Docker, GPU, image |
-| `tests/image/torch_ops.py` | torch operations on translated kernels, hipBLASLt and hipBLAS against the CPU | Docker, GPU, image |
-| `tests/image/hipblaslt_ext.cpp` | hipblaslt_ext's C++ API built against the image's header: Gemm, GroupedGemm with device arguments, algorithm functions, moves, deletion through the base class | Docker, GPU, image |
+`tools/test.sh` runs, stopping at the first failure:
 
-Layout and how to add a test file: [tests/README.md](../tests/README.md).
+1. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`;
+2. with an NVIDIA GPU, zlocm-hip's and zlocm-blas's tests under `compute-sanitizer --tool memcheck` (not the trap
+   test; not RCCL's, as NCCL makes CUDA calls that fail by design);
+3. every crate's tests (`cargo test`);
+4. zlocm-hip's kernel, feature, runtime and trap tests as gfx1250;
+5. the kernel tests again: with every function compiled apart by nvPTXCompiler (`ZLOCM_SPLIT_BYTES=0`, when the
+   CUDA toolkit has it; gfx950), then cut in pieces of 7 lines and with LDS in global memory, on both
+   architectures (the matrix tests on gfx950 only);
+6. `tests/image/check_exports.sh`: the linked libraries' symbols (and libamdhip64's versions);
+7. with `--image`: in the image, torch (smoke, operations, every OpInfo operator: hours the first time, while
+   their kernels compile into the cache; results in `target/opinfo.jsonl`), Triton, torch.compile, aiter's
+   kernels (its modules kept in `target/aiter-jit`), `hipblaslt_ext`'s C++ API and `hipLink` as gfx950 and
+   gfx1250; torch.distributed when `ZLOCM_NCCL` is set and sglang's decode when `ZLOCM_MODEL` is.
+
+What each test file covers and how to add one: [tests/README.md](../tests/README.md).
 
 ## Working with images
 

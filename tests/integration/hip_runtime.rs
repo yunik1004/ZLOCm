@@ -9,39 +9,56 @@ mod common;
 use amdhip64::{
     hipArrayGetInfo, hipCreateChannelDesc, hipDeviceGetByPCIBusId, hipDeviceGetCacheConfig, hipDeviceGetDefaultMemPool,
     hipDeviceGetLimit, hipDeviceGetPCIBusId, hipDeviceSetLimit, hipDeviceSynchronize, hipDrvGetErrorName,
-    hipDrvLaunchKernelEx, hipFree, hipFreeArray, hipFreeAsync, hipFuncGetAttribute, hipGetLastError, hipGetProcAddress,
+    hipDrvGraphMemcpyNodeGetParams, hipDrvGraphMemcpyNodeSetParams, hipDrvLaunchKernelEx, hipFree, hipFreeArray,
+    hipFreeAsync, hipFuncGetAttribute, hipGetDriverEntryPoint, hipGetLastError, hipGetProcAddress,
     hipGetStreamDeviceId, hipGraphAddHostNode, hipGraphAddKernelNode, hipGraphAddMemcpyNode1D, hipGraphAddMemsetNode,
     hipGraphClone, hipGraphCreate, hipGraphDestroy, hipGraphExecDestroy, hipGraphGetNodes, hipGraphGetRootNodes,
     hipGraphInstantiate, hipGraphInstantiateWithFlags, hipGraphKernelNodeGetParams, hipGraphLaunch,
-    hipGraphNodeFindInClone, hipGraphNodeGetDependencies, hipGraphNodeGetType, hipKernelNameRef, hipLaunchHostFunc,
-    hipMalloc3D, hipMallocArray, hipMallocFromPoolAsync, hipMallocManaged, hipMallocPitch, hipMemAddressFree,
-    hipMemAddressReserve, hipMemAdvise, hipMemCreate, hipMemGetAccess, hipMemGetAddressRange,
-    hipMemGetAllocationGranularity, hipMemGetAllocationPropertiesFromHandle, hipMemMap, hipMemPoolCreate,
-    hipMemPoolDestroy, hipMemPoolGetAttribute, hipMemPoolSetAttribute, hipMemPoolTrimTo, hipMemPrefetchAsync,
-    hipMemRangeGetAttribute, hipMemRelease, hipMemSetAccess, hipMemUnmap, hipMemcpy, hipMemcpy2D, hipMemcpy2DAsync,
-    hipMemcpy2DFromArray, hipMemcpy2DToArray, hipMemcpy3D, hipMemcpyAsync, hipMemcpyFromArray, hipMemset2D,
-    hipMemset3D, hipMemsetAsync, hipMemsetD32, hipMemsetD32Async, hipModuleLaunchCooperativeKernel,
-    hipModuleLaunchKernel, hipPointerGetAttribute, hipStreamBeginCapture, hipStreamCreate, hipStreamCreateWithFlags,
-    hipStreamDestroy, hipStreamEndCapture, hipStreamGetId, hipStreamIsCapturing, hipStreamSynchronize,
-    hipStreamWaitValue32, hipStreamWriteValue32, hipStreamWriteValue64,
+    hipGraphMemcpyNodeGetParams, hipGraphNodeFindInClone, hipGraphNodeGetDependencies, hipGraphNodeGetType,
+    hipHostFree, hipHostMalloc, hipKernelNameRef, hipLaunchHostFunc, hipMalloc3D, hipMallocArray,
+    hipMallocFromPoolAsync, hipMallocManaged, hipMallocPitch, hipMemAddressFree, hipMemAddressReserve, hipMemAdvise,
+    hipMemCreate, hipMemGetAccess, hipMemGetAddressRange, hipMemGetAllocationGranularity,
+    hipMemGetAllocationPropertiesFromHandle, hipMemMap, hipMemPoolCreate, hipMemPoolDestroy, hipMemPoolGetAttribute,
+    hipMemPoolSetAttribute, hipMemPoolTrimTo, hipMemPrefetchAsync, hipMemRangeGetAttribute, hipMemRelease,
+    hipMemSetAccess, hipMemUnmap, hipMemcpy, hipMemcpy2D, hipMemcpy2DAsync, hipMemcpy2DFromArray, hipMemcpy2DToArray,
+    hipMemcpy3D, hipMemcpyAsync, hipMemcpyFromArray, hipMemset2D, hipMemset3D, hipMemsetAsync, hipMemsetD32,
+    hipMemsetD32Async, hipModuleGetFunction, hipModuleGetFunctionCount, hipModuleGetGlobal,
+    hipModuleLaunchCooperativeKernel, hipModuleLaunchCooperativeKernelMultiDevice, hipModuleLaunchKernel,
+    hipModuleLoadData, hipModuleUnload, hipPointerGetAttribute, hipPointerGetAttributes, hipStreamBeginCapture,
+    hipStreamCreate, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture, hipStreamGetId,
+    hipStreamIsCapturing, hipStreamSynchronize, hipStreamWaitValue32, hipStreamWriteValue32, hipStreamWriteValue64,
 };
 use common::*;
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::RwLock;
-
-/// Held shared by every test, and exclusively by the one that captures a stream: work the capture cannot take in
-/// (another thread's device synchronization, as CUDA and HIP rule) must not run while it captures.
-static CAPTURE: RwLock<()> = RwLock::new(());
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zlocm_hip_sys::*;
+
+/// Held shared by every test, and exclusively by the ones other work must not overlap: the one that captures a
+/// stream (another thread's device synchronization, which the capture cannot take in, as CUDA and HIP rule), the
+/// ones that look at freed addresses or hold streams back, and the one that reads managed memory's read-mostly
+/// advice back (CUDA reports it unset while another thread allocates and frees managed memory).
+static LOCK: RwLock<()> = RwLock::new(());
+
+/// `LOCK` held shared.
+fn lock() -> RwLockReadGuard<'static, ()> {
+    LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LOCK` held shared, or `None` without a device (the test returns, passing).
+fn shared() -> Option<RwLockReadGuard<'static, ()>> {
+    have_device().then(lock)
+}
+
+/// `LOCK` held exclusively, or `None` without a device (the test returns, passing).
+fn exclusive() -> Option<RwLockWriteGuard<'static, ()>> {
+    have_device().then(|| LOCK.write().unwrap_or_else(|e| e.into_inner()))
+}
 
 #[test]
 fn pitched_2d_copies_keep_rows_apart() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let (w, h) = (100usize, 7usize);
     let host: Vec<u8> = (0..w * h).map(|i| (i * 7 % 251) as u8).collect();
     let (mut dev, mut pitch) = (null_mut(), 0usize);
@@ -66,10 +83,7 @@ fn pitched_2d_copies_keep_rows_apart() {
 
 #[test]
 fn three_dimensional_copy_and_fill() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let e = hipExtent { width: 16, height: 4, depth: 3 };
     let mut p = hipPitchedPtr::default();
     ok!(hipMalloc3D(&mut p, e));
@@ -101,10 +115,7 @@ fn three_dimensional_copy_and_fill() {
 
 #[test]
 fn arrays_round_trip() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let desc = unsafe { hipCreateChannelDesc(32, 0, 0, 0, hipChannelFormatKindFloat) };
     let mut a: hipArray_t = null_mut();
     ok!(hipMallocArray(&mut a, &desc, 8, 4, 0));
@@ -125,10 +136,7 @@ fn arrays_round_trip() {
 
 #[test]
 fn managed_memory_is_reachable_from_both_sides() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = exclusive() else { return };
     let mut m: *mut c_void = null_mut();
     ok!(hipMallocManaged(&mut m, 4096, hipMemAttachGlobal));
     let s = unsafe { std::slice::from_raw_parts_mut(m.cast::<u32>(), 1024) };
@@ -155,10 +163,7 @@ fn managed_memory_is_reachable_from_both_sides() {
 
 #[test]
 fn virtual_memory_maps_a_physical_allocation() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let prop = hipMemAllocationProp {
         type_: hipMemAllocationTypePinned,
         location: hipMemLocation { type_: hipMemLocationTypeDevice, id: 0 },
@@ -191,10 +196,7 @@ fn virtual_memory_maps_a_physical_allocation() {
 
 #[test]
 fn pool_allocations_follow_the_stream() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let props = hipMemPoolProps {
         allocType: hipMemAllocationTypePinned,
         location: hipMemLocation { type_: hipMemLocationTypeDevice, id: 0 },
@@ -233,10 +235,7 @@ unsafe extern "C" fn count_call(data: *mut c_void) {
 
 #[test]
 fn stream_host_functions_and_memory_operations() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let mut stream: hipStream_t = null_mut();
     ok!(hipStreamCreate(&mut stream));
     let flag = upload(&[0u32; 2]);
@@ -263,10 +262,7 @@ fn stream_host_functions_and_memory_operations() {
 
 #[test]
 fn captured_work_replays_as_a_graph() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.write().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = exclusive() else { return };
     let n = 256i32;
     let mut stream: hipStream_t = null_mut();
     ok!(hipStreamCreateWithFlags(&mut stream, 1));
@@ -302,10 +298,7 @@ fn captured_work_replays_as_a_graph() {
 
 #[test]
 fn explicit_graph_of_kernel_copy_fill_and_host_nodes() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let n = 1000i32;
     let host: Vec<f32> = (0..n).map(|i| i as f32).collect();
     let (mut out, mut inp, mut n_) = (upload(&vec![0f32; 1000]), upload(&vec![0f32; 1000]), n);
@@ -380,10 +373,7 @@ fn explicit_graph_of_kernel_copy_fill_and_host_nodes() {
 
 #[test]
 fn cooperative_launch_synchronizes_the_grid() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let f = function_in(cooperative(), "grid_total");
     let blocks = 32u32;
     let (mut counter, mut out) = (upload(&[0i32]), upload(&vec![0i32; 32 * 64]));
@@ -398,10 +388,7 @@ fn cooperative_launch_synchronizes_the_grid() {
 
 #[test]
 fn function_queries() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let f = function("saxpy");
     let name = unsafe { CStr::from_ptr(hipKernelNameRef(f)) };
     assert_eq!(name.to_str().unwrap(), "saxpy");
@@ -438,10 +425,7 @@ fn function_queries() {
 
 #[test]
 fn peer_and_limit_queries() {
-    if !have_device() {
-        return;
-    }
-    let _guard = CAPTURE.read().unwrap_or_else(|e| e.into_inner());
+    let Some(_guard) = shared() else { return };
     let mut stack = 0;
     ok!(hipDeviceGetLimit(&mut stack, hipLimitStackSize));
     assert!(stack > 0);
@@ -460,6 +444,7 @@ fn peer_and_limit_queries() {
 
 #[test]
 fn api_names_of_tracing_ids() {
+    let _guard = lock();
     let name = |id| unsafe { std::ffi::CStr::from_ptr(hipApiName(id)) }.to_str().unwrap();
     assert_eq!(name(3), "hipArray3DCreate");
     assert_eq!(name(449), "hipOccupancyAvailableDynamicSMemPerBlock");
@@ -469,9 +454,7 @@ fn api_names_of_tracing_ids() {
 
 #[test]
 fn textures_are_not_supported_as_on_amd() {
-    if !have_device() {
-        return;
-    }
+    let Some(_guard) = shared() else { return };
     let mut v = -1;
     assert_eq!(unsafe { hipDeviceGetAttribute(&mut v, hipDeviceAttributeImageSupport, 0) }, hipSuccess);
     assert_eq!(v, 0);
@@ -488,9 +471,7 @@ fn textures_are_not_supported_as_on_amd() {
 /// `hipErrorInvalidValue` for the ones AMD's runtime does not answer either.
 #[test]
 fn device_attributes_answer_as_amd() {
-    if !have_device() {
-        return;
-    }
+    let Some(_guard) = shared() else { return };
     let get = |a: hipDeviceAttribute_t| {
         let mut v = -7;
         let r = unsafe { amdhip64::hipDeviceGetAttribute(&mut v, a, 0) };
@@ -550,9 +531,7 @@ fn device_attributes_answer_as_amd() {
 /// Fine-grained memory is reachable from the host as soon as the device's writes are done.
 #[test]
 fn fine_grained_memory_is_host_coherent() {
-    if !have_device() {
-        return;
-    }
+    let Some(_guard) = shared() else { return };
     for flags in [hipDeviceMallocFinegrained, hipMallocSignalMemory, hipDeviceMallocUncached] {
         let mut p = null_mut();
         assert_eq!(unsafe { amdhip64::hipExtMallocWithFlags(&mut p, 64 * 4, flags) }, hipSuccess);
@@ -564,4 +543,234 @@ fn fine_grained_memory_is_host_coherent() {
     }
     let mut p = null_mut();
     assert_eq!(unsafe { amdhip64::hipExtMallocWithFlags(&mut p, 64, 0x100) }, hipErrorInvalidValue);
+}
+
+/// Unloading a module frees its device copy and makes its handles invalid, while a launch made before still runs
+/// to its end; a null or unloaded module handle is `hipErrorInvalidResourceHandle` everywhere, as CUDA's
+/// `CUDA_ERROR_INVALID_HANDLE`.
+#[test]
+fn unloading_a_module_frees_it() {
+    // Exclusively: no other test may be given the freed addresses meanwhile.
+    let Some(_guard) = exclusive() else { return };
+    let image: &'static [u8] = Box::leak(basic().to_vec().into_boxed_slice());
+    let (mut m, mut f): (hipModule_t, hipFunction_t) = (null_mut(), null_mut());
+    ok!(hipModuleLoadData(&mut m, image.as_ptr().cast()));
+    ok!(hipModuleGetFunction(&mut f, m, c"add_one".as_ptr()));
+    let mut count = 0;
+    ok!(hipModuleGetFunctionCount(&mut count, m));
+    assert!(count > 1);
+    let n = 1 << 20;
+    let (mut out, mut inp, mut n_) = (upload(&vec![0f32; n]), upload(&vec![2f32; n]), n as i32);
+    let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n_)];
+    let launch = |args: &mut [*mut c_void]| unsafe {
+        hipModuleLaunchKernel(f, n as u32 / 256, 1, 1, 256, 1, 1, 0, null_mut(), args.as_mut_ptr(), null_mut())
+    };
+    assert_eq!(launch(&mut args), hipSuccess);
+    // A second kernel of the module, launched too: the unload waits for both.
+    let mut saxpy = null_mut();
+    ok!(hipModuleGetFunction(&mut saxpy, m, c"saxpy".as_ptr()));
+    let (mut a, mut x, mut y, mut n2) = (2f32, upload(&vec![1f32; n]), upload(&vec![1f32; n]), n as i32);
+    let mut saxpy_args = [arg(&mut a), arg(&mut x), arg(&mut y), arg(&mut n2)];
+    ok!(hipModuleLaunchKernel(
+        saxpy,
+        n as u32 / 256,
+        1,
+        1,
+        256,
+        1,
+        1,
+        0,
+        null_mut(),
+        saxpy_args.as_mut_ptr(),
+        null_mut()
+    ));
+    // The kernel descriptor is a symbol of the code object, in its device copy.
+    let (mut code, mut size) = (null_mut(), 0);
+    ok!(hipModuleGetGlobal(&mut code, &mut size, m, c"add_one.kd".as_ptr()));
+    let memory_type = |p: *mut c_void| {
+        let mut a = hipPointerAttribute_t::default();
+        ok!(hipPointerGetAttributes(&mut a, p));
+        a.type_
+    };
+    assert_eq!(memory_type(code), hipMemoryTypeDevice);
+    ok!(hipModuleUnload(m));
+    ok!(hipDeviceSynchronize());
+    let got: Vec<f32> = download(out, n);
+    assert!(got.iter().all(|&v| v == 3.0), "the launch before the unload ran: {:?}", &got[..4]);
+    let got: Vec<f32> = download(y, n);
+    assert!(got.iter().all(|&v| v == 3.0), "the other launch before the unload ran: {:?}", &got[..4]);
+    ok!(hipFree(x));
+    assert_eq!(memory_type(code), hipMemoryTypeUnregistered, "the device copy is freed");
+    assert_eq!(launch(&mut args), hipErrorInvalidResourceHandle);
+    let mut g = null_mut();
+    assert_eq!(unsafe { hipModuleGetFunction(&mut g, m, c"add_one".as_ptr()) }, hipErrorInvalidResourceHandle);
+    assert_eq!(unsafe { hipModuleGetFunctionCount(&mut count, null_mut()) }, hipErrorInvalidResourceHandle);
+    assert_eq!(unsafe { hipModuleUnload(m) }, hipErrorInvalidResourceHandle);
+    assert_eq!(unsafe { hipModuleUnload(null_mut()) }, hipErrorInvalidResourceHandle);
+    unsafe { hipGetLastError() };
+    ok!(hipFree(inp));
+}
+
+/// A graph's kernel node keeps its kernel loaded after the module is unloaded.
+#[test]
+fn graph_kernels_outlive_their_module() {
+    let Some(_guard) = shared() else { return };
+    let image: &'static [u8] = Box::leak(basic().to_vec().into_boxed_slice());
+    let (mut m, mut f): (hipModule_t, hipFunction_t) = (null_mut(), null_mut());
+    ok!(hipModuleLoadData(&mut m, image.as_ptr().cast()));
+    ok!(hipModuleGetFunction(&mut f, m, c"add_one".as_ptr()));
+    let n = 4096;
+    let (mut out, mut inp, mut n_) = (upload(&vec![0f32; n]), upload(&vec![2f32; n]), n as i32);
+    let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n_)];
+    let (mut graph, mut node, mut exec): (hipGraph_t, hipGraphNode_t, hipGraphExec_t) =
+        (null_mut(), null_mut(), null_mut());
+    ok!(hipGraphCreate(&mut graph, 0));
+    let params = hipKernelNodeParams {
+        blockDim: dim3 { x: 256, y: 1, z: 1 },
+        extra: null_mut(),
+        func: f.cast(),
+        gridDim: dim3 { x: n as u32 / 256, y: 1, z: 1 },
+        kernelParams: args.as_mut_ptr(),
+        sharedMemBytes: 0,
+    };
+    ok!(hipGraphAddKernelNode(&mut node, graph, null(), 0, &params));
+    ok!(hipGraphInstantiate(&mut exec, graph, null_mut(), null_mut(), 0));
+    // The kernel descriptor is a symbol of the code object, in the device copy the kernel runs on.
+    let (mut code, mut size) = (null_mut(), 0);
+    ok!(hipModuleGetGlobal(&mut code, &mut size, m, c"add_one.kd".as_ptr()));
+    ok!(hipModuleUnload(m));
+    let mut a = hipPointerAttribute_t::default();
+    ok!(hipPointerGetAttributes(&mut a, code));
+    assert_eq!(a.type_, hipMemoryTypeDevice, "the device copy is kept with the kernel");
+    ok!(hipGraphLaunch(exec, null_mut()));
+    ok!(hipDeviceSynchronize());
+    let got: Vec<f32> = download(out, n);
+    assert!(got.iter().all(|&v| v == 3.0), "{:?}", &got[..4]);
+    ok!(hipGraphExecDestroy(exec));
+    ok!(hipGraphDestroy(graph));
+    ok!(hipFree(inp));
+}
+
+/// A cooperative launch on several devices (here twice on the one device) waits for the work before it on all
+/// its streams, and work after it on any of them waits for all its kernels, unless the flags say otherwise.
+#[test]
+fn multi_device_launches_join_their_streams() {
+    // Exclusively: a stream is held back for a while.
+    let Some(_guard) = exclusive() else { return };
+    let f = function_in(cooperative(), "grid_total");
+    let (mut gate, mut mark): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+    ok!(hipHostMalloc(&mut gate, 4, 0));
+    ok!(hipHostMalloc(&mut mark, 4, 0));
+    let (mut a, mut b): (hipStream_t, hipStream_t) = (null_mut(), null_mut());
+    ok!(hipStreamCreateWithFlags(&mut a, hipStreamNonBlocking));
+    ok!(hipStreamCreateWithFlags(&mut b, hipStreamNonBlocking));
+    let (mut counter, mut out) = (upload(&[0i32]), upload(&vec![0i32; 64]));
+    let mut args = [arg(&mut counter), arg(&mut out)];
+    let params = |s, args: &mut [*mut c_void]| hipFunctionLaunchParams {
+        function: f,
+        gridDimX: 1,
+        gridDimY: 1,
+        gridDimZ: 1,
+        blockDimX: 64,
+        blockDimY: 1,
+        blockDimZ: 1,
+        sharedMemBytes: 0,
+        hStream: s,
+        kernelParams: args.as_mut_ptr(),
+    };
+    // Loaded first: loading a kernel waits for the device's work, which the gate holds back.
+    ok!(hipModuleLaunchCooperativeKernel(f, 1, 1, 1, 64, 1, 1, 0, a, args.as_mut_ptr()));
+    ok!(hipStreamSynchronize(a));
+    // Whether `a` gets past the launch while `b` waits on the gate.
+    let mut a_runs_ahead = |flags| {
+        let (gate, mark) = (gate.cast::<u32>(), mark.cast::<u32>());
+        unsafe { (gate.write_volatile(0), mark.write_volatile(0)) };
+        ok!(hipStreamWaitValue32(b, gate.cast(), 1, hipStreamWaitValueEq, u32::MAX));
+        let mut list = [params(a, &mut args), params(b, &mut args)];
+        ok!(hipModuleLaunchCooperativeKernelMultiDevice(list.as_mut_ptr(), 2, flags));
+        ok!(hipStreamWriteValue32(a, mark.cast(), 1, 0));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ahead = unsafe { mark.read_volatile() } == 1;
+        unsafe { gate.write_volatile(1) };
+        ok!(hipStreamSynchronize(a));
+        ok!(hipStreamSynchronize(b));
+        ahead
+    };
+    assert!(!a_runs_ahead(0), "both joins");
+    assert!(!a_runs_ahead(hipCooperativeLaunchMultiDeviceNoPreSync), "the join after");
+    assert!(!a_runs_ahead(hipCooperativeLaunchMultiDeviceNoPostSync), "the join before");
+    let neither = hipCooperativeLaunchMultiDeviceNoPreSync | hipCooperativeLaunchMultiDeviceNoPostSync;
+    assert!(a_runs_ahead(neither), "no join");
+    ok!(hipStreamDestroy(a));
+    ok!(hipStreamDestroy(b));
+    ok!(hipHostFree(gate));
+    ok!(hipHostFree(mark));
+    ok!(hipFree(counter));
+    ok!(hipFree(out));
+}
+
+/// With `hipEnablePerThreadDefaultStream`, a function's address is that of its `_spt` form when it has one.
+#[test]
+fn proc_addresses_follow_the_default_stream() {
+    let _guard = lock();
+    let per_thread = hipEnablePerThreadDefaultStream as u64;
+    let proc = |name: &CStr, flags| {
+        let mut p = null_mut();
+        ok!(hipGetProcAddress(name.as_ptr(), &mut p, 0, flags, null_mut()));
+        p
+    };
+    let entry = |name: &CStr, flags| {
+        let mut p = null_mut();
+        ok!(hipGetDriverEntryPoint(name.as_ptr(), &mut p, flags, null_mut()));
+        p
+    };
+    let spt = proc(c"hipMemcpy_spt", 0);
+    assert_ne!(proc(c"hipMemcpy", 0), spt);
+    assert_eq!(proc(c"hipMemcpy", per_thread), spt);
+    assert_eq!(proc(c"hipMemcpy", hipEnableLegacyStream as u64), proc(c"hipMemcpy", 0));
+    assert_eq!(proc(c"hipMalloc", per_thread), proc(c"hipMalloc", 0));
+    assert_eq!(entry(c"hipMemcpy", per_thread), spt);
+    assert_eq!(entry(c"hipMemcpy", 0), proc(c"hipMemcpy", 0));
+}
+
+/// A memcpy node's parameters set through the driver-style call are its parameters from then on.
+#[test]
+fn memcpy_node_parameters_set_by_the_driver_call() {
+    let Some(_guard) = shared() else { return };
+    let host = [7u8; 64];
+    let dev = upload(&[0u8; 64]);
+    let mut graph: hipGraph_t = null_mut();
+    ok!(hipGraphCreate(&mut graph, 0));
+    let mut node: hipGraphNode_t = null_mut();
+    ok!(hipGraphAddMemcpyNode1D(&mut node, graph, null(), 0, dev, host.as_ptr().cast(), 64, hipMemcpyHostToDevice));
+    let mut p = hipMemcpy3DParms::default();
+    ok!(hipGraphMemcpyNodeGetParams(node, &mut p));
+    assert_eq!(p.extent.width, 64);
+    let drv = HIP_MEMCPY3D {
+        srcMemoryType: hipMemoryTypeHost,
+        srcHost: host.as_ptr().cast(),
+        srcPitch: 32,
+        dstMemoryType: hipMemoryTypeDevice,
+        dstDevice: dev,
+        dstPitch: 32,
+        WidthInBytes: 32,
+        Height: 1,
+        Depth: 1,
+        ..Default::default()
+    };
+    ok!(hipDrvGraphMemcpyNodeSetParams(node, &drv));
+    // The runtime-style parameters given before are not the node's any more.
+    assert_eq!(unsafe { hipGraphMemcpyNodeGetParams(node, &mut p) }, hipErrorInvalidValue);
+    unsafe { hipGetLastError() };
+    let mut back = HIP_MEMCPY3D::default();
+    ok!(hipDrvGraphMemcpyNodeGetParams(node, &mut back));
+    assert_eq!((back.WidthInBytes, back.dstMemoryType), (32, hipMemoryTypeDevice));
+    let mut exec: hipGraphExec_t = null_mut();
+    ok!(hipGraphInstantiate(&mut exec, graph, null_mut(), null_mut(), 0));
+    ok!(hipGraphLaunch(exec, null_mut()));
+    ok!(hipStreamSynchronize(null_mut()));
+    let got: Vec<u8> = download(dev, 64);
+    assert_eq!((&got[..32], &got[32..]), (&[7u8; 32][..], &[0u8; 32][..]));
+    ok!(hipGraphExecDestroy(exec));
+    ok!(hipGraphDestroy(graph));
 }

@@ -15,6 +15,7 @@ crate-type = ["staticlib", "rlib"]
 zlocm-hip-sys = { path = "../zlocm-hip-sys" }
 zlocm-hip-macros = { path = "../zlocm-hip-macros" }
 zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-entry = { path = "../zlocm-entry" }
 zlocm-isa.workspace = true
 zlocm-loader.workspace = true
 zlocm-ptx = { path = "../zlocm-ptx" }

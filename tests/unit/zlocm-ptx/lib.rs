@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// What the other modules' tests share.
+#[path = "common.rs"]
+pub(crate) mod common;
+
 const BASIC: &[u8] = include_bytes!("../../data/gfx950/basic.co");
 
 fn image() -> Image {
@@ -18,7 +22,7 @@ fn translates_every_test_kernel() {
         let m = translate(&k, &image(), gfx950(), 86).unwrap_or_else(|e| panic!("{}: {e}", k.name));
         assert!(m.ptx.contains(&format!(".visible .entry {ENTRY}(")), "{}", k.name);
         assert_eq!((m.wave_size, m.threads_per_wave), (64, 32));
-        assert!(m.kernarg_bytes >= k.kernarg_size && m.kernarg_bytes % 8 == 0);
+        assert!(m.kernarg_bytes >= k.kernarg_size && m.kernarg_bytes.is_multiple_of(8));
     }
 }
 
@@ -178,4 +182,15 @@ fn kernel_subroutines_return_to_their_calls() {
     let u = unit(&img, 0x1000, Some(&zlocm_loader::kernel::kernel(BASIC, "add_one").unwrap()), Family::Gfx9).unwrap();
     assert_eq!(u.local_calls.values().copied().collect::<Vec<_>>(), [0x100c, 0x100c]);
     assert_eq!(u.indirect.iter().copied().collect::<Vec<_>>(), [0x1004, 0x1008]);
+}
+
+/// No cut point is marked while VSKIP may be set: a piece derives its exec predicates from EXEC alone.
+#[test]
+fn no_cut_point_while_vskip_may_be_set() {
+    let mut em = Em::new(2);
+    em.cut_point();
+    assert_eq!(em.body.matches(split::CUT).count(), 1);
+    em.vskip = Some("%p0".into());
+    em.cut_point();
+    assert_eq!(em.body.matches(split::CUT).count(), 1);
 }

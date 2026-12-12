@@ -101,21 +101,12 @@ pub unsafe fn hipDeviceCanAccessPeer(canAccessPeer: *mut c_int, deviceId: c_int,
     hipSuccess
 }
 
-fn cuda_attr(device: c_int, a: c_int) -> Result<c_int, hipError_t> {
-    let d = ctx::initialized()?;
-    let mut v = 0;
-    match unsafe { (d.cuDeviceGetAttribute)(&mut v, a, device) } {
-        0 => Ok(v),
-        r => Err(ctx::hip(r)),
-    }
-}
-
 /// `hipDeviceProp_t` of a device.
 pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     ctx::check_device(device)?;
     let d = ctx::initialized()?;
     let profile = ctx::profile();
-    let a = |x| cuda_attr(device, x);
+    let a = |x| ctx::attribute(device, x);
     let mut p = hipDeviceProp_tR0600::default();
     let copy = |dst: &mut [c_char], s: &str| {
         let n = dst.len() - 1;
@@ -322,12 +313,12 @@ pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t,
         hipDeviceAttributeMemoryPoolsSupported => p.memoryPoolsSupported,
         hipDeviceAttributeMemoryPoolSupportedHandleTypes => p.memoryPoolSupportedHandleTypes as c_int,
         hipDeviceAttributeVirtualMemoryManagementSupported => {
-            tri!(cuda_attr(deviceId, attr::VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED))
+            tri!(ctx::attribute(deviceId, attr::VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED))
         }
         hipDeviceAttributeAccessPolicyMaxWindowSize => p.accessPolicyMaxWindowSize,
         hipDeviceAttributeNumberOfXccs => device.xccs.unwrap_or(1) as c_int,
         hipDeviceAttributeMaxAvailableVgprsPerThread => ctx::profile().vgprs as c_int,
-        hipDeviceAttributeHostNumaId => cuda_attr(deviceId, attr::HOST_NUMA_ID).unwrap_or(-1),
+        hipDeviceAttributeHostNumaId => ctx::attribute(deviceId, attr::HOST_NUMA_ID).unwrap_or(-1),
         _ => return hipErrorInvalidValue,
     };
     *pi = v;

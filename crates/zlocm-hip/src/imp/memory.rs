@@ -1,14 +1,10 @@
 //! Memory: device allocations are CUDA device pointers, host allocations CUDA pinned memory. With unified
 //! addressing every pointer says where it lives, so each copy is one `cuMemcpy` whatever its `hipMemcpyKind`.
 
+use super::conv::{dptr, hip_ptr};
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uchar, c_uint, c_void};
-use zlocm_cuda::CUdeviceptr;
 use zlocm_hip_sys::*;
-
-fn dptr<T>(p: *const T) -> CUdeviceptr {
-    p as usize as CUdeviceptr
-}
 
 /// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`: HIP host memory is visible to every device.
 const HOST_ALLOC_DEFAULT: c_uint = 0x1 | 0x2;
@@ -26,7 +22,7 @@ pub unsafe fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> hipError_t {
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAlloc_v2)(&mut p, size));
-    unsafe { ptr.write(p as usize as *mut c_void) };
+    unsafe { ptr.write(hip_ptr(p)) };
     hipSuccess
 }
 
@@ -53,7 +49,7 @@ pub unsafe fn hipExtMallocWithFlags(ptr: *mut *mut c_void, sizeBytes: usize, fla
     let mut p = 0;
     // CU_MEM_ATTACH_GLOBAL: any stream and the host may reach it.
     cu!((d.cuMemAllocManaged)(&mut p, sizeBytes, 1));
-    unsafe { ptr.write(p as usize as *mut c_void) };
+    unsafe { ptr.write(hip_ptr(p)) };
     hipSuccess
 }
 
@@ -71,7 +67,7 @@ pub unsafe fn hipMallocAsync(dev_ptr: Option<&mut *mut c_void>, size: usize, str
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAllocAsync)(&mut p, size, stream.cast()));
-    *dev_ptr = p as usize as *mut c_void;
+    *dev_ptr = hip_ptr(p);
     hipSuccess
 }
 
@@ -133,7 +129,7 @@ pub unsafe fn hipHostGetDevicePointer(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemHostGetDevicePointer_v2)(&mut p, hstPtr, 0));
-    *devPtr = p as usize as *mut c_void;
+    *devPtr = hip_ptr(p);
     hipSuccess
 }
 
@@ -155,7 +151,7 @@ pub unsafe fn hipPointerGetAttributes(
         };
         out.device = i.device;
         out.isManaged = i.managed;
-        out.devicePointer = i.device_pointer as usize as *mut c_void;
+        out.devicePointer = hip_ptr(i.device_pointer);
         out.hostPointer = i.host_pointer as *mut c_void;
     }
     *attributes = out;

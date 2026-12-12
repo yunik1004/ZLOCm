@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
-# The built libamdhip64.so.7 exports exactly the real library's symbols, each with the real version
-# (zlocm-hip-sys/exports.txt), except the two __gnu_*_ieee helpers left out on purpose (zlocm-hip/src/extra.rs).
+# The built libraries export exactly their lists' symbols, each with the soname of its file name:
+# libamdhip64.so.7 the real library's symbols, each with the real version (zlocm-hip-sys/exports.txt), except the two
+# __gnu_*_ieee helpers left out on purpose (zlocm-hip/src/extra.rs); libhipblas.so.3 and libhipblaslt.so.1 the real
+# ones' functions (hipBLASLt: those of its own API), from zlocm-blas-sys; librccl.so.1 RCCL's functions
+# (zlocm-rccl/exports-rccl.txt).
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
-lib=$("$root/tools/build-hip.sh")
-diff <(grep -v -e '^#' -e '^__gnu_' "$root/crates/zlocm-hip-sys/exports.txt" | sort) \
-     <(nm -D --defined-only --with-symbol-versions "$lib" | awk '$2 != "A" {print $3}' | sed 's/@@*/ /' | sort)
-[[ $(readelf -d "$lib" | grep -o 'soname: \[[^]]*\]') == 'soname: [libamdhip64.so.7]' ]]
-echo "exports ok: $(grep -vc -e '^#' -e '^__gnu_' "$root/crates/zlocm-hip-sys/exports.txt") symbols, soname libamdhip64.so.7"
-# The built libhipblas.so.3 and libhipblaslt.so.1 export exactly the real ones' functions (hipBLASLt: those of
-# its own API), from zlocm-blas-sys.
-{ read -r blas; read -r blaslt; } < <("$root/tools/build-blas.sh")
-for lib in "$blas" "$blaslt"; do
-  so=$(basename "$lib") name=${so%%.so*}; list=$root/crates/zlocm-blas-sys/exports-${name#lib}.txt
-  diff <(grep -v '^#' "$list" | sort) <(nm -D --defined-only "$lib" | awk '$2 != "A" {print $3}' | sort)
-  [[ $(readelf -d "$lib" | grep -o 'soname: \[[^]]*\]') == "soname: [$so]" ]]
-  echo "exports ok: $(grep -vc '^#' "$list") symbols, soname $so"
-done
-# The built librccl.so.1 exports exactly RCCL's functions (zlocm-rccl/exports-rccl.txt).
-rccl=$("$root/tools/build-rccl.sh")
-list=$root/crates/zlocm-rccl/exports-rccl.txt
-diff <(grep -v '^#' "$list" | sort) <(nm -D --defined-only "$rccl" | awk '$2 != "A" {print $3}' | sort)
-[[ $(readelf -d "$rccl" | grep -o 'soname: \[[^]]*\]') == "soname: [librccl.so.1]" ]]
-echo "exports ok: $(grep -vc '^#' "$list") symbols, soname librccl.so.1"
+source "$(dirname "$0")/../../tools/lib.sh"
+check() { # LIB LIST [nm option]
+  local so list
+  so=$(basename "$1") list=$(grep -v -e '^#' -e '^__gnu_' "$2" | sort)
+  diff <(echo "$list") <(nm -D --defined-only ${3:-} "$1" | awk '$2 != "A" {print $3}' | sed 's/@@*/ /' | sort)
+  [[ $(soname "$1") == "$so" ]]
+  echo "exports ok: $(wc -l <<< "$list") symbols, soname $so"
+}
+build_all
+check "${zlocm[hip]}" "$root/crates/zlocm-hip-sys/exports.txt" --with-symbol-versions
+check "${zlocm[hipblas]}" "$root/crates/zlocm-blas-sys/exports-hipblas.txt"
+check "${zlocm[hipblaslt]}" "$root/crates/zlocm-blas-sys/exports-hipblaslt.txt"
+check "${zlocm[rccl]}" "$root/crates/zlocm-rccl/exports-rccl.txt"

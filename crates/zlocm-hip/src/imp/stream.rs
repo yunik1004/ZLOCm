@@ -1,8 +1,9 @@
 //! Streams and events, passed through as CUDA streams and events: creation flags (non-blocking; blocking sync,
 //! disable timing, interprocess) have the same bits in both APIs.
 
+use super::conv::{dptr, per_thread};
 use super::ctx::{self, cu, tri};
-use std::ffi::{c_int, c_uint, c_ulonglong};
+use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
 use zlocm_hip_sys::*;
 
 pub unsafe fn hipStreamCreate(stream: *mut hipStream_t) -> hipError_t {
@@ -140,9 +141,6 @@ pub unsafe fn hipThreadExchangeStreamCaptureMode(mode: *mut hipStreamCaptureMode
     hipSuccess
 }
 
-use super::copy::per_thread;
-use std::ffi::c_void;
-
 pub unsafe fn hipLaunchHostFunc(stream: hipStream_t, fn_: hipHostFn_t, userData: *mut c_void) -> hipError_t {
     if fn_.is_none() {
         return hipErrorInvalidValue;
@@ -200,7 +198,7 @@ pub unsafe fn hipStreamWaitValue32(
 ) -> hipError_t {
     let (v, f) = tri!(wait_flags(flags, value as u64, mask as u64, u32::MAX as u64));
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWaitValue32_v2)(stream.cast(), ptr as usize as u64, v as u32, f));
+    cu!((d.cuStreamWaitValue32_v2)(stream.cast(), dptr(ptr), v as u32, f));
     hipSuccess
 }
 
@@ -213,19 +211,19 @@ pub unsafe fn hipStreamWaitValue64(
 ) -> hipError_t {
     let (v, f) = tri!(wait_flags(flags, value, mask, u64::MAX));
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWaitValue64_v2)(stream.cast(), ptr as usize as u64, v, f));
+    cu!((d.cuStreamWaitValue64_v2)(stream.cast(), dptr(ptr), v, f));
     hipSuccess
 }
 
 pub unsafe fn hipStreamWriteValue32(stream: hipStream_t, ptr: *mut c_void, value: u32, flags: c_uint) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWriteValue32_v2)(stream.cast(), ptr as usize as u64, value, flags));
+    cu!((d.cuStreamWriteValue32_v2)(stream.cast(), dptr(ptr), value, flags));
     hipSuccess
 }
 
 pub unsafe fn hipStreamWriteValue64(stream: hipStream_t, ptr: *mut c_void, value: u64, flags: c_uint) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWriteValue64_v2)(stream.cast(), ptr as usize as u64, value, flags));
+    cu!((d.cuStreamWriteValue64_v2)(stream.cast(), dptr(ptr), value, flags));
     hipSuccess
 }
 

@@ -2,31 +2,11 @@
 //! descriptors are CUDA's with other memory-type numbers (and no reserved fields); a pointer CUDA knows is a
 //! unified address, and one it does not is pageable host memory.
 
+use super::conv::{dptr, hip_ptr, location, per_thread, sync_per_thread};
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uchar, c_uint, c_ushort, c_void};
-use zlocm_cuda::{CUdeviceptr, MemLocation, Memcpy2D, Memcpy3D, Memcpy3DPeer, memory_type, pointer_attr};
+use zlocm_cuda::{CUarray, CUdeviceptr, MemLocation, Memcpy2D, Memcpy3D, Memcpy3DPeer, memory_type, pointer_attr};
 use zlocm_hip_sys::*;
-
-fn dptr<T>(p: *const T) -> CUdeviceptr {
-    p as usize as CUdeviceptr
-}
-
-/// `CU_STREAM_PER_THREAD`, which the `_spt` functions use for the null stream.
-pub(crate) fn per_thread(stream: hipStream_t) -> zlocm_cuda::CUstream {
-    if stream.is_null() { 2 as zlocm_cuda::CUstream } else { stream.cast() }
-}
-
-/// `f` run on the per-thread stream, which is then waited for: the synchronous `_spt` functions.
-pub(crate) fn sync_per_thread(f: impl FnOnce(zlocm_cuda::CUstream) -> hipError_t) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = f(s);
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
-}
 
 /// The CUDA memory type of a HIP one.
 fn cu_memory_type(t: hipMemoryType) -> c_uint {
@@ -68,10 +48,7 @@ pub(crate) fn pointer_info(d: &zlocm_cuda::Driver, p: CUdeviceptr) -> Result<Poi
         (&raw mut i.host_pointer).cast(),
     ];
     // SAFETY: each data pointer is to a field of the attribute's type.
-    let r = unsafe { (d.cuPointerGetAttributes)(5, attrs.as_mut_ptr(), data.as_mut_ptr(), p) };
-    if r != zlocm_cuda::CUDA_SUCCESS {
-        return Err(ctx::hip(r));
-    }
+    ctx::check(unsafe { (d.cuPointerGetAttributes)(5, attrs.as_mut_ptr(), data.as_mut_ptr(), p) })?;
     Ok(i)
 }
 
@@ -84,35 +61,118 @@ pub(crate) fn place(p: *const c_void) -> (c_uint, *const c_void, CUdeviceptr) {
     }
 }
 
-/// A 2D copy between two pointers.
-fn copy_2d(
-    dst: *mut c_void,
-    dpitch: usize,
-    src: *const c_void,
-    spitch: usize,
-    width: usize,
-    height: usize,
-) -> Memcpy2D {
-    let (st, sh, sd) = place(src);
-    let (dt, dh, dd) = place(dst);
+/// One end of a strided copy, as CUDA's copy descriptors take it: its memory type and host address, device
+/// address or array; its position (x in bytes, row, slice, mipmap level); its rows' pitch and slices' height.
+#[derive(Clone, Copy)]
+pub(crate) struct End {
+    pub memory_type: c_uint,
+    pub host: *const c_void,
+    pub device: CUdeviceptr,
+    pub array: CUarray,
+    pub x: usize,
+    pub y: usize,
+    pub z: usize,
+    pub lod: usize,
+    pub pitch: usize,
+    pub height: usize,
+}
+
+impl End {
+    const NONE: End = End {
+        memory_type: 0,
+        host: std::ptr::null(),
+        device: 0,
+        array: std::ptr::null_mut(),
+        x: 0,
+        y: 0,
+        z: 0,
+        lod: 0,
+        pitch: 0,
+        height: 0,
+    };
+
+    /// Memory at `p` (`place` says where it lives), rows `pitch` bytes apart, slices `height` rows apart.
+    pub fn memory(p: *const c_void, pitch: usize, height: usize) -> End {
+        let (memory_type, host, device) = place(p);
+        End { memory_type, host, device, pitch, height, ..End::NONE }
+    }
+
+    /// `array` from byte `x` of row `y` of slice `z`.
+    pub fn array(array: CUarray, x: usize, y: usize, z: usize) -> End {
+        End { memory_type: memory_type::ARRAY, array, x, y, z, ..End::NONE }
+    }
+
+    /// An end given as HIP's driver-style descriptors give it: by HIP memory type.
+    fn given(
+        t: hipMemoryType,
+        host: *const c_void,
+        device: hipDeviceptr_t,
+        array: hipArray_t,
+        (x, y, z, lod): (usize, usize, usize, usize),
+        pitch: usize,
+        height: usize,
+    ) -> End {
+        let memory_type = cu_memory_type(t);
+        End { memory_type, host, device: dptr(device), array: array.cast(), x, y, z, lod, pitch, height }
+    }
+}
+
+/// A 2D copy of `width` bytes by `height` rows.
+pub(crate) fn copy_2d(src: End, dst: End, width: usize, height: usize) -> Memcpy2D {
     Memcpy2D {
-        src_x_in_bytes: 0,
-        src_y: 0,
-        src_memory_type: st,
-        src_host: sh,
-        src_device: sd,
-        src_array: std::ptr::null_mut(),
-        src_pitch: spitch,
-        dst_x_in_bytes: 0,
-        dst_y: 0,
-        dst_memory_type: dt,
-        dst_host: dh.cast_mut(),
-        dst_device: dd,
-        dst_array: std::ptr::null_mut(),
-        dst_pitch: dpitch,
+        src_x_in_bytes: src.x,
+        src_y: src.y,
+        src_memory_type: src.memory_type,
+        src_host: src.host,
+        src_device: src.device,
+        src_array: src.array,
+        src_pitch: src.pitch,
+        dst_x_in_bytes: dst.x,
+        dst_y: dst.y,
+        dst_memory_type: dst.memory_type,
+        dst_host: dst.host.cast_mut(),
+        dst_device: dst.device,
+        dst_array: dst.array,
+        dst_pitch: dst.pitch,
         width_in_bytes: width,
         height,
     }
+}
+
+/// A 3D copy of `width` bytes by `height` rows by `depth` slices.
+pub(crate) fn copy_3d(src: End, dst: End, width: usize, height: usize, depth: usize) -> Memcpy3D {
+    Memcpy3D {
+        src_x_in_bytes: src.x,
+        src_y: src.y,
+        src_z: src.z,
+        src_lod: src.lod,
+        src_memory_type: src.memory_type,
+        src_host: src.host,
+        src_device: src.device,
+        src_array: src.array,
+        reserved0: std::ptr::null_mut(),
+        src_pitch: src.pitch,
+        src_height: src.height,
+        dst_x_in_bytes: dst.x,
+        dst_y: dst.y,
+        dst_z: dst.z,
+        dst_lod: dst.lod,
+        dst_memory_type: dst.memory_type,
+        dst_host: dst.host.cast_mut(),
+        dst_device: dst.device,
+        dst_array: dst.array,
+        reserved1: std::ptr::null_mut(),
+        dst_pitch: dst.pitch,
+        dst_height: dst.height,
+        width_in_bytes: width,
+        height,
+        depth,
+    }
+}
+
+/// A 2D copy between two pointers.
+fn copy_2d_memory(dst: *mut c_void, dpitch: usize, src: *const c_void, spitch: usize, w: usize, h: usize) -> Memcpy2D {
+    copy_2d(End::memory(src, spitch, 0), End::memory(dst, dpitch, 0), w, h)
 }
 
 pub unsafe fn hipMemcpy2D(
@@ -125,7 +185,7 @@ pub unsafe fn hipMemcpy2D(
     _kind: hipMemcpyKind,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    let c = copy_2d(dst, dpitch, src, spitch, width, height);
+    let c = copy_2d_memory(dst, dpitch, src, spitch, width, height);
     cu!((d.cuMemcpy2D_v2)(&c));
     hipSuccess
 }
@@ -141,7 +201,7 @@ pub unsafe fn hipMemcpy2DAsync(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    let c = copy_2d(dst, dpitch, src, spitch, width, height);
+    let c = copy_2d_memory(dst, dpitch, src, spitch, width, height);
     cu!((d.cuMemcpy2DAsync_v2)(&c, stream.cast()));
     hipSuccess
 }
@@ -173,24 +233,11 @@ pub unsafe fn hipMemcpy2DAsync_spt(
 
 /// The CUDA form of a HIP 2D copy descriptor.
 fn param_2d(p: &hip_Memcpy2D) -> Memcpy2D {
-    Memcpy2D {
-        src_x_in_bytes: p.srcXInBytes,
-        src_y: p.srcY,
-        src_memory_type: cu_memory_type(p.srcMemoryType),
-        src_host: p.srcHost,
-        src_device: dptr(p.srcDevice),
-        src_array: p.srcArray.cast(),
-        src_pitch: p.srcPitch,
-        dst_x_in_bytes: p.dstXInBytes,
-        dst_y: p.dstY,
-        dst_memory_type: cu_memory_type(p.dstMemoryType),
-        dst_host: p.dstHost,
-        dst_device: dptr(p.dstDevice),
-        dst_array: p.dstArray.cast(),
-        dst_pitch: p.dstPitch,
-        width_in_bytes: p.WidthInBytes,
-        height: p.Height,
-    }
+    let at = |x, y| (x, y, 0, 0);
+    let (st, dt) = (p.srcMemoryType, p.dstMemoryType);
+    let src = End::given(st, p.srcHost, p.srcDevice, p.srcArray, at(p.srcXInBytes, p.srcY), p.srcPitch, 0);
+    let dst = End::given(dt, p.dstHost, p.dstDevice, p.dstArray, at(p.dstXInBytes, p.dstY), p.dstPitch, 0);
+    copy_2d(src, dst, p.WidthInBytes, p.Height)
 }
 
 pub fn hipMemcpyParam2D(pCopy: Option<&hip_Memcpy2D>) -> hipError_t {
@@ -216,33 +263,12 @@ pub fn hipDrvMemcpy2DUnaligned(pCopy: Option<&hip_Memcpy2D>) -> hipError_t {
 
 /// The CUDA form of a driver-style 3D copy descriptor.
 pub(crate) fn drv_3d(p: &HIP_MEMCPY3D) -> Memcpy3D {
-    Memcpy3D {
-        src_x_in_bytes: p.srcXInBytes,
-        src_y: p.srcY,
-        src_z: p.srcZ,
-        src_lod: p.srcLOD,
-        src_memory_type: cu_memory_type(p.srcMemoryType),
-        src_host: p.srcHost,
-        src_device: dptr(p.srcDevice),
-        src_array: p.srcArray.cast(),
-        reserved0: std::ptr::null_mut(),
-        src_pitch: p.srcPitch,
-        src_height: p.srcHeight,
-        dst_x_in_bytes: p.dstXInBytes,
-        dst_y: p.dstY,
-        dst_z: p.dstZ,
-        dst_lod: p.dstLOD,
-        dst_memory_type: cu_memory_type(p.dstMemoryType),
-        dst_host: p.dstHost,
-        dst_device: dptr(p.dstDevice),
-        dst_array: p.dstArray.cast(),
-        reserved1: std::ptr::null_mut(),
-        dst_pitch: p.dstPitch,
-        dst_height: p.dstHeight,
-        width_in_bytes: p.WidthInBytes,
-        height: p.Height,
-        depth: p.Depth,
-    }
+    let src_at = (p.srcXInBytes, p.srcY, p.srcZ, p.srcLOD);
+    let dst_at = (p.dstXInBytes, p.dstY, p.dstZ, p.dstLOD);
+    let (st, dt) = (p.srcMemoryType, p.dstMemoryType);
+    let src = End::given(st, p.srcHost, p.srcDevice, p.srcArray, src_at, p.srcPitch, p.srcHeight);
+    let dst = End::given(dt, p.dstHost, p.dstDevice, p.dstArray, dst_at, p.dstPitch, p.dstHeight);
+    copy_3d(src, dst, p.WidthInBytes, p.Height, p.Depth)
 }
 
 /// The HIP form of a CUDA 3D copy descriptor.
@@ -254,7 +280,7 @@ pub(crate) fn hip_drv_3d(c: &Memcpy3D) -> HIP_MEMCPY3D {
         srcLOD: c.src_lod,
         srcMemoryType: hip_memory_type(c.src_memory_type),
         srcHost: c.src_host,
-        srcDevice: c.src_device as usize as hipDeviceptr_t,
+        srcDevice: hip_ptr(c.src_device),
         srcArray: c.src_array.cast(),
         srcPitch: c.src_pitch,
         srcHeight: c.src_height,
@@ -264,7 +290,7 @@ pub(crate) fn hip_drv_3d(c: &Memcpy3D) -> HIP_MEMCPY3D {
         dstLOD: c.dst_lod,
         dstMemoryType: hip_memory_type(c.dst_memory_type),
         dstHost: c.dst_host,
-        dstDevice: c.dst_device as usize as hipDeviceptr_t,
+        dstDevice: hip_ptr(c.dst_device),
         dstArray: c.dst_array.cast(),
         dstPitch: c.dst_pitch,
         dstHeight: c.dst_height,
@@ -277,46 +303,19 @@ pub(crate) fn hip_drv_3d(c: &Memcpy3D) -> HIP_MEMCPY3D {
 /// The CUDA form of a runtime-style 3D copy (`hipMemcpy3DParms`): positions and widths are in elements for arrays
 /// and bytes for pitched pointers.
 pub(crate) fn parms_3d(p: &hipMemcpy3DParms) -> Memcpy3D {
-    let side = |array: hipArray_t, pos: &hipPos, ptr: &hipPitchedPtr| {
-        if !array.is_null() {
-            let e = super::arrays::descriptor(array.cast()).map_or(1, |a| super::arrays::element_bytes(&a));
-            (pos.x * e, memory_type::ARRAY, std::ptr::null(), 0, array.cast(), 0, 0, e)
+    // An end and the bytes of its elements.
+    let end = |array: hipArray_t, pos: &hipPos, ptr: &hipPitchedPtr| {
+        if array.is_null() {
+            (End { x: pos.x, y: pos.y, z: pos.z, ..End::memory(ptr.ptr, ptr.pitch, ptr.ysize) }, 1)
         } else {
-            let (t, h, dv) = place(ptr.ptr);
-            (pos.x, t, h, dv, std::ptr::null_mut(), ptr.pitch, ptr.ysize, 1)
+            let e = super::arrays::descriptor(array.cast()).map_or(1, |a| super::arrays::element_bytes(&a));
+            (End::array(array.cast(), pos.x * e, pos.y, pos.z), e)
         }
     };
-    let (sx, st, sh, sd, sa, sp, sy, se) = side(p.srcArray, &p.srcPos, &p.srcPtr);
-    let (dx, dt, dh, dd, da, dp, dy, de) = side(p.dstArray, &p.dstPos, &p.dstPtr);
+    let (src, se) = end(p.srcArray, &p.srcPos, &p.srcPtr);
+    let (dst, de) = end(p.dstArray, &p.dstPos, &p.dstPtr);
     // The extent's width is in elements when either side is an array.
-    let width = p.extent.width * se.max(de);
-    Memcpy3D {
-        src_x_in_bytes: sx,
-        src_y: p.srcPos.y,
-        src_z: p.srcPos.z,
-        src_lod: 0,
-        src_memory_type: st,
-        src_host: sh,
-        src_device: sd,
-        src_array: sa,
-        reserved0: std::ptr::null_mut(),
-        src_pitch: sp,
-        src_height: sy,
-        dst_x_in_bytes: dx,
-        dst_y: p.dstPos.y,
-        dst_z: p.dstPos.z,
-        dst_lod: 0,
-        dst_memory_type: dt,
-        dst_host: dh.cast_mut(),
-        dst_device: dd,
-        dst_array: da,
-        reserved1: std::ptr::null_mut(),
-        dst_pitch: dp,
-        dst_height: dy,
-        width_in_bytes: width,
-        height: p.extent.height,
-        depth: p.extent.depth,
-    }
+    copy_3d(src, dst, p.extent.width * se.max(de), p.extent.height, p.extent.depth)
 }
 
 pub fn hipMemcpy3D(p: Option<&hipMemcpy3DParms>) -> hipError_t {
@@ -355,7 +354,7 @@ pub unsafe fn hipDrvMemcpy3DAsync(pCopy: Option<&HIP_MEMCPY3D>, stream: hipStrea
     hipSuccess
 }
 
-/// The CUDA form of a peer 3D copy.
+/// The CUDA form of a peer 3D copy: a runtime-style copy between the devices' primary contexts.
 fn peer_3d(p: &hipMemcpy3DPeerParms) -> Result<Memcpy3DPeer, hipError_t> {
     let d = ctx::bind()?;
     let parms = hipMemcpy3DParms {
@@ -373,7 +372,7 @@ fn peer_3d(p: &hipMemcpy3DPeerParms) -> Result<Memcpy3DPeer, hipError_t> {
         src_x_in_bytes: c.src_x_in_bytes,
         src_y: c.src_y,
         src_z: c.src_z,
-        src_lod: 0,
+        src_lod: c.src_lod,
         src_memory_type: c.src_memory_type,
         src_host: c.src_host,
         src_device: c.src_device,
@@ -384,7 +383,7 @@ fn peer_3d(p: &hipMemcpy3DPeerParms) -> Result<Memcpy3DPeer, hipError_t> {
         dst_x_in_bytes: c.dst_x_in_bytes,
         dst_y: c.dst_y,
         dst_z: c.dst_z,
-        dst_lod: 0,
+        dst_lod: c.dst_lod,
         dst_memory_type: c.dst_memory_type,
         dst_host: c.dst_host,
         dst_device: c.dst_device,
@@ -441,17 +440,8 @@ pub unsafe fn hipMemcpyPeerAsync(
     hipSuccess
 }
 
-pub unsafe fn hipMemcpy_spt(
-    dst: *mut c_void,
-    src: *const c_void,
-    sizeBytes: usize,
-    _kind: hipMemcpyKind,
-) -> hipError_t {
-    let d = tri!(ctx::bind());
-    let s = per_thread(std::ptr::null_mut());
-    cu!((d.cuMemcpyAsync)(dptr(dst), dptr(src), sizeBytes, s));
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+pub unsafe fn hipMemcpy_spt(dst: *mut c_void, src: *const c_void, sizeBytes: usize, kind: hipMemcpyKind) -> hipError_t {
+    sync_per_thread(|s| unsafe { super::hipMemcpyAsync(dst, src, sizeBytes, kind, s.cast()) })
 }
 
 pub unsafe fn hipMemcpyAsync_spt(
@@ -509,11 +499,7 @@ pub unsafe fn hipMemcpyFromSymbolAsync_spt(
 }
 
 pub unsafe fn hipMemset_spt(dst: *mut c_void, value: c_int, sizeBytes: usize) -> hipError_t {
-    let d = tri!(ctx::bind());
-    let s = per_thread(std::ptr::null_mut());
-    cu!((d.cuMemsetD8Async)(dptr(dst), value as u8, sizeBytes, s));
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| unsafe { super::hipMemsetAsync(dst, value, sizeBytes, s.cast()) })
 }
 
 pub unsafe fn hipMemsetAsync_spt(dst: *mut c_void, value: c_int, sizeBytes: usize, stream: hipStream_t) -> hipError_t {
@@ -675,14 +661,7 @@ pub unsafe fn hipMemset3DAsync(
 }
 
 pub fn hipMemset3D_spt(pitchedDevPtr: hipPitchedPtr, value: c_int, extent: hipExtent) -> hipError_t {
-    let s = per_thread(std::ptr::null_mut());
-    let r = fill_3d(pitchedDevPtr, value, extent, Some(s));
-    if r != hipSuccess {
-        return r;
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamSynchronize)(s));
-    hipSuccess
+    sync_per_thread(|s| fill_3d(pitchedDevPtr, value, extent, Some(s)))
 }
 
 pub unsafe fn hipMemset3DAsync_spt(
@@ -706,7 +685,7 @@ pub unsafe fn hipMemAllocPitch(
     let d = tri!(ctx::bind());
     let mut p = 0;
     cu!((d.cuMemAllocPitch_v2)(&mut p, pitch, widthInBytes, height, elementSizeBytes));
-    *dptr_out = p as usize as *mut c_void;
+    *dptr_out = hip_ptr(p);
     hipSuccess
 }
 
@@ -739,7 +718,7 @@ pub unsafe fn hipMallocManaged(dev_ptr: Option<&mut *mut c_void>, size: usize, f
     // hipMemAttachGlobal / Host are CU_MEM_ATTACH_GLOBAL / HOST.
     let flags = if flags == 0 { 1 } else { flags };
     cu!((d.cuMemAllocManaged)(&mut p, size, flags));
-    *dev_ptr = p as usize as *mut c_void;
+    *dev_ptr = hip_ptr(p);
     hipSuccess
 }
 
@@ -757,10 +736,6 @@ pub unsafe fn hipStreamAttachMemAsync(
 /// A CUDA location for a HIP device number (`hipCpuDeviceId` = -1 is the host).
 fn device_location(device: c_int) -> MemLocation {
     if device < 0 { MemLocation { kind: 2, id: 0 } } else { MemLocation { kind: 1, id: device } }
-}
-
-fn location(l: hipMemLocation) -> MemLocation {
-    MemLocation { kind: l.type_ as c_int, id: l.id }
 }
 
 /// The CUDA advice of a HIP one; AMD's coarse-grain advice has no CUDA counterpart (CUDA memory is coherent).
@@ -856,7 +831,7 @@ pub unsafe fn hipMemGetAddressRange(pbase: *mut hipDeviceptr_t, psize: *mut usiz
     let mut base = 0;
     cu!((d.cuMemGetAddressRange_v2)(&mut base, psize, dptr(p)));
     if !pbase.is_null() {
-        unsafe { pbase.write(base as usize as *mut c_void) };
+        unsafe { pbase.write(hip_ptr(base)) };
     }
     hipSuccess
 }

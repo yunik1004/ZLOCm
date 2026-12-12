@@ -2,29 +2,27 @@
 
 use super::*;
 
-/// Every instruction ROCm's disassembler printed for tests/data/gfx950/basic.co, decoded from its encoding words:
+/// Every instruction ROCm's disassembler printed for the gfx950 test code objects, decoded from its encoding words:
 /// same mnemonic, same length.
 #[test]
 fn decodes_what_llvm_objdump_printed() {
-    let s = include_str!("../../data/gfx950/basic.s");
     let mut n = 0;
-    for line in s.lines() {
-        let Some((asm, enc)) = line.trim().split_once("//") else { continue };
-        let Some((_, words)) = enc.split_once(": ") else { continue };
-        let words: Vec<u32> = words
-            .split_whitespace()
-            .take_while(|w| !w.starts_with('<'))
-            .map(|w| u32::from_str_radix(w, 16).unwrap())
-            .collect();
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let mnemonic = asm.split_whitespace().next().unwrap();
-        let want = mnemonic.trim_end_matches("_e32").trim_end_matches("_e64");
-        let i = decode(&bytes, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
-        assert_eq!(i.name, want, "{line}");
-        assert_eq!(i.len as usize, bytes.len(), "{line}");
-        n += 1;
+    for listing in [
+        include_str!("../../data/gfx950/basic.s"),
+        include_str!("../../data/gfx950/features.s"),
+        include_str!("../../data/gfx950/matrix.s"),
+        include_str!("../../data/gfx950/cooperative.s"),
+    ] {
+        for (line, asm, bytes) in crate::tests::objdump(listing) {
+            let mnemonic = asm.split_whitespace().next().unwrap();
+            let want = ["_sdwa", "_dpp", "_e32", "_e64"].iter().fold(mnemonic, |m, s| m.trim_end_matches(s));
+            let i = decode(&bytes, 0).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(i.name, want, "{line}");
+            assert_eq!(i.len as usize, bytes.len(), "{line}");
+            n += 1;
+        }
     }
-    assert!(n > 100, "only {n} instructions in the data");
+    assert!(n > 1000, "only {n} instructions in the data");
 }
 
 #[test]

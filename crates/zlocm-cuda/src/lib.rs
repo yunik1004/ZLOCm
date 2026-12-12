@@ -305,6 +305,9 @@ driver! {
     cuDevicePrimaryCtxGetState(CUdevice, *mut c_uint, *mut c_int);
     cuDevicePrimaryCtxSetFlags_v2(CUdevice, c_uint);
     cuCtxSetCurrent(CUcontext);
+    cuCtxGetCurrent(*mut CUcontext);
+    cuCtxPushCurrent_v2(CUcontext);
+    cuCtxPopCurrent_v2(*mut CUcontext);
     cuCtxSynchronize();
     cuCtxGetStreamPriorityRange(*mut c_int, *mut c_int);
     cuMemAlloc_v2(*mut CUdeviceptr, usize);
@@ -320,6 +323,8 @@ driver! {
     cuPointerGetAttribute(*mut c_void, c_int, CUdeviceptr);
     cuMemcpy(CUdeviceptr, CUdeviceptr, usize);
     cuMemcpyAsync(CUdeviceptr, CUdeviceptr, usize, CUstream);
+    cuMemcpyDtoHAsync_v2(*mut c_void, CUdeviceptr, usize, CUstream);
+    cuMemcpyHtoDAsync_v2(CUdeviceptr, *const c_void, usize, CUstream);
     cuMemsetD8_v2(CUdeviceptr, u8, usize);
     cuMemsetD8Async(CUdeviceptr, u8, usize, CUstream);
     cuMemsetD32_v2(CUdeviceptr, c_uint, usize);
@@ -344,6 +349,7 @@ driver! {
     cuEventDestroy_v2(CUevent);
     cuModuleLoadDataEx(*mut CUmodule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);
+    cuModuleUnload(CUmodule);
     cuLinkCreate_v2(c_uint, *mut c_int, *mut *mut c_void, *mut CUlinkState);
     cuLinkAddData_v2(CUlinkState, c_int, *mut c_void, usize, *const c_char, c_uint, *mut c_int, *mut *mut c_void);
     cuLinkComplete(CUlinkState, *mut *mut c_void, *mut usize);

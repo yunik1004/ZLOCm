@@ -4,11 +4,8 @@
 # __gnu_*_ieee are left out (see zlocm-hip/src/extra.rs).
 # usage: tools/build-hip.sh [--debug]
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
-profile=release; flag=--release
-[[ ${1:-} == --debug ]] && { profile=debug; flag=; }
-cargo build $flag -q -p zlocm-hip --manifest-path "$root/Cargo.toml"
-out=$root/target/zlocm; mkdir -p "$out"
+source "$(dirname "$0")/lib.sh"
+build_crate zlocm-hip "${1:-}"
 # One version node per version, in the real library's order, each inheriting the previous; local: * hides the rest.
 awk '!/^#/ { if (!($2 in seen)) { seen[$2] = 1; order[++n] = $2 } syms[$2] = syms[$2] "    " $1 ";\n" }
   END { for (i = 1; i <= n; i++) {

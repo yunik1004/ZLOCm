@@ -54,3 +54,16 @@ fn blas_enums_convert() {
     assert_eq!(gemm_algo(HIPBLAS_GEMM_DEFAULT), Some(-1i32 as u32));
     assert_eq!(gemm_algo(0), None);
 }
+
+#[test]
+fn refused_values_tell_unsupported_from_unknown() {
+    assert_eq!(Value::Epilogue.refused(HIPBLASLT_EPILOGUE_SWISH_EXT), HIPBLAS_STATUS_NOT_SUPPORTED);
+    assert_eq!(Value::Epilogue.refused(1 << 30), HIPBLAS_STATUS_INVALID_VALUE);
+    assert_eq!(Value::DataType.refused(HIP_R_8F_E5M2_FNUZ), HIPBLAS_STATUS_NOT_SUPPORTED);
+    assert_eq!(Value::DataType.refused(999), HIPBLAS_STATUS_INVALID_VALUE);
+    assert_eq!(Value::Order.refused(HIPBLASLT_ORDER_COL16_4R8), HIPBLAS_STATUS_NOT_SUPPORTED);
+    assert_eq!(Value::Order.refused(7), HIPBLAS_STATUS_INVALID_VALUE);
+    assert_eq!(Value::Operation.refused(0), HIPBLAS_STATUS_INVALID_VALUE);
+    assert_eq!(refused_data_type(HIP_R_8F_E4M3_FNUZ), HIPBLAS_STATUS_NOT_SUPPORTED);
+    assert_eq!(refused_data_type(12345), HIPBLAS_STATUS_INVALID_VALUE);
+}

@@ -6,6 +6,7 @@
 
 mod arrays;
 mod context;
+mod conv;
 mod copy;
 pub(crate) mod ctx;
 mod device;

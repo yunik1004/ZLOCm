@@ -264,65 +264,19 @@ impl Fetches {
         Ok(r)
     }
 
-    /// Element `sub` (in bits) of the fetched register `v` as an f32 (f64 and i8 are handled by their callers).
+    /// `element`, made once per register, element and type: an f16's register gives both its halves.
     fn value(&mut self, em: &mut Em, v: &str, sub: u32, elem: Elem) -> String {
         let key = (v.to_string(), sub, elem);
         if let Some(x) = self.values.get(&key) {
             return x.clone();
         }
-        let x = match elem {
-            Elem::F32 | Elem::F64 | Elem::I8 => v.to_string(),
-            Elem::F16 => {
-                let (lo, hi) = (em.t(), em.t());
-                em.line(format!(
-                    "{{ .reg .b16 %l, %h; mov.b32 {{%l, %h}}, {v}; cvt.f32.f16 {lo}, %l; cvt.f32.f16 {hi}, %h; }}"
-                ));
-                self.values.insert((v.to_string(), 0, elem), lo.clone());
-                self.values.insert((v.to_string(), 16, elem), hi.clone());
-                return if sub == 0 { lo } else { hi };
-            }
-            Elem::Bf16 => {
-                let x = em.t();
-                if sub == 0 {
-                    em.line(format!("shl.b32 {x}, {v}, 16"));
-                } else {
-                    em.line(format!("and.b32 {x}, {v}, 0xFFFF0000"));
-                }
-                x
-            }
-            Elem::Fp8 | Elem::Bf8 => {
-                // The magnitude bits, shifted to f32's exponent and scaled by the bias difference, are the value
-                // (subnormals included); all-ones magnitudes are NaN (E4M3) or infinity and NaN (E5M2).
-                let (x, m, s, p) = (em.t(), em.t(), em.t(), em.p());
-                em.line(format!("bfe.u32 {m}, {v}, {sub}, 7; bfe.u32 {s}, {v}, {}, 1; shl.b32 {s}, {s}, 31", sub + 7));
-                if elem == Elem::Fp8 {
-                    em.line(format!("shl.b32 {x}, {m}, 20; mul.rn.f32 {x}, {x}, 0f7B800000"));
-                    em.line(format!("setp.eq.u32 {p}, {m}, 0x7F; selp.b32 {x}, 0x7FC00000, {x}, {p}"));
-                } else {
-                    em.line(format!("shl.b32 {x}, {m}, 21; mul.rn.f32 {x}, {x}, 0f77800000"));
-                    em.line(format!("setp.eq.u32 {p}, {m}, 0x7C; selp.b32 {x}, 0x7F800000, {x}, {p}"));
-                    em.line(format!("setp.gt.u32 {p}, {m}, 0x7C; selp.b32 {x}, 0x7FC00000, {x}, {p}"));
-                }
-                em.line(format!("or.b32 {x}, {x}, {s}"));
-                x
-            }
-            Elem::Fp6 | Elem::Bf6 | Elem::Fp4 => {
-                // As the 8-bit floats: magnitude bits to f32's exponent, times 2^(127 - bias). No infinities or
-                // NaNs.
-                let (bits, shift, scale) = match elem {
-                    Elem::Fp6 => (5, 20, "0f7E800000"),
-                    Elem::Bf6 => (5, 21, "0f7D800000"),
-                    _ => (3, 22, "0f7E800000"),
-                };
-                let (x, m, s) = (em.t(), em.t(), em.t());
-                em.line(format!(
-                    "bfe.u32 {m}, {v}, {sub}, {bits}; bfe.u32 {s}, {v}, {}, 1; shl.b32 {s}, {s}, 31",
-                    sub + bits
-                ));
-                em.line(format!("shl.b32 {x}, {m}, {shift}; mul.rn.f32 {x}, {x}, {scale}; or.b32 {x}, {x}, {s}"));
-                x
-            }
-        };
+        if elem == Elem::F16 {
+            let (lo, hi) = f16_halves(em, v);
+            self.values.insert((v.to_string(), 0, elem), lo.clone());
+            self.values.insert((v.to_string(), 16, elem), hi.clone());
+            return if sub == 0 { lo } else { hi };
+        }
+        let x = element(em, v, sub, elem);
         self.values.insert(key, x.clone());
         x
     }
@@ -334,9 +288,8 @@ impl Fetches {
             Some(s) => s.clone(),
             None => {
                 let (s, e, p) = (em.t(), em.t(), em.p());
-                em.line(format!("bfe.u32 {e}, {w}, {}, 8; shl.b32 {s}, {e}, 23", 8 * byte));
-                em.line(format!("setp.eq.u32 {p}, {e}, 0; selp.b32 {s}, 0x00400000, {s}, {p}"));
-                em.line(format!("setp.eq.u32 {p}, {e}, 255; selp.b32 {s}, 0x7FC00000, {s}, {p}"));
+                em.line(format!("bfe.u32 {e}, {w}, {}, 8", 8 * byte));
+                e8m0(em, &s, &e, &p);
                 self.scales.insert(key, s.clone());
                 s
             }
@@ -352,6 +305,102 @@ impl Fetches {
     }
 }
 
+/// The two halves of the f16 pair in `v` as f32s.
+fn f16_halves(em: &mut Em, v: &str) -> (String, String) {
+    let (lo, hi) = (em.t(), em.t());
+    em.line(format!("{{ .reg .b16 %l, %h; mov.b32 {{%l, %h}}, {v}; cvt.f32.f16 {lo}, %l; cvt.f32.f16 {hi}, %h; }}"));
+    (lo, hi)
+}
+
+/// `x` = the E8M0 scale `e` as an f32 (2^(e - 127), NaN for 255), through the predicate `p`.
+fn e8m0(em: &mut Em, x: &str, e: &str, p: &str) {
+    em.line(format!("shl.b32 {x}, {e}, 23"));
+    em.line(format!("setp.eq.u32 {p}, {e}, 0; selp.b32 {x}, 0x00400000, {x}, {p}"));
+    em.line(format!("setp.eq.u32 {p}, {e}, 255; selp.b32 {x}, 0x7FC00000, {x}, {p}"));
+}
+
+/// Element `sub` (in bits) of the register `v` as an f32 (f64 and i8 are handled by their callers).
+fn element(em: &mut Em, v: &str, sub: u32, elem: Elem) -> String {
+    match elem {
+        Elem::F32 | Elem::F64 | Elem::I8 => v.to_string(),
+        Elem::F16 => {
+            let (lo, hi) = f16_halves(em, v);
+            if sub == 0 { lo } else { hi }
+        }
+        Elem::Bf16 => {
+            let x = em.t();
+            if sub == 0 {
+                em.line(format!("shl.b32 {x}, {v}, 16"));
+            } else {
+                em.line(format!("and.b32 {x}, {v}, 0xFFFF0000"));
+            }
+            x
+        }
+        Elem::Fp8 | Elem::Bf8 => {
+            // The magnitude bits, shifted to f32's exponent and scaled by the bias difference, are the value
+            // (subnormals included); all-ones magnitudes are NaN (E4M3) or infinity and NaN (E5M2).
+            let (x, m, s, p) = (em.t(), em.t(), em.t(), em.p());
+            em.line(format!("bfe.u32 {m}, {v}, {sub}, 7; bfe.u32 {s}, {v}, {}, 1; shl.b32 {s}, {s}, 31", sub + 7));
+            if elem == Elem::Fp8 {
+                em.line(format!("shl.b32 {x}, {m}, 20; mul.rn.f32 {x}, {x}, 0f7B800000"));
+                em.line(format!("setp.eq.u32 {p}, {m}, 0x7F; selp.b32 {x}, 0x7FC00000, {x}, {p}"));
+            } else {
+                em.line(format!("shl.b32 {x}, {m}, 21; mul.rn.f32 {x}, {x}, 0f77800000"));
+                em.line(format!("setp.eq.u32 {p}, {m}, 0x7C; selp.b32 {x}, 0x7F800000, {x}, {p}"));
+                em.line(format!("setp.gt.u32 {p}, {m}, 0x7C; selp.b32 {x}, 0x7FC00000, {x}, {p}"));
+            }
+            em.line(format!("or.b32 {x}, {x}, {s}"));
+            x
+        }
+        Elem::Fp6 | Elem::Bf6 | Elem::Fp4 => {
+            // As the 8-bit floats: magnitude bits to f32's exponent, times 2^(127 - bias). No infinities or
+            // NaNs.
+            let (bits, shift, scale) = match elem {
+                Elem::Fp6 => (5, 20, "0f7E800000"),
+                Elem::Bf6 => (5, 21, "0f7D800000"),
+                _ => (3, 22, "0f7E800000"),
+            };
+            let (x, m, s) = (em.t(), em.t(), em.t());
+            em.line(format!(
+                "bfe.u32 {m}, {v}, {sub}, {bits}; bfe.u32 {s}, {v}, {}, 1; shl.b32 {s}, {s}, 31",
+                sub + bits
+            ));
+            em.line(format!("shl.b32 {x}, {m}, {shift}; mul.rn.f32 {x}, {x}, {scale}; or.b32 {x}, {x}, {s}"));
+            x
+        }
+    }
+}
+
+/// For an MFMA of shape `s`, the (block, row, column) of D that each thread's lane of half `h` holds as its result
+/// element `e`.
+fn output_coords(s: &Shape) -> impl Fn(u32, u32) -> [(u32, u32, u32); 32] {
+    let outs = s.outputs_per_lane();
+    let mut at = vec![(0, 0, 0); (64 * outs) as usize];
+    for blk in 0..s.blocks {
+        for r in 0..s.m {
+            for c in 0..s.n {
+                let (lane, e) = s.output(r, c, blk);
+                at[(lane * outs + e) as usize] = (blk, r, c);
+            }
+        }
+    }
+    move |h, e| std::array::from_fn(|t| at[((t as u32 + 32 * h) * outs + e) as usize])
+}
+
+/// The lanes `place` gives each thread's output (lane, element), and the element, which must be the same for all.
+fn agreeing(place: impl Fn(usize) -> (u32, u32)) -> Result<([u32; 32], u32)> {
+    let mut lanes = [0; 32];
+    let mut element = None;
+    for (t, lane) in lanes.iter_mut().enumerate() {
+        let (l, el) = place(t);
+        if element.is_some_and(|x| x != el) {
+            return unsupported("matrix instruction element pattern");
+        }
+        (*lane, element) = (l, Some(el));
+    }
+    Ok((lanes, element.unwrap()))
+}
+
 /// An MFMA; gfx950's scaled ones (`v_mfma_scale_*_f8f6f4`) multiply each element of A and B by the E8M0 scale
 /// of its block of 32 along k: block b of row (or column) i is lane i + m (or n) x b's, in the scale operand's byte
 /// the prefix names.
@@ -365,20 +414,12 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
         return unsupported("matrix instruction operands");
     };
     let outs = s.outputs_per_lane();
-    let mut at = vec![(0, 0, 0); (64 * outs) as usize];
-    for blk in 0..s.blocks {
-        for r in 0..s.m {
-            for c in 0..s.n {
-                let (lane, e) = s.output(r, c, blk);
-                at[(lane * outs + e) as usize] = (blk, r, c);
-            }
-        }
-    }
+    let at = output_coords(&s);
     let mut f = Fetches::default();
     let mut results = Vec::new();
     for h in 0..2u32 {
         for e in 0..outs {
-            let coords: [(u32, u32, u32); 32] = std::array::from_fn(|t| at[((t as u32 + 32 * h) * outs + e) as usize]);
+            let coords = at(h, e);
             let acc = em.d();
             let acc32 = em.t();
             match s.out {
@@ -402,21 +443,16 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
             for k in (0..s.k).step_by(step) {
                 // Where A[i][k] and B[k][j] are for each thread's output.
                 let sources = |outer: u32, base: u16, elem: Elem, f: &mut Fetches, em: &mut Em, b_side: bool| {
-                    let mut lanes = [0; 32];
-                    let mut element = None;
-                    for (t, &(blk, r, c)) in coords.iter().enumerate() {
-                        let (lane, el) = if b_side {
+                    let (lanes, element) = agreeing(|t| {
+                        let (blk, r, c) = coords[t];
+                        if b_side {
                             let (l, el) = s.input_of(outer, c, k, blk, elem);
                             (b_lane(l, blgp), el)
                         } else {
                             s.input_of(outer, r, k, a_block(blk, cbsz, abid), elem)
-                        };
-                        if element.is_some_and(|x| x != el) {
-                            return unsupported("matrix instruction element pattern");
                         }
-                        (lanes[t], element) = (lane, Some(el));
-                    }
-                    let bit = element.unwrap() * elem.bits();
+                    })?;
+                    let bit = element * elem.bits();
                     let reg = base + (bit / 32) as u16;
                     if elem == Elem::F64 {
                         let (lo, hi, x) = (f.reg(em, reg, lanes)?, f.reg(em, reg + 1, lanes)?, em.d());
@@ -489,34 +525,22 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
     let abid = if i.mods.cbsz == 0 { i.mods.abid as u32 } else { 0 };
     let set = (2 * (packed.k / (64 / s.m)) * abid) % 32;
     let outs = s.outputs_per_lane();
-    let mut at = vec![(0, 0); (64 * outs) as usize];
-    for r in 0..s.m {
-        for c in 0..s.n {
-            let (lane, e) = s.output(r, c, 0);
-            at[(lane * outs + e) as usize] = (r, c);
-        }
-    }
+    let at = output_coords(&s);
     let mut f = Fetches::default();
     let mut results = Vec::new();
     for h in 0..2u32 {
         for e in 0..outs {
-            let coords: [(u32, u32); 32] = std::array::from_fn(|t| at[((t as u32 + 32 * h) * outs + e) as usize]);
+            let coords = at(h, e);
             let acc = em.t();
             let ty = if s.out == Elem::I8 { Ty::B32 } else { Ty::F32 };
             let c = src32(em, Operand::V(d + e as u16), h as usize, ty)?;
             em.line(format!("mov.b32 {acc}, {c}"));
             // The register and bit of an operand element for each thread's output, and the lanes it is in.
-            let place = |sh: &Shape, outer: u32, k: u32, b_side: bool| -> Result<([u32; 32], u32)> {
-                let mut lanes = [0; 32];
-                let mut element = None;
-                for (t, &(r, c)) in coords.iter().enumerate() {
-                    let (lane, el) = sh.input(outer, if b_side { c } else { r }, k, 0);
-                    if element.is_some_and(|x| x != el) {
-                        return unsupported("matrix instruction element pattern");
-                    }
-                    (lanes[t], element) = (lane, Some(el));
-                }
-                Ok((lanes, element.unwrap()))
+            let place = |sh: &Shape, outer: u32, k: u32, b_side: bool| {
+                agreeing(|t| {
+                    let (_, r, c) = coords[t];
+                    sh.input(outer, if b_side { c } else { r }, k, 0)
+                })
             };
             for kc in 0..packed.k {
                 let (lanes, el) = place(&packed, s.m, kc, false)?;
@@ -574,10 +598,6 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
 fn every_lane(em: &Em) -> String {
     em.vskip.as_ref().map_or(String::new(), |p| format!("@!{p} "))
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/zlocm-ptx/mfma.rs"]
-mod tests;
 
 /// The shape of a dense GFX12 WMMA, `v_wmma_<out>_<m>x16x<k>_<in>[_<in of B>]` (scaled or not): its accumulator
 /// (F32, F16, Bf16 or I8 for i32), A's and B's elements (`iu8` is I8), k and m (16, or 32 for
@@ -983,7 +1003,7 @@ fn wmma_loop(em: &mut Em, i: &Inst) -> Result<Vec<String>> {
             em.line(format!("shf.r.wrap.b32 {w}, {lo}, {hi2}, {el}"));
             em.line(format!("bfe.u32 {t}, {kk}, {}, 1; mad.lo.u32 {t}, {t}, 16, {lane}", rn.trailing_zeros()));
             em.line(format!("shfl.sync.idx.b32 {x}, {w}, {t}, 31, -1"));
-            let mut v = Fetches::default().value(em, &x, 0, elem);
+            let mut v = element(em, &x, 0, elem);
             let mask = 1 << side;
             let (even, odd) = match elem {
                 Elem::F16 | Elem::Bf16 => (neg_lo & mask != 0, neg_hi & mask != 0),
@@ -1047,13 +1067,10 @@ fn wmma_loop(em: &mut Em, i: &Inst) -> Result<Vec<String>> {
 fn scale_value(em: &mut Em, b: &str, fmt: u8) -> Result<String> {
     let (x, p) = (em.t(), em.p());
     match fmt {
-        0 => {
-            em.line(format!("shl.b32 {x}, {b}, 23; setp.eq.u32 {p}, {b}, 0; @{p} mov.b32 {x}, 0x00400000"));
-            em.line(format!("setp.eq.u32 {p}, {b}, 255; @{p} mov.b32 {x}, 0x7FC00000"));
-        }
+        0 => e8m0(em, &x, b, &p),
         // Exponent and mantissa to f32's, times 2^(127 - 15).
         1 => em.line(format!("shl.b32 {x}, {b}, 20; mul.rn.f32 {x}, {x}, 0f77800000")),
-        2 => return Ok(Fetches::default().value(em, b, 0, Elem::Fp8)),
+        2 => return Ok(element(em, b, 0, Elem::Fp8)),
         _ => return unsupported("WMMA scale format"),
     }
     Ok(x)
@@ -1148,3 +1165,7 @@ pub(crate) fn cvt_scale_pk(em: &mut Em, i: &Inst) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-ptx/mfma.rs"]
+mod tests;

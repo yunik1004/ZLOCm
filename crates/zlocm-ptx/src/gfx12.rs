@@ -246,6 +246,27 @@ pub(crate) fn clear_named_barriers(em: &mut Em) {
     em.line(format!("mov.u32 {a}, zlocm_nbar; add.u32 {a}, {a}, {t}; @{p} st.shared.u32 [{a}], 0; bar.sync 0"));
 }
 
+/// `a` = the address of word `index` of `zlocm_nbar`, through `scratch`.
+fn barrier_word(em: &mut Em, a: &str, scratch: &str, index: &str) {
+    em.line(format!("mov.u32 {a}, zlocm_nbar; shl.b32 {scratch}, {index}, 2; add.u32 {a}, {a}, {scratch}"));
+}
+
+/// `w` = the waves of the workgroup, through `scratch`.
+fn workgroup_waves(em: &mut Em, w: &str, scratch: &str) {
+    em.line(format!("mov.u32 {w}, %ntid.y; mov.u32 {scratch}, %ntid.z; mul.lo.u32 {w}, {w}, {scratch}"));
+    em.line(format!(
+        "mov.u32 {scratch}, %ntid.x; mul.lo.u32 {w}, {w}, {scratch}; add.u32 {w}, {w}, 31; shr.u32 {w}, {w}, 5"
+    ));
+}
+
+/// One lane counts the wave in at the shared word `word`, of `expected` waves a phase, and every lane gets the count
+/// before (`old`): the first of a phase sees 0, the last (`expected` - 1, in `last`) wraps the count to 0.
+fn count_in(em: &mut Em, [old, last, q]: [&str; 3], word: &str, expected: &str) {
+    em.line(format!("mov.u32 {old}, 1; sub.u32 {last}, {expected}, 1; setp.eq.u32 {q}, %lane, 0"));
+    em.line(format!("@{q} atom.shared.inc.u32 {old}, [{word}], {last}"));
+    em.line(format!("shfl.sync.idx.b32 {old}, {old}, 0, 31, 0xffffffff"));
+}
+
 fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
     // The barrier's id, and the count M0 gives (0 for none).
     let (id, n, skip, p) = (em.t(), em.t(), em.p(), em.p());
@@ -265,23 +286,14 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
         em.line(format!("mov.u32 {n}, 0"));
     }
     let wave_word = format!("{}", 4 * 2 * NAMED);
-    let first = |em: &mut Em, word: &str, expected: &str| {
-        // One lane counts the wave in; the first of a phase saw 0, the last wraps the count to 0.
-        let (old, lim, q) = (em.t(), em.t(), em.p());
-        em.line(format!("mov.u32 {old}, 1; sub.u32 {lim}, {expected}, 1; setp.eq.u32 {q}, %lane, 0"));
-        em.line(format!("@{q} atom.shared.inc.u32 {old}, [{word}], {lim}"));
-        em.line(format!("shfl.sync.idx.b32 {old}, {old}, 0, 31, 0xffffffff; setp.eq.u32 %scc, {old}, 0"));
-    };
     match i.name {
         "s_barrier_signal_isfirst" if matches!(i.src[0], Operand::Int(-1 | -3)) => {
             let (w, a) = (em.t(), em.t());
-            em.line(format!("mov.u32 {w}, %ntid.y; mov.u32 {a}, %ntid.z; mul.lo.u32 {w}, {w}, {a}"));
-            em.line(format!("mov.u32 {a}, %ntid.x; mul.lo.u32 {w}, {w}, {a}"));
-            em.line(format!(
-                "add.u32 {w}, {w}, 31; shr.u32 {w}, {w}, 5; mov.u32 {a}, zlocm_nbar; add.u32 {a}, {a}, {}",
-                4 * NAMED
-            ));
-            first(em, &a, &w);
+            workgroup_waves(em, &w, &a);
+            em.line(format!("mov.u32 {a}, zlocm_nbar; add.u32 {a}, {a}, {}", 4 * NAMED));
+            let (old, lim, q) = (em.t(), em.t(), em.p());
+            count_in(em, [&old, &lim, &q], &a, &w);
+            em.line(format!("setp.eq.u32 %scc, {old}, 0"));
             em.line("bar.sync 0");
         }
         "s_barrier_signal" | "s_barrier_signal_isfirst" => {
@@ -289,7 +301,7 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
             let (q16, ql) = (em.p(), em.p());
             let end = format!("ZNB{}", i.offset);
             em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; @{p} trap"));
-            em.line(format!("mov.u32 {a}, zlocm_nbar; shl.b32 {c}, {id}, 2; add.u32 {a}, {a}, {c}"));
+            barrier_word(em, &a, &c, &id);
             em.line(format!("setp.ne.u32 {p}, {n}, 0; @{p} st.shared.u32 [{a}], {n}; ld.shared.u32 {e}, [{a}]"));
             em.line(format!("setp.eq.u32 {p}, {e}, 0; @{p} trap"));
             em.line(format!("setp.ne.u32 %scc, {id}, {id}; @{skip} bra.uni {end}"));
@@ -297,9 +309,7 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
             em.line(format!("setp.eq.u32 {q16}, {id}, 16; mov.u32 {g0}, 0"));
             em.line(format!("@{q16} ld.volatile.shared.u32 {g0}, [zlocm_nbar+{}]", 4 * GENERATION));
             em.line(format!("shfl.sync.idx.b32 {g0}, {g0}, 0, 31, 0xffffffff; membar.cta"));
-            em.line(format!("mov.u32 {old}, 1; sub.u32 {last}, {e}, 1; setp.eq.u32 {ql}, %lane, 0"));
-            em.line(format!("@{ql} atom.shared.inc.u32 {old}, [{a}+{}], {last}", 4 * NAMED));
-            em.line(format!("shfl.sync.idx.b32 {old}, {old}, 0, 31, 0xffffffff"));
+            count_in(em, [&old, &last, &ql], &format!("{a}+{}", 4 * NAMED), &e);
             if i.name == "s_barrier_signal_isfirst" {
                 em.line(format!("setp.eq.u32 %scc, {old}, 0"));
             }
@@ -322,14 +332,11 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
             let Operand::S(dst) = i.dst else { return unsupported("s_get_barrier_state destination") };
             let (a, c, e, got) = (em.t(), em.t(), em.t(), em.t());
             if let Operand::Int(-1) = i.src[0] {
-                em.line(format!("mov.u32 {e}, %ntid.y; mov.u32 {c}, %ntid.z; mul.lo.u32 {e}, {e}, {c}"));
-                em.line(format!(
-                    "mov.u32 {c}, %ntid.x; mul.lo.u32 {e}, {e}, {c}; add.u32 {e}, {e}, 31; shr.u32 {e}, {e}, 5"
-                ));
+                workgroup_waves(em, &e, &c);
                 em.line(format!("shl.b32 {e}, {e}, 4; or.b32 %s{dst}, {e}, {}", 4 << 24 | 1));
             } else {
                 em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; or.pred {skip}, {skip}, {p}"));
-                em.line(format!("mov.u32 {a}, zlocm_nbar; shl.b32 {c}, {id}, 2; add.u32 {a}, {a}, {c}"));
+                barrier_word(em, &a, &c, &id);
                 em.line(format!("mov.u32 %s{dst}, {}", 4 << 24));
                 em.line(format!(
                     "@!{skip} ld.volatile.shared.u32 {e}, [{a}]; @!{skip} ld.volatile.shared.u32 {got}, [{a}+{}]",
@@ -343,22 +350,22 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
         "s_barrier_init" => {
             let a = em.t();
             em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; @{p} trap"));
-            em.line(format!("mov.u32 {a}, zlocm_nbar; shl.b32 {id}, {id}, 2; add.u32 {a}, {a}, {id}"));
+            barrier_word(em, &a, &id, &id);
             em.line(format!("@!{skip} st.shared.u32 [{a}], {n}; @!{skip} st.shared.u32 [{a}+{}], 0", 4 * NAMED));
         }
         "s_barrier_join" => {
             // Id 0 joins none.
             let a = em.t();
-            em.line(format!("mov.u32 {a}, zlocm_nbar; shl.b32 {n}, %wave, 2; add.u32 {a}, {a}, {n}"));
+            barrier_word(em, &a, &n, "%wave");
             em.line(format!("st.shared.u32 [{a}+{wave_word}], {id}"));
         }
         _ => {
             // s_barrier_leave: one lane takes the wave off the barrier it joined.
             let (a, b) = (em.t(), em.t());
-            em.line(format!("mov.u32 {a}, zlocm_nbar; shl.b32 {n}, %wave, 2; add.u32 {a}, {a}, {n}"));
+            barrier_word(em, &a, &n, "%wave");
             em.line(format!("ld.shared.u32 {id}, [{a}+{wave_word}]; st.shared.u32 [{a}+{wave_word}], 0"));
             em.line(format!("setp.ne.u32 {p}, {id}, 0; setp.eq.and.u32 {p}, %lane, 0, {p}"));
-            em.line(format!("mov.u32 {b}, zlocm_nbar; shl.b32 {id}, {id}, 2; add.u32 {b}, {b}, {id}"));
+            barrier_word(em, &b, &id, &id);
             em.line(format!("@{p} atom.shared.add.u32 {n}, [{b}], -1"));
         }
     }
@@ -369,7 +376,8 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
     match i.name {
         // Waits on counters, ALU dependency hints, clauses: PTX orders what they order.
         n if n.starts_with("s_wait_") => {}
-        "s_delay_alu" | "s_clause" | "s_barrier_wait" | "s_round_mode" | "s_denorm_mode" | "s_setprio_inc_wg" => {}
+        "s_delay_alu" | "s_clause" | "s_barrier_wait" | "s_round_mode" | "s_denorm_mode" | "s_setprio_inc_wg"
+        | "s_version" => {}
         // Its bits 15:8 are the MSBs it replaces.
         "s_set_vgpr_msb" => em.vgpr_msb = i.imm as u8,
         // Padding after the program's end.
@@ -385,7 +393,7 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         | "s_barrier_join"
         | "s_barrier_leave"
         | "s_get_barrier_state" => named_barrier(em, i)?,
-        "s_getreg_b32" if i.imm & 0x3f != 1 => {
+        "s_getreg_b32" if gfx9::hwreg(i.imm).0 != 1 => {
             // Registers other than MODE (HW_REG_IB_STS2 among them: no clusters) read zero.
             let Operand::S(n) = i.dst else { return unsupported("s_getreg destination") };
             em.line(format!("mov.b32 %s{n}, 0"));
@@ -402,7 +410,6 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         n if n.starts_with("global_load_async_to_lds") || n.starts_with("global_store_async_from_lds") => {
             gfx9::async_lds(em, i)?
         }
-        "s_version" => {}
         "global_inv" | "global_wb" | "global_wbinv" => {
             let scope = if i.mods.cache & 4 != 0 { "sys" } else { "gpu" };
             em.line(format!("fence.acq_rel.{scope}"));
@@ -431,9 +438,7 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
 /// rotated by one), set here at translation time, so only from an immediate. MODE[25:24] and register 26
 /// (scheduling hints) change nothing translated; other fields are not modelled.
 fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
-    let simm = i.imm as u32 & 0xffff;
-    let (id, offset, size) = (simm & 0x3f, simm >> 6 & 0x1f, (simm >> 11 & 0x1f) + 1);
-    let field = (((1u64 << size) - 1) << offset) as u32;
+    let (id, offset, _, field) = gfx9::hwreg(i.imm);
     match id {
         26 => Ok(()),
         1 if field & !0x30F_F000 == 0 => {

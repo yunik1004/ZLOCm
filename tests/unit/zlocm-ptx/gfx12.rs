@@ -1,6 +1,7 @@
 //! Unit tests of `zlocm-ptx/src/gfx12.rs`, compiled as its `tests` module (private items in reach).
 
 use super::*;
+use crate::tests::common;
 
 #[test]
 fn gfx12_names_become_gfx9_ones() {
@@ -46,19 +47,7 @@ fn gfx12_names_become_gfx9_ones() {
 }
 
 fn inst(name: &'static str, dst: Operand, src: [Operand; 3]) -> Inst {
-    Inst {
-        offset: 0,
-        len: 8,
-        format: Format::Vop3,
-        op: 0,
-        name,
-        dst,
-        sdst: Operand::None,
-        src,
-        imm: 0,
-        mods: Default::default(),
-        dual: None,
-    }
+    common::inst(Format::Vop3, name, dst, src)
 }
 
 #[test]

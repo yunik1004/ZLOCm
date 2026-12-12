@@ -5,6 +5,16 @@
 //! functions (`ext`) and the undeclared `hipblaslt_abort` are written by hand under their exported names (the list
 //! below).
 
+/// The `Ok` value of a `Result<T, status>`, or returns the `Err` status from the enclosing function.
+macro_rules! or_return {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(s) => return s,
+        }
+    };
+}
+
 mod convert;
 mod entry;
 mod ext;

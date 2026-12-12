@@ -12,11 +12,15 @@
 # faults the GPU, runs only with ZLOCM_FAULT_TESTS=1: on a GPU no other work uses.
 # usage: tools/test.sh [--image IMAGE]
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+source "$(dirname "$0")/lib.sh"
 cd "$root"
 image=
 [[ ${1:-} == --image ]] && image=${2:?--image needs an image}
 step() { printf '\n== %s\n' "$*"; }
+# Standard input without the lines of test binaries that have no tests.
+quiet() { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+# zlocm-hip's tests ARGS, quietly.
+hip_tests() { cargo test -q -p zlocm-hip "$@" 2>&1 | quiet; }
 step fmt; cargo fmt --check
 step clippy; cargo clippy -q --all-targets -- -D warnings
 # The GPU tests first under compute-sanitizer, which fails them on any bad memory access or CUDA API error (an
@@ -33,57 +37,52 @@ for l in sys.stdin:
         print(m["manifest_path"].rsplit("/", 1)[0], m["executable"])' |
     while read -r dir exe; do
       (cd "$dir" && ZLOCM_CACHE=off "$sanitizer" --tool memcheck --error-exitcode 1 --require-cuda-init no --print-limit 5 "$exe" \
-        --test-threads=1 -q 2>&1 | { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+        --test-threads=1 -q 2>&1 | quiet
         exit "${PIPESTATUS[0]}")
     done
 fi
 step "unit and CUDA tests"
-cargo test -q 2>&1 | { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+cargo test -q 2>&1 | quiet
 step "kernel tests as gfx1250"
-ZLOCM_ARCH=gfx1250 cargo test -q -p zlocm-hip --test kernels --test features --test runtime --test trap 2>&1 |
-  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+ZLOCM_ARCH=gfx1250 hip_tests --test kernels --test features --test runtime --test trap
 ptxc=$(tools/build-ptxcompiler.sh)
 if [[ -n $ptxc ]]; then
   step "kernel tests with functions compiled apart (nvPTXCompiler)"
-  ZLOCM_PTXCOMPILER=$ptxc ZLOCM_SPLIT_BYTES=0 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test kernels --test features 2>&1 |
-    { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+  ZLOCM_PTXCOMPILER=$ptxc ZLOCM_SPLIT_BYTES=0 ZLOCM_CACHE=off hip_tests --test kernels --test features
 fi
 step "kernel tests with code cut in pieces of 7 lines"
-ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test kernels --test features --test matrix 2>&1 |
-  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
-ZLOCM_ARCH=gfx1250 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test kernels --test features 2>&1 |
-  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test kernels --test features --test matrix
+ZLOCM_ARCH=gfx1250 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test kernels --test features
 step "kernel tests with LDS in global memory (in pieces of 7 lines too)"
-ZLOCM_GLOBAL_LDS=1 cargo test -q -p zlocm-hip --test kernels --test features --test matrix 2>&1 |
-  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
-ZLOCM_ARCH=gfx1250 ZLOCM_GLOBAL_LDS=1 cargo test -q -p zlocm-hip --test kernels --test features 2>&1 |
-  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
-ZLOCM_GLOBAL_LDS=1 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off cargo test -q -p zlocm-hip --test features 2>&1 |
-  { grep -vE '^(test result: ok\. 0 passed.*|running 0 tests|)$' || true; }
+ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features --test matrix
+ZLOCM_ARCH=gfx1250 ZLOCM_GLOBAL_LDS=1 hip_tests --test kernels --test features
+ZLOCM_GLOBAL_LDS=1 ZLOCM_RUN_LINES=7 ZLOCM_CACHE=off hip_tests --test features
 step exports; tests/image/check_exports.sh
 if [[ -n $image ]]; then
   step "torch smoke in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_smoke.py
   step "torch ops in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_ops.py
-  step "torch OpInfo in $image"; ZLOCM_LOG=off tools/run.sh "$image" bash -c \
-    'cd /tmp && PYTHONPATH=/zlocm/tests/image/stubs python /zlocm/tests/image/torch_opinfo.py --log /tmp/opinfo.jsonl'
+  # Each operator's result a line of target/opinfo.jsonl.
+  step "torch OpInfo in $image"; : > target/opinfo.jsonl
+  ZLOCM_LOG=off tools/run.sh -v "$root/target/opinfo.jsonl:/zlocm/opinfo.jsonl" "$image" bash -c \
+    'cd /tmp && PYTHONPATH=/zlocm/tests/image/stubs python /zlocm/tests/image/torch_opinfo.py --log /zlocm/opinfo.jsonl'
   step "Triton in $image"; tools/run.sh "$image" bash -c 'cd /tmp && python /zlocm/tests/image/triton_ops.py'
-  step "torch.compile in $image"; tools/run.sh "$image" bash -c 'set -o pipefail; cd /tmp && python /zlocm/tests/image/torch_compile.py 2>&1 |
-    grep -vE "^(E[0-9]+ .*select_algorithm|  triton_|Autotune|AUTOTUNE|SingleProcess|\{)"'
+  step "torch.compile in $image"
+  tools/run.sh "$image" bash -c 'cd /tmp && python /zlocm/tests/image/torch_compile.py 2>&1 |
+    grep -vE "^(E[0-9]+ .*select_algorithm|  triton_|Autotune|AUTOTUNE|SingleProcess|\{)"; exit ${PIPESTATUS[0]}'
   if [[ -n ${ZLOCM_NCCL:-} ]]; then
     step "torch.distributed on RCCL in $image"; tools/run.sh "$image" python -W ignore /zlocm/tests/image/torch_rccl.py
   fi
   # aiter's modules (built at first use, minutes each) kept in target/aiter-jit.
   mkdir -p target/aiter-jit
   step "aiter kernels in $image"
-  ZLOCM_DOCKER_ARGS="${ZLOCM_DOCKER_ARGS:-} -v $root/target/aiter-jit:/aiterjit -e AITER_JIT_DIR=/aiterjit" \
-    ZLOCM_LOG=off tools/run.sh "$image" bash -c \
+  ZLOCM_LOG=off tools/run.sh -v "$root/target/aiter-jit:/aiterjit" -e AITER_JIT_DIR=/aiterjit "$image" bash -c \
     'cd /tmp && python /zlocm/tests/image/aiter_asm.py 2>&1 | grep -v "^\[aiter\]"; exit ${PIPESTATUS[0]}'
   if [[ -n ${ZLOCM_MODEL:-} ]]; then
     # Each file mounted as what it links to: a Hugging Face snapshot's files are links into ../../blobs.
-    model=""
-    for f in "$ZLOCM_MODEL"/*; do model+=" -v $(readlink -f "$f"):/zlocm/model/$(basename "$f"):ro"; done
-    step "sglang decode in $image"; ZLOCM_DOCKER_ARGS="${ZLOCM_DOCKER_ARGS:-}$model" \
-      ZLOCM_LOG=off tools/run.sh "$image" bash -c 'cd /tmp && python /zlocm/tests/image/sglang_decode.py /zlocm/model'
+    model=()
+    for f in "$ZLOCM_MODEL"/*; do model+=(-v "$(readlink -f "$f"):/zlocm/model/$(basename "$f"):ro"); done
+    step "sglang decode in $image"; ZLOCM_LOG=off tools/run.sh "${model[@]}" "$image" bash -c \
+      'cd /tmp && python /zlocm/tests/image/sglang_decode.py /zlocm/model'
   fi
   step "hipblaslt_ext in $image"; tools/run.sh "$image" bash -c '/opt/rocm/llvm/bin/clang++ -std=c++17 -O1 \
     -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include /zlocm/tests/image/hipblaslt_ext.cpp -L/opt/rocm/lib -lhipblaslt \

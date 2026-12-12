@@ -12,6 +12,11 @@ pub fn hip(r: CUresult) -> hipError_t {
     r as hipError_t
 }
 
+/// A CUDA result as `Ok`, or as its HIP error.
+pub fn check(r: CUresult) -> Result<(), hipError_t> {
+    if r == zlocm_cuda::CUDA_SUCCESS { Ok(()) } else { Err(hip(r)) }
+}
+
 /// Evaluates a CUDA call; returns its error from the enclosing function unless it succeeded.
 macro_rules! cu {
     ($e:expr) => {{
@@ -38,17 +43,23 @@ pub(crate) use tri;
 pub fn initialized() -> Result<&'static Driver, hipError_t> {
     static INIT: OnceLock<Result<(), hipError_t>> = OnceLock::new();
     let d = driver().map_err(|_| hipErrorNoDevice)?;
-    let init = *INIT.get_or_init(|| match unsafe { (d.cuInit)(0) } {
-        0 => Ok(()),
-        r => Err(hip(r)),
-    });
-    init.map(|()| d)
+    (*INIT.get_or_init(|| check(unsafe { (d.cuInit)(0) })))?;
+    Ok(d)
 }
 
 pub fn device_count() -> c_int {
     let Ok(d) = initialized() else { return 0 };
     let mut n = 0;
     if unsafe { (d.cuDeviceGetCount)(&mut n) } != 0 { 0 } else { n }
+}
+
+/// A CUDA attribute of `device`.
+pub fn attribute(device: c_int, a: c_int) -> Result<c_int, hipError_t> {
+    let d = initialized()?;
+    let mut v = 0;
+    // SAFETY: writes one int.
+    check(unsafe { (d.cuDeviceGetAttribute)(&mut v, a, device) })?;
+    Ok(v)
 }
 
 pub fn check_device(device: c_int) -> Result<(), hipError_t> {
@@ -87,13 +98,9 @@ pub fn primary(d: &Driver, device: c_int) -> Result<CUcontext, hipError_t> {
         return Ok(c as CUcontext);
     }
     let mut ctx = std::ptr::null_mut();
-    match unsafe { (d.cuDevicePrimaryCtxRetain)(&mut ctx, device) } {
-        0 => {
-            all.push((device, ctx as usize));
-            Ok(ctx)
-        }
-        r => Err(hip(r)),
-    }
+    check(unsafe { (d.cuDevicePrimaryCtxRetain)(&mut ctx, device) })?;
+    all.push((device, ctx as usize));
+    Ok(ctx)
 }
 
 /// The driver, with the current device's primary context current on this thread.
@@ -102,13 +109,26 @@ pub fn bind() -> Result<&'static Driver, hipError_t> {
     let device = current();
     if BOUND.with(Cell::get) != Some(device) {
         check_device(device)?;
-        let ctx = primary(d, device)?;
-        match unsafe { (d.cuCtxSetCurrent)(ctx) } {
-            0 => BOUND.with(|b| b.set(Some(device))),
-            r => return Err(hip(r)),
-        }
+        check(unsafe { (d.cuCtxSetCurrent)(primary(d, device)?) })?;
+        BOUND.with(|b| b.set(Some(device)));
     }
     Ok(d)
+}
+
+/// Runs `f` with the primary context of `device` current on the thread and the thread's context restored after,
+/// in relaxed capture mode (freeing is allowed while another thread captures); nothing runs without a driver.
+pub fn on_device(device: c_int, f: impl FnOnce(&'static Driver)) {
+    let Ok(d) = initialized() else { return };
+    let Ok(c) = primary(d, device) else { return };
+    let _relaxed = RelaxedCapture::new(d);
+    // SAFETY: a primary context, retained for the life of the process, pushed and popped again.
+    if unsafe { (d.cuCtxPushCurrent_v2)(c) } != zlocm_cuda::CUDA_SUCCESS {
+        return;
+    }
+    f(d);
+    let mut popped = std::ptr::null_mut();
+    // SAFETY: pops the context pushed above.
+    unsafe { (d.cuCtxPopCurrent_v2)(&mut popped) };
 }
 
 /// While it lives, the thread's stream capture mode is relaxed, so loading a kernel during a capture (which

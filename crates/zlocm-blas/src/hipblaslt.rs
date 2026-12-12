@@ -1,5 +1,8 @@
 //! The implemented hipBLASLt functions, on cuBLASLt. Handles, descriptors, layouts and preferences are cuBLASLt's
 //! own pointers, passed through; streams and device pointers are CUDA's already (libamdhip64 passes them through).
+//! A data type, compute type or attribute hipBLASLt does not know is `HIPBLAS_STATUS_INVALID_VALUE`, as hipBLASLt
+//! answers; one it knows that cuBLASLt has no counterpart of (`_EXT` attributes and epilogues, FNUZ types, AMD's
+//! orders) is `HIPBLAS_STATUS_NOT_SUPPORTED`.
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::convert::{self, Value};
@@ -67,7 +70,7 @@ pub unsafe fn hipblasLtMatrixLayoutCreate(
     cols: u64,
     ld: i64,
 ) -> hipblasStatus_t::Type {
-    let Some(ty) = convert::data_type(ty) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+    let Some(ty) = convert::data_type(ty) else { return convert::refused_data_type(ty) };
     lt_call!(cublasLtMatrixLayoutCreate(layout.cast(), ty, rows, cols, ld))
 }
 
@@ -88,7 +91,7 @@ unsafe fn value_to_lt(value: Value, buf: *const c_void, size: usize) -> Result<O
     }
     // SAFETY: four readable bytes, as checked.
     let v = unsafe { buf.cast::<u32>().read_unaligned() };
-    value.lt_value(v).map(Some).ok_or(HIPBLAS_STATUS_NOT_SUPPORTED)
+    value.lt_value(v).map(Some).ok_or_else(|| value.refused(v))
 }
 
 /// Converts back the 4-byte value a get wrote to `buf`.
@@ -152,7 +155,7 @@ pub unsafe fn hipblasLtMatrixLayoutSetAttribute(
     buf: *const c_void,
     size: usize,
 ) -> hipblasStatus_t::Type {
-    let Some((a, value)) = convert::layout_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
+    let Some((a, value)) = convert::layout_attribute(attr) else { return HIPBLAS_STATUS_INVALID_VALUE };
     let set = |p, n| lt_call!(cublasLtMatrixLayoutSetAttribute(layout.cast(), a, p, n));
     // SAFETY: the caller's buffer of `size` bytes.
     unsafe { set_attribute(value, buf, size, set) }
@@ -165,7 +168,7 @@ pub unsafe fn hipblasLtMatrixLayoutGetAttribute(
     size: usize,
     written: *mut usize,
 ) -> hipblasStatus_t::Type {
-    let Some((a, value)) = convert::layout_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
+    let Some((a, value)) = convert::layout_attribute(attr) else { return HIPBLAS_STATUS_INVALID_VALUE };
     let get = || lt_call!(cublasLtMatrixLayoutGetAttribute(layout.cast(), a, buf, size, written));
     // SAFETY: the caller's buffer of `size` bytes.
     unsafe { get_attribute(value, buf, size, get) }
@@ -176,10 +179,21 @@ pub unsafe fn hipblasLtMatmulDescCreate(
     compute: hipblasComputeType_t::Type,
     scale: hipDataType::Type,
 ) -> hipblasStatus_t::Type {
-    let (Some(compute), Some(scale)) = (convert::compute_type(compute), convert::data_type(scale)) else {
-        return HIPBLAS_STATUS_NOT_SUPPORTED;
+    let Some(scale) = convert::data_type(scale) else { return convert::refused_data_type(scale) };
+    let Some(compute) = convert::compute_type(compute) else {
+        return convert::refused_compute(compute);
     };
     lt_call!(cublasLtMatmulDescCreate(desc.cast(), compute, scale))
+}
+
+/// The status of a matmul descriptor attribute cuBLASLt has no counterpart of.
+fn unmapped_desc_attribute(attr: u32) -> u32 {
+    use zlocm_blas_sys::hipblasLtMatmulDescAttributes_t::*;
+    if (HIPBLASLT_MATMUL_DESC_COMPUTE_INPUT_TYPE_A_EXT..=HIPBLASLT_MATMUL_DESC_EPILOGUE_ACT_ARG1_EXT).contains(&attr) {
+        HIPBLAS_STATUS_NOT_SUPPORTED
+    } else {
+        HIPBLAS_STATUS_INVALID_VALUE
+    }
 }
 
 pub unsafe fn hipblasLtMatmulDescDestroy(desc: hipblasLtMatmulDesc_t) -> hipblasStatus_t::Type {
@@ -192,7 +206,7 @@ pub unsafe fn hipblasLtMatmulDescSetAttribute(
     buf: *const c_void,
     size: usize,
 ) -> hipblasStatus_t::Type {
-    let Some((a, value)) = convert::desc_attribute(attr) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+    let Some((a, value)) = convert::desc_attribute(attr) else { return unmapped_desc_attribute(attr) };
     let set = |p, n| lt_call!(cublasLtMatmulDescSetAttribute(desc.cast(), a, p, n));
     // SAFETY: the caller's buffer of `size` bytes.
     unsafe { set_attribute(value, buf, size, set) }
@@ -205,7 +219,7 @@ pub unsafe fn hipblasLtMatmulDescGetAttribute(
     size: usize,
     written: *mut usize,
 ) -> hipblasStatus_t::Type {
-    let Some((a, value)) = convert::desc_attribute(attr) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+    let Some((a, value)) = convert::desc_attribute(attr) else { return unmapped_desc_attribute(attr) };
     let get = || lt_call!(cublasLtMatmulDescGetAttribute(desc.cast(), a, buf, size, written));
     // SAFETY: the caller's buffer of `size` bytes.
     unsafe { get_attribute(value, buf, size, get) }
@@ -412,7 +426,7 @@ pub unsafe fn hipblasLtMatrixTransformDescCreate(
     desc: *mut hipblasLtMatrixTransformDesc_t,
     scale: hipDataType::Type,
 ) -> hipblasStatus_t::Type {
-    let Some(scale) = convert::data_type(scale) else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+    let Some(scale) = convert::data_type(scale) else { return convert::refused_data_type(scale) };
     lt_call!(cublasLtMatrixTransformDescCreate(desc.cast(), scale))
 }
 
@@ -426,7 +440,7 @@ pub unsafe fn hipblasLtMatrixTransformDescSetAttribute(
     buf: *const c_void,
     size: usize,
 ) -> hipblasStatus_t::Type {
-    let Some((a, value)) = convert::transform_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
+    let Some((a, value)) = convert::transform_attribute(attr) else { return HIPBLAS_STATUS_INVALID_VALUE };
     let set = |p, n| lt_call!(cublasLtMatrixTransformDescSetAttribute(desc.cast(), a, p, n));
     // SAFETY: the caller's buffer of `size` bytes.
     unsafe { set_attribute(value, buf, size, set) }
@@ -439,7 +453,7 @@ pub unsafe fn hipblasLtMatrixTransformDescGetAttribute(
     size: usize,
     written: *mut usize,
 ) -> hipblasStatus_t::Type {
-    let Some((a, value)) = convert::transform_attribute(attr) else { return HIPBLAS_STATUS_INVALID_ENUM };
+    let Some((a, value)) = convert::transform_attribute(attr) else { return HIPBLAS_STATUS_INVALID_VALUE };
     let get = || lt_call!(cublasLtMatrixTransformDescGetAttribute(desc.cast(), a, buf, size, written));
     // SAFETY: the caller's buffer of `size` bytes.
     unsafe { get_attribute(value, buf, size, get) }

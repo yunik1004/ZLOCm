@@ -262,7 +262,7 @@ pub fn image(elf: &[u8]) -> Result<Image> {
             continue;
         }
         let d = s.data().map_err(|e| Error::Format(e.to_string()))?;
-        for r in d.chunks_exact(24) {
+        for r in d.as_chunks::<24>().0 {
             let off = u64::from_le_bytes(r[0..8].try_into().unwrap());
             let ty = u64::from_le_bytes(r[8..16].try_into().unwrap()) as u32;
             let addend = i64::from_le_bytes(r[16..24].try_into().unwrap());
@@ -274,10 +274,10 @@ pub fn image(elf: &[u8]) -> Result<Image> {
         }
     }
     for y in file.symbols() {
-        if y.is_definition() {
-            if let Ok(n) = y.name() {
-                img.symbols.push((n.to_string(), y.address(), y.size()));
-            }
+        if y.is_definition()
+            && let Ok(n) = y.name()
+        {
+            img.symbols.push((n.to_string(), y.address(), y.size()));
         }
     }
     Ok(img)

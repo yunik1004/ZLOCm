@@ -6,42 +6,27 @@
 # missing and fails if anything is.
 # usage: tools/check-compat.sh DIR...
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+source "$(dirname "$0")/lib.sh"
 (($#)) || { echo "usage: tools/check-compat.sh DIR..." >&2; exit 2; }
-hip=$("$root/tools/build-hip.sh")
-{ read -r blas; read -r blaslt; } < <("$root/tools/build-blas.sh")
-rccl=$("$root/tools/build-rccl.sh")
+build_all
 export LC_ALL=C
-symbols() { # LIB KIND: the exported symbols of LIB that zlocm must have too
-  case $2 in
-    hip) nm -D --defined-only --with-symbol-versions "$1" | awk '$2 != "A" {print $3}' | sed 's/@@*/ /' |
-           grep -v '^__gnu_' ;;
-    hipblas) nm -D --defined-only "$1" | awk '$2 ~ /[TWi]/ {print $3}' ;;
-    # Its functions, not the C++ library's templates it also exports.
-    rccl) nm -D --defined-only "$1" | awk '$2 == "T" {print $3}' ;;
-    hipblaslt) nm -D --defined-only "$1" | awk '$2 ~ /[TWi]/ {print $3}' | grep -E '^hipblas|13hipblaslt_ext' ;;
-  esac | sort -u
-}
+# The symbols of LIB of KIND that zlocm must export too: those of its API, but zlocm leaves libamdhip64's
+# __gnu_*_ieee out (see zlocm-hip/src/extra.rs).
+needed() { symbols "$1" "$2" | grep -v '^__gnu_'; } # LIB KIND
 failed=0
 while IFS= read -r -d '' real; do
   # A link install-host.sh made: the real library is beside it, moved aside.
   if [[ -L $real ]]; then [[ -f $real.rocm ]] || continue; real=$real.rocm; fi
-  case $real in
-    */libamdhip64.so*) kind=hip ours=$hip ;;
-    */libhipblaslt.so*) kind=hipblaslt ours=$blaslt ;;
-    */librccl.so*) kind=rccl ours=$rccl ;;
-    *) kind=hipblas ours=$blas ;;
-  esac
-  soname=$(readelf -d "$real" | sed -n 's/.*soname: \[\(.*\)\]/\1/p')
+  kind=$(lib_kind "$real") ours=${zlocm[$kind]}
+  soname=$(soname "$real")
   if [[ $soname != "$(basename "$ours")" ]]; then
     echo "$real: soname $soname, zlocm builds $(basename "$ours")"; failed=1; continue
   fi
-  missing=$(comm -23 <(symbols "$real" $kind) <(symbols "$ours" $kind))
+  missing=$(comm -23 <(needed "$real" "$kind") <(needed "$ours" "$kind"))
   if [[ -n $missing ]]; then
     echo "$real ($soname): $(wc -l <<< "$missing") symbols missing:"; sed 's/^/  /' <<< "$missing"; failed=1
   else
-    echo "$real ($soname): ok, $(symbols "$real" $kind | wc -l) symbols"
+    echo "$real ($soname): ok, $(needed "$real" "$kind" | wc -l) symbols"
   fi
-done < <(find "$@" \( -name "libamdhip64.so*" -o -name "libhipblas.so*" -o -name "libhipblaslt.so*" \
-  -o -name "librccl.so*" \) ! -name "*.rocm" -print0)
+done < <(find "$@" \( "${rocm_libs[@]}" \) ! -name "*.rocm" -print0)
 exit $failed
