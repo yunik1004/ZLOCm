@@ -236,6 +236,7 @@ pub mod attr {
     pub const COMPUTE_CAPABILITY_MAJOR: c_int = 75;
     pub const COMPUTE_CAPABILITY_MINOR: c_int = 76;
     pub const MULTIPROCESSOR_COUNT: c_int = 16;
+    pub const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 }
 
 /// `CUjit_option` values zlocm passes.
@@ -245,7 +246,8 @@ pub mod jit {
     pub const ERROR_LOG_BUFFER_SIZE_BYTES: c_int = 6;
 }
 
-/// `CUfunction_attribute` values zlocm sets.
+/// `CUfunction_attribute` values zlocm reads and sets.
+pub const FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
 pub const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 /// `CUpointer_attribute` values zlocm reads.
@@ -337,6 +339,7 @@ driver! {
     cuLinkDestroy(CUlinkState);
     cuDriverGetVersion(*mut c_int);
     cuFuncSetAttribute(CUfunction, c_int, c_int);
+    cuFuncGetAttribute(*mut c_int, c_int, CUfunction);
     cuOccupancyMaxActiveBlocksPerMultiprocessor(*mut c_int, CUfunction, c_int, usize);
     cuArray3DGetDescriptor_v2(*mut c_void, CUarray);
     cuArrayCreate_v2(*mut CUarray, *const c_void);

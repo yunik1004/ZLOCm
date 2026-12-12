@@ -617,14 +617,16 @@ fn salu(em: &mut Em, i: &Inst) -> Result<()> {
                 em.line(format!("mov.u32 {v}, %warpid; and.b32 {v}, {v}, 0x3F; mov.u32 {t}, %smid"));
                 em.line(format!("bfi.b32 {v}, {t}, {v}, 8, 4; shr.u32 {t}, {t}, 4; bfi.b32 {v}, {t}, {v}, 13, 2"));
             }
-            // MODE: round to nearest, f32 denormals flushed, f64/f16 denormals kept, IEEE and DX10 clamp on.
-            1 => em.line(format!("mov.b32 {v}, 0x3C0")),
+            1 => em.line(format!("mov.b32 {v}, {:#x}", em.mode)),
             // Others (STATUS, TRAPSTS, XCC_ID, ...): zero, as one XCC with no traps pending reads.
             _ => em.line(format!("mov.b32 {v}, 0")),
         }
         let d = em.t();
         em.line(format!("bfe.u32 {d}, {v}, {off}, {bits}"));
         return put_scalar(em, i.dst, &d, Ty::B32);
+    }
+    if matches!(i.name, "s_setreg_imm32_b32" | "s_setreg_b32") {
+        return setreg(em, i);
     }
     if i.name == "s_getpc_b64" {
         // The address of the next instruction, in the code object's copy in device memory.
@@ -988,6 +990,8 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_mad_i16", "u32 u32 u32 -> u32", "mad.lo.u32 $d, $0, $1, $2; and.b32 $d, $d, 0xFFFF"),
     ("v_mad_u32_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; mad.lo.u32 $d, $e, $f, $2"),
     ("v_mad_i32_i16", "u32 u32 i32 -> i32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; mad.lo.s32 $d, $e, $f, $2"),
+    ("v_med3_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; min.u32 $d, $e, $f; max.u32 $e, $e, $f; and.b32 $f, $2, 0xFFFF; min.u32 $e, $e, $f; max.u32 $d, $d, $e"),
+    ("v_med3_i16", "u32 u32 u32 -> u32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; min.s32 $d, $e, $f; max.s32 $e, $e, $f; bfe.s32 $f, $2, 0, 16; min.s32 $e, $e, $f; max.s32 $d, $d, $e; and.b32 $d, $d, 0xFFFF"),
     ("v_max3_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; max.u32 $d, $e, $f; and.b32 $e, $2, 0xFFFF; max.u32 $d, $d, $e"),
     ("v_min3_u16", "u32 u32 u32 -> u32", "and.b32 $e, $0, 0xFFFF; and.b32 $f, $1, 0xFFFF; min.u32 $d, $e, $f; and.b32 $e, $2, 0xFFFF; min.u32 $d, $d, $e"),
     ("v_max3_i16", "u32 u32 u32 -> u32", "bfe.s32 $e, $0, 0, 16; bfe.s32 $f, $1, 0, 16; max.s32 $d, $e, $f; bfe.s32 $e, $2, 0, 16; max.s32 $d, $d, $e; and.b32 $d, $d, 0xFFFF"),
@@ -2920,3 +2924,24 @@ fn permute(em: &mut Em, i: &Inst) -> Result<()> {
     }
     Ok(())
 }
+
+/// A hardware register write, from an immediate: MODE's denormal fields (bits 7:4) and a round-to-nearest rounding
+/// field (3:0), kept in `Em::mode` for `s_getreg`. Translated code keeps denormals whatever these fields say (PTX
+/// without `.ftz`), which is what the code that sets them asks for (`s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2),
+/// 3`: f32 denormals kept). Other registers, fields and rounding modes are not modelled.
+fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
+    let simm = i.imm as u32 & 0xffff;
+    let (id, offset, size) = (simm & 0x3f, simm >> 6 & 0x1f, (simm >> 11 & 0x1f) + 1);
+    let field = (((1u64 << size) - 1) << offset) as u32;
+    let Operand::Lit(v) = i.src[0] else { return unsupported("hardware register write from a register") };
+    let mode = (em.mode & !field) | (v << offset & field);
+    if id != 1 || field & !0xFF != 0 || mode & 0xF != 0 {
+        return unsupported(format!("hardware register {id} write of bits {offset}..{}", offset + size));
+    }
+    em.mode = mode;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-ptx/gfx9.rs"]
+mod tests;

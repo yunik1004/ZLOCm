@@ -132,8 +132,9 @@ translated from machine code, one kernel at a time, when it is first launched on
 
 1. **Finding the code.** `__hipRegisterFatBinary` / `__hipRegisterFunction` record each binary and its kernels'
    host stubs; `hipModuleLoadData` takes a code object, a bundle or a fat binary. `zlocm-loader` picks the code
-   object of the reported architecture and reads its kernels: the 64-byte kernel descriptor, the msgpack metadata
-   (`NT_AMDGPU_METADATA`: arguments, hidden arguments, sizes) and the code.
+   object of the reported architecture (`extract_for`: in a zstd-compressed bundle, decompressing as a stream and
+   keeping only that architecture's entries, not the whole bundle) and reads its kernels: the 64-byte kernel
+   descriptor, the msgpack metadata (`NT_AMDGPU_METADATA`: arguments, hidden arguments, sizes) and the code.
 2. **Loading the code object.** Per device, its `PT_LOAD` segments are copied to device memory and its
    `R_AMDGPU_RELATIVE64` relocations applied (`Program::base`). Constant data, jump tables and `__device__`
    variables (`__hipRegisterVar`, `hipModuleGetGlobal`, `hipMemcpyToSymbol`) live there, and `s_getpc_b64` returns
@@ -173,7 +174,9 @@ translated from machine code, one kernel at a time, when it is first launched on
    scope; cache write-back / invalidation are fences. `s_memtime` reads `%clock64`, `s_memrealtime` the global
    timer at 100 MHz. Between `s_set_gpr_idx_on` and `s_set_gpr_idx_off`, a `v_mov_b32` writing a VGPR indexed by
    M0 writes each VGPR the kernel allocates whose index matches, and one reading an indexed VGPR selects among them.
-   `s_getreg_b32` reads HW_ID from the warp and SM numbers, a fixed MODE, and 0 for the others (one XCC, no traps).
+   `s_getreg_b32` reads HW_ID from the warp and SM numbers, MODE as the `s_setreg`s before it in the code left it,
+   and 0 for the others (one XCC, no traps). `s_setreg` of MODE's denormal fields is kept for that (translated code
+   keeps denormals whatever they say: PTX without `.ftz`); any other register, field or rounding mode is refused.
    The OCP 8-bit float conversions (`v_cvt_*fp8*`, `v_cvt_*bf8*`, the `scalef32` forms multiplying by their
    scale) are integer arithmetic: sm_86 has no fp8 types. f64 atomic min / max are compare-and-swap loops.
    A call through a register the code sets to one of several functions (Tensile's activation functions) compares
@@ -220,17 +223,29 @@ translated from machine code, one kernel at a time, when it is first launched on
    (`ZLOCM_SPLIT_BYTES` lowers the 4 MB: the tests compile every kernel with functions so). `zlocm precompile`
    compiles a library's functions into the cache ahead of time.
    A function or kernel of more than 16,000 lines is also cut into pieces (`crates/zlocm-ptx/src/split.rs`,
-   `ZLOCM_RUN_LINES`): regions of that many lines, entered only at their start, become functions called with the
-   state they name (and EXEC); the branches leaving a region are its exits, and the piece returns which it took for
-   its caller to branch there. A piece makes the values a called function makes for itself, so the kernel's or
-   function's own start (up to `//@begin`) never goes into one, nor its parameters. ptxas's memory grows faster than
-   a function's size: torch's largest dtype-casting function (22 MB of PTX) took it over 50 GB, and cut in pieces
-   about 4 minutes and 2 GB. The unit tests put every piece back where it is called and compare with the code
-   uncut.
-   The cache makes all of it once per machine, and a process compiles PTX over 4 MB one at a time.
+   `ZLOCM_RUN_LINES`): regions of that many lines become functions called with the state they name (and EXEC);
+   the branches leaving a region are its exits, and the piece returns which it took for its caller to branch there.
+   A region may also be entered at an instruction's label from outside it (a case of a switch on the dtype, a
+   loop's head): those are its entries, the caller's label setting the entry's number and branching back to the
+   call, the piece branching there first. A piece makes the values a called function makes for itself, so the
+   kernel's or function's own start (up to `//@begin`) never goes into one, nor its parameters. The compiler's
+   out-of-line blocks (a rare path put far after the code, branching back into its middle) are first moved next to
+   the branch to them, jumped over (`split::place`). ptxas's memory grows faster than a function's size: torch's
+   largest dtype-casting function (22 MB of PTX) took it over 50 GB, and cut in pieces about 4 minutes and 2 GB;
+   the cast functions of the mixed-dtype `hypot` and `add` kernels, which only entries let be cut, went from two
+   to ten minutes of ptxas each to 10 to 40 seconds. The unit tests put every piece back where it is called and
+   compare with the code uncut (out-of-line blocks placed alike).
+   The cache makes all of it once per machine, and a process compiles PTX over 4 MB one at a time; a kernel's
+   other functions compile on up to 8 threads (`ZLOCM_COMPILE_THREADS`).
+   A kernel's functions are translated on every core, twice: once for the registers each names (the state its
+   callers pass), then for its definition, so that no more than the result is held (RCCL's generic kernels are
+   1,800 functions and 3 GB of PTX). A kernel of over a million instructions is translated alone in the process;
+   one whose functions pass 256 MB of PTX is made only in parts (`Module::ptx` is empty).
 7. **Launch.** The grid is unchanged; a workgroup of `T` work-items is `ceil(T / 64) * 32` threads (`T` rounded
    up to 32 on gfx1250). zlocm fills
-   the hidden arguments and the packet, and passes LDS size as dynamic shared memory (allowed above 48 KiB).
+   the hidden arguments and the packet, and passes LDS size as dynamic shared memory (allowed above 48 KiB). A
+   kernel needing more than a block can have on the device (gfx950 allows 160 KiB, an RTX A6000 99 KiB) fails its
+   launch with `hipErrorInvalidValue`, said once on stderr.
 
 Not translated yet: typed (MTBUF / format) and swizzled buffer accesses, `ds_read_b96_tr_b6`, GPR indexing of
 instructions other than `v_mov_b32`, stochastic-rounding conversions; on gfx1250 sparse WMMAs with INDEX_KEY other
@@ -244,8 +259,19 @@ results instead.
 
 ZLUDA does not translate cuBLAS's kernels; it replaces cuBLAS with a library forwarding to rocBLAS. zlocm does
 the same in reverse, which removes the hardest kernels to translate (hand-written MFMA assembly) and runs matrix
-multiplication at the native library's speed. Done: `libhipblaslt` to cuBLASLt and `libhipblas` to cuBLAS.
-Planned: MIOpen to cuDNN, hipFFT / rocFFT to cuFFT, rocSPARSE to cuSPARSE, RCCL to NCCL.
+multiplication at the native library's speed. Done: `libhipblaslt` to cuBLASLt, `libhipblas` to cuBLAS and
+`librccl` to NCCL. Planned: MIOpen to cuDNN, hipFFT / rocFFT to cuFFT, rocSPARSE to cuSPARSE.
+
+### RCCL
+
+RCCL is NCCL ported to HIP, with NCCL's API, values and structures (`ncclConfig_t` of RCCL 2.27 is NCCL 2.27's,
+which later NCCLs read by its `size` and `version`). Under zlocm a HIP stream is a CUDA stream and a HIP device
+the CUDA device of the same number in its primary context, so `crates/zlocm-rccl` passes nearly every call to
+NCCL as it came (`forward!`), only mapping results past RCCL's (`ncclTimeout`). All-to-all, all-to-all-v, gather
+and scatter, which NCCL has only lately, are grouped sends and receives; RCCL's own MSCCL and all-reduce with bias
+are refused. Translating RCCL's kernels instead works but is no use: its six generic kernels are 5,445 functions,
+9.8 GB of PTX, hours of ptxas. NCCL is loaded at first use from `ZLOCM_NCCL`, the `nvidia-nccl` wheel beside
+torch, or the loader's path.
 
 ### hipBLAS and hipBLASLt
 

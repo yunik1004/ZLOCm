@@ -40,6 +40,14 @@ pub fn key(ptx: &str, sm: u32, driver: i32) -> String {
     format!("{:032x}", fnv128(&[ptx.as_bytes(), &sm.to_le_bytes(), &driver.to_le_bytes()]))
 }
 
+/// The cache entry of a kernel given only in parts (`Module::parts`), linked for `sm_<sm>` by driver `driver`.
+pub fn parts_key(parts: &[String], sm: u32, driver: i32) -> String {
+    let mut all: Vec<&[u8]> = parts.iter().map(|p| p.as_bytes()).collect();
+    let (sm, driver) = (sm.to_le_bytes(), driver.to_le_bytes());
+    all.extend([&sm[..], &driver[..], b"parts"]);
+    format!("{:032x}", fnv128(&all))
+}
+
 /// The cache entry of function module `ptx` compiled for `sm_<sm>` to an object by nvPTXCompiler `version`.
 pub fn object_key(ptx: &str, sm: u32, version: (u32, u32)) -> String {
     let v = [version.0.to_le_bytes(), version.1.to_le_bytes()].concat();

@@ -31,29 +31,61 @@ fn u16_at(b: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
-/// Entries of a plain bundle, and the bundle's length (the end of its last entry).
-pub fn parse_plain(b: &[u8]) -> Result<(Vec<Entry>, usize)> {
-    if !b.starts_with(MAGIC) {
+/// How many leading bytes of an entry `parse`'s `keep` sees: an ELF64 header.
+pub const HEAD: usize = 64;
+
+/// One entry of a bundle's table.
+struct Slot {
+    triple: String,
+    off: usize,
+    size: usize,
+}
+
+/// The entry table of the plain bundle whose bytes `read` gives from the start (`read(n)`: the next `n` bytes),
+/// and the end of the table.
+fn table(read: &mut impl FnMut(usize) -> Result<Vec<u8>>) -> Result<(Vec<Slot>, usize)> {
+    let head = read(MAGIC.len() + 8)?;
+    if !head.starts_with(MAGIC) {
         return Err(Error::Format("not an offload bundle".into()));
     }
-    let n = u64_at(b, MAGIC.len())? as usize;
-    let mut at = MAGIC.len() + 8;
-    let (mut entries, mut end) = (Vec::with_capacity(n.min(64)), at);
+    let n = u64_at(&head, MAGIC.len())? as usize;
+    let (mut slots, mut at) = (Vec::with_capacity(n.min(64)), head.len());
     for _ in 0..n {
-        let (off, size, tlen) = (u64_at(b, at)? as usize, u64_at(b, at + 8)? as usize, u64_at(b, at + 16)? as usize);
-        at += 24;
-        let triple = b.get(at..at + tlen).ok_or_else(|| Error::Format("truncated triple".into()))?;
-        at += tlen;
-        let data = b.get(off..off + size).ok_or_else(|| Error::Format(format!("entry {off}+{size} out of range")))?;
-        entries.push(Entry { triple: String::from_utf8_lossy(triple).into_owned(), data: data.to_vec() });
-        end = end.max(off + size).max(at);
+        let e = read(24)?;
+        let (off, size, tlen) = (u64_at(&e, 0)? as usize, u64_at(&e, 8)? as usize, u64_at(&e, 16)? as usize);
+        let triple = read(tlen)?;
+        at += 24 + tlen;
+        slots.push(Slot { triple: String::from_utf8_lossy(&triple).into_owned(), off, size });
+    }
+    Ok((slots, at))
+}
+
+/// Entries of a plain bundle whose first `HEAD` bytes `keep` accepts, and the bundle's length (the end of its last
+/// entry).
+pub fn parse_plain(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
+    let mut at = 0;
+    let mut read = |n: usize| {
+        let s = b.get(at..at + n).ok_or_else(|| Error::Format(format!("truncated at {at}")))?;
+        at += n;
+        Ok(s.to_vec())
+    };
+    let (slots, table_end) = table(&mut read)?;
+    let (mut entries, mut end) = (Vec::new(), table_end);
+    for slot in slots {
+        let data = b
+            .get(slot.off..slot.off + slot.size)
+            .ok_or_else(|| Error::Format(format!("entry {}+{} out of range", slot.off, slot.size)))?;
+        if keep(&data[..data.len().min(HEAD)]) {
+            entries.push(Entry { triple: slot.triple, data: data.to_vec() });
+        }
+        end = end.max(slot.off + slot.size);
     }
     Ok((entries, end))
 }
 
-/// The plain bundle inside a compressed one, and the compressed bundle's length. Versions 2 (32-bit sizes) and
-/// 3 (64-bit sizes) carry their total length; version 1 does not and is refused.
-pub fn decompress(b: &[u8]) -> Result<(Vec<u8>, usize)> {
+/// The zstd stream of a compressed bundle, the plain bundle's size, and the compressed bundle's length. Versions
+/// 2 (32-bit sizes) and 3 (64-bit sizes) carry their total length; version 1 does not and is refused.
+fn compressed(b: &[u8]) -> Result<(&[u8], usize, usize)> {
     if !b.starts_with(CCOB_MAGIC) {
         return Err(Error::Format("not a compressed offload bundle".into()));
     }
@@ -67,18 +99,65 @@ pub fn decompress(b: &[u8]) -> Result<(Vec<u8>, usize)> {
     if !body.starts_with(ZSTD_MAGIC) {
         return Err(Error::Unsupported("compressed offload bundle that is not zstd".into()));
     }
+    Ok((body, raw_size, total))
+}
+
+/// The plain bundle inside a compressed one, and the compressed bundle's length.
+pub fn decompress(b: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let (body, raw_size, total) = compressed(b)?;
     let raw = zstd::bulk::decompress(body, raw_size).map_err(|e| Error::Format(format!("zstd: {e}")))?;
     Ok((raw, total))
 }
 
-/// Entries of one bundle at the start of `b`, plain or compressed, and its length in `b`.
-pub fn parse(b: &[u8]) -> Result<(Vec<Entry>, usize)> {
-    if b.starts_with(CCOB_MAGIC) {
-        let (raw, len) = decompress(b)?;
-        Ok((parse_plain(&raw)?.0, len))
-    } else {
-        parse_plain(b)
+/// Entries of a compressed bundle whose first `HEAD` bytes `keep` accepts, and its length: decompressed as a
+/// stream, holding only the entries kept (a bundle of many architectures' objects can decompress to tens of GB).
+pub fn parse_compressed(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
+    use std::io::Read;
+    let (body, raw_size, total) = compressed(b)?;
+    let mut z = zstd::stream::read::Decoder::with_buffer(body).map_err(|e| Error::Format(format!("zstd: {e}")))?;
+    let mut at = 0;
+    let mut read = |n: usize| {
+        let mut v = vec![0; n];
+        z.read_exact(&mut v).map_err(|e| Error::Format(format!("zstd at {at}: {e}")))?;
+        at += n;
+        Ok(v)
+    };
+    let (mut slots, mut pos) = table(&mut read)?;
+    slots.sort_by_key(|s| s.off);
+    let mut entries = Vec::new();
+    for slot in slots {
+        if slot.off < pos || slot.off + slot.size > raw_size {
+            return Err(Error::Format(format!("entry {}+{} out of order or range", slot.off, slot.size)));
+        }
+        skip(&mut read, slot.off - pos)?;
+        let head = read(slot.size.min(HEAD))?;
+        let rest = slot.size - head.len();
+        if keep(&head) {
+            let mut data = head;
+            data.extend(read(rest)?);
+            entries.push(Entry { triple: slot.triple, data });
+        } else {
+            skip(&mut read, rest)?;
+        }
+        pos = slot.off + slot.size;
     }
+    Ok((entries, total))
+}
+
+/// Reads and drops `n` bytes, a piece at a time.
+fn skip(read: &mut impl FnMut(usize) -> Result<Vec<u8>>, mut n: usize) -> Result<()> {
+    while n > 0 {
+        let k = n.min(1 << 24);
+        read(k)?;
+        n -= k;
+    }
+    Ok(())
+}
+
+/// Entries of one bundle at the start of `b`, plain or compressed, whose first `HEAD` bytes `keep` accepts, and
+/// the bundle's length in `b`.
+pub fn parse(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
+    if b.starts_with(CCOB_MAGIC) { parse_compressed(b, keep) } else { parse_plain(b, keep) }
 }
 
 /// The length of the bundle (plain or compressed) whose bytes `peek(offset, len)` returns, reading only its header
@@ -106,13 +185,13 @@ pub fn length(peek: impl Fn(usize, usize) -> Vec<u8>) -> Result<usize> {
     Ok(end.max(at))
 }
 
-/// Entries of every bundle in a `.hip_fatbin` section. Bundles are aligned and padded, so after each one the next
-/// starts at the next magic.
-pub fn parse_fatbin(section: &[u8]) -> Result<Vec<Entry>> {
+/// Entries of every bundle in a `.hip_fatbin` section whose first `HEAD` bytes `keep` accepts. Bundles are aligned
+/// and padded, so after each one the next starts at the next magic.
+pub fn parse_fatbin(section: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(start) = next_magic(section, at) {
-        let (entries, len) = parse(&section[start..])?;
+        let (entries, len) = parse(&section[start..], keep)?;
         out.extend(entries);
         at = start + len.max(1);
     }

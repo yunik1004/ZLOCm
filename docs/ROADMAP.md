@@ -9,6 +9,8 @@ Each step ends with something that runs in an unchanged ROCm image (ROCm 7.2.4, 
 | 3 | devices, contexts, memory, streams, events on CUDA: `torch.cuda.is_available()`, tensors copied to and from the GPU | done: the A6000 is an "AMD Instinct MI355X, gfx950" to torch |
 | 4a | torch kernels translated from gfx950 to PTX and launched through `hipLaunchKernel` | done: elementwise, reductions, sort, scan, softmax, layer norm, indexing; all 57,627 of libtorch_hip's gfx950 kernels translate |
 | 4b | `libhipblaslt` and `libhipblas` replaced by libraries forwarding to cuBLASLt and cuBLAS: torch matmul | done: `mm`, `addmm`, `linear`, `bmm` in fp32 / fp16 / bf16 on cuBLASLt; float64 / complex products, `mv`, `dot`, triangular and LU solves on cuBLAS |
+| 4c | `librccl` replaced by a library forwarding to NCCL: torch.distributed | done: all-reduce, broadcast, all-gather, reduce-scatter, all-to-all(-v), send / receive, one rank on one GPU |
+| 4d | ROCm 7.0, 7.1 and 7.2 torch wheels without Docker (`tools/install-host.sh`) | done: torch 2.10, 2.13, 2.14.1 pass `torch_ops.py`; ROCm 6 has no gfx950 |
 | 5 | the kernels torch's common operations use | in progress: MFMA, buffer accesses and the libraries' hand-written kernels translate; convolutions (MIOpen, rocBLAS's Tensile GEMMs), attention (AOTriton), SVD / QR / eigh / Cholesky / inverse (rocSOLVER) run |
 | 6 | Triton: kernels the AMD backend compiles at run time (`hipModuleLoadData`) | planned |
 | 7 | aiter's hand-written assembly kernels (`.co`) | planned |

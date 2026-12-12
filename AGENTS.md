@@ -1,7 +1,8 @@
 # AGENTS.md
 
 zlocm runs unchanged ROCm images on NVIDIA GPUs: a drop-in `libamdhip64.so.7` over the CUDA driver, with AMD GPU
-kernels translated to PTX, and drop-in `libhipblas.so.3` / `libhipblaslt.so.1` over cuBLAS / cuBLASLt. Read
+kernels translated to PTX, drop-in `libhipblas.so.3` / `libhipblaslt.so.1` over cuBLAS / cuBLASLt, and drop-in
+`librccl.so.1` over NCCL. Read
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before changing structure and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 for the workflows below in full.
 
@@ -11,6 +12,8 @@ for the workflows below in full.
 tools/test.sh                      # before finishing any change: fmt, clippy -D warnings, tests, export check
 tools/test.sh --image IMAGE        # also after changing HIP behaviour: torch smoke test in a ROCm image
 tools/run.sh IMAGE CMD...          # run CMD in a ROCm image on zlocm; ZLOCM_LOG=trace logs every HIP call
+tools/install-host.sh VENV         # zlocm in place of a Python environment's ROCm libraries, no Docker (--undo)
+tools/check-compat.sh VENV         # zlocm exports every symbol of that environment's ROCm libraries
 tools/sig.py hipFoo                # generated signature of a HIP function
 tools/implement.py hipFoo          # mark it implemented in crates/zlocm-hip/src/lib.rs
 tools/bindgen.sh [IMAGE]           # regenerate crates/zlocm-hip-sys and zlocm-blas-sys from an image's ROCm

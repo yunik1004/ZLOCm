@@ -53,15 +53,26 @@ pub fn amdgpu_mach(b: &[u8]) -> Option<u8> {
 /// Every AMD GPU code object in `b`: the file itself, the entries of a bundle, or the bundles in a host ELF's
 /// `.hip_fatbin` section. Bundle entries that are not AMD GPU ELFs (the host entry) are skipped.
 pub fn extract(b: &[u8]) -> Result<Vec<CodeObject>> {
+    extract_where(b, &|mach| mach.is_some())
+}
+
+/// The code objects in `b` (as `extract` finds them) for the architecture `EF_AMDGPU_MACH` `mach`. Only these are
+/// decompressed and copied out, so a library's fat binary costs the memory of one architecture's objects.
+pub fn extract_for(b: &[u8], mach: u8) -> Result<Vec<CodeObject>> {
+    extract_where(b, &|m| m == Some(mach))
+}
+
+fn extract_where(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<CodeObject>> {
     if let Some(mach) = amdgpu_mach(b) {
-        return Ok(vec![CodeObject { mach, data: b.to_vec() }]);
+        return Ok(if keep(Some(mach)) { vec![CodeObject { mach, data: b.to_vec() }] } else { Vec::new() });
     }
+    let keep_entry = |head: &[u8]| keep(amdgpu_mach(head));
     let entries = if b.starts_with(bundle::MAGIC) || b.starts_with(bundle::CCOB_MAGIC) {
-        bundle::parse(b)?.0
+        bundle::parse(b, &keep_entry)?.0
     } else if b.starts_with(b"\x7fELF") {
         let file = object::File::parse(b).map_err(|e| Error::Format(format!("host ELF: {e}")))?;
         match file.section_by_name(".hip_fatbin") {
-            Some(s) => bundle::parse_fatbin(s.data().map_err(|e| Error::Format(e.to_string()))?)?,
+            Some(s) => bundle::parse_fatbin(s.data().map_err(|e| Error::Format(e.to_string()))?, &keep_entry)?,
             None => Vec::new(),
         }
     } else {

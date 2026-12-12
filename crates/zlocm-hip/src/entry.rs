@@ -145,6 +145,17 @@ pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Something zlocm cannot do as the program asks, though the call is implemented: logged once per message
+/// (every time with `ZLOCM_LOG=trace`; never with `off`).
+pub fn warn_once(message: &str) {
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let level = log_level();
+    let first = SEEN.lock().map(|mut s| s.get_or_insert_with(HashSet::new).insert(message.to_string())).unwrap_or(true);
+    if level >= Log::Trace || (level >= Log::Unimplemented && first) {
+        eprintln!("zlocm: {message}");
+    }
+}
+
 /// An entry point zlocm does not implement yet: logged once (every time with `ZLOCM_LOG=trace`).
 pub fn unimplemented<R: Ret>(name: &str) -> R {
     static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);

@@ -2,7 +2,9 @@
 # All of zlocm's tests. Without arguments: formatting, lints, unit tests, the CUDA tests (which pass trivially on a
 # machine without an NVIDIA GPU), the kernel tests again as gfx1250 and the export check. With --image IMAGE: also
 # the torch tests, the hipblaslt_ext C++ test (compiled with the image's clang against its headers) and the hipLink
-# test (bitcode linked by the image's comgr) in that ROCm image (needs Docker with the NVIDIA container toolkit).
+# test (bitcode linked by the image's comgr) in that ROCm image (needs Docker with the NVIDIA container toolkit), and
+# torch.distributed on zlocm's RCCL when ZLOCM_NCCL names the host's libnccl.so.2 (the RCCL test of the CUDA tests
+# also needs it, unless NCCL is on the loader's path).
 # The GPU tests run under compute-sanitizer first (any memory or CUDA API error fails them). The trap test, which
 # faults the GPU, runs only with ZLOCM_FAULT_TESTS=1: on a GPU no other work uses.
 # usage: tools/test.sh [--image IMAGE]
@@ -16,6 +18,7 @@ step fmt; cargo fmt --check
 step clippy; cargo clippy -q --all-targets -- -D warnings
 # The GPU tests first under compute-sanitizer, which fails them on any bad memory access or CUDA API error (an
 # error a test expects is one zlocm returns itself, never one CUDA reports), before anything runs on the GPU bare.
+# Not the RCCL test: NCCL itself makes CUDA calls that fail by design (probing the driver's entry points).
 sanitizer=$(command -v compute-sanitizer || echo /usr/local/cuda/bin/compute-sanitizer)
 if [[ -x $sanitizer ]] && nvidia-smi -L >/dev/null 2>&1; then
   step "GPU tests under compute-sanitizer"
@@ -51,6 +54,9 @@ step exports; tests/image/check_exports.sh
 if [[ -n $image ]]; then
   step "torch smoke in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_smoke.py
   step "torch ops in $image"; ZLOCM_LOG=off tools/run.sh "$image" python /zlocm/tests/image/torch_ops.py
+  if [[ -n ${ZLOCM_NCCL:-} ]]; then
+    step "torch.distributed on RCCL in $image"; tools/run.sh "$image" python -W ignore /zlocm/tests/image/torch_rccl.py
+  fi
   step "hipblaslt_ext in $image"; tools/run.sh "$image" bash -c '/opt/rocm/llvm/bin/clang++ -std=c++17 -O1 \
     -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include /zlocm/tests/image/hipblaslt_ext.cpp -L/opt/rocm/lib -lhipblaslt \
     -lamdhip64 -Wl,-rpath,/opt/rocm/lib -o /tmp/hipblaslt_ext && /tmp/hipblaslt_ext'

@@ -358,6 +358,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zlocm-rccl"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "zlocm-cuda",
+]
+
+[[package]]
 name = "zlocm-tools"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,26 @@
+[package]
+name = "zlocm-rccl"
+description = "Drop-in librccl that runs on NVIDIA's NCCL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_rccl"
+# Linked by tools/build-rccl.sh into librccl.so.1, exporting exactly exports-rccl.txt.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libloading = "0.8"
+
+[dev-dependencies]
+zlocm-cuda = { path = "../zlocm-cuda" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "rccl"
+path = "../../tests/integration/rccl.rs"

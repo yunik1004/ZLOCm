@@ -1,9 +1,10 @@
 # zlocm
 
 Run ROCm programs, container images included, on NVIDIA GPUs: ZLUDA the other way round. zlocm's
-`libamdhip64.so.7`, `libhipblas.so.3` and `libhipblaslt.so.1` are mounted over ROCm's, so the image itself stays
-unchanged: its host code runs as is, HIP calls run on the CUDA driver, its AMD GPU kernels are translated to PTX,
-and BLAS calls run on cuBLAS and cuBLASLt.
+`libamdhip64.so.7`, `libhipblas.so.3`, `libhipblaslt.so.1` and `librccl.so.1` are mounted over ROCm's (or linked
+in their place in a Python environment), so the image itself stays unchanged: its host code runs as is, HIP calls
+run on the CUDA driver, its AMD GPU kernels are translated to PTX, BLAS calls run on cuBLAS and cuBLASLt, and
+collectives on NCCL.
 
 It is for testing a ROCm stack where there is no AMD GPU. It checks that a program runs and computes the right
 results, not how fast it would be on AMD hardware.
@@ -39,6 +40,14 @@ back on host tensor([1., 2., 3.])
 - The libraries' own kernels are translated too, MFMA and buffer instructions included: convolutions run MIOpen's
   kernels (hand-written Winograd assembly, and rocBLAS's Tensile GEMMs), attention runs AOTriton's (fp32, causal,
   bf16), and SVD, QR, eigh, Cholesky and inverse run rocSOLVER's.
+- torch.distributed's `nccl` backend runs on NVIDIA's NCCL through zlocm's RCCL: all-reduce, broadcast,
+  all-gather, reduce-scatter, all-to-all and send/receive. NCCL comes from the `nvidia-nccl-cu13` wheel in the
+  environment, or `ZLOCM_NCCL`.
+- ROCm 7.0, 7.1 and 7.2 are supported: torch 2.10 (ROCm 7.0), 2.13 (7.1) and 2.14.1 (7.2) wheels run torch's op
+  tests on the host, and every gfx950 kernel of their libraries translates but two of rocSPARSE's (dynamic stack).
+  ROCm 6 cannot be: its runtime and its libraries know no gfx950 or gfx1250.
+- A kernel needing more LDS than a block can have on the GPU (101,376 bytes on an RTX A6000; aiter's bf16 flash
+  attention asks 160 KiB) fails to launch with `hipErrorInvalidValue`, and says so once.
 
 ## Quick start
 
@@ -48,6 +57,15 @@ Needs Rust, a C compiler, Docker with the NVIDIA container toolkit, and a ROCm i
 tools/test.sh                                          # build and test
 tools/run.sh IMAGE python -c "import torch; print(torch.cuda.get_device_name())"
 ZLOCM_LOG=trace tools/run.sh IMAGE python script.py    # log every HIP call
+```
+
+Without Docker, in a Python environment with a ROCm torch wheel (from download.pytorch.org/whl/rocm7.x):
+
+```
+tools/check-compat.sh VENV          # zlocm exports everything that environment's ROCm libraries do
+tools/install-host.sh VENV          # link zlocm's libraries in their place (--undo puts them back)
+export ZLOCM_PTXCOMPILER=...        # the path install-host.sh prints: large kernels compile in parts
+VENV/bin/pip install nvidia-nccl-cu13   # for torch.distributed
 ```
 
 `ZLOCM_ARCH` picks the architecture devices report: `gfx950` (MI355X, default) or `gfx1250` (MI455X).
@@ -61,6 +79,7 @@ ZLOCM_LOG=trace tools/run.sh IMAGE python script.py    # log every HIP call
 | `crates/zlocm-hip-sys` | HIP declarations and the real library's export list, generated from ROCm 7.2.4 |
 | `crates/zlocm-hip-macros` | emits both libraries' entry points from their declarations |
 | `crates/zlocm-blas` | `libhipblas.so.3` and `libhipblaslt.so.1`: hipBLAS and hipBLASLt entry points over cuBLAS and cuBLASLt |
+| `crates/zlocm-rccl` | `librccl.so.1`: RCCL entry points over NCCL |
 | `crates/zlocm-blas-sys` | hipBLAS and hipBLASLt declarations and the real libraries' export lists, generated from ROCm 7.2.4 |
 | `crates/zlocm-bindgen` | the generator, run inside a ROCm image |
 | `crates/zlocm-cuda` | the CUDA driver API, loaded from `libcuda.so.1` at run time |

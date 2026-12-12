@@ -66,7 +66,7 @@ fn arch() -> Result<&'static zlocm_isa::Profile, Box<dyn std::error::Error>> {
 /// The code objects of the architecture in `path`.
 fn objects(path: &Path) -> Result<Vec<zlocm_loader::CodeObject>, Box<dyn std::error::Error>> {
     let mach = arch()?.elf_mach;
-    Ok(zlocm_loader::extract(&fs::read(path)?)?.into_iter().filter(|c| c.mach == mach).collect())
+    Ok(zlocm_loader::extract_for(&fs::read(path)?, mach)?)
 }
 
 fn ptx(path: &Path, name: &str, sm: u32) -> Res {
@@ -74,7 +74,15 @@ fn ptx(path: &Path, name: &str, sm: u32) -> Res {
     for co in objects(path)? {
         if let Ok(k) = zlocm_loader::kernel::kernel(&co.data, name) {
             let image = zlocm_loader::kernel::image(&co.data)?;
-            print!("{}", zlocm_ptx::translate(&k, &image, profile, sm)?.ptx);
+            let m = zlocm_ptx::translate(&k, &image, profile, sm)?;
+            if m.ptx.is_empty() {
+                // Too large to be made whole: its parts, each a module of its own.
+                for (n, part) in m.parts.iter().enumerate() {
+                    print!("// part {n}\n{part}");
+                }
+            } else {
+                print!("{}", m.ptx);
+            }
             return Ok(());
         }
     }
@@ -212,6 +220,8 @@ fn coverage(files: &[&str], assemble: bool) -> Res {
                     let r = zlocm_ptx::translate(k, image, profile, 86);
                     let secs = t.elapsed().as_secs_f64();
                     let (size, why) = match r {
+                        // A kernel too large to be made whole is checked by `precompile`, which compiles its parts.
+                        Ok(m) if m.ptx.is_empty() => (m.parts.iter().map(String::len).sum(), None),
                         Ok(m) if assemble => {
                             match Slot::take(&budget, total, ptxas_mib(m.ptx.len())).run(|| ptxas(&m.ptx)) {
                                 Ok(None) => (m.ptx.len(), None),

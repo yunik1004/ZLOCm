@@ -36,6 +36,8 @@ fn split_bytes() -> usize {
 /// A translated kernel.
 #[derive(Clone, Debug)]
 pub struct Module {
+    /// The whole kernel as one module; empty when it is only in `parts`, its functions being more than
+    /// `WHOLE_BYTES` of PTX (RCCL's generic kernels, gigabytes).
     pub ptx: String,
     /// The same kernel in parts, when its functions are more than `split_bytes()` of PTX (torch's dtype-casting ones):
     /// the kernel's module, declaring the functions it calls, then one module per function, declaring its callees.
@@ -173,6 +175,9 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
         }
         next += 1;
     }
+    // A kernel of millions of instructions takes all cores and gigabytes: one at a time in the process.
+    let large = units.iter().map(|u| u.insts.len()).sum::<usize>() > LARGE_INSTS;
+    let _one = large.then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
     let max_group = match kernel.max_flat_workgroup_size {
         0 => 1024,
         n => n.min(1024),
@@ -182,9 +187,8 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
         uses_named_barriers: units.iter().flat_map(|u| &u.insts).any(gfx12::is_named_barrier),
         ..Shared::default()
     };
-    let mut ems = Vec::new();
-    let mut units_shared = Vec::new();
-    for (k, u) in units.iter().enumerate() {
+    // The code of unit k, after the trace formats of the units before it (`each`).
+    let emit = |k: usize, u: &Unit, traces: Vec<String>| -> Result<Em> {
         let mut em = Em::new(wave as usize / 32);
         em.family = family;
         em.func = k > 0;
@@ -199,7 +203,7 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
         let skips = needless_skips(&u.insts);
         em.targets
             .extend(u.insts.iter().filter(|i| gfx9::is_branch(i) && !skips.contains(&i.offset)).map(Inst::target));
-        em.traces = std::mem::take(&mut shared.traces);
+        em.traces = traces;
         let traces_before = em.traces.len();
         if k == 0 {
             em.max_threads = max_group.div_ceil(wave) * 32;
@@ -253,7 +257,20 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
             let _ = writeln!(em.body, "ZRET:\n\t//@store\n\tret;");
         }
         em.uses_tracebuf = em.traces.len() > traces_before;
-        shared.traces = std::mem::take(&mut em.traces);
+        Ok(em)
+    };
+    let emit = |k: usize, traces: Vec<String>| emit(k, &units[k], traces);
+    // The registers each function names, and what each uses; the code is made again for the definitions rather
+    // than held meanwhile (a large kernel's is gigabytes).
+    let found = each(units.len(), !trace_at.is_empty(), &mut shared.traces, &emit, |_, em| {
+        let own = registers(&em.body);
+        em.body = String::new();
+        own
+    })?;
+    let mut own = Vec::with_capacity(found.len());
+    let mut units_shared = Vec::with_capacity(found.len());
+    for (mut em, regs) in found {
+        own.push(regs);
         shared.trace_values = shared.trace_values.max(em.trace_values);
         shared.uses_trap_print |= em.uses_trap_print;
         shared.uses_two_by_pi |= em.uses_two_by_pi;
@@ -268,10 +285,8 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
             ..Shared::default()
         });
         shared.helpers.append(&mut em.helpers);
-        ems.push(em);
     }
     // The registers each function's state is: those it and the functions it calls name, passed in and out.
-    let own: Vec<BTreeSet<Reg>> = ems.iter().map(|em| registers(&em.body)).collect();
     let mut closure = own.clone();
     loop {
         let mut changed = false;
@@ -289,21 +304,17 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
     let kernarg_bytes = kernel.kernarg_size.max(d.kernarg_size).max(8).next_multiple_of(8);
     shared.large_params = kernarg_bytes as usize + PACKET_BYTES + 8 > 4352;
     let scratch = kernel.private_segment_fixed_size.max(d.private_segment_fixed_size);
-    let mut funcs = String::new();
-    let mut protos = String::new();
-    let mut entry = String::new();
-    // Each function's declaration and definition, for `Module::parts`.
-    let mut heads = BTreeMap::new();
-    let mut defs = Vec::new();
-    for (k, mut em) in ems.into_iter().enumerate() {
+    let uses_scratch = shared.uses_scratch;
+    // Each unit's definition, now that every callee's state is known: the entry's, then each function's with its
+    // declaration.
+    let define = |k: usize, em: &mut Em| -> (String, String) {
         let layout = |k: usize| closure[k].iter().copied().collect::<Vec<_>>();
-        // Calls, now that every callee's state is known.
         let mut body = String::with_capacity(em.body.len());
         for line in em.body.lines() {
             match line.trim_start().strip_prefix("//@") {
                 Some(m) if m.starts_with("call ") => {
                     let t: u32 = m[5..].parse().unwrap();
-                    body.push_str(&call_sequence(&format!("zlocm_f{t}"), &layout(index[&t]), em.halves, false));
+                    body.push_str(&call_sequence(&format!("zlocm_f{t}"), &layout(index[&t]), em.halves, false, false));
                 }
                 Some("cut" | "begin") => {
                     body.push_str(line);
@@ -318,8 +329,9 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
             }
         }
         // Long regions as functions of their own, defined before their caller.
-        let (body, pieces) = split::split(&body, units[k].entry, &mut em, run_lines);
+        let (body, pieces) = split::split(&body, units[k].entry, em, run_lines);
         em.body = body;
+        let em = std::mem::replace(em, Em::new(em.halves));
         let vregs: BTreeSet<u16> =
             closure[k].iter().filter_map(|r| if let Reg::V(n, _) = r { Some(*n) } else { None }).collect();
         if k == 0 {
@@ -327,32 +339,51 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
                 ".visible .entry {ENTRY}(.param .align 16 .b8 kernarg[{kernarg_bytes}], .param .align 8 .b8 packet[{PACKET_BYTES}], .param .u64 codebase)\n.maxntid {}, 1, 1",
                 em.max_threads
             );
-            let scratch = (shared.uses_scratch || scratch > 0).then_some(scratch);
-            entry = format!("{pieces}{}", em.function(&head, &vregs, scratch));
+            let scratch = (uses_scratch || scratch > 0).then_some(scratch);
+            (String::new(), format!("{pieces}{}", em.function(&head, &vregs, scratch)))
         } else {
             let bytes = state_bytes(closure[k].len());
             let head = format!(
                 ".func (.param .align 16 .b8 zo[{bytes}]) zlocm_f{}(.param .align 16 .b8 zi[{bytes}], .param .b64 zc, .param .b64 zp0, .param .b64 zp1)",
                 units[k].entry
             );
-            let _ = writeln!(protos, "{head};");
-            let def = em.function(&head, &vregs, None);
-            let def = match pieces.is_empty() {
-                true => def,
+            let mut def = match pieces.is_empty() {
+                true => em.function(&head, &vregs, None),
                 // Visible (a part of its own, `Module::parts`) is the function, not its pieces.
-                false => format!("{pieces}{}{def}", split::MARK),
+                false => format!("{pieces}{}{}", split::MARK, em.function(&head, &vregs, None)),
             };
-            funcs.push_str(&def);
-            heads.insert(units[k].entry, head);
-            defs.push((k, def));
+            def.shrink_to_fit();
+            (head, def)
         }
+    };
+    let mut traces = Vec::new();
+    let defined = each(units.len(), !trace_at.is_empty(), &mut traces, &emit, define)?;
+    let mut defined = defined.into_iter().map(|(_, d)| d);
+    let entry = defined.next().map(|(_, e)| e).unwrap_or_default();
+    let mut heads = BTreeMap::new();
+    let mut defs = Vec::new();
+    for (k, (head, def)) in defined.enumerate().map(|(k, d)| (k + 1, d)) {
+        heads.insert(units[k].entry, head);
+        defs.push((k, def));
     }
-    let mut parts = Vec::new();
-    if !defs.is_empty()
-        && funcs.len() >= split_bytes().max(1)
+    let funcs_bytes: usize = defs.iter().map(|(_, d)| d.len()).sum();
+    let in_parts = !defs.is_empty()
+        && funcs_bytes >= split_bytes().max(1)
         && shared.traces.is_empty()
-        && !shared.uses_named_barriers
-    {
+        && !shared.uses_named_barriers;
+    // The whole module, unless only parts can be compiled.
+    let ptx = if in_parts && funcs_bytes > WHOLE_BYTES {
+        String::new()
+    } else {
+        let protos: String = defs.iter().map(|(k, _)| format!("{};\n", heads[&units[*k].entry])).collect();
+        let mut funcs = String::with_capacity(funcs_bytes);
+        for (_, def) in &defs {
+            funcs.push_str(&def.replace(split::MARK, ""));
+        }
+        shared.module(sm, &protos, &funcs, &entry)
+    };
+    let mut parts = Vec::new();
+    if in_parts {
         // The declarations of the functions unit k calls.
         let externs = |k: usize| -> String {
             let callees: BTreeSet<u32> = units[k].calls.values().flatten().copied().collect();
@@ -360,23 +391,90 @@ fn translate_cut(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32, run
         };
         let kernel_part = Shared { large_params: shared.large_params, ..std::mem::take(&mut units_shared[0]) };
         parts.push(kernel_part.module(sm, &externs(0), "", &entry));
-        for (k, def) in &defs {
+        let modules = par_map(defs, |(k, def)| {
             let def = match def.split_once(split::MARK) {
                 Some((pieces, def)) => format!("{pieces}.visible {def}"),
                 None => format!(".visible {def}"),
             };
-            parts.push(units_shared[*k].module(sm, &externs(*k), &def, ""));
-        }
+            let mut module = units_shared[k].module(sm, &externs(k), &def, "");
+            module.shrink_to_fit();
+            module
+        });
+        parts.extend(modules);
     }
-    let funcs = funcs.replace(split::MARK, "");
     Ok(Module {
-        ptx: shared.module(sm, &protos, &funcs, &entry),
+        ptx,
         parts,
         wave_size: wave,
         threads_per_wave: 32,
         group_segment_bytes: kernel.group_segment_fixed_size.max(d.group_segment_fixed_size),
         kernarg_bytes,
     })
+}
+
+/// Instructions above which a kernel is translated alone (`LARGE`).
+const LARGE_INSTS: usize = 1 << 20;
+
+/// Held while a kernel of more than `LARGE_INSTS` instructions is translated.
+static LARGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Above this many bytes of PTX a kernel in parts is not also made whole (`Module::ptx` is empty): no JIT
+/// compiles that much at once.
+const WHOLE_BYTES: usize = 256 << 20;
+
+/// `g` of the code `emit` makes of each of `n` units, with the unit's code, in the units' order: on as many
+/// threads as there are cores, unless `traced`, when trace points number their formats across units (`traces`,
+/// those of the units before) and the units are made in order.
+fn each<R: Send>(
+    n: usize,
+    traced: bool,
+    traces: &mut Vec<String>,
+    emit: &(dyn Fn(usize, Vec<String>) -> Result<Em> + Sync),
+    g: impl Fn(usize, &mut Em) -> R + Sync,
+) -> Result<Vec<(Em, R)>> {
+    if !traced {
+        return par_map((0..n).collect(), |k| {
+            let mut em = emit(k, Vec::new())?;
+            let r = g(k, &mut em);
+            Ok((em, r))
+        })
+        .into_iter()
+        .collect();
+    }
+    traces.clear();
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let mut em = emit(k, std::mem::take(traces))?;
+        let r = g(k, &mut em);
+        *traces = std::mem::take(&mut em.traces);
+        out.push((em, r));
+    }
+    Ok(out)
+}
+
+/// `f` of each item, on as many threads as there are cores (one for a single item), in the items' order.
+fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    if threads <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let n = items.len();
+    let items: Vec<std::sync::Mutex<Option<T>>> = items.into_iter().map(|t| std::sync::Mutex::new(Some(t))).collect();
+    let out: Vec<std::sync::Mutex<Option<R>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = items.get(k) else { break };
+                    let item = slot.lock().unwrap().take().unwrap();
+                    *out[k].lock().unwrap() = Some(f(item));
+                }
+            });
+        }
+    });
+    out.into_iter().map(|r| r.into_inner().unwrap().unwrap()).collect()
 }
 
 /// The `s_cbranch_execz`s of `insts` (in order) whose skip changes nothing: every instruction they jump over, run
@@ -488,16 +586,21 @@ fn move_state(regs: &[Reg], param: &str, load: bool) -> String {
 
 /// A call of the function `callee` (`zlocm_f<address>`, or a piece), whose state is `regs`: the state goes in and
 /// comes back, with the code base and the private segments of the `halves` lanes (generic addresses; with one, it
-/// is passed for both). With `exit`, the callee (a piece) returns the exit it took after its state, into `%zxc`.
-fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool) -> String {
+/// is passed for both). With `exit`, the callee (a piece) returns the exit it took after its state, into `%zxc`;
+/// with `entry`, `%zxc` says where it starts, passed after the state.
+fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: bool) -> String {
     // Names apart from the calling function's own parameters (zi, zo, zc, zp0, zp1), which PTX does not let a
     // block's shadow.
     let bytes = state_bytes(regs.len());
     let out = if exit { bytes + 16 } else { bytes };
+    let input = if entry { bytes + 16 } else { bytes };
     let mut o = format!(
-        "\t{{\n\t.param .align 16 .b8 ci[{bytes}];\n\t.param .align 16 .b8 co[{out}];\n\t.param .b64 cc;\n\t.param .b64 cp0;\n\t.param .b64 cp1;\n"
+        "\t{{\n\t.param .align 16 .b8 ci[{input}];\n\t.param .align 16 .b8 co[{out}];\n\t.param .b64 cc;\n\t.param .b64 cp0;\n\t.param .b64 cp1;\n"
     );
     o.push_str(&move_state(regs, "ci", false));
+    if entry {
+        let _ = writeln!(o, "\tst.param.b32 [ci+{bytes}], %zxc;");
+    }
     o.push_str("\tst.param.b64 [cc], %codebase;\n");
     let _ = write!(
         o,
@@ -1155,6 +1258,9 @@ pub(crate) struct Em {
     /// (5:4) and the destination (7:6) of the instructions that follow. The compiler zeroes them at the end of
     /// each block, so they hold in address order.
     pub vgpr_msb: u8,
+    /// GFX9's MODE register as the code has set it so far, in address order (`s_setreg`), for `s_getreg` to read:
+    /// round to nearest, f32 denormals flushed, f64/f16 denormals kept, IEEE and DX10 clamp on at the start.
+    pub mode: u32,
     /// PTX functions the code calls that are not translated code (`Em::outline`), by name: how many values each
     /// returns, and its text.
     pub helpers: std::collections::BTreeMap<String, Helper>,
@@ -1227,6 +1333,7 @@ impl Em {
             vgprs: 256,
             gpr_idx: None,
             vgpr_msb: 0,
+            mode: 0x3C0,
             helpers: Default::default(),
         }
     }

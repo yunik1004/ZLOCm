@@ -17,3 +17,9 @@ for lib in "$blas" "$blaslt"; do
   [[ $(readelf -d "$lib" | grep -o 'soname: \[[^]]*\]') == "soname: [$so]" ]]
   echo "exports ok: $(grep -vc '^#' "$list") symbols, soname $so"
 done
+# The built librccl.so.1 exports exactly RCCL's functions (zlocm-rccl/exports-rccl.txt).
+rccl=$("$root/tools/build-rccl.sh")
+list=$root/crates/zlocm-rccl/exports-rccl.txt
+diff <(grep -v '^#' "$list" | sort) <(nm -D --defined-only "$rccl" | awk '$2 != "A" {print $3}' | sort)
+[[ $(readelf -d "$rccl" | grep -o 'soname: \[[^]]*\]') == "soname: [librccl.so.1]" ]]
+echo "exports ok: $(grep -vc '^#' "$list") symbols, soname librccl.so.1"

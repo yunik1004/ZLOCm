@@ -105,7 +105,8 @@ fn occupancy() {
 }
 
 /// Launches zlocm refuses itself, before CUDA sees them: a grid of more than 2^32 work-items in a dimension (the
-/// dispatch packet's size), a workgroup over 1024, no arguments for a kernel that has some.
+/// dispatch packet's size), a workgroup over 1024, no arguments for a kernel that has some, more LDS than a block
+/// can have on the GPU (an AMD kernel may ask for up to 160 KiB).
 #[test]
 fn bad_launches_are_refused() {
     if !have_device() {
@@ -114,14 +115,15 @@ fn bad_launches_are_refused() {
     let f = function("add_one");
     let (mut out, mut inp, mut n) = (upload(&[0f32; 4]), upload(&[0f32; 4]), 4i32);
     let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n)];
-    let launch = |grid: u32, block: u32, args: *mut *mut c_void| unsafe {
-        hipModuleLaunchKernel(f, grid, 1, 1, block, 1, 1, 0, null_mut(), args, null_mut())
+    let launch = |grid: u32, block: u32, lds: u32, args: *mut *mut c_void| unsafe {
+        hipModuleLaunchKernel(f, grid, 1, 1, block, 1, 1, lds, null_mut(), args, null_mut())
     };
-    assert_eq!(launch(u32::MAX / 64, 256, args.as_mut_ptr()), hipErrorInvalidConfiguration);
-    assert_eq!(launch(1, 2048, args.as_mut_ptr()), hipErrorInvalidConfiguration);
-    assert_eq!(launch(1, 256, null_mut()), hipErrorInvalidValue);
-    // Nothing was left broken: a good launch runs.
-    assert_eq!(launch(1, 256, args.as_mut_ptr()), hipSuccess);
+    assert_eq!(launch(u32::MAX / 64, 256, 0, args.as_mut_ptr()), hipErrorInvalidConfiguration);
+    assert_eq!(launch(1, 2048, 0, args.as_mut_ptr()), hipErrorInvalidConfiguration);
+    assert_eq!(launch(1, 256, 0, null_mut()), hipErrorInvalidValue);
+    assert_eq!(launch(1, 256, 1 << 30, args.as_mut_ptr()), hipErrorInvalidValue);
+    // Nothing was left broken: a good launch runs, with 64 KiB of LDS (above CUDA's 48 KiB default).
+    assert_eq!(launch(1, 256, 64 << 10, args.as_mut_ptr()), hipSuccess);
     ok!(hipDeviceSynchronize());
     ok!(hipFree(out));
     ok!(hipFree(inp));

@@ -45,6 +45,11 @@ fn core<'a>(piece: &[&'a str]) -> Vec<&'a str> {
     let exec = |l: &str| l.starts_with("\tand.b32 %zx, %s12") || l.starts_with("\tsetp.ne.b32 %ex");
     let start = piece.iter().position(|l| l.starts_with("\tadd.u32 %ldsend")).unwrap() + 1;
     let start = start + piece[start..].iter().take_while(|l| exec(l)).count();
+    // The branch to the entry the caller passed.
+    let entry = |l: &str| {
+        l.starts_with("\tld.param.b32 %zx, [zi+") || l.starts_with("\tsetp.eq.u32 %pze") || l.starts_with("\t@%pze bra")
+    };
+    let start = start + piece[start..].iter().take_while(|l| entry(l)).count();
     let end = piece.iter().rposition(|l| *l == "\tret;").unwrap();
     let end = end
         - piece[..end]
@@ -66,6 +71,11 @@ fn inline_pieces(ptx: &str) -> BTreeMap<String, Vec<String>> {
         let mut lines = Vec::new();
         let mut k = 0;
         while k < code.len() {
+            // A call with entries: the start's entry number and the label the entries branch back to.
+            if code[k] == "\tmov.b32 %zxc, 0;" && code.get(k + 1).is_some_and(|l| l.starts_with("ZE_")) {
+                k += 2;
+                continue;
+            }
             let call = (code[k] == "\t{" && code.get(k + 1).is_some_and(|l| l.contains(".param .align 16 .b8 ci[")))
                 .then(|| k + code[k..].iter().position(|l| *l == "\t}").unwrap())
                 .and_then(|end| {
@@ -91,6 +101,10 @@ fn inline_pieces(ptx: &str) -> BTreeMap<String, Vec<String>> {
                 exits.push(code[k + 1].rsplit(' ').next().unwrap().trim_end_matches(';'));
                 k += 2;
             }
+            // Each entry's label, setting its number and branching back to the call: the piece has the label.
+            if code.get(k).is_some_and(|l| l.starts_with("\tbra.uni ZA_")) {
+                k += code[k..].iter().position(|l| l.starts_with("ZA_")).unwrap() + 1;
+            }
             for l in piece {
                 let mut l = l.to_string();
                 for (n, e) in exits.iter().enumerate().rev() {
@@ -108,7 +122,7 @@ fn inline_pieces(ptx: &str) -> BTreeMap<String, Vec<String>> {
 /// is called, gives the code back as it was.
 #[test]
 fn pieces_put_back_give_the_code() {
-    let mut cut = 0;
+    let (mut cut, mut entered) = (0, 0);
     for (arch, co) in KERNELS {
         let profile = zlocm_isa::profile(arch).unwrap();
         let image = zlocm_loader::kernel::image(co).unwrap();
@@ -117,9 +131,11 @@ fn pieces_put_back_give_the_code() {
             for lines in [7, 40] {
                 let ptx = translate_cut(&k, &image, profile, 86, lines).unwrap().ptx;
                 cut += ptx.matches(".func (.param .align 16 .b8 zo[").count();
+                entered += ptx.matches("\nZE_").count();
+                // The whole code with its out-of-line blocks placed as cutting places them.
                 let whole: BTreeMap<String, Vec<String>> = functions(&whole)
                     .into_iter()
-                    .map(|(n, c)| (n, c.iter().map(|l| l.to_string()).collect()))
+                    .map(|(n, c)| (n, place(&c.join("\n"), lines).lines().map(str::to_string).collect()))
                     .collect();
                 let back = inline_pieces(&ptx);
                 for (name, code) in &whole {
@@ -136,7 +152,7 @@ fn pieces_put_back_give_the_code() {
             }
         }
     }
-    assert!(cut > 100, "{cut} pieces");
+    assert!(cut > 100 && entered > 10, "{cut} pieces, {entered} with entries");
 }
 
 /// A body shorter than a piece is left whole, without its marks.
@@ -184,20 +200,36 @@ fn branches_out_are_exits() {
     assert!(out.ends_with("L9:\n\tmov.b32 %s0, 0;\n"), "{out}");
 }
 
-/// A label branched to from before the run stays out of pieces, and a temporary the kernel's start names too keeps
-/// every region it is in whole.
+/// A label between instructions branched to from outside the run is an entry of its piece: the caller's label sets
+/// its number and branches back to the call, and the piece starts there. Another label so branched to stays out of
+/// pieces, and a temporary the kernel's start names too keeps every region it is in whole.
 #[test]
 fn entered_regions_and_shared_temporaries_stay() {
-    let mut em = Em::new(1);
-    let mut body = format!("{BEGIN}\n\tbra.uni L1;\n{CUT}\n");
-    for n in 0..6 {
-        body += &format!("\tadd.u32 %s{n}, %s{n}, 1;\n{CUT}\n");
-    }
-    body += &format!("L1:\n\tadd.u32 %s7, %s7, 1;\n{CUT}\n");
-    let (_, pieces) = split(&body, 0, &mut em, 3);
+    let body = |label: &str| {
+        // The branch in the start, which stays in the caller.
+        let mut body = format!("\t@%scc bra.uni {label};\n{BEGIN}\n");
+        for n in 0..3 {
+            body += &format!("\tadd.u32 %s{n}, %s{n}, 1;\n{CUT}\n");
+        }
+        body += &format!("{label}:\n\tadd.u32 %s7, %s7, 1;\n{CUT}\n");
+        for n in 3..6 {
+            body += &format!("\tadd.u32 %s{n}, %s{n}, 1;\n{CUT}\n");
+        }
+        body
+    };
+    let (out, pieces) = split(&body("L1"), 0, &mut Em::new(1), 8);
+    assert!(
+        pieces.contains("\tsetp.eq.u32 %pze, %zx, 1;\n\t@%pze bra.uni L1;\n") && pieces.contains("\nL1:\n"),
+        "{pieces}"
+    );
+    assert!(pieces.contains("zi[48]") && out.contains("\tst.param.b32 [ci+32], %zxc;"), "{pieces}{out}");
+    let call = "\tmov.b32 %zxc, 0;\nZE_zlocm_c0_0:\n";
+    let stub = "\tbra.uni ZA_zlocm_c0_0;\nL1:\n\tmov.b32 %zxc, 1;\n\tbra.uni ZE_zlocm_c0_0;\nZA_zlocm_c0_0:\n";
+    assert!(out.contains(call) && out.contains(stub), "{out}");
+    let (_, pieces) = split(&body("T1"), 0, &mut Em::new(1), 3);
     assert!(pieces.matches(".func ").count() >= 1);
-    assert!(!pieces.contains("L1:"), "{pieces}");
-
+    assert!(!pieces.contains("T1:"), "{pieces}");
+    let mut em = Em::new(1);
     let mut body = format!("\tmov.b32 %t0, 0;\n{BEGIN}\n");
     for n in 0..6 {
         body += &format!("\tadd.u32 %t0, %s{n}, 1;\n{CUT}\n");
@@ -217,4 +249,26 @@ fn kernel_parameters_stay() {
     let (out, pieces) = split(&body, 0, &mut em, 2);
     assert!(pieces.is_empty() && out.matches("kernarg").count() == 8);
     assert!(!out.contains(ENTRY));
+}
+
+/// A block far after the code branching to it, which branches back into that code, moves next to the branch,
+/// jumped over; one branched to from after it, or one already near, stays.
+#[test]
+fn out_of_line_blocks_move_to_their_branch() {
+    let mut body = format!("{BEGIN}\n\t@%scc bra.uni L100;\nL50:\n");
+    for n in 0..6 {
+        body += &format!("\tadd.u32 %s{n}, %s{n}, 1;\n{CUT}\n");
+    }
+    body += "\tbra.uni L200;\nL100:\n\tmov.b32 %s9, 0;\n\tbra.uni L50;\nL200:\n\tret;\nL300:\n\tbra.uni L50;\n";
+    body += "\tbra.uni L300;\n";
+    let placed = place(&body, 4);
+    let want = format!(
+        "{BEGIN}\n\t@%scc bra.uni L100;\n\tbra.uni ZP0;\nL100:\n\tmov.b32 %s9, 0;\n\tbra.uni L50;\nZP0:\nL50:\n"
+    );
+    assert!(placed.starts_with(&want), "{placed}");
+    // L300 is branched to from after it: it stays, as does the rest.
+    assert!(placed.ends_with("\tbra.uni L200;\nL200:\n\tret;\nL300:\n\tbra.uni L50;\n\tbra.uni L300;\n"), "{placed}");
+    assert_eq!(placed.lines().count(), body.lines().count() + 2);
+    // Not moved when the branch is near enough already.
+    assert_eq!(place(&body, 100), body);
 }

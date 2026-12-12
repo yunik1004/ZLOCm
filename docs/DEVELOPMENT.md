@@ -14,6 +14,7 @@
 cargo build                    # every crate
 tools/build-hip.sh             # target/zlocm/libamdhip64.so.7 (release; --debug for a debug build)
 tools/build-blas.sh            # target/zlocm/libhipblas.so.3 and libhipblaslt.so.1
+tools/build-rccl.sh            # target/zlocm/librccl.so.1
 tools/build-ptxcompiler.sh     # target/zlocm/libnvptxcompiler.so (CUDA's static nvPTXCompiler made shared)
 ```
 
@@ -26,8 +27,8 @@ These scripts are the only way to get usable libraries: `cargo build` produces t
 tools/run.sh IMAGE python -c "import torch; print(torch.cuda.get_device_name())"
 ```
 
-`tools/run.sh` builds the libraries and mounts them over every `libamdhip64.so*`, `libhipblas.so*` and
-`libhipblaslt.so*` in the image (ROCm's, torch's and triton's copies). It also mounts the host's cuBLAS and cuBLASLt
+`tools/run.sh` builds the libraries and mounts them over every `libamdhip64.so*`, `libhipblas.so*`,
+`libhipblaslt.so*` and `librccl.so*` in the image (ROCm's, torch's and triton's copies). It also mounts the host's cuBLAS and cuBLASLt
 and `tests/` (at `/zlocm/tests`), then runs the command with the GPU.
 
 | variable | values |
@@ -35,6 +36,8 @@ and `tests/` (at `/zlocm/tests`), then runs the command with the GPU.
 | `ZLOCM_LOG` | `unimplemented` (default): each unimplemented function once; `trace`: every call; `off` |
 | `ZLOCM_ARCH` | the architecture devices report: `gfx950` (default) or `gfx1250` |
 | `ZLOCM_CACHE` | the directory of compiled kernels (`~/.cache/zlocm` by default, mounted into the container), or `off` |
+| `ZLOCM_NCCL` | the host's libnccl.so.2 that `tools/run.sh` mounts (none by default: then RCCL calls fail, saying so); in the container or on the host, the NCCL librccl loads (else the `nvidia-nccl` wheel beside torch, else the loader's path) |
+| `ZLOCM_COMPILE_THREADS` | threads compiling a kernel's functions at once (nvPTXCompiler), the cores up to 8 by default |
 | `ZLOCM_CUBLAS`, `ZLOCM_CUBLASLT` | the host's libcublas and libcublasLt that `tools/run.sh` mounts (from `/usr/local/cuda/lib64` by default); in the container, the paths libhipblas and libhipblaslt load |
 
 A kernel whose compilation takes more than 10 seconds says so on stderr (`zlocm: kernel ...: ... compiled by CUDA
@@ -67,6 +70,23 @@ ZLOCM_LOG=trace tools/run.sh IMAGE python script.py 2>&1 | grep '^zlocm:' | sort
    its exported symbol name (`cuMemAlloc_v2`, not the header's `cuMemAlloc`).
 
 Exports no header declares are written by hand in `crates/zlocm-hip/src/extra.rs`.
+
+## Without Docker
+
+A Python environment with a ROCm torch wheel runs on zlocm too, with no ROCm installed:
+
+```
+uv venv VENV && uv pip install --python VENV/bin/python --index-url https://download.pytorch.org/whl/rocm7.2 torch
+tools/check-compat.sh VENV       # every symbol its ROCm libraries export, zlocm's builds of them do
+tools/install-host.sh VENV       # each of them moved to <file>.rocm and linked to zlocm's build
+export ZLOCM_PTXCOMPILER=...     # the path install-host.sh prints
+uv pip install --python VENV/bin/python nvidia-nccl-cu13    # NCCL, for torch.distributed
+VENV/bin/python tests/image/torch_ops.py
+```
+
+Links, not `LD_LIBRARY_PATH` or `LD_PRELOAD`: torch finds its bundled copies through its RPATH first, and the
+loader would then load two. `tools/install-host.sh --undo VENV` puts ROCm's back. Checked so: torch 2.10 (ROCm 7.0),
+2.13 (7.1) and 2.14.1 (7.2). ROCm 6 is out of reach: its runtime and libraries predate gfx950.
 
 ## Kernels
 

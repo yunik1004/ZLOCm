@@ -65,10 +65,10 @@ impl Program {
             eprintln!("zlocm: invalid code object ({what}): {e}");
             hipErrorInvalidImage
         };
-        let co = zlocm_loader::extract(image)
+        let co = zlocm_loader::extract_for(image, mach)
             .map_err(|e| invalid("container", &e))?
             .into_iter()
-            .find(|c| c.mach == mach)
+            .next()
             .ok_or(hipErrorNoBinaryForGpu)?;
         let mut h = DefaultHasher::new();
         co.data.hash(&mut h);
@@ -192,14 +192,24 @@ impl Program {
             }
         };
         dump(&format!("{:016x}-{}.ptx", self.hash, short(name)), format!("// {name}\n{}", m.ptx).as_bytes());
-        let entry = crate::cache::key(&m.ptx, sm, driver_version(d));
+        let entry = match m.ptx.is_empty() {
+            true => crate::cache::parts_key(&m.parts, sm, driver_version(d)),
+            false => crate::cache::key(&m.ptx, sm, driver_version(d)),
+        };
         let module = match crate::cache::load(&entry).and_then(|cubin| load_image(d, &cubin).ok()) {
             Some(module) => module,
             None => {
                 let translated = started.elapsed();
-                let lines = m.ptx.lines().count();
+                let lines: usize = match m.ptx.is_empty() {
+                    true => m.parts.iter().map(|p| p.lines().count()).sum(),
+                    false => m.ptx.lines().count(),
+                };
                 let cubin = match crate::ptxc::get().filter(|_| !m.parts.is_empty()) {
                     Some(c) => compile_parts(d, c, name, &m.parts, sm)?,
+                    None if m.ptx.is_empty() => {
+                        let why = "too large to compile whole; ZLOCM_PTXCOMPILER compiles it in parts";
+                        return Err(crate::entry::unimplemented::<hipError_t>(&format!("kernel {name}: {why}")));
+                    }
                     None => compile(d, name, m.ptx)?,
                 };
                 crate::cache::store(&entry, &cubin);
@@ -488,10 +498,38 @@ pub fn prepare(
 }
 
 impl Loaded {
-    /// Lets the function use `lds` bytes of shared memory: above 48 KiB CUDA wants it allowed explicitly.
+    /// Lets the function use `lds` bytes of shared memory: above 48 KiB CUDA wants it allowed explicitly, up to
+    /// what a block can have on the device besides the function's own shared variables. More is
+    /// `hipErrorInvalidValue`, as AMD's runtime returns for more LDS than the device has, and is logged: an AMD
+    /// kernel may use up to 160 KiB, more than most NVIDIA GPUs give a block.
     fn allow_shared(&self, d: &zlocm_cuda::Driver, lds: u32) -> Result<(), hipError_t> {
         if lds <= 48 * 1024 {
             return Ok(());
+        }
+        let (mut most, mut own) = (0, 0);
+        // SAFETY: plain queries of the current device and a loaded function.
+        let r = unsafe {
+            match (d.cuDeviceGetAttribute)(
+                &mut most,
+                zlocm_cuda::attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                ctx::current(),
+            ) {
+                zlocm_cuda::CUDA_SUCCESS => {
+                    (d.cuFuncGetAttribute)(&mut own, zlocm_cuda::FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, self.func)
+                }
+                r => r,
+            }
+        };
+        if r != zlocm_cuda::CUDA_SUCCESS {
+            return Err(ctx::hip(r));
+        }
+        let limit = most.saturating_sub(own).max(0) as u32;
+        if lds > limit {
+            crate::entry::warn_once(&format!(
+                "kernel {}: {lds} bytes of LDS, more than the {limit} a block can have on this GPU",
+                self.kernel.name
+            ));
+            return Err(hipErrorInvalidValue);
         }
         // SAFETY: a loaded function.
         let r = unsafe {
@@ -595,7 +633,8 @@ fn compile(d: &zlocm_cuda::Driver, name: &str, ptx: String) -> Result<Vec<u8>, h
 static LARGE: Mutex<()> = Mutex::new(());
 
 /// The cubin of a kernel given in parts (`Module::parts`): each function's relocatable object, from the cache or
-/// made by nvPTXCompiler (and cached: other kernels call the same functions), linked with the kernel's PTX.
+/// made by nvPTXCompiler (and cached: other kernels call the same functions), linked with the kernel's PTX. The
+/// objects are made on up to `compile_threads()` threads, those of functions over 4 MB of PTX one at a time.
 fn compile_parts(
     d: &zlocm_cuda::Driver,
     c: &crate::ptxc::Compiler,
@@ -603,31 +642,65 @@ fn compile_parts(
     parts: &[String],
     sm: u32,
 ) -> Result<Vec<u8>, hipError_t> {
-    let mut objects = Vec::new();
-    for f in &parts[1..] {
+    let object = |f: &String| -> Result<Vec<u8>, hipError_t> {
         let key = crate::cache::object_key(f, sm, c.version);
-        let object = match crate::cache::load_object(&key) {
-            Some(o) => o,
-            None => {
-                let _one = (f.len() > 4 << 20).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
-                // Another thread may have made it meanwhile.
-                match crate::cache::load_object(&key) {
-                    Some(o) => o,
-                    None => {
-                        let o = c.object(f, sm).map_err(|log| {
-                            eprintln!("zlocm: kernel {name}: nvPTXCompiler failed: {log}");
-                            hipErrorInvalidImage
-                        })?;
-                        crate::cache::store_object(&key, &o);
-                        o
+        if let Some(o) = crate::cache::load_object(&key) {
+            return Ok(o);
+        }
+        let _one = (f.len() > 4 << 20).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
+        // Another thread may have made it meanwhile.
+        if let Some(o) = crate::cache::load_object(&key) {
+            return Ok(o);
+        }
+        let o = c.object(f, sm).map_err(|log| {
+            eprintln!("zlocm: kernel {name}: nvPTXCompiler failed: {log}");
+            hipErrorInvalidImage
+        })?;
+        crate::cache::store_object(&key, &o);
+        Ok(o)
+    };
+    let functions = &parts[1..];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Each function's object once made (None: not tried).
+    type Made = Mutex<Option<Result<Vec<u8>, hipError_t>>>;
+    let objects: Vec<Made> = functions.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..compile_threads().min(functions.len()) {
+            scope.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(f) = functions.get(k) else { break };
+                    let r = object(f);
+                    let failed = r.is_err();
+                    *objects[k].lock().unwrap() = Some(r);
+                    if failed {
+                        // The others are not needed: stop taking more.
+                        next.store(functions.len(), std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-            }
-        };
-        objects.push(object);
+            });
+        }
+    });
+    let mut done = Vec::with_capacity(objects.len());
+    for o in objects {
+        match o.into_inner().unwrap() {
+            Some(o) => done.push(o?),
+            // Not made, as another failed.
+            None => return Err(hipErrorInvalidImage),
+        }
     }
     let _one = (parts[0].len() > 4 << 20).then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
-    link(d, name, parts[0].clone(), &objects)
+    link(d, name, parts[0].clone(), &done)
+}
+
+/// Threads compiling a kernel's functions at once: `ZLOCM_COMPILE_THREADS`, or the cores up to 8 (nvPTXCompiler
+/// takes hundreds of MB for one).
+fn compile_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::env::var("ZLOCM_COMPILE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(cores.min(8)).max(1)
+    })
 }
 
 /// The cubin of `ptx` compiled by CUDA's JIT and linked with the relocatable cubins `objects`.
