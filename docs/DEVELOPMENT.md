@@ -826,5 +826,6 @@ processes on that device.
 - Check free space with `df -h` before extracting from a whole image. The gfx950 objects can occupy about 35 GB
   uncompressed. Process one object at a time and save only the analysis results.
 - Use `docker run --user` for mounted output, as `cargo xtask` does. Delete root-owned output through a container.
-- Pass `zlocm extract OUT LIST` one path per line in `LIST`. It deduplicates objects by hash and records their
-  sources in `OUT/index.tsv`.
+- Pass `zlocm extract OUT LIST` one path per line in `LIST`. The tool reuses an existing object if its bytes match
+  and records saved objects in `OUT/index.tsv`. `OUT/machs.tsv` counts the objects found in the inputs. The command
+  reports output errors and exits unsuccessfully after processing the remaining inputs.

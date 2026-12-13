@@ -1,21 +1,30 @@
 use super::*;
+use std::path::PathBuf;
 
 #[path = "../common/elf.rs"]
 mod elf;
 #[path = "../common/offload.rs"]
 mod offload;
 
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(case: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("zlocm-tools-{}-{case}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn reads_regular_nested_and_thin_archives() {
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let dir = Temp(std::env::temp_dir().join(format!("zlocm-tool-archives-{}", std::process::id())));
-    fs::create_dir(&dir.0).unwrap();
+    let dir = Temp::new("archives");
     fs::create_dir(dir.0.join("members")).unwrap();
     let gfx950 = include_bytes!("../../data/gfx950/basic.co");
     let gfx1250 = include_bytes!("../../data/gfx1250/basic.co");
@@ -62,6 +71,44 @@ fn reads_regular_nested_and_thin_archives() {
     assert!(error.contains("thin.a") && error.contains(first), "{error}");
     assert_eq!(input::read_objects(&dir.0.join("regular.a"), None).unwrap().len(), 2);
     assert_eq!(input::read_objects(&dir.0.join("thin-from-regular.a"), None).unwrap().len(), 2);
+}
+
+#[test]
+fn extraction_indexes_saved_objects_and_reports_failed_writes() {
+    let dir = Temp::new("extract");
+    let list = dir.0.join("list.txt");
+    let out = dir.0.join("output");
+    let first = dir.0.join("gfx950.co");
+    let second = dir.0.join("gfx1250.co");
+    let gfx950 = include_bytes!("../../data/gfx950/basic.co");
+    fs::write(&first, gfx950).unwrap();
+    fs::write(&second, include_bytes!("../../data/gfx1250/basic.co")).unwrap();
+    fs::write(&list, format!("{}\n{}\n{}\n", first.display(), second.display(), first.display())).unwrap();
+    fs::create_dir(&out).unwrap();
+    let blocked = out.join("gfx950");
+    fs::write(&blocked, b"existing file").unwrap();
+
+    assert!(extract::extract(&out, &list).unwrap_err().to_string().contains("failed to save 2 code objects"));
+    let index = fs::read_to_string(out.join("index.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 1);
+    assert!(index.contains("\tgfx1250\t"));
+    assert_eq!(fs::read(&blocked).unwrap(), b"existing file");
+    assert_eq!(fs::read_to_string(out.join("machs.tsv")).unwrap(), "0x49\t1\n0x4f\t2\n");
+
+    fs::remove_file(&blocked).unwrap();
+    extract::extract(&out, &list).unwrap();
+    let index = fs::read_to_string(out.join("index.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 3);
+    assert_eq!(index.matches("\tgfx950\t").count(), 2);
+    let mut outputs = fs::read_dir(&blocked).unwrap();
+    let saved = outputs.next().unwrap().unwrap().path();
+    assert!(outputs.next().is_none());
+    assert_eq!(fs::read(&saved).unwrap(), gfx950);
+
+    fs::write(&saved, b"incomplete").unwrap();
+    assert!(extract::extract(&out, &list).unwrap_err().to_string().contains("failed to save 2 code objects"));
+    assert_eq!(fs::read_to_string(out.join("index.tsv")).unwrap().lines().count(), 1);
+    assert_eq!(fs::read(&saved).unwrap(), b"incomplete");
 }
 
 #[test]

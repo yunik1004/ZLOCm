@@ -24,13 +24,13 @@
 //! Code objects are written uncompressed and add up quickly (an image's gfx950 objects alone are tens of GB):
 //! check free space before extracting from a whole image.
 
+mod extract;
 mod input;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Mutex;
 
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
 fn run() -> Res {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["extract", out, list] => extract(Path::new(out), Path::new(list)),
+        ["extract", out, list] => extract::extract(Path::new(out), Path::new(list)),
         ["ptx", file, kernel] => ptx(Path::new(file), kernel, 86),
         ["ptx", file, kernel, sm] => ptx(Path::new(file), kernel, sm.parse()?),
         ["coverage", files @ ..] if !files.is_empty() => coverage(files, false),
@@ -420,70 +420,4 @@ fn precompile(files: &[&str]) -> Res {
     let failed = failed.into_inner();
     println!("done in {:.1} s, {failed} failed", start.elapsed().as_secs_f64());
     if failed > 0 { Err(format!("{failed} functions failed").into()) } else { Ok(()) }
-}
-
-#[derive(Default)]
-struct Found {
-    index: Vec<(String, &'static str, String)>,
-    machs: BTreeMap<u8, usize>,
-    errors: Vec<String>,
-}
-
-fn extract(out: &Path, list: &Path) -> Res {
-    let paths: Vec<PathBuf> = fs::read_to_string(list)?.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect();
-    let found = Mutex::new(Found::default());
-    let next = Mutex::new(0usize);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let i = {
-                        let mut n = next.lock().unwrap();
-                        *n += 1;
-                        *n - 1
-                    };
-                    let Some(path) = paths.get(i) else { break };
-                    let cos = match input::read_objects(path, None) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            found.lock().unwrap().errors.push(e);
-                            continue;
-                        }
-                    };
-                    for co in cos {
-                        let mut f = found.lock().unwrap();
-                        *f.machs.entry(co.mach).or_default() += 1;
-                        let Some(p) = co.profile() else { continue };
-                        let mut h = DefaultHasher::new();
-                        co.data.hash(&mut h);
-                        let hash = format!("{:016x}", h.finish());
-                        f.index.push((hash.clone(), p.name, path.display().to_string()));
-                        drop(f);
-                        let file = out.join(p.name).join(format!("{hash}.co"));
-                        if !file.exists() {
-                            let _ = fs::create_dir_all(file.parent().unwrap());
-                            let _ = fs::write(&file, &co.data);
-                        }
-                    }
-                }
-            });
-        }
-    });
-    let mut f = found.into_inner().unwrap();
-    f.index.sort();
-    let mut idx = fs::File::create(out.join("index.tsv"))?;
-    for (h, a, src) in &f.index {
-        writeln!(idx, "{h}\t{a}\t{src}")?;
-    }
-    let mut m = fs::File::create(out.join("machs.tsv"))?;
-    for (mach, n) in &f.machs {
-        writeln!(m, "0x{mach:02x}\t{n}")?;
-    }
-    for e in &f.errors {
-        eprintln!("skipped {e}");
-    }
-    let unique: BTreeSet<_> = f.index.iter().map(|(h, a, _)| (a, h)).collect();
-    eprintln!("{} files, {} code objects of known archs ({} unique)", paths.len(), f.index.len(), unique.len());
-    Ok(())
 }
