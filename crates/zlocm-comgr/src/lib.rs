@@ -45,7 +45,6 @@ pub mod action {
     pub const LINK_RELOCATABLE_TO_EXECUTABLE: c_uint = 0x7;
     pub const COMPILE_SOURCE_WITH_DEVICE_LIBS_TO_BC: c_uint = 0xC;
     pub const COMPILE_SOURCE_TO_RELOCATABLE: c_uint = 0xD;
-    pub const UNBUNDLE: c_uint = 0xF;
     pub const TRANSLATE_SPIRV_TO_BC: c_uint = 0x13;
 }
 
@@ -73,7 +72,6 @@ pub struct Comgr {
     set_language: unsafe extern "C" fn(Handle, c_uint) -> Status,
     set_option_list: unsafe extern "C" fn(Handle, *const *const c_char, usize) -> Status,
     set_logging: unsafe extern "C" fn(Handle, bool) -> Status,
-    set_bundle_entry_ids: unsafe extern "C" fn(Handle, *const *const c_char, usize) -> Status,
     set_device_lib_linking: unsafe extern "C" fn(Handle, bool) -> Status,
     do_action: unsafe extern "C" fn(c_uint, Handle, Handle, Handle) -> Status,
     populate_name_expression_map: unsafe extern "C" fn(Handle, *mut usize) -> Status,
@@ -117,7 +115,6 @@ pub fn comgr() -> Result<&'static Comgr, String> {
             set_language: sym!("amd_comgr_action_info_set_language"),
             set_option_list: sym!("amd_comgr_action_info_set_option_list"),
             set_logging: sym!("amd_comgr_action_info_set_logging"),
-            set_bundle_entry_ids: sym!("amd_comgr_action_info_set_bundle_entry_ids"),
             set_device_lib_linking: sym!("amd_comgr_action_info_set_device_lib_linking"),
             do_action: sym!("amd_comgr_do_action"),
             populate_name_expression_map: sym!("amd_comgr_populate_name_expression_map"),
@@ -409,39 +406,9 @@ pub fn create_executable(
     extract_byte_code_binary(&output, kind::EXECUTABLE)
 }
 
-/// `UnbundleUsingComgr`: the bitcode of a bundle's entry `entry_id` (one entry, as AMD's runtime supports).
-pub fn unbundle_using_comgr(
-    c: &'static Comgr,
-    source: &[u8],
-    isa: &str,
-    options: &[String],
-    log: &mut Vec<u8>,
-    entry_id: &str,
-) -> Option<Vec<u8>> {
-    let input = DataSet::new(c)?;
-    if !add_code_obj_data(&input, source, "UnbundleCode.bc", kind::BC_BUNDLE) {
-        return None;
-    }
-    let info = create_action(c, options, isa, LANGUAGE_NONE)?;
-    let id = CString::new(entry_id).ok()?;
-    let ids = [id.as_ptr()];
-    // SAFETY: comgr copies the entry ids.
-    if unsafe { (c.set_bundle_entry_ids)(info.handle, ids.as_ptr(), 1) } != STATUS_SUCCESS {
-        return None;
-    }
-    let output = DataSet::new(c)?;
-    if !act(&info, action::UNBUNDLE, &input, &output) || !extract_build_log(&output, log) {
-        return None;
-    }
-    extract_byte_code_binary(&output, kind::BC)
-}
-
-/// The magic of a clang offload bundle.
-const BUNDLE_MAGIC: &[u8] = b"__CLANG_OFFLOAD_BUNDLE__";
-
-/// `CheckIfBundled`: whether `data` starts as a clang offload bundle.
+/// Whether `data` starts with a plain or compressed Clang offload bundle.
 pub fn check_if_bundled(data: &[u8]) -> bool {
-    data.starts_with(BUNDLE_MAGIC)
+    data.starts_with(zlocm_loader::bundle::MAGIC) || data.starts_with(zlocm_loader::bundle::CCOB_MAGIC)
 }
 
 /// `fillMangledNames`: each name expression of `names` mapped to the symbol comgr finds for it in the executable or

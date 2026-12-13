@@ -2220,8 +2220,10 @@ expression adds one declaration. The last successful compilation supplies either
 A failed attempt keeps that output and its lowered names available.
 
 `hiprtcLink*` and `hipLink*` share the COMGR linker. HIP accepts SPIR-V and rejects CUDA input types, LLVM bitcode,
-and CUDA JIT options. hipRTC accepts LLVM bitcode and rejects SPIR-V. COMGR unbundles SPIR-V. Set
-`HIPRTC_USE_RUNTIME_UNBUNDLER` to select the runtime's bitcode unbundler. File inputs preserve the path bytes.
+and CUDA JIT options. hipRTC accepts LLVM bitcode and rejects SPIR-V. ZLOCm reads SPIR-V from plain and compressed
+Clang bundles. With `HIPRTC_USE_RUNTIME_UNBUNDLER=1`, it also selects LLVM bitcode by processor and target features
+from `hip` and `hipv4` bundles. File inputs preserve the path bytes.
+[Clang bundle IDs](https://clang.llvm.org/docs/ClangOffloadBundler.html#bundle-entry-id)
 
 Each completion translates the submitted SPIR-V modules to bitcode, links all modules, and compiles the result
 with the requested optimization level and IR-to-ISA options. A failed attempt leaves the submitted inputs intact.

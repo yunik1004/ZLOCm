@@ -378,6 +378,8 @@ dependencies = [
  "libloading",
  "zlocm-entry",
  "zlocm-hip-sys",
+ "zlocm-loader",
+ "zstd",
 ]
 
 [[package]]

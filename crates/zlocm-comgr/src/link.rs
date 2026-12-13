@@ -1,19 +1,20 @@
 //! clr's `LinkProgram` (`hip_comgr_helper.cpp`, ROCm 7.2.4), behind both `hipLink*` and `hiprtcLink*`: link options
-//! as `AddLinkerOptions` records them, inputs as `AddLinkerDataImpl` adds them (SPIR-V bundles unbundled by comgr,
-//! bundled bitcode by the runtime when `HIPRTC_USE_RUNTIME_UNBUNDLER` is set), and `LinkComplete`: each SPIR-V
-//! module translated to bitcode, all bitcode linked, compiled with `-O<level>` and the IR-to-ISA options, and linked
-//! to an executable.
+//! as `AddLinkerOptions` records them. ZLOCm selects Clang bundle entries for SPIR-V and for bitcode when
+//! `HIPRTC_USE_RUNTIME_UNBUNDLER` is set. `LinkComplete` translates SPIR-V to bitcode, joins the bitcode modules,
+//! and builds an executable with the IR-to-ISA options.
 #![allow(non_upper_case_globals)]
 
 use crate::{
     Comgr, DataSet, add_code_obj_data, check_if_bundled, convert_spirv_to_bc, create_executable, kind,
-    link_llvm_bitcode, unbundle_using_comgr,
+    link_llvm_bitcode,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_uint, c_void};
 use std::path::Path;
 use std::sync::Mutex;
 use zlocm_hip_sys::*;
+use zlocm_loader::{Error, bundle};
 
 /// The bundle entry of AMD's SPIR-V (`SPIRV_BUNDLE_ENTRY_ID`).
 const SPIRV_BUNDLE_ENTRY_ID: &str = "hip-spirv64-amd-amdhsa-unknown-amdgcnspirv";
@@ -248,25 +249,24 @@ impl LinkProgram {
         if data_kind == kind::UNDEF {
             return false;
         }
-        let unbundled;
         let object = if t == hipJitInputLLVMBundledBitcode && data_kind == kind::BC {
             if !self.find_isa() {
                 return false;
             }
-            let (offset, size) = unbundle_bitcode(data, &self.isa);
-            &data[offset..offset + size]
+            unbundle_bitcode(data, &self.isa)
         } else if t == hipJitInputSpirv && check_if_bundled(data) {
-            let Some(image) =
-                unbundle_using_comgr(self.c, data, &self.isa, &[], &mut self.build_log, SPIRV_BUNDLE_ENTRY_ID)
-            else {
-                return false;
-            };
-            unbundled = image;
-            unbundled.as_slice()
+            unbundle_spirv(data).map(Cow::Owned)
         } else {
-            data
+            Ok(Cow::Borrowed(data))
         };
-        if !add_code_obj_data(&self.link_input, object, name, data_kind) {
+        let object = match object {
+            Ok(object) => object,
+            Err(error) => {
+                self.build_log.extend_from_slice(format!("{error}\n").as_bytes());
+                return false;
+            }
+        };
+        if !add_code_obj_data(&self.link_input, &object, name, data_kind) {
             return false;
         }
         self.spirv |= data_kind == kind::SPIRV;
@@ -343,33 +343,35 @@ fn runtime_unbundler() -> bool {
     crate::flag_bool("HIPRTC_USE_RUNTIME_UNBUNDLER", false)
 }
 
-/// `UnbundleBitCode`: where in a clang offload bundle the entry compatible with `isa` is (offset and size); the
-/// whole of `data` when it is no bundle, nothing when no entry is compatible.
-pub fn unbundle_bitcode(data: &[u8], isa: &str) -> (usize, usize) {
+/// Selects bitcode for `isa` from a plain or compressed Clang bundle. Standalone bitcode passes through.
+pub fn unbundle_bitcode<'a>(data: &'a [u8], isa: &str) -> zlocm_loader::Result<Cow<'a, [u8]>> {
     if !check_if_bundled(data) {
-        return (0, data.len());
+        return Ok(Cow::Borrowed(data));
     }
-    let u64_at = |o: usize| data.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()) as usize);
-    let Some(n) = u64_at(24) else { return (0, 0) };
-    let mut at = 32;
-    for _ in 0..n {
-        let (Some(offset), Some(size), Some(id_size)) = (u64_at(at), u64_at(at + 8), u64_at(at + 16)) else { break };
-        let Some(id) = data.get(at + 24..at + 24 + id_size) else { break };
-        let id = String::from_utf8_lossy(id);
-        at += 24 + id_size;
-        let Some(image) = data.get(offset..offset.saturating_add(size)) else { continue };
-        if is_code_object_compatible_with_device(&id, isa, generic_version(image)) {
-            return (offset, size);
-        }
-    }
-    (0, 0)
+    select_image(data, isa, &|id, head| is_code_object_compatible_with_device(id, isa, generic_version(head)))
+        .map(Cow::Owned)
+}
+
+pub(crate) fn unbundle_spirv(data: &[u8]) -> zlocm_loader::Result<Vec<u8>> {
+    select_image(data, SPIRV_BUNDLE_ENTRY_ID, &|id, _| {
+        matches!(hip_triple(id), Some("spirv64-amd-amdhsa-unknown-amdgcnspirv" | "spirv64-amd-amdhsa--amdgcnspirv"))
+    })
+}
+
+fn select_image(data: &[u8], target: &str, keep: &dyn Fn(&str, &[u8]) -> bool) -> zlocm_loader::Result<Vec<u8>> {
+    let (entries, _) = bundle::parse_matching(data, &|id, head| !head.is_empty() && keep(id, head))?;
+    entries
+        .into_iter()
+        .next()
+        .map(|entry| entry.data)
+        .ok_or_else(|| Error::Unsupported(format!("Clang bundle contains no device image for {target}")))
 }
 
 /// The generic version of an AMD GPU code object (`getGenericVersion`): from `e_flags` of a code object of ABI
 /// version 6, 0 otherwise.
 fn generic_version(image: &[u8]) -> u32 {
     const ELFABIVERSION_AMDGPU_HSA_V6: u8 = 4;
-    if image.get(8) != Some(&ELFABIVERSION_AMDGPU_HSA_V6) {
+    if zlocm_loader::amdgpu_mach(image).is_none() || image[8] != ELFABIVERSION_AMDGPU_HSA_V6 {
         return 0;
     }
     image.get(48..52).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()) >> 24)
@@ -400,12 +402,19 @@ fn is_code_object_compatible_with_device(co: &str, agent: &str, generic: u32) ->
     if co == agent {
         return true;
     }
-    let Some(co) = co.strip_prefix("hip-amdgcn-amd-amdhsa-") else { return false };
+    let Some(co) = hip_triple(co) else { return false };
+    let Some(co) = co.strip_prefix("amdgcn-amd-amdhsa-") else { return false };
+    // The target triple can have an empty environment field. Older bundles also use a single separator.
+    let co = co.strip_prefix('-').or_else(|| co.strip_prefix("unknown-")).unwrap_or(co);
     let Some((co_proc, co_sramecc, co_xnack)) = target_id(co) else { return false };
     let Some(agent) = agent.strip_prefix("amdgcn-amd-amdhsa--") else { return false };
     let Some((agent_proc, sramecc, xnack)) = target_id(agent) else { return false };
     let processor_ok = if generic >= 1 { generic_target(agent_proc) == Some(co_proc) } else { agent_proc == co_proc };
     processor_ok && (co_sramecc == ' ' || co_sramecc == sramecc) && (co_xnack == ' ' || co_xnack == xnack)
+}
+
+fn hip_triple(id: &str) -> Option<&str> {
+    id.strip_prefix("hipv4-").or_else(|| id.strip_prefix("hip-"))
 }
 
 /// The generic target a processor's code objects may be built for (`GenericTargetMapping`).

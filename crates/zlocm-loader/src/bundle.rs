@@ -65,6 +65,10 @@ fn table(read: &mut impl FnMut(usize) -> Result<Vec<u8>>) -> Result<(Vec<Slot>, 
 /// Entries of a plain bundle whose first `HEAD` bytes `keep` accepts, and the bundle's length (the end of its last
 /// entry).
 pub fn parse_plain(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
+    parse_plain_matching(b, &|_, head| keep(head))
+}
+
+fn parse_plain_matching(b: &[u8], keep: &dyn Fn(&str, &[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
     let mut at = 0;
     let mut read = |n: usize| {
         let s = b.get(at..at + n).ok_or_else(|| Error::Format(format!("truncated at {at}")))?;
@@ -77,7 +81,7 @@ pub fn parse_plain(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>
         let data = b
             .get(slot.off..slot.off + slot.size)
             .ok_or_else(|| Error::Format(format!("entry {}+{} out of range", slot.off, slot.size)))?;
-        if keep(&data[..data.len().min(HEAD)]) {
+        if keep(&slot.triple, &data[..data.len().min(HEAD)]) {
             entries.push(Entry { triple: slot.triple, data: data.to_vec() });
         }
         end = end.max(slot.off + slot.size);
@@ -144,6 +148,10 @@ pub fn decompress(b: &[u8]) -> Result<(Vec<u8>, usize)> {
 /// Entries of a compressed bundle whose first `HEAD` bytes `keep` accepts, and its length: decompressed as a
 /// stream, holding only the entries kept (a bundle of many architectures' objects can decompress to tens of GB).
 pub fn parse_compressed(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
+    parse_compressed_matching(b, &|_, head| keep(head))
+}
+
+fn parse_compressed_matching(b: &[u8], keep: &dyn Fn(&str, &[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
     let (method, body, raw_size, total) = compressed(b)?;
     let mut z = decoder(method, body)?;
     let mut at = 0;
@@ -163,7 +171,7 @@ pub fn parse_compressed(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<E
         skip(&mut read, slot.off - pos)?;
         let head = read(slot.size.min(HEAD))?;
         let rest = slot.size - head.len();
-        if keep(&head) {
+        if keep(&slot.triple, &head) {
             let mut data = head;
             data.extend(read(rest)?);
             entries.push(Entry { triple: slot.triple, data });
@@ -188,7 +196,12 @@ fn skip(read: &mut impl FnMut(usize) -> Result<Vec<u8>>, mut n: usize) -> Result
 /// Entries of one bundle at the start of `b`, plain or compressed, whose first `HEAD` bytes `keep` accepts, and
 /// the bundle's length in `b`.
 pub fn parse(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
-    if b.starts_with(CCOB_MAGIC) { parse_compressed(b, keep) } else { parse_plain(b, keep) }
+    parse_matching(b, &|_, head| keep(head))
+}
+
+/// Filters plain or compressed bundle entries by target ID and up to `HEAD` leading payload bytes.
+pub fn parse_matching(b: &[u8], keep: &dyn Fn(&str, &[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
+    if b.starts_with(CCOB_MAGIC) { parse_compressed_matching(b, keep) } else { parse_plain_matching(b, keep) }
 }
 
 /// The length of the bundle (plain or compressed) whose bytes `peek(offset, len)` returns, reading only its header
