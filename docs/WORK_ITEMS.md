@@ -50,7 +50,7 @@ Results for all 29 follow-ups on a host with one RTX A6000. [Test commands](DEVE
 | Application test cases | Expanded PyTorch, Triton, `torch.compile` and SGLang cases passed, including single-rank asynchronous RCCL on a non-default stream. [Verification](#verification) |
 | ROCm 7.14.1 and PyTorch 2.15.0 | After replacement, PyTorch imported and passed GPU copies, tensor arithmetic, matrix multiplication, and single-rank all-reduce and both forms of all-to-all on the A6000. RCCL now requests the versioned ROCm SMI SONAME and finds it in split SDK packages. [PyTorch wheel](https://download.pytorch.org/whl/rocm7.14/torch/) |
 | hipFFTW wisdom-only planning | The pinned hipFFTW release rejected `FFTW_WISDOM_ONLY` before and after creating a matching plan. The regression test checks that result. [Current behavior](ARCHITECTURE.md#rocfft-hipfft-and-hipfftw) |
-| Additional code object forms | The loader accepts Clang's v1 offload package and ELF files with embedded `.llvm.offloading`. Both compiler-generated forms passed translation and load checks. [Package parser](../crates/zlocm-loader/src/offload.rs) |
+| Additional code object forms | The loader reads LLVM offload records v1 through v3, including compressed v3 records and records in host ELF sections. The CLI reads kernel objects from regular and thin archives. [Package parser](../crates/zlocm-loader/src/offload.rs) · [CLI inputs](DEVELOPMENT.md#kernels) |
 
 The ROCm 7.14.1 audit matched SONAMEs and exports for all 22 compared library files. RCCL's symmetric
 all-gather stub forwarded a real 4 KiB packet to the vendor library. HIP loaded its gfx950 kernel from a

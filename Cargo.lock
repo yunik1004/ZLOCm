@@ -463,6 +463,7 @@ dependencies = [
  "zlocm-libs",
  "zlocm-loader",
  "zlocm-ptx",
+ "zstd",
 ]
 
 [[package]]

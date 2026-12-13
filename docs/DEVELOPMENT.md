@@ -664,6 +664,20 @@ tests. [Test inventory](../tests/README.md)
 | `cargo test -p zlocm-cli --test sanitizer -- --nocapture` | Compute Sanitizer memcheck on supported GPU test binaries |
 | `ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image` | application compatibility, including library consumers, PyTorch, Triton, SGLang and the HSA and SMI tools |
 
+### HIP link tests
+
+Run `cargo test -p zlocm-comgr --lib` to check bundle selection and SPIR-V marker conversion on the CPU.
+The HIP link test uses ROCm 7.2.4's COMGR by default. Set `ZLOCM_TEST_COMGR` to the path to
+`libamd_comgr.so.3` from another SDK. The retry test checks both kernel symbols and exercises raw SPIR-V
+and plain and compressed bundles on the CPU.
+
+```sh
+ZLOCM_TEST_COMGR=/path/to/libamd_comgr.so.3 ZLOCM_ARCH=gfx1250 \
+  cargo test -p zlocm-hip --test link spirv_link_can_retry_after_incomplete_or_rejected_input -- --exact
+```
+
+### Cluster tests
+
 Set `rocm_clang` to the Clang executable from the ROCm 7.14.1 SDK to compile the cluster fixtures. With the
 replacement HIP library on `LD_LIBRARY_PATH`, run the translation checks and the GPU test with the gfx1250 profile.
 The cooperative case checks grid capacity on the full device and on a CU-masked stream, split barriers,
@@ -729,6 +743,8 @@ ZLOCM_ARCH=gfx1250 ZLOCM_TEST_CLUSTER_SAMPLING_CODE_OBJECT=/tmp/cluster-sampling
   cargo test -p zlocm-hsa --test hsa sampling::pc_sampling_records_cluster_workgroup_coordinates -- --exact
 ```
 
+### HIP and HSA prefetch tests
+
 The HIP prefetch fixture checks both launch APIs, invalid descriptors, and stream capture. Set `rocm_sdk` to the
 ROCm 7.14.1 SDK root and `zlocm_lib` to the directory with the staged HIP library. The fixture tests expected CUDA
 API errors during capture invalidation, so run memcheck with API error reporting disabled.
@@ -752,6 +768,8 @@ ring slot carries no stale prefetch request.
 ZLOCM_ARCH=gfx1250 ZLOCM_TEST_PREFETCH_CODE_OBJECT=/tmp/prefetch.hsaco \
   cargo test -p zlocm-hsa --test hsa metadata::metadata_prefetches_both_address_modes -- --exact
 ```
+
+### Run and replay test suites
 
 Pass the case name and `-- --exact` to run a single application test. PyTorch OpInfo writes its per-case results to
 `target/opinfo.jsonl`. The first run compiles kernels that subsequent runs can load from the kernel cache.

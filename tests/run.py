@@ -15,7 +15,10 @@ GPU = ("exports", "gpu-libs", "sanitizer")
 APP = ("apps",)
 GROUPS = {"cpu": CPU, "gpu": GPU, "app": APP}
 COMMANDS = {
-    "cpu-libs": "test --no-fail-fast -p zlocm-isa -p zlocm-loader -p zlocm-ptx -p zlocm-entry",
+    "cpu-libs": (
+        "test --no-fail-fast -p zlocm-isa -p zlocm-loader -p zlocm-ptx -p zlocm-entry "
+        "-p zlocm-comgr -p zlocm-tools"
+    ),
     "cpu-cli": "test -p zlocm-cli --lib --bin zlocm-diagnose",
     "installer": "test -p zlocm-cli --test install",
     "exports": "test -p zlocm-cli --test exports",

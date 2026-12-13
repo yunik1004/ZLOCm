@@ -122,6 +122,7 @@ path = "../../tests/integration/hip_link.rs"
 [dev-dependencies]
 zlocm-libs = { path = "../zlocm-libs" }
 zlocm-cli = { path = "../zlocm-cli" }
+zstd.workspace = true
 
 [[test]]
 name = "profiler_ext"

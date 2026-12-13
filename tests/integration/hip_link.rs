@@ -1,7 +1,4 @@
-//! `hipLink*` on ROCm 7.2.4's code object manager (zlocm-cli's pinned `COMGR` package, loaded here first so that
-//! zlocm-comgr finds it by soname): two SPIR-V modules (`data/spirv/link_first.spv`, whose kernel calls a function of
-//! `data/spirv/link_second.spv`, which has a kernel of its own) linked into one executable, both kernels run. Fails
-//! when no CUDA device is present or the package cannot be had.
+//! Links two SPIR-V modules with COMGR and checks both kernel symbols. The GPU test runs both kernels.
 
 #![allow(clippy::macro_metavars_in_unsafe)]
 
@@ -14,31 +11,36 @@ use amdhip64::{
 use common::*;
 use std::ffi::{CString, OsStr, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use zlocm_hip_sys::*;
 
+#[path = "../unit/common/bundle.rs"]
+mod bundle;
 #[path = "common/require.rs"]
 mod require;
 
 const FIRST: &[u8] = include_bytes!("../data/spirv/link_first.spv");
+const SECOND: &[u8] = include_bytes!("../data/spirv/link_second.spv");
 const SECOND_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/spirv/link_second.spv");
 
-/// ROCm's libamd_comgr.so.3 loaded into the process, as zlocm-comgr then finds it.
+/// Loads COMGR by path so zlocm-comgr can find it by SONAME.
 fn load_comgr() {
+    use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
+
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rocm-7.2.4");
-        std::fs::create_dir_all(&dir).unwrap();
-        if let Err(e) = zlocm_cli::rocm_package(&zlocm_cli::COMGR, &dir) {
-            require::missing(zlocm_cli::COMGR.what, &e);
-        }
-        const RTLD_NOW: i32 = 2;
-        const RTLD_GLOBAL: i32 = 0x100;
+        let path = std::env::var_os("ZLOCM_TEST_COMGR").map(PathBuf::from).unwrap_or_else(|| {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rocm-7.2.4");
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Err(e) = zlocm_cli::rocm_package(&zlocm_cli::COMGR, &dir) {
+                require::missing(zlocm_cli::COMGR.what, &e);
+            }
+            dir.join("libamd_comgr.so.3")
+        });
         // SAFETY: ROCm's comgr, never unloaded.
-        let lib =
-            unsafe { libloading::os::unix::Library::open(Some(dir.join("libamd_comgr.so.3")), RTLD_NOW | RTLD_GLOBAL) };
-        std::mem::forget(lib.unwrap_or_else(|e| panic!("libamd_comgr.so.3: {e}")));
+        let lib = unsafe { Library::open(Some(&path), RTLD_NOW | RTLD_GLOBAL) };
+        std::mem::forget(lib.unwrap_or_else(|e| panic!("{}: {e}", path.display())));
     });
 }
 
@@ -84,6 +86,14 @@ fn add_second(state: hipLinkState_t) {
 
 #[test]
 fn spirv_link_can_retry_after_incomplete_or_rejected_input() {
+    let plain = bundle::plain(&[("hip-spirv64-amd-amdhsa-unknown-amdgcnspirv", SECOND)]);
+    let compressed = bundle::ccob_v3(&plain);
+    for input in [SECOND, plain.as_slice(), compressed.as_slice()] {
+        check_link_retry(input);
+    }
+}
+
+fn check_link_retry(second: &[u8]) {
     let state = link_first();
     let (mut code, mut size) = (null_mut(), 0usize);
     // SAFETY: the state and output buffers are live.
@@ -91,8 +101,8 @@ fn spirv_link_can_retry_after_incomplete_or_rejected_input() {
     assert!(code.is_null() && size == 0);
     let mut name = format!("zlocm-link-{}-", std::process::id()).into_bytes();
     name.extend_from_slice(b"\xff.spv");
-    let path = std::env::temp_dir().join(OsStr::from_bytes(&name));
-    std::fs::copy(SECOND_PATH, &path).unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(OsStr::from_bytes(&name));
+    std::fs::write(&path, second).unwrap();
     let filename = CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: the linker state and the path are live during this call.
     let status = unsafe { hipLinkAddFile(state, hipJitInputSpirv, filename.as_ptr(), 0, null_mut(), null_mut()) };

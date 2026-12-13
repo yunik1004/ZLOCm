@@ -18,6 +18,8 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
 
 - Run CPU checks with `python3 tests/run.py run cpu`. Use `python3 tests/run.py run app --case NAME` for one
   application test. To rerun failed and unfinished jobs, pass the saved report to `retry`. [Test commands](docs/DEVELOPMENT.md#tests)
+- Check HIP link changes with raw SPIR-V and with plain and compressed bundles. Run the retry test against
+  the COMGR release that exhibited the failure. [HIP link tests](docs/DEVELOPMENT.md#hip-link-tests)
 - For translation changes involving calls, split PTX, state or addressing, start with `cargo test -p zlocm-ptx`
   and `target/release/zlocm check FILE`. Then run the affected GPU tests under `compute-sanitizer --tool memcheck`.
 - The trap test deliberately faults the GPU. Run it only with `ZLOCM_FAULT_TESTS=1` on a GPU reserved for the test.
@@ -55,7 +57,7 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
   access to the same CUDA IMEX channel in both processes. [HSA fabric test](docs/DEVELOPMENT.md#the-hsa-runtime)
 - Check clustered kernels with `zlocm check` and run the cluster fixtures under Compute Sanitizer. Include the
   cooperative path when changing cluster barriers, LDS, or graph capture. For HSA dispatch changes, also run the
-  extended AQL packet fixture. [Cluster fixtures](docs/DEVELOPMENT.md#tests)
+  extended AQL packet fixture. [Cluster fixtures](docs/DEVELOPMENT.md#cluster-tests)
 
 ## Work with ROCm artifacts
 

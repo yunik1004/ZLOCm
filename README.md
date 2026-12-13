@@ -36,9 +36,9 @@ cargo zlocm-install VENV
 
 If the installer prints an nvPTXCompiler path, set `ZLOCM_PTXCOMPILER` to it to compile large kernels in parts.
 For `torch.distributed`, install `nvidia-nccl-cu13` in `VENV` or set `ZLOCM_NCCL` to the path of `libnccl.so.2`.
-Restore the original libraries with `cargo zlocm-install --undo VENV`. The installer checks for conflicting
-files before restoring the backups. Run `cargo zlocm-diagnose` to check
-backend dependencies or pass a running process's PID to see which ROCm and NVIDIA libraries it loaded.
+Restore the original libraries with `cargo zlocm-install --undo VENV`. The installer checks for conflicts
+before restoring backups. Run `cargo zlocm-diagnose` to check backend dependencies. Pass a process ID to
+inspect its loaded ROCm and NVIDIA libraries.
 [Host setup](docs/DEVELOPMENT.md#without-docker)
 
 ## Compatibility
@@ -67,7 +67,8 @@ backend dependencies or pass a running process's PID to see which ROCm and NVIDI
 
 ## Contributing
 
-Run `python3 tests/run.py run cpu` for CPU checks. The runner saves the logs and a report you can pass to `retry`.
+Run `python3 tests/run.py run cpu` to check the compiler, loaders and installer on the CPU. Pass the saved
+report to `retry` to rerun failed or unfinished jobs.
 [Test commands and prerequisites](docs/DEVELOPMENT.md#tests)
 
 - Build commands, tests and generators. [Development guide](docs/DEVELOPMENT.md)
