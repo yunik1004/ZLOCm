@@ -40,6 +40,10 @@ class Team(ct.Structure):
     _fields_ = [("ranks", ct.c_int), ("rank", ct.c_int), ("stride", ct.c_int)]
 
 
+class MultimemHandle(ct.Structure):
+    _fields_ = [("base", ct.c_void_p)]
+
+
 class Resource(ct.Structure):
     _fields_ = [
         ("next", ct.c_void_p), ("size", ct.c_size_t), ("align", ct.c_size_t),
@@ -185,7 +189,19 @@ def check_legacy_host_teams(hip, rccl):
     print("RCCL host team and slot functions passed with the older NCCL provider")
 
 
-def check_nccl_window(hip, rccl, enabled):
+def check_unavailable_multimem(rccl, window, offset, sentinel, *, legacy=False):
+    ptr, size = ct.c_void_p, ct.c_size_t
+    address = ptr(sentinel)
+    call(rccl, "ncclGetLsaMultimemDevicePointer", [ptr, size, ct.POINTER(ptr)],
+         window, offset, ct.byref(address), expected=5 if legacy else 0)
+    assert address.value == (sentinel if legacy else None)
+    address.value = sentinel
+    call(rccl, "ncclGetMultimemDevicePointer", [ptr, size, MultimemHandle, ct.POINTER(ptr)],
+         window, offset, MultimemHandle(), ct.byref(address), expected=5 if legacy else 4)
+    assert address.value == sentinel
+
+
+def check_nccl_window(hip, rccl, mode):
     ptr, size, integer = ct.c_void_p, ct.c_size_t, ct.c_int
     communicator, = init_communicators(rccl, 1, False)
     allocation, window = ptr(), ptr()
@@ -193,8 +209,10 @@ def check_nccl_window(hip, rccl, enabled):
     call(rccl, "ncclMemAlloc", [ct.POINTER(ptr), size], ct.byref(allocation), allocation_size)
     call(rccl, "ncclCommWindowRegister", [ptr, ptr, size, ct.POINTER(ptr), integer],
          communicator, allocation, allocation_size, ct.byref(window), 1)
-    assert bool(window) == enabled, window
-    if enabled:
+    assert bool(window) == (mode != "disabled"), window
+    if window:
+        check_unavailable_multimem(rccl, window, offset, allocation.value, legacy=mode == "legacy")
+    if mode == "enabled":
         user, lsa, peer = ptr(), ptr(), ptr()
         call(rccl, "ncclWinGetUserPtr", [ptr, ptr, ct.POINTER(ptr)], communicator, window, ct.byref(user))
         assert user.value == allocation.value
@@ -209,7 +227,7 @@ def check_nccl_window(hip, rccl, enabled):
     call(rccl, "ncclCommWindowDeregister", [ptr, ptr], communicator, window)
     call(rccl, "ncclMemFree", [ptr], allocation)
     call(rccl, "ncclCommDestroy", [ptr], communicator)
-    print(f"RCCL host window check passed with NCCL windows {'enabled' if enabled else 'disabled'}")
+    print(f"RCCL host window check passed for NCCL mode {mode}")
 
 
 def main():
@@ -217,9 +235,11 @@ def main():
     parser.add_argument("--ranks", type=int, choices=(1, 2), default=1)
     parser.add_argument("--grouped-init", action="store_true", help="Initialize ranks with grouped ncclCommInitRank")
     parser.add_argument("--legacy-host-teams", action="store_true", help="Check host teams with an older NCCL provider")
-    parser.add_argument("--nccl-windows", choices=("enabled", "disabled"), help="Check NCCL-backed host windows")
+    parser.add_argument("--nccl-windows", choices=("enabled", "disabled", "legacy"), help="Check NCCL-backed host windows")
     parser.add_argument("--requirements-only", action="store_true", help="Check host descriptors without a GPU")
     options = parser.parse_args()
+    if options.nccl_windows in ("enabled", "legacy"):
+        os.environ["NCCL_NVLS_ENABLE"] = "0"
     ranks = options.ranks
     if options.requirements_only:
         check_requirements(ct.CDLL("librccl.so.1"))
@@ -236,7 +256,7 @@ def main():
         check_legacy_host_teams(hip, rccl)
         return
     if options.nccl_windows:
-        check_nccl_window(hip, rccl, options.nccl_windows == "enabled")
+        check_nccl_window(hip, rccl, options.nccl_windows)
         return
     call(rccl, "ncclGetVersion", [ct.POINTER(integer)], ct.byref(version))
     assert version.value == 23004, version.value
@@ -313,10 +333,7 @@ def main():
         for rank, (communicator, _, allocation, window) in enumerate(resources):
             check_teams(rccl, communicator, ranks, rank)
             check_vendor_selection(rccl, communicator, allocation)
-            unsupported = ptr(allocation.value)
-            call(rccl, "ncclGetLsaMultimemDevicePointer", [ptr, size, ct.POINTER(ptr)],
-                 window, offset, ct.byref(unsupported))
-            assert unsupported.value is None, "Unsupported NVLS returns a null pointer"
+            check_unavailable_multimem(rccl, window, offset, allocation.value)
             lsa, peer = ptr(), ptr()
             for name, address in [("ncclGetLsaDevicePointer", lsa), ("ncclGetPeerDevicePointer", peer)]:
                 call(rccl, name, [ptr, size, integer, ct.POINTER(ptr)],

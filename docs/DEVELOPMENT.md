@@ -108,6 +108,8 @@ path for NVMe. [NVIDIA GDS storage requirements](https://docs.nvidia.com/gpudire
 Set `allow_compat_mode` and `force_compat_mode` to `false` in the cuFile configuration. Set
 `HIPFILE_ALLOW_COMPAT_MODE=false` to require direct I/O for hipFile and HSA Infinity Storage (AIS).
 With compatibility mode enabled, either API can use POSIX I/O and GPU copies when direct I/O is unavailable.
+AIS compatibility writes preserve the requested offset on descriptors opened with `O_APPEND` on Linux 6.9 and later.
+[Linux positioned I/O](https://man7.org/linux/man-pages/man2/pwritev2.2.html)
 
 Run the AIS fixture with `ZLOCM_TEST_AIS_DIRECT_DIRECTORY` set to a writable directory on the target
 filesystem. The test opens its file with `O_DIRECT` and checks transferred bytes. With compatibility
@@ -344,18 +346,22 @@ ZLOCM_RCCL_BACKEND=rocm ZLOCM_RCCL_ORIGINAL="$rocm_rccl" RCCL_USE_AMD_SMI_LIB=1 
 ```
 
 To check host symmetric windows with NCCL 2.32.7, leave `ZLOCM_RCCL_BACKEND` unset. The test registers
-a GPU allocation and checks a GPU write through the peer pointer.
+a GPU allocation and checks a GPU write through the peer pointer. It disables NVLS and verifies that
+the LSA multicast query succeeds with a null address. The explicit multicast query rejects a null handle.
 
 ```sh
 NCCL_CUMEM_ENABLE=1 NCCL_CUMEM_HOST_ENABLE=0 NCCL_WIN_ENABLE=1 \
   python tests/image/rccl_device.py --nccl-windows enabled
 ```
 
-To check the fallback, set `ZLOCM_NCCL` to NCCL 2.27.5's `libnccl.so.2` and leave `ZLOCM_RCCL_BACKEND` unset.
-The test verifies the world team, rank conversion, slot counts, and one GPU AllReduce.
+To check NCCL 2.27.5, set `older_nccl` to its `libnccl.so.2` and leave `ZLOCM_RCCL_BACKEND` unset.
+The team test verifies the world team, rank conversion, slot counts, and one GPU AllReduce. The window test
+verifies that the multicast queries return `ncclInvalidUsage` and preserve their output pointers.
 
 ```sh
 ZLOCM_NCCL="$older_nccl" python tests/image/rccl_device.py --legacy-host-teams
+ZLOCM_NCCL="$older_nccl" NCCL_CUMEM_ENABLE=1 NCCL_CUMEM_HOST_ENABLE=0 NCCL_WIN_ENABLE=1 \
+  python tests/image/rccl_device.py --nccl-windows legacy
 ```
 
 ### rocFFT, hipFFT and hipFFTW
@@ -416,6 +422,8 @@ After the dependency signals clear, HSA migrates GPU-backed pageable ranges to t
 then marks the pages reclaimable with `MADV_FREE`.
 
 By default, HSA fabric export passes a CUDA POSIX allocation descriptor to same-user processes on the same host.
+Releasing the final export lease stops new imports even if a forked child still holds a socket descriptor.
+Previously imported descriptors remain valid.
 To use CUDA IMEX, give both processes access to the same IMEX channel and set `ZLOCM_HSA_FABRIC_DIR` to one
 shared directory owned by their effective user with mode `0700`. An HSA handle names the file containing the
 full CUDA handle. The export stays available while the allocation has an explicit HSA reference or an active

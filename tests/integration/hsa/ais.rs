@@ -74,6 +74,31 @@ fn ais_transfers_gpu_buffers_and_reports_direct_io_status() {
         ok!(h::hsa_memory_copy(written.as_mut_ptr().cast(), device.cast(), SIZE));
         assert_eq!(&written[..expected], &input[..expected]);
         assert!(written[expected..].iter().all(|byte| *byte == 0xff));
+
+        if direct.is_none() {
+            let append = OpenOptions::new().append(true).open(&path).unwrap();
+            let append_handle = hsa_amd_ais_file_handle_t {
+                __bindgen_anon_1: hsa_amd_ais_file_handle_s__bindgen_ty_1 { fd: append.as_raw_fd() },
+            };
+            let length = file.metadata().unwrap().len();
+            let mut page = [0; OFFSET as usize];
+            let target = 2 * OFFSET;
+            let result = unsafe {
+                h::hsa_amd_ais_file_write(append_handle, device.cast(), OFFSET, target as i64, &mut count, &mut status)
+            };
+            assert_eq!(file.metadata().unwrap().len(), length, "AIS must preserve the explicit file offset");
+            assert_ne!(unsafe { libc::fcntl(append.as_raw_fd(), libc::F_GETFL) } & libc::O_APPEND, 0);
+            host.read_exact_at(&mut page, target).unwrap();
+            if result == HSA_STATUS_SUCCESS {
+                assert_eq!((count, status), (OFFSET, 0));
+                assert_eq!(page, input[..OFFSET as usize]);
+            } else {
+                assert_eq!(result, HSA_STATUS_ERROR);
+                assert_eq!(count, 0);
+                assert!(matches!(-status, libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL));
+                assert_eq!(page, input[OFFSET as usize..target as usize]);
+            }
+        }
     }
     ok!(h::hsa_amd_memory_pool_free(before.cast()));
 }

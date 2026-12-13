@@ -78,15 +78,17 @@ reported zero errors.
 HSA batch copy swapped GPU buffers, resolved device pointer slots and signaled a memory word after a
 masked wait. With both POSIX descriptors and CUDA IMEX, a second process imported a GPU allocation after
 the exporter released its last explicit handle. It read the parent's data and wrote back through the shared
-allocation. Both tests checked the read-only mapping permissions. A GPU wrote to a pageable SVM reservation
+allocation. Both tests checked the read-only mapping permissions. A separate test duplicated the POSIX export
+socket and verified that retiring the export still stopped new imports. A GPU wrote to a pageable SVM reservation
 before HSA moved its pages back to the CPU and marked them reclaimable. Compute Sanitizer reported zero errors.
 
 HIP batch waits held device streams for both unsigned widths. The maximum 256-operation batch completed in
 stream order. Atomic stream writes added and subtracted on device and coherent host allocations. Compute
 Sanitizer reported zero errors.
 
-AIS wrote and read a GPU buffer using its compatibility path and reported a short read at EOF. With
-compatibility disabled, the local NVMe file returned an unsupported-storage status and zero bytes.
+AIS wrote and read a GPU buffer using its compatibility path. The test checked a short read at EOF
+and a positioned write through a descriptor opened with `O_APPEND`. With compatibility disabled,
+the local NVMe file returned an unsupported-storage status and zero bytes.
 NVIDIA's native tool also rejected direct I/O on that file.
 
 HSA exported a GPU memory pool allocation as a Linux DMA-BUF. The kernel recognized the descriptor and kept
@@ -113,7 +115,9 @@ through the AllGather token copied 273 bytes with aligned and unaligned offsets 
 Two vendor RCCL ranks on one A6000 created device communicators, registered symmetric windows, and
 verified the GPU write from each peer. The vendor allocated the LLA2A resource requested by the test.
 NCCL 2.32.7 registered a symmetric window and resolved its peer pointer. The test verified a GPU write
-through that pointer at byte offset 64. NCCL 2.27.5 passed the world-team fallback and a GPU AllReduce.
+through that pointer at byte offset 64. With NVLS disabled, the LSA multicast query returned a null
+address and the explicit query rejected a null handle. NCCL 2.27.5 reported both multicast queries as
+unavailable and passed the world-team fallback and a GPU AllReduce.
 Compute Sanitizer reported zero memory errors.
 
 HSA software PC sampling recorded AMD instruction addresses and logical wave state from gfx950 and gfx1250

@@ -33,6 +33,12 @@ pub struct UniqueId {
     pub internal: [c_char; 128],
 }
 
+/// The native multicast address handle passed by value to `ncclGetMultimemDevicePointer`.
+#[repr(C)]
+pub struct MultimemHandle {
+    base: *mut c_void,
+}
+
 /// `ncclResult_t` values. RCCL's end at `IN_PROGRESS` (`src/nccl.h.in` of RCCL 2.27.7).
 pub mod result {
     pub const SUCCESS: i32 = 0;
@@ -398,6 +404,8 @@ forward! {
     ncclCommMemStats(comm: ncclComm_t, stat: c_int, value: *mut u64);
     ncclWinGetUserPtr(comm: ncclComm_t, window: *mut c_void, ptr: *mut *mut c_void);
     ncclGetLsaDevicePointer(window: *mut c_void, offset: usize, rank: c_int, ptr: *mut *mut c_void);
+    ncclGetLsaMultimemDevicePointer(window: *mut c_void, offset: usize, ptr: *mut *mut c_void);
+    ncclGetMultimemDevicePointer(window: *mut c_void, offset: usize, handle: MultimemHandle, ptr: *mut *mut c_void);
     ncclGetPeerDevicePointer(window: *mut c_void, offset: usize, peer: c_int, ptr: *mut *mut c_void);
     ncclPutSignal(local: *const c_void, count: usize, datatype: c_int, peer: c_int, window: *mut c_void,
         offset: usize, signal: c_int, context: c_int, flags: u32, comm: ncclComm_t, stream: Stream) @ comm;

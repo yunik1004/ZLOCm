@@ -242,11 +242,6 @@ pub extern "C" fn ncclResetDebugInitInternal() {
     ncclResetDebugInit();
 }
 
-#[repr(C)]
-pub struct MultimemHandle {
-    base: *mut c_void,
-}
-
 // Device resources use the original RCCL layouts and communicator.
 macro_rules! device_apis {
     ($($name:ident($($arg:ident: $ty:ty),*);)*) => {$ (
@@ -263,8 +258,6 @@ macro_rules! device_apis {
 device_apis! {
     ncclDevCommCreate(comm: ncclComm_t, requirements: *const c_void, dev_comm: *mut c_void);
     ncclDevCommDestroy(comm: ncclComm_t, dev_comm: *const c_void);
-    ncclGetLsaMultimemDevicePointer(window: *mut c_void, offset: usize, ptr: *mut *mut c_void);
-    ncclGetMultimemDevicePointer(window: *mut c_void, offset: usize, handle: MultimemHandle, ptr: *mut *mut c_void);
 }
 
 // These RCCL 2.30.4 builders assemble the host description only. DevCommCreate allocates the resources.

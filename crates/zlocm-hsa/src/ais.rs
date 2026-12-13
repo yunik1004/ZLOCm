@@ -5,7 +5,7 @@ use crate::memory::{allocation_remaining, copy};
 use crate::runtime::is_open;
 use std::ffi::{c_int, c_void};
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::ptr::null_mut;
@@ -31,7 +31,18 @@ fn remaining(h: &hip::Hip, device: *mut c_void) -> Option<usize> {
 #[repr(align(4096))]
 struct Staging([u8; 64 * 1024]);
 
-fn staged(file: &File, device: *mut c_void, size: usize, offset: u64, write: bool) -> (usize, c_int) {
+fn write_at(file: &File, buffer: &[u8], offset: u64, append: bool) -> io::Result<usize> {
+    if !append {
+        return file.write_at(buffer, offset);
+    }
+    // Linux pwrite honors O_APPEND. Override it for this write without changing the caller's file flags.
+    let iov = libc::iovec { iov_base: buffer.as_ptr().cast_mut().cast(), iov_len: buffer.len() };
+    // SAFETY: pwritev2 reads one live vector and its buffer. The transfer checked the signed file offset.
+    let count = unsafe { libc::pwritev2(file.as_raw_fd(), &iov, 1, offset as libc::off_t, libc::RWF_NOAPPEND) };
+    if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count as usize) }
+}
+
+fn staged(file: &File, device: *mut c_void, size: usize, offset: u64, write: bool, append: bool) -> (usize, c_int) {
     let mut buf = Staging([0; 64 * 1024]);
     let mut transferred = 0;
     while transferred < size {
@@ -41,8 +52,11 @@ fn staged(file: &File, device: *mut c_void, size: usize, offset: u64, write: boo
             return (transferred, -libc::EFAULT);
         }
         let offset = offset + transferred as u64;
-        let result =
-            if write { file.write_at(&buf.0[..count], offset) } else { file.read_at(&mut buf.0[..count], offset) };
+        let result = if write {
+            write_at(file, &buf.0[..count], offset, append)
+        } else {
+            file.read_at(&mut buf.0[..count], offset)
+        };
         match result {
             Ok(0) => return (transferred, if write { -libc::EIO } else { 0 }),
             Ok(n) => {
@@ -90,9 +104,11 @@ unsafe fn transfer(
     if flags < 0 {
         return HSA_STATUS_ERROR;
     }
+    let append = write && flags & libc::O_APPEND != 0;
     let mut transferred = 0;
     let mut io_status = -libc::ENODEV;
     if flags & libc::O_DIRECT != 0
+        && !append
         && let Some(operation) = h.file_transfer(write)
     {
         let mut handle = hsa_amd_ais_file_handle_t::default();
@@ -108,7 +124,7 @@ unsafe fn transfer(
         && io_status == -libc::ENODEV
         && std::env::var_os("HIPFILE_ALLOW_COMPAT_MODE").is_none_or(|value| value != "0" && value != "false")
     {
-        let (copied, result) = staged(&file, device, size, offset as u64, write);
+        let (copied, result) = staged(&file, device, size, offset as u64, write, append);
         transferred = copied as u64;
         io_status = result;
     }

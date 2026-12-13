@@ -4,11 +4,13 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::sync::OnceLock;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 // ROCm 7.14 and CUDA use value 8 and 64 bytes for HIP/CUDA native fabric handles.
@@ -21,8 +23,28 @@ pub(crate) struct Export {
 }
 
 enum Lease {
-    Local { _stream: UnixStream },
+    Local { _local: LocalLease },
     Fabric { _ticket: Ticket },
+}
+
+struct LocalLease {
+    lifetime: UnixStream,
+    worker: Option<JoinHandle<()>>,
+    owner: u32,
+}
+
+impl Drop for LocalLease {
+    fn drop(&mut self) {
+        let Some(worker) = self.worker.take() else { return };
+        // A child can inherit the descriptors, but only the exporter owns the worker.
+        if self.owner != std::process::id() {
+            std::mem::forget(worker);
+            return;
+        }
+        // Shutting down the socket signals EOF even when a duplicate descriptor remains open.
+        let _ = self.lifetime.shutdown(Shutdown::Write);
+        let _ = worker.join();
+    }
 }
 
 fn token() -> io::Result<[u8; 16]> {
@@ -43,7 +65,7 @@ impl Export {
         let listener = UnixListener::bind_addr(&address(token)?)?;
         listener.set_nonblocking(true)?;
         let (lifetime, stop) = UnixStream::pair()?;
-        std::thread::Builder::new().name("zlocm-hsa-fabric".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("zlocm-hsa-fabric".into()).spawn(move || {
             let mut fds = [
                 libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -66,11 +88,14 @@ impl Export {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(_) => return,
+                    Err(_) => break,
                 }
             }
+            // SAFETY: the listener is open. Retire the endpoint even if a forked child still owns a descriptor.
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
         })?;
-        Ok(Self { token, _lifetime: Lease::Local { _stream: lifetime } })
+        let local = LocalLease { lifetime, worker: Some(worker), owner: std::process::id() };
+        Ok(Self { token, _lifetime: Lease::Local { _local: local } })
     }
 
     pub(crate) fn native(directory: &'static File, handle: &NativeHandle) -> io::Result<Self> {
@@ -236,3 +261,7 @@ fn message(socket: &UnixStream, send: Option<&OwnedFd>) -> io::Result<Option<Own
         Ok(Some(fd))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-hsa/fabric.rs"]
+mod tests;
