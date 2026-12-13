@@ -36,8 +36,8 @@ cargo zlocm-install VENV
 
 If the installer prints an nvPTXCompiler path, set `ZLOCM_PTXCOMPILER` to it to compile large kernels in parts.
 For `torch.distributed`, install `nvidia-nccl-cu13` in `VENV` or set `ZLOCM_NCCL` to the path of `libnccl.so.2`.
-The installer attempts rollback on failure and reports any backups it could not restore. Restore the original
-libraries from a successful install with `cargo zlocm-install --undo VENV`. Run `cargo zlocm-diagnose` to check
+Restore the original libraries with `cargo zlocm-install --undo VENV`. The installer checks for conflicting
+files before restoring the backups. Run `cargo zlocm-diagnose` to check
 backend dependencies or pass a running process's PID to see which ROCm and NVIDIA libraries it loaded.
 [Host setup](docs/DEVELOPMENT.md#without-docker)
 

@@ -81,11 +81,29 @@ impl Library {
         }
     }
 
-    fn restore(&self) -> Result<(), String> {
-        if file_type(&self.original)?.is_some_and(|t| !t.is_symlink()) {
-            return Err(format!("{}: restore would replace a file", self.original.display()));
+    fn replacement_link(&self) -> Result<Option<PathBuf>, String> {
+        match file_type(&self.original)? {
+            None => Ok(None),
+            Some(kind) if kind.is_symlink() => {
+                fs::read_link(&self.original).map(Some).map_err(|e| format!("{}: {e}", self.original.display()))
+            }
+            Some(_) => Err(format!("{}: restore would replace a file", self.original.display())),
         }
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        self.replacement_link()?;
         fs::rename(&self.backup, &self.original).map_err(|e| format!("{}: {e}", self.original.display()))
+    }
+
+    fn rollback_restore(&self, target: Option<&Path>) -> Result<(), String> {
+        if self.save()? != Some(true) {
+            return Err(format!("{}: could not save the restored file", self.original.display()));
+        }
+        if let Some(target) = target {
+            symlink(target, &self.original).map_err(|e| format!("{}: {e}", self.original.display()))?;
+        }
+        Ok(())
     }
 }
 
@@ -141,18 +159,32 @@ fn replace_with(
     Ok(linked.into_iter().map(|(lib, _)| lib.original.clone()).collect())
 }
 
-/// Restores saved libraries at their original paths.
+/// Restores saved libraries and rolls back files changed by a failed restore.
 pub fn restore(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    restore_with(dirs, Library::restore)
+}
+
+fn restore_with(dirs: &[PathBuf], restore: impl Fn(&Library) -> Result<(), String>) -> Result<Vec<PathBuf>, String> {
     let libraries = libraries(dirs)?;
     let _locks = lock_dirs(&libraries)?;
-    let mut restored = Vec::new();
+    let mut pending = Vec::new();
     for library in libraries {
         if file_type(&library.backup)?.is_some_and(|t| t.is_file()) {
-            library.restore()?;
-            restored.push(library.original);
+            let target = library.replacement_link()?;
+            pending.push((library, target));
         }
     }
-    Ok(restored)
+    for (index, (library, _)) in pending.iter().enumerate() {
+        if let Err(mut error) = restore(library) {
+            for (library, target) in pending[..index].iter().rev() {
+                if let Err(rollback) = library.rollback_restore(target.as_deref()) {
+                    error.push_str(&format!("\nrollback: {rollback}"));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(pending.into_iter().map(|(library, _)| library.original).collect())
 }
 
 #[cfg(test)]

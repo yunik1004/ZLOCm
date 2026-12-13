@@ -106,7 +106,25 @@ fn installed_library_loads_with_the_original_abi_and_undo_restores_it() {
     run(&mut install());
     assert!(run(&mut check()).contains("ok, 1 symbols"));
     check_process(703, &replacement, "ZLOCm replacement");
-    run(Command::new(env!("CARGO_BIN_EXE_zlocm-install")).arg("--undo").arg(&env));
+    let undo = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zlocm-install"));
+        command.arg("--undo").arg(&env);
+        command
+    };
+    let conflict = env.join("lib/librccl.so.1");
+    let saved = env.join("lib/librccl.so.1.rocm");
+    fs::write(&saved, b"original librccl").unwrap();
+    fs::write(&conflict, b"new librccl").unwrap();
+    let failed_undo = undo().output().unwrap();
+    assert!(!failed_undo.status.success());
+    assert!(String::from_utf8_lossy(&failed_undo.stderr).contains("restore would replace a file"));
+    assert_eq!(fs::read_link(&original).unwrap(), replacement);
+    assert_eq!(fs::read(&conflict).unwrap(), b"new librccl");
+    assert_eq!(fs::read(&saved).unwrap(), b"original librccl");
+    fs::remove_file(&conflict).unwrap();
+    run(&mut undo());
+    assert_eq!(fs::read(&conflict).unwrap(), b"original librccl");
+    fs::remove_file(conflict).unwrap();
     check_process(702, &original, "ROCm library");
 
     // An unversioned consumer can also resolve a default-versioned symbol from the replacement.

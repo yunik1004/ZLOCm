@@ -477,8 +477,9 @@ PyTorch wheels, including PyTorch 2.15.0 with the split ROCm 7.14.1 SDK packages
 
 Use `--replacement-dir DIR` with `zlocm-install` or `zlocm-check-compat` to reuse staged libraries without a
 rebuild. Pass `--all` to compare every recognized replacement ABI, including libraries the host installer skips
-because they use NVIDIA dependencies. The installer rolls back changes made during a failed install and reports
-the paths of any backups it could not restore. [Wheel audit and version results](WORK_ITEMS.md#compatibility)
+because they use NVIDIA dependencies. Before `--undo` changes any files, it checks whether a restore would
+overwrite a regular file. If an install or restore fails partway, the installer attempts to roll back the files
+it changed and reports any rollback failures. [Wheel audit and version results](WORK_ITEMS.md#compatibility)
 
 ```sh
 cargo zlocm-check-compat --all --replacement-dir target/zlocm VENV
