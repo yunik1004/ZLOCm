@@ -68,21 +68,26 @@ The reference stack uses ROCm 7.2.4 and PyTorch 2.11. [Reproduce the checks](DEV
   ROCm kernels for half precision, layouts beyond cuFFT's address modes and fields outside multi-device plans.
   These paths preserve ROCm's work buffer sizes, fused callbacks and results. The original library supplies plan,
   profile, kernelio, rtc, tuning and graph logs. `rocfft_plan_get_print` omits the kernel tree.
-- HIP exposes 523 symbols over the CUDA driver. It covers strided, 3D and array copies, managed and virtual
+- HIP covers strided, 3D and array copies, managed and virtual
   memory, pools, IPC, peer access, stream capture, graphs, cooperative launch, external memory and semaphores,
-  contexts, the library API and `__managed__` variables. Stream waits support masks and unsigned comparisons.
+  contexts, the library API and `__managed__` variables. Stream memory operations support masks, unsigned
+  comparisons, and atomic add and subtract.
   Kernels with dynamic stacks honor the stack size limit. `hipLink*` accepts SPIR-V through `libamd_comgr.so.3`,
-  and hipRTC uses comgr for compilation. Texture and surface calls validate arguments and return
+  and hipRTC uses comgr for compilation. gfx1250 HIP launches and HSA metadata packets support strided L2 prefetch
+  on Ampere and later.
+  Texture and surface calls validate arguments and return
   `hipErrorNotSupported` for gfx950 and gfx1250, where HIP reports `hipDeviceAttributeImageSupport = 0`. The
   hostcall service handles device printf, malloc and free. roctracer uses `hipRegisterTracerCallback` for API
   and activity callbacks. `hipGetCmdName` returns AMD's command names.
 - HSA runtime: ROCr 7.2.4's API and the versioned `_amdgpu_r_debug` symbol on zlocm's HIP. The API includes agents,
   pools, signals, AQL queues, executables and AMD's extensions. ROCm's rocminfo runs on it. The HSA integration
-  test dispatches a `gfx950` kernel through an AQL queue and checks the clock used by roctracer. What ROCr itself refuses without the KFD's
-  support (PC sampling, SPM, dma-buf, interop, images on gfx950) is refused the same way.
-- AMD SMI exposes 192 `amdsmi_*` functions, and ROCm SMI exposes 116 functions. The CLI tests compare device lists,
-  memory and sensors with NVML, including unavailable sensors. `amdsmi_get_afids_from_cper` decodes supplied records
-  and matches the pinned AMD decoder's field IDs and counts on the tested fixtures. [SMI architecture](ARCHITECTURE.md#amd-smi-and-rocm-smi)
+  tests run regular and extended AQL dispatches, share counted queue rings, and check the clock used by roctracer.
+  Software PC sampling produces host-trap records for translated AQL dispatches. HSA exports DMA-BUF descriptors from CUDA device
+  allocations on supported GPUs. SPM, graphics import and images on `gfx950` return the corresponding ROCr failure
+  statuses.
+- AMD SMI and ROCm SMI use NVML for device lists, memory, sensors and PCIe health counters.
+  AMD SMI validates the ECC InfoROM checksum through NVML. `amdsmi_get_afids_from_cper` matches
+  the pinned AMD decoder's field IDs and counts for the supplied records. [SMI architecture](ARCHITECTURE.md#amd-smi-and-rocm-smi)
 - The JIT compiles and caches shared dtype-casting functions apart from each PyTorch kernel. In libtorch_hip,
   918 kernels carry over 8 MB of PTX. The recorded bf16 `hypot` run took 144 seconds for the first compile and
   1.6 seconds with its two functions cached. `atan2`, which shares one of those functions, took 41 seconds.
@@ -94,8 +99,8 @@ kernels or both.
 ## Compatibility limits
 
 - `amd-smi` and `rocm-smi` check `/sys/module/amdgpu` before loading their libraries. The CLI test supplies the
-  expected result on NVIDIA hosts. `amdsmi_get_gpu_cper_entries` requires an AMD error ring. To decode a record
-  captured on another host, pass its bytes to `amdsmi_get_afids_from_cper`.
+  expected result on NVIDIA hosts. CPER collection requires root and a driver exposing `nvmlSystemGetCPER_v1`.
+  To decode a captured record, pass its bytes to `amdsmi_get_afids_from_cper`.
 - HIP reports 256 WGPs for the MI455X profile. It uses fallback values of 1 for the XCC count and 0 for the PCI
   device ID.
 - Some RCCL device-side APIs require the AMD runtime. The HIP chunk profiler requires CUDA 13.1 CUPTI.
@@ -107,8 +112,9 @@ kernels or both.
   the K order. gfx1250 transposing reads follow gfx950's layout. GFX12's depth-16 WMMA and sparse WMMA layouts use
   AMD's RDNA 4 matrix calculator. CDNA 5 sparse WMMA follows pantheonsim's interpretation. `s_get_barrier_state`
   follows the fields in CDNA 5 ISA section 5.6.2.
-- gfx1250 kernels with fixed `.cluster_dims` metadata can exchange LDS data across logical workgroups in a
-  CUDA block. Unclustered kernels use workgroup scope. [Fixed cluster geometry](ARCHITECTURE.md)
+- gfx1250 kernels exchange LDS data across workgroups using fixed or launch-selected cluster dimensions.
+  The cooperative path supports split barriers, a full workgroup's LDS in device memory, and HIP stream
+  capture. [Cluster translation](ARCHITECTURE.md#5-ptx)
 - ZLOCm follows AMD's documented rounding, denormal and FP16_OVFL rules for matrix and dot products. AMD's ISA
   and LLVM intrinsics leave the order and width of the K-step accumulation unspecified. ZLOCm accumulates fused
   multiply-adds in K order in f32, i32 or f64. MI355X can differ in the last bits if it rounds after adding a block

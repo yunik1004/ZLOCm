@@ -71,6 +71,8 @@ bench = false
 [[bin]]
 name = "libhipfftw"
 path = "src/bin/libhipfftw.rs"
+test = false
+bench = false
 
 [[bin]]
 name = "libhipfftw_versioned"

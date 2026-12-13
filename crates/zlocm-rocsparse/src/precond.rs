@@ -84,12 +84,9 @@ impl Fact {
 struct Mat<T> {
     bsr: bool,
     dir: rocsparse_direction,
-    mb: i32,
-    nnzb: i32,
+    pat: trm::Pattern,
     descr: MatDescr,
     val: *mut T,
-    ptr: *const i32,
-    ind: *const i32,
     bs: i32,
 }
 
@@ -149,8 +146,8 @@ unsafe fn csr_checks<T>(
     checkarg_array!(4, nnz, csr_val);
     checkarg_array!(5, m, csr_row_ptr);
     checkarg_array!(6, nnz, csr_col_ind);
-    let (val, ptr, ind) = (csr_val as *mut T, csr_row_ptr, csr_col_ind);
-    Ok(Mat { bsr: false, dir: ROW, mb: m, nnzb: nnz, descr, val, ptr, ind, bs: 1 })
+    let pat = solve::pat32(m, nnz, csr_row_ptr, csr_col_ind, descr.base);
+    Ok(Mat { bsr: false, dir: ROW, pat, descr, val: csr_val.cast_mut(), bs: 1 })
 }
 
 /// bsrilu0's and bsric0's checks of the matrix (arguments 1 to 8), gathering it.
@@ -177,8 +174,8 @@ unsafe fn bsr_checks<T>(
     checkarg_array!(7, nnzb, bsr_col_ind);
     checkarg_size!(8, block_dim);
     checkarg!(8, block_dim, "(block_dim == 0)", block_dim == 0, INVALID_SIZE);
-    let (val, ptr, ind, bs) = (bsr_val as *mut T, bsr_row_ptr, bsr_col_ind, block_dim);
-    Ok(Mat { bsr: true, dir, mb, nnzb, descr, val, ptr, ind, bs })
+    let pat = solve::pat32(mb, nnzb, bsr_row_ptr, bsr_col_ind, descr.base);
+    Ok(Mat { bsr: true, dir, pat, descr, val: bsr_val.cast_mut(), bs: block_dim })
 }
 
 /// Whether an analysis policy is not one of rocSPARSE's (`ROCSPARSE_CHECKARG_ENUM`).
@@ -212,7 +209,7 @@ fn reuse_order(f: Fact, bsr: bool) -> Vec<(&'static str, rocsparse_operation, ro
 
 /// The bytes of a factorization's buffer: csrsv's for its (block) structure, as rocSPARSE sizes it.
 fn fact_bytes<T: Scalar>(a: &Mat<T>) -> usize {
-    solve::csrsv_bytes::<T>(a.mb as i64, a.nnzb as i64, NONE)
+    solve::csrsv_bytes::<T>(a.pat.m, a.pat.nnz, NONE)
 }
 
 /// A factorization's analysis (`csrilu0_analysis_core` and its kin): with the reuse policy the first analysis of
@@ -228,16 +225,17 @@ fn analyse<T: Scalar>(
     temp: *mut c_void,
 ) -> Result {
     let fam = f.fam(a.bsr);
-    let pat = solve::pat32(a.mb, a.nnzb, a.ptr, a.ind, a.descr.base);
+    let pat = &a.pat;
     let reuse = policy == rocsparse_analysis_policy_::rocsparse_analysis_policy_reuse;
     let order = reuse_order(f, a.bsr);
     // A new analysis is rocSPARSE's trm_analysis (rocsparse_csrsv_analysis_impl.cpp; its range opened by
     // analyse_fact), thrown out of on failure.
-    let made = solve::analyse_fact(h, info, fam, &order, &pat, &a.descr, reuse, temp)?;
+    let made = solve::analyse_fact(h, info, fam, &order, pat, &a.descr, reuse, temp)?;
     if made && !a.bsr {
-        let p = trm::pivot(h, info, fam, false)?.ptr();
+        let p = trm::pivot(h, info, fam, pat.j == trm::Idx::I64)?.mem.as_ptr::<u8>();
+        let bytes = pat.j.size();
         // SAFETY: `p` holds the zero and the singular pivot.
-        copy(h.stream, unsafe { p.add(1) }.cast(), p.cast(), 4)?;
+        copy(h.stream, unsafe { p.add(bytes) }.cast(), p.cast(), bytes)?;
     }
     Ok(())
 }
@@ -272,13 +270,14 @@ fn factor<T: Scalar>(
 ) -> Result {
     let fam = f.fam(a.bsr);
     let t = trm::get(info, fam, NONE, LOWER).ok_or(INVALID_POINTER)?;
-    let piv = trm::pivot(h, info, fam, false)?;
-    let m = a.mb;
+    let piv = trm::pivot(h, info, fam, a.pat.j == trm::Idx::I64)?;
+    let m = a.pat.m;
     // SAFETY: the buffer holds `fact_bytes`, the API's contract.
     let done = unsafe { temp.cast::<u8>().add(256) }.cast::<i32>();
     memset(h.stream, done.cast(), 0, 4 * m as usize)?;
-    let (base, d, p, v) = (a.descr.base as i32, t.diag_ind.as_ptr::<i32>(), piv.ptr(), a.val);
-    let (ptr, ind, map) = (a.ptr, a.ind, t.row_map.as_ptr::<i32>());
+    let (base, d, p, v) = (a.pat.base, t.diag_ind.as_ptr::<c_void>(), piv.ptr(), a.val);
+    let (ptr, ind, map) = (a.pat.ptr, a.pat.ind, t.row_map.as_ptr::<c_void>());
+    let ij = a.pat.ij();
     let threads = 32 * m as u64;
     match (f, a.bsr) {
         (Fact::Ic, false) => {
@@ -286,14 +285,14 @@ fn factor<T: Scalar>(
             let (tol, bins) = (info.ic0_tol, (t.max_nnz > 1024) as i32);
             let args = args![m, ptr, ind, v, d, done, p, tol, base, bins];
             // SAFETY: the matrix holds what `m` says; `d` m values, `done` m flags, `p` two pivots.
-            unsafe { h.launch(&kernels::prec, &format!("csric0_amd_{}", T::T), threads, &args) }
+            unsafe { h.launch(&kernels::prec, &format!("csric0_amd_{}_{ij}", T::T), threads, &args) }
         }
         (Fact::Ilu, false) => {
             let tol = info.ilu0_tol;
             let (boost, btp, btf32, bth, bvp, bvh) = boost_args::<T>(h, info);
             let args = args![m, ptr, ind, v, d, done, p, tol, base, boost, btp, btf32, bth, bvp, bvh];
             // SAFETY: as above; the boost pointers are null or valid in the mode they are read in.
-            unsafe { h.launch(&kernels::prec, &format!("csrilu0_amd_{}", T::T), threads, &args) }
+            unsafe { h.launch(&kernels::prec, &format!("csrilu0_amd_{}_{ij}", T::T), threads, &args) }
         }
         (Fact::Ilu, true) => {
             let (bs, dir) = (a.bs, a.dir as i32);
@@ -304,7 +303,7 @@ fn factor<T: Scalar>(
                 crate::debug::throwing(|| {
                     // SAFETY: the matrix holds what `m` and `bs` say; `d` and `map` m values, `done` m flags, `p` a
                     // pivot.
-                    unsafe { h.launch_shape(&kernels::prec, &format!("bsrilu0_amd_{}", T::T), shape, &args) }
+                    unsafe { h.launch_shape(&kernels::prec, &format!("bsrilu0_amd_{}_{ij}", T::T), shape, &args) }
                 })
             });
             thrown.set(r.is_err());
@@ -319,7 +318,7 @@ fn factor<T: Scalar>(
             let r = crate::entry::routine("bsric0_launcher", || {
                 crate::debug::throwing(|| {
                     // SAFETY: as above.
-                    unsafe { h.launch_shape(&kernels::prec, &format!("bsric0_amd_{}", T::T), shape, &args) }
+                    unsafe { h.launch_shape(&kernels::prec, &format!("bsric0_amd_{}_{ij}", T::T), shape, &args) }
                 })
             });
             thrown.set(r.is_err());
@@ -338,6 +337,7 @@ pub(crate) unsafe fn factor_matrix<T: Scalar>(
     info: &mut MatInfo,
     fact: Fact,
     matrix: &SpMat,
+    pat: trm::Pattern,
     values: *mut T,
     analysis: Option<rocsparse_analysis_policy>,
     temp: *mut c_void,
@@ -346,12 +346,9 @@ pub(crate) unsafe fn factor_matrix<T: Scalar>(
     let a = Mat {
         bsr,
         dir: if bsr { matrix.block_dir } else { ROW },
-        mb: matrix.rows as i32,
-        nnzb: matrix.nnz as i32,
+        pat,
         descr: matrix.descr,
         val: values,
-        ptr: matrix.row.cast(),
-        ind: matrix.col.cast(),
         bs: if bsr { matrix.block_dim as i32 } else { 1 },
     };
     if let Some(policy) = analysis {
@@ -368,7 +365,7 @@ pub(crate) unsafe fn factor_matrix<T: Scalar>(
 pub(crate) unsafe fn ldlt_csr<T: Scalar>(
     h: &Handle,
     info: &mut MatInfo,
-    matrix: &SpMat,
+    pat: &trm::Pattern,
     values: *mut T,
     diagonal: *mut c_void,
     tol: f64,
@@ -376,18 +373,18 @@ pub(crate) unsafe fn ldlt_csr<T: Scalar>(
 ) -> Result {
     let fam = Fact::Ic.fam(false);
     let t = trm::get(info, fam, NONE, LOWER).ok_or(INVALID_POINTER)?;
-    let piv = trm::pivot(h, info, fam, false)?.ptr();
+    let piv = trm::pivot(h, info, fam, pat.j == trm::Idx::I64)?.ptr();
     let done = unsafe { temp.cast::<u8>().add(256) }.cast::<i32>();
-    let m = matrix.rows as i32;
+    let m = pat.m;
     memset(h.stream, done.cast(), 0, 4 * m as usize)?;
-    let base = matrix.base as i32;
-    let (map, positions) = (t.row_map.as_ptr::<i32>(), t.diag_ind.as_ptr::<i32>());
+    let (ptr, ind, base) = (pat.ptr, pat.ind, pat.base);
+    let (map, positions) = (t.row_map.as_ptr::<c_void>(), t.diag_ind.as_ptr::<c_void>());
     unsafe {
         h.launch(
             &kernels::prec,
-            &format!("csrildlt0_amd_{}", T::T),
+            &format!("csrildlt0_amd_{}_{}", T::T, pat.ij()),
             32 * m as u64,
-            &args![m, matrix.row, matrix.col, values, diagonal, map, positions, done, piv, tol, base],
+            &args![m, ptr, ind, values, diagonal, map, positions, done, piv, tol, base],
         )
     }
 }
@@ -398,7 +395,7 @@ const ROW: rocsparse_direction = rocsparse_direction_::rocsparse_direction_row;
 /// `radix_sort_pairs_buffer_size` when there are rows.
 fn csrsv_buffer_size<T: Scalar>(a: &Mat<T>, buffer_size: *mut usize) -> Result {
     routine("csrsv_buffer_size_template", || {
-        if a.mb > 0 {
+        if a.pat.m > 0 {
             routine("radix_sort_pairs_buffer_size", || ());
         }
         // SAFETY: a host pointer, the API's contract.

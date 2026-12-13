@@ -699,6 +699,100 @@ fn global_cu_mask_masks_every_stream() {
     assert_eq!(unsafe { (d.cuCtxDestroy_v2)(external) }, 0);
 }
 
+#[test]
+fn rocr_cu_mask_limits_ordinary_hip_queues() {
+    const CHILD: &str = "ZLOCM_TEST_HIP_HSA_CU_MASK";
+    const TEST: &str = "rocr_cu_mask_limits_ordinary_hip_queues";
+    if gfx1250() || !have_device() || zlocm_cuda::green().is_none() {
+        return;
+    }
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["hsa", "skip", "both"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([TEST, "--exact", "--nocapture"])
+                .env(CHILD, mode)
+                .env("ZLOCM_ARCH", "gfx950")
+                .env("HSA_CU_MASK", "0:64-95,128-159")
+                .env("HSA_CU_MASK_SKIP_INIT", if mode == "skip" { "1" } else { "0" })
+                .env_remove("ROC_GLOBAL_CU_MASK");
+            if mode == "both" {
+                // Add lower CUs to CLR's view that the HSA device mask still excludes.
+                command.env("ROC_GLOBAL_CU_MASK", "0xffffffff00000000ffffffff00000000ffffffff");
+            }
+            assert!(command.status().unwrap().success(), "{mode}");
+        }
+        return;
+    };
+    use amdhip64::{hipDeviceGetAttribute, hipExtStreamCreateWithCUMask, hipExtStreamGetCUMask};
+    let mut cus = 0;
+    ok!(hipDeviceGetAttribute(&mut cus, hipDeviceAttributeMultiprocessorCount, 0));
+    assert_eq!(cus, if mode == "both" { 96 } else { 256 });
+    ok!(hipDeviceGetAttribute(&mut cus, hipDeviceAttributePhysicalMultiProcessorCount, 0));
+    assert_eq!(cus, 256);
+    let mut reported = [0; 8];
+    ok!(hipExtStreamGetCUMask(null_mut(), 8, reported.as_mut_ptr()));
+    let all = u32::MAX;
+    assert_eq!(reported, if mode == "both" { [all, 0, all, 0, all, 0, 0, 0] } else { [all; 8] });
+
+    let masked = |mask: [u32; 8]| {
+        let mut stream = null_mut();
+        ok!(hipExtStreamCreateWithCUMask(&mut stream, 8, mask.as_ptr()));
+        stream
+    };
+    let left = masked([0, 0, all, all, 0, 0, 0, 0]);
+    let right = masked([0, 0, 0, 0, all, all, 0, 0]);
+    let exact = masked([0, 0, all, 0, 0, 0, 0, 0]);
+    let mut plain = null_mut();
+    ok!(hipStreamCreate(&mut plain));
+    let kernel = function_in(include_bytes!("../data/gfx950/system.co"), "smid");
+    let blocks = 8192;
+    let a = units_used(kernel, left, blocks);
+    let b = units_used(kernel, right, blocks);
+    assert!(!a.contains(&u32::MAX) && !b.contains(&u32::MAX) && a.is_disjoint(&b));
+    assert_eq!(units_used(kernel, exact, blocks), a);
+    let allowed = a.union(&b).copied().collect();
+    for stream in [null_mut(), plain] {
+        let units = units_used(kernel, stream, blocks);
+        if mode == "skip" {
+            assert!(!units.contains(&u32::MAX) && units.len() > a.len() + b.len());
+        } else {
+            assert_eq!(units, allowed);
+        }
+    }
+    if mode != "both" {
+        let excluded = masked([all, 0, 0, 0, 0, 0, 0, 0]);
+        let mut out = upload(&[u32::MAX]);
+        let mut args = [arg(&mut out)];
+        assert_eq!(
+            unsafe { hipModuleLaunchKernel(kernel, 1, 1, 1, 64, 1, 1, 0, excluded, args.as_mut_ptr(), null_mut()) },
+            hipErrorInvalidValue,
+        );
+        ok!(hipFree(out.cast()));
+        ok!(hipStreamDestroy(excluded));
+    }
+    if mode == "hsa" {
+        use amdhip64::{hipGraphExecDestroy, hipGraphInstantiate, hipGraphLaunch};
+        let (mut graph, mut executable) = (null_mut(), null_mut());
+        let mut out = upload(&vec![u32::MAX; blocks as usize]);
+        let mut args = [arg(&mut out)];
+        ok!(hipStreamBeginCapture(left, hipStreamCaptureModeGlobal));
+        ok!(hipModuleLaunchKernel(kernel, blocks, 1, 1, 64, 1, 1, 0, left, args.as_mut_ptr(), null_mut()));
+        ok!(hipStreamEndCapture(left, &mut graph));
+        ok!(hipGraphInstantiate(&mut executable, graph, null_mut(), null_mut(), 0));
+        ok!(hipGraphLaunch(executable, plain));
+        assert_eq!(
+            download::<u32>(out, blocks as usize).into_iter().collect::<std::collections::BTreeSet<_>>(),
+            allowed
+        );
+        ok!(hipGraphExecDestroy(executable));
+        ok!(hipGraphDestroy(graph));
+    }
+    for stream in [left, right, exact, plain] {
+        ok!(hipStreamDestroy(stream));
+    }
+}
+
 /// hipHostMalloc's coherent memory (no flags, the coherent and mapped flags) is host memory the host's atomics and
 /// a kernel's system-scope ones reach atomically together, as AMD's fine-grained host memory is, and reads back as
 /// host memory; the non-coherent flag gives pinned memory.
@@ -768,10 +862,13 @@ fn batch_memory_operations_on_coherent_host_memory() {
         o.writeValue.flags = flags;
         o
     };
+    let mut reserved = [op(hipStreamMemOpBarrier, 0, 0, 0), op(hipStreamMemOpFlushRemoteWrites, 0, 0, 0)];
+    for op in &mut reserved {
+        assert_eq!(unsafe { hipStreamBatchMemOp(null_mut(), 1, op, 0) }, hipErrorInvalidValue);
+    }
     let mut ops = [
         op(hipStreamMemOpWaitValue32, 0, 2, hipStreamWaitValueGte),
         op(hipStreamMemOpWriteValue32, 8, 7, 0),
-        op(hipStreamMemOpBarrier, 0, 0, 0),
         op(hipStreamMemOpWaitValue64, 16, 0, hipStreamWaitValueEq),
         op(hipStreamMemOpWriteValue64, 16, 1 << 40 | 9, 0),
     ];
@@ -787,6 +884,114 @@ fn batch_memory_operations_on_coherent_host_memory() {
     assert_eq!((word.load(Ordering::SeqCst), wide.load(Ordering::SeqCst)), (7, 1 << 40 | 9));
     ok!(hipStreamDestroy(s));
     ok!(hipHostFree(p));
+}
+
+/// CUDA's cyclic comparison would pass both waits at zero. HIP compares both widths as unsigned words.
+#[test]
+fn batch_memory_unsigned_waits_on_device_memory() {
+    let Some(_g) = device() else { return };
+    use amdhip64::{hipStreamBatchMemOp, hipStreamQuery, hipStreamWriteValue32, hipStreamWriteValue64};
+    use std::mem::MaybeUninit;
+
+    // As in the HIP header example, initialize only the documented input fields.
+    let init = |slot: &mut MaybeUninit<hipStreamBatchMemOpParams>, kind, address, value: u64, flags| unsafe {
+        let op = slot.as_mut_ptr();
+        (*op).writeValue.operation = kind;
+        (*op).writeValue.address = address;
+        (*op).writeValue.flags = flags;
+        if kind == hipStreamMemOpWaitValue32 {
+            (*op).writeValue.__bindgen_anon_1.value = value as u32;
+        } else {
+            (*op).writeValue.__bindgen_anon_1.value64 = value;
+        }
+    };
+    let mut p = null_mut();
+    ok!(hipMalloc(&mut p, 16));
+    let out = unsafe { p.byte_add(8) };
+    let mut waiting = null_mut();
+    let mut control = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut waiting, hipStreamNonBlocking));
+    ok!(hipStreamCreateWithFlags(&mut control, hipStreamNonBlocking));
+    for (kind, target) in [(hipStreamMemOpWaitValue32, 0x8000_0010), (hipStreamMemOpWaitValue64, 0x8000_0000_0000_0010)]
+    {
+        ok!(hipStreamWriteValue64(control, p, 0, 0));
+        ok!(hipStreamWriteValue64(control, out, 0, 0));
+        ok!(hipStreamSynchronize(control));
+        let mut ops = [MaybeUninit::uninit(); 2];
+        init(&mut ops[0], kind, p, target, hipStreamWaitValueGte);
+        init(&mut ops[1], hipStreamMemOpWriteValue64, out, 73, 0);
+        let ops = ops.as_mut_ptr().cast();
+        assert_eq!(unsafe { hipStreamBatchMemOp(waiting, 0, ops, 0) }, hipErrorInvalidValue);
+        assert_eq!(unsafe { hipStreamBatchMemOp(waiting, 2, ops, 1) }, hipErrorInvalidValue);
+        ok!(hipStreamBatchMemOp(waiting, 2, ops, 0));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let pending = unsafe { hipStreamQuery(waiting) };
+        if kind == hipStreamMemOpWaitValue32 {
+            ok!(hipStreamWriteValue32(control, p, target as u32, 0));
+        } else {
+            ok!(hipStreamWriteValue64(control, p, target, 0));
+        }
+        ok!(hipStreamSynchronize(waiting));
+        assert_eq!(pending, hipErrorNotReady, "width selected by batch operation {kind}");
+        let mut wrote = 0u64;
+        ok!(amdhip64::hipMemcpy((&raw mut wrote).cast(), out, 8, hipMemcpyDeviceToHost));
+        assert_eq!(wrote, 73);
+    }
+    let mut ops = [MaybeUninit::uninit(); 256];
+    for op in &mut ops {
+        init(op, hipStreamMemOpWriteValue64, out, 82, 0);
+    }
+    ok!(hipStreamBatchMemOp(waiting, ops.len() as u32, ops.as_mut_ptr().cast(), 0));
+    ok!(hipStreamSynchronize(waiting));
+    let mut wrote = 0u64;
+    ok!(amdhip64::hipMemcpy((&raw mut wrote).cast(), out, 8, hipMemcpyDeviceToHost));
+    assert_eq!(wrote, 82);
+    ok!(hipStreamDestroy(waiting));
+    ok!(hipStreamDestroy(control));
+    ok!(hipFree(p));
+}
+
+/// ROCm's extension flags add or subtract the operand atomically, including wrapping at the word width.
+#[test]
+fn stream_write_value_atomic_operands() {
+    let Some(_g) = device() else { return };
+    use amdhip64::{hipStreamWriteValue32, hipStreamWriteValue64};
+    const INCREMENT: u32 = 0x1000;
+    const DECREMENT: u32 = 0x1001;
+    let mut s = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut s, hipStreamNonBlocking));
+    for coherent in [false, true] {
+        let mut p = null_mut();
+        if coherent {
+            ok!(hipHostMalloc(&mut p, 16, 0));
+        } else {
+            ok!(hipMalloc(&mut p, 16));
+        }
+        let q = unsafe { p.byte_add(8) };
+        let initial = [0x189a_bcde_ffff_fffdu64, u64::MAX - 5];
+        let add = 0x1234_0000_0000_000cu64;
+        let sub = 0x2000_0000_0000_0000u64;
+        ok!(hipStreamWriteValue64(s, p, initial[0], 0));
+        ok!(hipStreamWriteValue64(s, q, initial[1], 0));
+        ok!(hipStreamWriteValue32(s, p, 8, INCREMENT));
+        ok!(hipStreamWriteValue32(s, p, 9, DECREMENT));
+        ok!(hipStreamWriteValue64(s, q, add, INCREMENT));
+        ok!(hipStreamWriteValue64(s, q, sub, DECREMENT));
+        assert_eq!(unsafe { hipStreamWriteValue32(s, p, 0, 1) }, hipErrorInvalidValue);
+        assert_eq!(unsafe { hipStreamWriteValue64(s, q, 0, 0x1002) }, hipErrorInvalidValue);
+        ok!(hipStreamSynchronize(s));
+        let want = [0x189a_bcde_ffff_fffcu64, initial[1].wrapping_add(add).wrapping_sub(sub)];
+        let mut got = [0u64; 2];
+        if coherent {
+            got = unsafe { p.cast::<[u64; 2]>().read() };
+            ok!(hipHostFree(p));
+        } else {
+            ok!(amdhip64::hipMemcpy(got.as_mut_ptr().cast(), p, 16, hipMemcpyDeviceToHost));
+            ok!(hipFree(p));
+        }
+        assert_eq!(got, want, "coherent host memory {coherent}");
+    }
+    ok!(hipStreamDestroy(s));
 }
 
 /// A graph memory attribute of device 0.

@@ -8,10 +8,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Sender};
-use zlocm_cuda::{CUgraph, CUstream, CUuserObject, Driver};
+use zlocm_cuda::{CUgraph, CUstream, CUuserObject, Driver, KernelNodeParams};
 use zlocm_hip_sys::{
-    hipError_t, hipErrorOperatingSystem, hipGraphUserObjectMove, hipStreamCaptureStatusActive,
-    hipUserObjectNoDestructorSync,
+    hipError_t, hipErrorOperatingSystem, hipErrorStreamCaptureInvalidated, hipGraphUserObjectMove,
+    hipLaunchAttributeCooperative, hipLaunchAttributeValue, hipStreamCaptureStatusActive,
+    hipStreamSetCaptureDependencies, hipUserObjectNoDestructorSync,
 };
 
 type Cleanup = Box<dyn FnOnce() + Send>;
@@ -132,6 +133,37 @@ pub(crate) fn capturing(d: &Driver, stream: CUstream) -> Result<Option<CUgraph>,
         (d.cuStreamGetCaptureInfo_v2)(stream, &mut status, null_mut(), &mut graph, null_mut(), null_mut())
     })?;
     Ok((status == hipStreamCaptureStatusActive).then_some(graph))
+}
+
+/// Adds a cooperative kernel after the captured work and orders subsequent stream operations after it.
+pub(crate) fn capture_cooperative(d: &Driver, stream: CUstream, params: &KernelNodeParams) -> hipError_t {
+    let (mut status, mut graph, mut deps, mut count) = (0, null_mut(), std::ptr::null(), 0);
+    // SAFETY: CUDA writes the active capture's graph and its current dependency list.
+    let r =
+        unsafe { (d.cuStreamGetCaptureInfo_v2)(stream, &mut status, null_mut(), &mut graph, &mut deps, &mut count) };
+    if r != 0 {
+        return ctx::hip(r);
+    }
+    if status != hipStreamCaptureStatusActive {
+        return hipErrorStreamCaptureInvalidated;
+    }
+    let mut node = null_mut();
+    // SAFETY: the dependencies belong to `graph` and CUDA copies the live parameters.
+    let r = unsafe { (d.cuGraphAddKernelNode)(&mut node, graph, deps, count, params) };
+    if r != 0 {
+        return ctx::hip(r);
+    }
+    let mut value = hipLaunchAttributeValue::default();
+    value.cooperative = 1;
+    // SAFETY: this node was just added, and HIP's cooperative attribute has CUDA's layout and ID.
+    let r = unsafe {
+        (d.cuGraphKernelNodeSetAttribute)(node, hipLaunchAttributeCooperative as c_int, (&raw const value).cast())
+    };
+    if r != 0 {
+        return ctx::hip(r);
+    }
+    // SAFETY: the replacement dependency belongs to the captured graph.
+    ctx::hip(unsafe { (d.cuStreamUpdateCaptureDependencies)(stream, &mut node, 1, hipStreamSetCaptureDependencies) })
 }
 
 /// A CUDA graph clone whose CUDA resources live through a destination graph's asynchronous users.

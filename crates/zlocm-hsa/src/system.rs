@@ -77,7 +77,11 @@ pub unsafe fn hsa_system_get_info(attribute: hsa_system_info_t, value: *mut c_vo
             HSA_SYSTEM_INFO_SIGNAL_MAX_WAIT => *value.cast::<u64>() = u64::MAX,
             HSA_SYSTEM_INFO_ENDIANNESS => *value.cast::<hsa_endianness_t>() = HSA_ENDIANNESS_LITTLE,
             HSA_SYSTEM_INFO_MACHINE_MODEL => *value.cast::<hsa_machine_model_t>() = HSA_MACHINE_MODEL_LARGE,
-            HSA_SYSTEM_INFO_EXTENSIONS => extension_bits(value, false),
+            HSA_SYSTEM_INFO_EXTENSIONS => extension_bits(
+                value,
+                crate::pc_sampling::available()
+                    && topology().is_ok_and(|t| t.agents.iter().any(|a| a.kind != Kind::Cpu)),
+            ),
             HSA_AMD_SYSTEM_INFO_BUILD_VERSION => *value.cast::<*const c_char>() = BUILD_ID.as_ptr().cast(),
             // CUDA managed memory: every GPU of the topology has it.
             HSA_AMD_SYSTEM_INFO_SVM_SUPPORTED => {
@@ -87,7 +91,10 @@ pub unsafe fn hsa_system_get_info(attribute: hsa_system_info_t, value: *mut c_vo
             // XNACK is off on every agent (gfx950's ISA is `xnack-`).
             HSA_AMD_SYSTEM_INFO_SVM_ACCESSIBLE_BY_DEFAULT => *value.cast::<bool>() = false,
             HSA_AMD_SYSTEM_INFO_MWAITX_ENABLED => *value.cast::<bool>() = false,
-            HSA_AMD_SYSTEM_INFO_DMABUF_SUPPORTED => *value.cast::<bool>() = false,
+            HSA_AMD_SYSTEM_INFO_DMABUF_SUPPORTED => {
+                *value.cast::<bool>() = topology()
+                    .is_ok_and(|t| t.agents.iter().filter_map(|a| a.device()).any(crate::memory::dmabuf_supported));
+            }
             HSA_AMD_SYSTEM_INFO_VIRTUAL_MEM_API_SUPPORTED => *value.cast::<bool>() = true,
             HSA_AMD_SYSTEM_INFO_XNACK_ENABLED => *value.cast::<bool>() = false,
             HSA_AMD_SYSTEM_INFO_EXT_VERSION_MAJOR => *value.cast::<u16>() = HSA_AMD_INTERFACE_VERSION_MAJOR as u16,
@@ -136,6 +143,10 @@ pub fn hsa_system_extension_supported(
     if e == HSA_EXTENSION_PERFORMANCE_COUNTERS || e == HSA_EXTENSION_PROFILING_EVENTS {
         return HSA_STATUS_SUCCESS;
     }
+    if e == HSA_EXTENSION_AMD_PC_SAMPLING {
+        *result = version_major == 1 && version_minor == 0 && crate::pc_sampling::available();
+        return HSA_STATUS_SUCCESS;
+    }
     // The system's version is 1.1, but ROCr compares the minor version against 0.
     *result = version_major <= 1 && version_minor == 0;
     HSA_STATUS_SUCCESS
@@ -153,8 +164,9 @@ pub fn hsa_system_major_extension_supported(
     };
     let e = u32::from(extension);
     if version_major == 1
-        && [HSA_EXTENSION_IMAGES, HSA_EXTENSION_FINALIZER, HSA_EXTENSION_AMD_LOADER, HSA_EXTENSION_AMD_AQLPROFILE]
+        && ([HSA_EXTENSION_IMAGES, HSA_EXTENSION_FINALIZER, HSA_EXTENSION_AMD_LOADER, HSA_EXTENSION_AMD_AQLPROFILE]
             .contains(&e)
+            || e == HSA_EXTENSION_AMD_PC_SAMPLING && crate::pc_sampling::available())
     {
         *version_minor = 0;
         *result = true;
@@ -177,7 +189,12 @@ pub fn hsa_agent_extension_supported(
     };
     *result = false;
     let a = agent!(agent);
-    if a.kind != Kind::Cpu && version_major <= 1 && version_minor == 0 {
+    if a.kind != Kind::Cpu
+        && version_major <= 1
+        && version_minor == 0
+        && (u32::from(extension) != HSA_EXTENSION_AMD_PC_SAMPLING
+            || version_major == 1 && crate::pc_sampling::available())
+    {
         *result = true;
     }
     HSA_STATUS_SUCCESS
@@ -196,7 +213,11 @@ pub fn hsa_agent_major_extension_supported(
     };
     *result = false;
     let a = agent!(agent);
-    if a.kind != Kind::Cpu && version_major <= 1 {
+    if a.kind != Kind::Cpu
+        && version_major <= 1
+        && (u32::from(extension) != HSA_EXTENSION_AMD_PC_SAMPLING
+            || version_major == 1 && crate::pc_sampling::available())
+    {
         if let Some(minor) = version_minor {
             *minor = 0;
         }

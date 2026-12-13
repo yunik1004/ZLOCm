@@ -18,6 +18,7 @@ pub const ERROR_NOT_FOUND: nvmlReturn_t = 6;
 pub const ERROR_INSUFFICIENT_SIZE: nvmlReturn_t = 7;
 pub const ERROR_TIMEOUT: nvmlReturn_t = 10;
 pub const ERROR_FUNCTION_NOT_FOUND: nvmlReturn_t = 13;
+pub const ERROR_CORRUPTED_INFOROM: nvmlReturn_t = 14;
 
 /// The GPU CPER filter and opaque continuation cursor in NVML 620's public header.
 #[repr(C)]
@@ -66,6 +67,11 @@ pub const EVENT_TYPE_XID_CRITICAL_ERROR: u64 = 0x8;
 pub const CLOCKS_EVENT_THERMAL: u64 = 0x20 | 0x40;
 /// `NVML_FI_DEV_MEMORY_TEMP`.
 pub const FI_DEV_MEMORY_TEMP: c_uint = 82;
+pub const FI_DEV_PCIE_REPLAY_ROLLOVER_COUNTER: c_uint = 95;
+pub const FI_DEV_PCIE_L0_TO_RECOVERY_COUNTER: c_uint = 169;
+pub const FI_DEV_PCIE_COUNT_NAKS_RECEIVED: c_uint = 174;
+pub const FI_DEV_PCIE_COUNT_NAKS_SENT: c_uint = 177;
+pub const INFOROM_ECC: c_uint = 1;
 pub const NVLINK_MAX_LINKS: c_uint = 18;
 
 #[repr(C)]
@@ -168,6 +174,22 @@ pub struct FieldValue {
     pub value: u64,
 }
 
+impl FieldValue {
+    /// An unsigned integer field. NVML leaves the value undefined when the field reports an error.
+    pub fn unsigned(self) -> Option<u64> {
+        if self.nvml_return != SUCCESS {
+            return None;
+        }
+        match self.value_type {
+            1 => Some(u64::from(self.value as c_uint)),
+            2 if size_of::<c_ulong>() == 4 => Some(u64::from(self.value as u32)),
+            2 | 3 => Some(self.value),
+            6 => Some(u64::from(self.value as u16)),
+            _ => None,
+        }
+    }
+}
+
 macro_rules! nvml {
     ($($name:ident($($arg:ty),*);)*) => {
         /// The NVML functions, each `None` when the driver's NVML lacks it.
@@ -201,6 +223,8 @@ nvml! {
     nvmlDeviceGetUUID(nvmlDevice_t, *mut c_char, c_uint);
     nvmlDeviceGetSerial(nvmlDevice_t, *mut c_char, c_uint);
     nvmlDeviceGetVbiosVersion(nvmlDevice_t, *mut c_char, c_uint);
+    nvmlDeviceGetInforomVersion(nvmlDevice_t, c_uint, *mut c_char, c_uint);
+    nvmlDeviceValidateInforom(nvmlDevice_t);
     nvmlDeviceGetBoardPartNumber(nvmlDevice_t, *mut c_char, c_uint);
     nvmlDeviceGetPciInfo_v3(nvmlDevice_t, *mut PciInfo);
     nvmlDeviceGetMinorNumber(nvmlDevice_t, *mut c_uint);

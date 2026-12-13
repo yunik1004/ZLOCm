@@ -9,7 +9,10 @@ use crate::hip::{self, check};
 use crate::runtime::{Agent, agent, bad_ptr, is_open};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Mutex;
-use zlocm_hip_sys::{hipFunction_t, hipModule_t};
+use zlocm_hip_sys::{
+    hipError_t, hipErrorNotSupported as HIP_ERROR_NOT_SUPPORTED, hipErrorOutOfMemory as HIP_ERROR_OUT_OF_MEMORY,
+    hipFunction_t, hipModule_t,
+};
 use zlocm_hsa_sys::*;
 
 /// A kernel a dispatch packet can name: its HIP function on its device and its descriptor's sizes.
@@ -233,7 +236,83 @@ pub struct Loaded {
     fd: c_int,
     offset: usize,
     module: usize,
-    load_size: u64,
+    device: Option<c_int>,
+    layout: Option<ImageLayout>,
+    host_image: Mutex<Option<(u64, Box<[u8]>)>>,
+}
+
+/// ROCr combines the loadable segments of a V2+ agent code object into a single allocation.
+struct ImageLayout {
+    first: u64,
+    end: u64,
+    storage_offset: usize,
+}
+
+impl ImageLayout {
+    fn from_elf(elf: &[u8]) -> Option<Self> {
+        let image = zlocm_loader::kernel::image(elf).ok()?;
+        let first = image.segments.iter().map(|(addr, _)| *addr).min()?;
+        let storage_offset = first_load_storage_offset(elf, first)?;
+        (image.size > first).then_some(Self { first, end: image.size, storage_offset })
+    }
+}
+
+/// The file offset of the first mapped segment, relative to the ELF storage buffer.
+fn first_load_storage_offset(elf: &[u8], first: u64) -> Option<usize> {
+    let word = |b: &[u8], offset: usize| Some(u64::from_le_bytes(b.get(offset..offset + 8)?.try_into().ok()?));
+    let half = |offset: usize| Some(u16::from_le_bytes(elf.get(offset..offset + 2)?.try_into().ok()?) as usize);
+    let phoff = usize::try_from(word(elf, 0x20)?).ok()?;
+    let (entry, count) = (half(0x36)?, half(0x38)?);
+    if entry < 56 {
+        return None;
+    }
+    let table = elf.get(phoff..phoff.checked_add(entry.checked_mul(count)?)?)?;
+    let load = 1u32.to_le_bytes();
+    let header = table.chunks_exact(entry).find(|ph| ph[..4] == load && word(ph, 16) == Some(first))?;
+    usize::try_from(word(header, 8)?).ok()
+}
+
+impl Loaded {
+    /// Gets the allocation origin without loading unrelated images during an address search.
+    fn origin(&self, load: bool, host: &mut [u8]) -> Result<u64, hsa_status_t> {
+        let device = self.device.ok_or(HSA_STATUS_ERROR_NOT_SUPPORTED)?;
+        let module = self.module as hipModule_t;
+        let status = |e: hipError_t| match e {
+            HIP_ERROR_NOT_SUPPORTED => HSA_STATUS_ERROR_NOT_SUPPORTED,
+            HIP_ERROR_OUT_OF_MEMORY => HSA_STATUS_ERROR_OUT_OF_RESOURCES,
+            _ => HSA_STATUS_ERROR_INVALID_CODE_OBJECT,
+        };
+        if load {
+            return hip::on_device(device, |hip| hip.module_code_image(module, device, true, host))
+                .and_then(|result| result)
+                .map_err(status);
+        }
+        hip::hip()
+            .map_err(|_| HSA_STATUS_ERROR_NOT_SUPPORTED)?
+            .module_code_image(module, device, false, host)
+            .map_err(status)
+    }
+
+    fn host_address(&self, origin: u64, offset: usize) -> Result<*const c_void, hsa_status_t> {
+        let layout = self.layout.as_ref().ok_or(HSA_STATUS_ERROR_INVALID_ARGUMENT)?;
+        let mut image = self.host_image.lock().unwrap_or_else(|e| e.into_inner());
+        if image.as_ref().is_none_or(|(base, _)| *base != origin) {
+            let len = usize::try_from(layout.end).map_err(|_| HSA_STATUS_ERROR_OUT_OF_RESOURCES)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(len).map_err(|_| HSA_STATUS_ERROR_OUT_OF_RESOURCES)?;
+            bytes.resize(len, 0);
+            let base = self.origin(true, &mut bytes)?;
+            if base != origin {
+                return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
+            }
+            *image = Some((base, bytes.into_boxed_slice()));
+        }
+        image
+            .as_ref()
+            .and_then(|(_, bytes)| bytes.get(offset))
+            .map(|byte| std::ptr::from_ref(byte).cast())
+            .ok_or(HSA_STATUS_ERROR_INVALID_ARGUMENT)
+    }
 }
 
 /// An executable.
@@ -337,11 +416,12 @@ pub fn hsa_executable_destroy(executable: hsa_executable_t) -> hsa_status_t {
     drop(kernels);
     for l in std::mem::take(&mut *e.loaded.lock().unwrap_or_else(|e| e.into_inner())) {
         if l.module != 0
-            && let Some(d) = Agent::of(l.agent).and_then(|a| a.device())
+            && let Some(d) = l.device
         {
             // SAFETY: the module this executable loaded.
             let _ = hip::on_device(d, |h| unsafe { (h.hipModuleUnload)(l.module as hipModule_t) });
         }
+        l.host_image.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
     HSA_STATUS_SUCCESS
 }
@@ -464,10 +544,19 @@ fn load(
         }
         made.push(&*Box::leak(Box::new(y)));
     }
-    let load_size = zlocm_loader::kernel::image(&elf).map(|i| i.size).unwrap_or(0);
+    let layout = ImageLayout::from_elf(&elf);
     e.symbols.lock().unwrap_or_else(|e| e.into_inner()).extend(made);
-    let l: &'static Loaded =
-        Box::leak(Box::new(Loaded { exe, agent, elf, fd, offset, module: module as usize, load_size }));
+    let l: &'static Loaded = Box::leak(Box::new(Loaded {
+        exe,
+        agent,
+        elf,
+        fd,
+        offset,
+        module: module as usize,
+        device,
+        layout,
+        host_image: Mutex::default(),
+    }));
     e.loaded.lock().unwrap_or_else(|e| e.into_inner()).push(l);
     Ok(l)
 }
@@ -1097,8 +1186,31 @@ fn symbol_at(address: u64) -> Option<&'static Symbol> {
         // SAFETY: listed executables.
         .flat_map(|&e| unsafe { &*(e as *const Executable) }.symbols.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .find(|s| {
-            !s.program && s.address != 0 && address >= s.address && address < s.address + u64::from(s.size.max(1))
+            !s.program
+                && s.address != 0
+                && address.checked_sub(s.address).is_some_and(|byte| byte < u64::from(s.size.max(1)))
         })
+}
+
+fn loaded_objects() -> Vec<&'static Loaded> {
+    let executables = EXECUTABLES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    executables
+        .iter()
+        // SAFETY: executable handles and the loaded entries remain allocated after removal from the registry.
+        .flat_map(|&exe| {
+            unsafe { &*(exe as *const Executable) }.loaded.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        })
+        .collect()
+}
+
+/// Maps an address in an allocated code image to its ELF virtual address.
+fn image_at(address: u64) -> Option<(&'static Loaded, u64, usize)> {
+    loaded_objects().into_iter().find_map(|loaded| {
+        let layout = loaded.layout.as_ref()?;
+        let origin = loaded.origin(false, &mut []).ok()?;
+        let offset = address.checked_sub(origin)?;
+        (layout.first <= offset && offset < layout.end).then_some((loaded, origin, offset as usize))
+    })
 }
 
 pub unsafe extern "C" fn loader_query_host_address(
@@ -1109,15 +1221,20 @@ pub unsafe extern "C" fn loader_query_host_address(
         if device_address.is_null() || host_address.is_null() {
             return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         }
-        // Kernel objects are host memory already; variables live in device memory without a host copy.
-        match symbol_at(device_address as u64) {
-            Some(s) if s.kernel => {
-                // SAFETY: checked not null.
-                unsafe { *host_address = device_address };
-                HSA_STATUS_SUCCESS
+        let host = if let Some((loaded, origin, offset)) = image_at(device_address as u64) {
+            match loaded.host_address(origin, offset) {
+                Ok(host) => host,
+                Err(status) => return status,
             }
-            _ => HSA_STATUS_ERROR_INVALID_ARGUMENT,
-        }
+        } else if symbol_at(device_address as u64).is_some_and(|symbol| symbol.kernel) {
+            // AQL kernel objects are page-locked host descriptors.
+            device_address
+        } else {
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        };
+        // SAFETY: the caller supplies a writable output location.
+        unsafe { host_address.write(host) };
+        HSA_STATUS_SUCCESS
     })
 }
 
@@ -1125,14 +1242,49 @@ pub unsafe extern "C" fn loader_query_segment_descriptors(
     segment_descriptors: *mut hsa_ven_amd_loader_segment_descriptor_t,
     num_segment_descriptors: *mut usize,
 ) -> hsa_status_t {
-    let _ = segment_descriptors;
     guard(|| {
         if num_segment_descriptors.is_null() {
             return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         }
-        // The code objects' segments are HIP modules' memory, which has no descriptors to give.
-        // SAFETY: checked not null.
-        unsafe { *num_segment_descriptors = 0 };
+        // SAFETY: the caller supplies a count, zero for a count query.
+        let requested = unsafe { *num_segment_descriptors };
+        if (requested == 0) != segment_descriptors.is_null() {
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        }
+        let objects = loaded_objects();
+        let mapped =
+            objects.iter().filter(|obj| obj.device.is_some()).filter_map(|obj| Some((*obj, obj.layout.as_ref()?)));
+        let count = mapped.clone().count();
+        if requested == 0 {
+            // SAFETY: as above.
+            unsafe { *num_segment_descriptors = count };
+            return HSA_STATUS_SUCCESS;
+        }
+        if requested != count {
+            return HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS;
+        }
+        let descriptors = mapped
+            .map(|(obj, layout)| {
+                let origin = obj.origin(true, &mut [])?;
+                let base = origin.checked_add(layout.first).ok_or(HSA_STATUS_ERROR_INVALID_CODE_OBJECT)?;
+                Ok(hsa_ven_amd_loader_segment_descriptor_t {
+                    agent: obj.agent,
+                    executable: hsa_executable_t { handle: obj.exe },
+                    code_object_storage_type: HSA_VEN_AMD_LOADER_CODE_OBJECT_STORAGE_TYPE_MEMORY,
+                    code_object_storage_base: obj.elf.as_ptr().cast(),
+                    code_object_storage_size: obj.elf.len(),
+                    code_object_storage_offset: layout.storage_offset,
+                    segment_base: base as *const c_void,
+                    segment_size: (layout.end - layout.first) as usize,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let descriptors = match descriptors {
+            Ok(descriptors) => descriptors,
+            Err(status) => return status,
+        };
+        // SAFETY: the caller supplies `requested` descriptors and we checked the count.
+        unsafe { std::ptr::copy_nonoverlapping(descriptors.as_ptr(), segment_descriptors, count) };
         HSA_STATUS_SUCCESS
     })
 }
@@ -1145,14 +1297,13 @@ pub unsafe extern "C" fn loader_query_executable(
         if device_address.is_null() || executable.is_null() {
             return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         }
-        match symbol_at(device_address as u64) {
-            Some(s) => {
-                // SAFETY: checked not null.
-                unsafe { (*executable).handle = s.exe };
-                HSA_STATUS_SUCCESS
-            }
-            None => HSA_STATUS_ERROR_INVALID_ARGUMENT,
-        }
+        let owner = image_at(device_address as u64)
+            .map(|(loaded, _, _)| loaded.exe)
+            .or_else(|| symbol_at(device_address as u64).map(|symbol| symbol.exe));
+        let Some(owner) = owner else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+        // SAFETY: the caller supplies a writable output location.
+        unsafe { executable.write(hsa_executable_t { handle: owner }) };
+        HSA_STATUS_SUCCESS
     })
 }
 
@@ -1177,11 +1328,7 @@ pub unsafe extern "C" fn loader_executable_iterate_loaded_code_objects(
 }
 
 fn loaded_of(l: hsa_loaded_code_object_t) -> Option<&'static Loaded> {
-    let list = EXECUTABLES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    list.iter()
-        // SAFETY: listed executables.
-        .flat_map(|&e| unsafe { &*(e as *const Executable) }.loaded.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        .find(|x| *x as *const Loaded as u64 == l.handle)
+    loaded_objects().into_iter().find(|x| *x as *const Loaded as u64 == l.handle)
 }
 
 pub unsafe extern "C" fn loader_loaded_code_object_get_info(
@@ -1213,24 +1360,40 @@ pub unsafe extern "C" fn loader_loaded_code_object_get_info(
                         HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_KIND_AGENT
                     }
                 }
-                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_AGENT => *value.cast::<hsa_agent_t>() = l.agent,
-                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_TYPE => {
-                    *value.cast::<u32>() = if l.fd >= 0 {
-                        HSA_VEN_AMD_LOADER_CODE_OBJECT_STORAGE_TYPE_FILE
-                    } else {
-                        HSA_VEN_AMD_LOADER_CODE_OBJECT_STORAGE_TYPE_MEMORY
+                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_AGENT => {
+                    if l.agent.handle == 0 {
+                        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
                     }
+                    *value.cast::<hsa_agent_t>() = l.agent;
+                }
+                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_TYPE => {
+                    *value.cast::<u32>() = HSA_VEN_AMD_LOADER_CODE_OBJECT_STORAGE_TYPE_MEMORY;
                 }
                 HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_MEMORY_BASE => {
-                    *value.cast::<u64>() = if l.fd >= 0 { 0 } else { l.elf.as_ptr() as u64 }
+                    *value.cast::<u64>() = l.elf.as_ptr() as u64;
                 }
                 HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_MEMORY_SIZE => {
-                    *value.cast::<u64>() = if l.fd >= 0 { 0 } else { l.elf.len() as u64 }
+                    *value.cast::<u64>() = l.elf.len() as u64;
                 }
-                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_FILE => *value.cast::<c_int>() = l.fd,
-                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_DELTA => *value.cast::<i64>() = 0,
-                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_BASE => *value.cast::<u64>() = 0,
-                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_SIZE => *value.cast::<u64>() = l.load_size,
+                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_FILE => {
+                    return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+                }
+                HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_DELTA
+                | HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_BASE
+                | HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_SIZE => {
+                    let Some(layout) = &l.layout else { return HSA_STATUS_ERROR_INVALID_CODE_OBJECT };
+                    let origin = match l.origin(true, &mut []) {
+                        Ok(origin) => origin,
+                        Err(status) => return status,
+                    };
+                    match attribute {
+                        HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_DELTA => *value.cast::<i64>() = origin as i64,
+                        HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_BASE => {
+                            *value.cast::<u64>() = origin + layout.first
+                        }
+                        _ => *value.cast::<u64>() = layout.end - layout.first,
+                    }
+                }
                 HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_URI_LENGTH => *value.cast::<u32>() = uri.len() as u32,
                 HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_URI => {
                     std::ptr::copy_nonoverlapping(uri.as_ptr(), value.cast::<u8>(), uri.len())

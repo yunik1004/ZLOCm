@@ -1,10 +1,11 @@
-//! CU masks (`hipExtStreamCreateWithCUMask`, `ROC_GLOBAL_CU_MASK`), as SM partitions of CUDA green contexts.
+//! CU masks as SM partitions of CUDA green contexts.
 //!
 //! CLR gives a masked stream a hardware queue of its own and sets the queue's CU mask
 //! (rocclr/device/rocm/rocdevice.cpp `Device::acquireQueue`, `hsa_amd_queue_cu_set_mask`): its dispatches run only
 //! on those CUs. `ROC_GLOBAL_CU_MASK` masks every queue of the process: the stream's mask and'ed with it (the global
 //! mask alone when that leaves none, or when the stream has none), and the device reports only the CUs left
-//! (`Device::getGlobalCUMask`). CUDA cannot confine a stream to chosen SMs, but a green context runs its streams'
+//! (`Device::getGlobalCUMask`). ROCr applies any `HSA_CU_MASK` below CLR's masks. CUDA cannot confine a stream
+//! to chosen SMs, but a green context runs its streams'
 //! work on an SM partition of the device. Each device's SMs are split once into the smallest groups CUDA allows
 //! (the device's `minSmPartitionSize`, aligned to `smCoscheduledAlignment`: 2 SMs before compute capability 9.0, 8
 //! after), and the physical CUs are spread over the groups in order: a mask selects every group one of its CUs falls
@@ -21,9 +22,10 @@
 //! not against a stream's mask: it runs on the global mask's partition, else on the whole device.
 
 use super::ctx::{self, tri};
+use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zlocm_cuda::{CUevent, CUstream, DevResource, Driver};
 use zlocm_hip_sys::*;
 
@@ -53,8 +55,23 @@ impl Drop for Partition {
     }
 }
 
-/// Masks given at stream creation, by stream.
-static MASKED: Mutex<Vec<(usize, Vec<u32>)>> = Mutex::new(Vec::new());
+#[derive(Clone)]
+enum StreamMask {
+    Hip(Vec<u32>),
+    /// HSA already resolved the effective mask. An empty mask uses only the HIP device baseline.
+    Hsa(Vec<u32>),
+}
+
+impl StreamMask {
+    fn words(&self) -> &[u32] {
+        match self {
+            Self::Hip(words) | Self::Hsa(words) => words,
+        }
+    }
+}
+
+/// The mask given at stream creation or staged by HSA, by stream.
+static MASKED: Mutex<Vec<(usize, StreamMask)>> = Mutex::new(Vec::new());
 /// A partition made for a stream: the stream, the groups it runs on, the partition.
 type Made = (usize, Vec<bool>, Arc<Partition>);
 /// Partitions made, by stream and the groups they run on.
@@ -171,6 +188,21 @@ fn global_of(device: c_int) -> Option<Vec<u32>> {
     m
 }
 
+fn hsa_limit(device: c_int) -> Option<(&'static [u32], bool)> {
+    type HsaLimits = (BTreeMap<u32, Vec<u32>>, bool);
+    static HSA_LIMITS: OnceLock<HsaLimits> = OnceLock::new();
+    let (limits, skip) = HSA_LIMITS.get_or_init(|| {
+        let Some(text) = std::env::var("HSA_CU_MASK").ok().filter(|text| !text.is_empty()) else {
+            return (BTreeMap::new(), false);
+        };
+        let count = ctx::device_count().max(0);
+        let cus = (0..count).map(physical).max().unwrap_or(0) as u32;
+        let skip = std::env::var("HSA_CU_MASK_SKIP_INIT").is_ok_and(|value| value == "1");
+        (zlocm_isa::hsa_cu_mask::parse(&text, count as u32, cus), skip)
+    });
+    Some((limits.get(&(device as u32))?, *skip))
+}
+
 /// The CUs `device` reports: those the global mask leaves, else `cus`.
 pub(crate) fn reported_cus(cus: usize) -> usize {
     global_mask(cus).map_or(cus, |(_, avail)| avail)
@@ -189,13 +221,12 @@ fn queue_mask(stream: Option<&[u32]>, global: Option<&[u32]>) -> Option<Vec<u32>
     }
 }
 
-/// The groups `mask` selects on `device`, or none when it selects every group or none.
+/// The groups `mask` selects on `device`, if the CUDA backend can split its SMs.
 fn selection(device: c_int, mask: &[u32]) -> Option<Vec<bool>> {
     let g = zlocm_cuda::green()?;
     let mut all = DEVICES.lock().unwrap();
     let groups = groups(g, &mut all, device)?;
-    let sel = selected(mask, physical(device), groups.groups.len());
-    (sel.iter().any(|&s| s) && !sel.iter().all(|&s| s)).then_some(sel)
+    Some(selected(mask, physical(device), groups.groups.len()))
 }
 
 /// The green context of `device` on the groups `sel` (made once).
@@ -221,13 +252,17 @@ fn green_context(device: c_int, sel: &[bool]) -> Option<usize> {
 }
 
 /// A new partition of `device` on the groups `sel`, for one stream.
-fn partition(d: &Driver, device: c_int, sel: &[bool]) -> Option<Arc<Partition>> {
+fn partition(d: &Driver, device: c_int, sel: &[bool], source: CUstream) -> Option<Arc<Partition>> {
     let g = zlocm_cuda::green()?;
     let green = green_context(device, sel)?;
     let (mut stream, mut before, mut after) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: a stream of the green context made above, and two events of the current (primary) context.
     unsafe {
-        if (g.cuGreenCtxStreamCreate)(&mut stream, green as _, zlocm_cuda::STREAM_NON_BLOCKING, 0) != 0 {
+        let mut priority = 0;
+        if !source.is_null() {
+            (d.cuStreamGetPriority)(source, &mut priority);
+        }
+        if (g.cuGreenCtxStreamCreate)(&mut stream, green as _, zlocm_cuda::STREAM_NON_BLOCKING, priority) != 0 {
             return None;
         }
         if (d.cuEventCreate)(&mut before, EVENT_DISABLE_TIMING) != 0 {
@@ -249,35 +284,114 @@ fn partition(d: &Driver, device: c_int, sel: &[bool]) -> Option<Arc<Partition>> 
     }))
 }
 
-/// The groups a launch on `stream` (of the current device) runs on: the stream's queue mask's, or for a cooperative
-/// launch the global mask's; none for the whole device.
-fn stream_selection(stream: CUstream, cooperative: bool) -> Option<(c_int, Vec<bool>)> {
-    let device = ctx::current();
-    let any_masked = MASKED_COUNT.load(Ordering::Relaxed) != 0;
-    let global = global_of(device);
-    if !any_masked && global.is_none() {
-        return None;
+/// ROCr's physical CU limit below the CLR queue mask. With initialization skipped, it still applies when CLR
+/// explicitly sets a stream or global mask on the queue.
+fn inherit_hsa_limit(device: c_int, hip: Option<Vec<u32>>) -> Result<(Option<Vec<u32>>, bool), hipError_t> {
+    let Some((limit, skip)) = hsa_limit(device) else { return Ok((hip, false)) };
+    if skip && hip.is_none() {
+        return Ok((None, false));
     }
-    let own = if cooperative || !any_masked {
+    let cus = physical(device);
+    let mut mask = Vec::new();
+    for (word, &limit) in limit.iter().take(cus.div_ceil(32)).enumerate() {
+        let bits = (cus - word * 32).min(32);
+        let physical = ((1u64 << bits) - 1) as u32;
+        let hip = hip.as_ref().map_or(physical, |words| words.get(word).copied().unwrap_or(0));
+        mask.push(limit & physical & hip);
+    }
+    if mask.iter().all(|&word| word == 0) {
+        return Err(hipErrorInvalidValue);
+    }
+    if ctx::profile().family == zlocm_isa::Family::Gfx12 && !zlocm_isa::hsa_cu_mask::enables_complete_wgps(&mask) {
+        // ROCr's queue constructor ignores a failed initial mask. The explicit CLR setter must succeed.
+        return if hip.is_some() { Err(hipErrorInvalidValue) } else { Ok((None, false)) };
+    }
+    Ok((Some(mask), true))
+}
+
+struct StreamSelection {
+    device: c_int,
+    groups: Vec<bool>,
+    /// An inherited ROCr restriction should not fall back to execution on every SM if CUDA cannot apply it.
+    required: bool,
+}
+
+/// The groups a launch on `stream` runs on, or none for the whole device.
+fn stream_selection(stream: CUstream, cooperative: bool) -> Result<Option<StreamSelection>, hipError_t> {
+    let device = ctx::current();
+    let global = global_of(device);
+    let own = if MASKED_COUNT.load(Ordering::Relaxed) == 0 {
         None
     } else {
         MASKED.lock().unwrap().iter().rev().find(|(s, _)| *s == stream as usize).map(|(_, m)| m.clone())
     };
-    let mask = queue_mask(own.as_deref(), global.as_deref())?;
-    Some((device, selection(device, &mask)?))
+    let (mask, required) = match own {
+        Some(StreamMask::Hsa(mask)) => (if mask.is_empty() { global } else { Some(mask) }, false),
+        Some(StreamMask::Hip(mask)) if !cooperative => {
+            inherit_hsa_limit(device, queue_mask(Some(&mask), global.as_deref()))?
+        }
+        _ => inherit_hsa_limit(device, global)?,
+    };
+    let Some(mask) = mask else { return Ok(None) };
+    let Some(groups) = selection(device, &mask) else {
+        return if required { Err(hipErrorNotSupported) } else { Ok(None) };
+    };
+    if groups.iter().all(|&on| on) {
+        return Ok(None);
+    }
+    if groups.iter().all(|&on| !on) {
+        return if required { Err(hipErrorInvalidValue) } else { Ok(None) };
+    }
+    Ok(Some(StreamSelection { device, groups, required }))
 }
 
 /// The partition a launch on `stream` (of the current device) runs on: the stream's queue mask's, or for a
 /// cooperative launch the global mask's; none for the whole device.
-pub(crate) fn partition_of(d: &Driver, stream: CUstream, cooperative: bool) -> Option<Arc<Partition>> {
-    let (device, sel) = stream_selection(stream, cooperative)?;
+pub(crate) fn partition_of(
+    d: &Driver,
+    stream: CUstream,
+    cooperative: bool,
+) -> Result<Option<Arc<Partition>>, hipError_t> {
+    let Some(StreamSelection { device, groups, required }) = stream_selection(stream, cooperative)? else {
+        return Ok(None);
+    };
     let mut all = PARTITIONS.lock().unwrap();
-    if let Some((_, _, p)) = all.iter().find(|(s, g, p)| *s == stream as usize && *g == sel && p.device == device) {
-        return Some(p.clone());
+    if let Some((_, _, p)) = all.iter().find(|(s, g, p)| *s == stream as usize && *g == groups && p.device == device) {
+        return Ok(Some(p.clone()));
     }
-    let p = partition(d, device, &sel)?;
-    all.push((stream as usize, sel, p.clone()));
-    Some(p)
+    let Some(p) = partition(d, device, &groups, stream) else {
+        return if required { Err(hipErrorNotSupported) } else { Ok(None) };
+    };
+    all.push((stream as usize, groups, p.clone()));
+    Ok(Some(p))
+}
+
+/// Stages the queue mask before the stream begins processing AQL packets.
+pub(crate) unsafe fn stage_hsa_stream(stream: hipStream_t, words: u32, mask: *const u32) -> hipError_t {
+    if stream.is_null() || words != 0 && mask.is_null() {
+        return hipErrorInvalidValue;
+    }
+    let effective = if words == 0 {
+        Vec::new()
+    } else {
+        let d = tri!(ctx::bind());
+        let device = ctx::current();
+        // SAFETY: the caller supplies the documented mask. Keep it independently of the descriptor.
+        let original = unsafe { std::slice::from_raw_parts(mask, words as usize) };
+        let effective = queue_mask(Some(original), global_of(device).as_deref()).unwrap();
+        let Some(groups) = selection(device, &effective) else { return hipErrorNotSupported };
+        if groups.iter().all(|&on| !on) {
+            return hipErrorInvalidValue;
+        }
+        if !groups.iter().all(|&on| on) {
+            let Some(p) = partition(d, device, &groups, stream.cast()) else { return hipErrorNotSupported };
+            PARTITIONS.lock().unwrap().push((stream as usize, groups, p));
+        }
+        effective
+    };
+    MASKED.lock().unwrap().push((stream as usize, StreamMask::Hsa(effective)));
+    MASKED_COUNT.fetch_add(1, Ordering::Relaxed);
+    hipSuccess
 }
 
 /// What a graph execution was instantiated from, kept to make it again with its kernels bound to green contexts:
@@ -299,6 +413,9 @@ struct ExecSource {
 impl ExecSource {
     /// The copy's node for the source graph's `node`.
     fn find(&self, d: &Driver, node: hipGraphNode_t) -> Option<zlocm_cuda::CUgraphNode> {
+        if self.graph == 0 {
+            return None;
+        }
         if let Some(&(_, n)) = self.replaced.iter().find(|(o, _)| *o == node as usize) {
             return Some(n as _);
         }
@@ -337,6 +454,25 @@ fn unmake(d: &Driver, src: &mut ExecSource) {
     }
 }
 
+fn unmirror(d: &Driver, src: &mut ExecSource) {
+    unmake(d, src);
+    let graph = std::mem::take(&mut src.graph);
+    if graph != 0 {
+        // SAFETY: the copy belongs to the partition bookkeeping.
+        unsafe { (d.cuGraphDestroy)(graph as _) };
+    }
+    src.disabled.clear();
+    src.replaced.clear();
+}
+
+/// Drops a stale source but retains the completion event of any launch on its old partition.
+pub(super) fn exec_unmirrored(d: &Driver, exec: hipGraphExec_t) {
+    let mut all = EXECS.lock().unwrap();
+    if let Some((_, src)) = all.iter_mut().find(|(e, _)| *e == exec as usize) {
+        unmirror(d, src);
+    }
+}
+
 /// Forgets the source of `exec`, destroying what was made of it.
 pub(crate) fn exec_destroyed(d: &Driver, exec: hipGraphExec_t) {
     if let Some(last) = forget(d, exec) {
@@ -350,10 +486,19 @@ fn forget(d: &Driver, exec: hipGraphExec_t) -> Option<usize> {
     let mut all = EXECS.lock().unwrap();
     let i = all.iter().position(|(e, _)| *e == exec as usize)?;
     let (_, mut src) = all.remove(i);
-    unmake(d, &mut src);
-    // SAFETY: the copy made at instantiation.
-    unsafe { (d.cuGraphDestroy)(src.graph as _) };
+    unmirror(d, &mut src);
     (src.last != 0).then_some(src.last)
+}
+
+/// CUDA cannot clone graphs containing its allocation or free nodes.
+fn cloneable(d: &Driver, graph: zlocm_cuda::CUgraph) -> bool {
+    let Ok(nodes) = super::graph::graph_nodes(d, graph.cast()) else { return false };
+    nodes.into_iter().all(|node| {
+        let mut kind = 0;
+        // SAFETY: the node belongs to the same graph, and the memory node types have HIP's values.
+        (unsafe { (d.cuGraphNodeGetType)(node, &mut kind) } == 0)
+            && !matches!(kind as hipGraphNodeType, hipGraphNodeTypeMemAlloc | hipGraphNodeTypeMemFree)
+    })
 }
 
 /// Records `exec`, instantiated from `graph` with `flags` (or updated to `graph`): a copy of the graph.
@@ -363,7 +508,10 @@ pub(crate) fn exec_instantiated(d: &Driver, exec: hipGraphExec_t, graph: hipGrap
     let last = forget(d, exec).unwrap_or(0);
     let mut copy = std::ptr::null_mut();
     // SAFETY: the caller's graph, just instantiated.
-    if unsafe { (d.cuGraphClone)(&mut copy, graph.cast()) } == 0 {
+    if cloneable(d, graph.cast()) && unsafe { (d.cuGraphClone)(&mut copy, graph.cast()) } != 0 {
+        copy = std::ptr::null_mut();
+    }
+    if !copy.is_null() || last != 0 {
         let src = ExecSource {
             graph: copy as usize,
             flags,
@@ -374,9 +522,6 @@ pub(crate) fn exec_instantiated(d: &Driver, exec: hipGraphExec_t, graph: hipGrap
             last_run: 0,
         };
         EXECS.lock().unwrap().push((exec as usize, src));
-    } else if last != 0 {
-        // SAFETY: as in `exec_destroyed`.
-        unsafe { (d.cuEventDestroy_v2)(last as _) };
     }
 }
 
@@ -389,16 +534,15 @@ pub(crate) fn exec_changed(
     set: impl FnOnce(hipGraphNode_t) -> hipError_t,
 ) {
     let mut all = EXECS.lock().unwrap();
-    let Some(i) = all.iter().position(|(e, _)| *e == exec as usize) else { return };
-    unmake(d, &mut all[i].1);
-    let ok = match all[i].1.find(d, node) {
+    let Some((_, src)) = all.iter_mut().find(|(e, _)| *e == exec as usize) else { return };
+    let ok = match src.find(d, node) {
         Some(n) => set(n.cast()) == hipSuccess,
         None => false,
     };
-    if !ok {
-        let (_, src) = all.remove(i);
-        // SAFETY: the copy made at instantiation.
-        unsafe { (d.cuGraphDestroy)(src.graph as _) };
+    if ok {
+        unmake(d, src);
+    } else {
+        unmirror(d, src);
     }
 }
 
@@ -475,12 +619,11 @@ fn replace_child(d: &Driver, graph: zlocm_cuda::CUgraph, old: Node, child: zlocm
 /// If that fails, the execution's source is dropped, and it runs on the whole device.
 pub(crate) fn exec_child_changed(d: &Driver, exec: hipGraphExec_t, node: hipGraphNode_t, child: hipGraph_t) {
     let mut all = EXECS.lock().unwrap();
-    let Some(i) = all.iter().position(|(e, _)| *e == exec as usize) else { return };
-    unmake(d, &mut all[i].1);
-    if !all[i].1.replace_child(d, node, child) {
-        let (_, src) = all.remove(i);
-        // SAFETY: the copy made at instantiation.
-        unsafe { (d.cuGraphDestroy)(src.graph as _) };
+    let Some((_, src)) = all.iter_mut().find(|(e, _)| *e == exec as usize) else { return };
+    if src.replace_child(d, node, child) {
+        unmake(d, src);
+    } else {
+        unmirror(d, src);
     }
 }
 
@@ -494,7 +637,42 @@ pub(crate) fn exec_enabled(d: &Driver, exec: hipGraphExec_t, node: hipGraphNode_
         if !enabled {
             src.disabled.push(n as usize);
         }
+    } else {
+        unmirror(d, src);
     }
+}
+
+/// Snapshots the executable's current mirror so a capture can instantiate its own resources later.
+pub(super) fn capture_source(
+    d: &Driver,
+    exec: hipGraphExec_t,
+) -> Result<super::graph_resources::GraphClone, hipError_t> {
+    let all = EXECS.lock().unwrap();
+    let (_, source) =
+        all.iter().find(|(key, source)| *key == exec as usize && source.graph != 0).ok_or(hipErrorNotSupported)?;
+    let mut copy = std::ptr::null_mut();
+    // SAFETY: the current mirror is owned by the locked source and the caller supplies a live output.
+    ctx::check(unsafe { (d.cuGraphClone)(&mut copy, source.graph as _) })?;
+    let copied = super::graph_resources::GraphClone { device: ctx::current(), graph: copy as usize };
+    for &disabled in &source.disabled {
+        let mut node = std::ptr::null_mut();
+        // SAFETY: disabled names a node of the source mirror.
+        ctx::check(unsafe { (d.cuGraphNodeFindInClone)(&mut node, disabled as _, copy) })?;
+        let before = edges_of(node, false).ok_or(hipErrorNotSupported)?;
+        let after = edges_of(node, true).ok_or(hipErrorNotSupported)?;
+        let mut empty = std::ptr::null_mut();
+        // SAFETY: this is a private clone. Reconnect the disabled node's edges to an empty node.
+        unsafe {
+            ctx::check((d.cuGraphAddEmptyNode)(&mut empty, copy, std::ptr::null(), 0))?;
+            ctx::check((d.cuGraphDestroyNode)(node))?;
+        }
+        if !before.iter().all(|&(n, e)| add_edge(copy, n, empty, e))
+            || !after.iter().all(|&(n, e)| add_edge(copy, empty, n, e))
+        {
+            return Err(hipErrorNotSupported);
+        }
+    }
+    Ok(copied)
 }
 
 /// Replaces `graph`'s graph node `node` by a copy of its graph's nodes and edges, made in the current context: its
@@ -639,16 +817,9 @@ unsafe fn node_like(
 fn rebind(d: &Driver, graph: zlocm_cuda::CUgraph) -> bool {
     const KERNEL: c_int = 0;
     const GRAPH: c_int = 4;
-    let mut n = 0;
+    let Ok(nodes) = super::graph::graph_nodes(d, graph.cast()) else { return false };
     // SAFETY: queries of a graph of zlocm's own, into buffers of the sizes given.
     unsafe {
-        if (d.cuGraphGetNodes)(graph, std::ptr::null_mut(), &mut n) != 0 {
-            return false;
-        }
-        let mut nodes = vec![std::ptr::null_mut(); n];
-        if (d.cuGraphGetNodes)(graph, nodes.as_mut_ptr(), &mut n) != 0 {
-            return false;
-        }
         for node in nodes {
             let mut kind = -1;
             (d.cuGraphNodeGetType)(node, &mut kind);
@@ -672,8 +843,16 @@ fn rebind(d: &Driver, graph: zlocm_cuda::CUgraph) -> bool {
 /// Launches `exec` on `stream`: the execution made of it for the stream's partition, if any. CUDA orders a launch
 /// after the execution's previous ones (`cuGraphLaunch`), which the executions made of it, being others, are not:
 /// a launch of another one than last time waits for the last launch's event.
-pub(crate) fn launch(d: &Driver, exec: hipGraphExec_t, stream: CUstream) -> zlocm_cuda::CUresult {
-    let run = exec_for(d, exec, stream).unwrap_or(exec.cast());
+pub(crate) fn launch(d: &Driver, exec: hipGraphExec_t, stream: CUstream, wide: bool) -> zlocm_cuda::CUresult {
+    let run = match stream_selection(stream, false) {
+        Ok(Some(StreamSelection { device, groups, required })) => match exec_for(d, exec, device, &groups, wide) {
+            Ok(exec) => exec,
+            Err(r) if wide || required => return r,
+            Err(_) => exec.cast(),
+        },
+        Ok(None) => exec.cast(),
+        Err(status) => return status as zlocm_cuda::CUresult,
+    };
     let mut all = EXECS.lock().unwrap();
     // SAFETY: the caller's stream and execution, or one made of it; the execution's own event.
     unsafe {
@@ -706,21 +885,50 @@ pub(crate) fn launch(d: &Driver, exec: hipGraphExec_t, stream: CUstream) -> zloc
 
 /// The execution of `exec` to launch on `stream`: one made with its kernels on the stream's partition (as CLR runs a
 /// graph's kernels on the launching stream's queue), or none for `exec` itself.
-pub(crate) fn exec_for(d: &Driver, exec: hipGraphExec_t, stream: CUstream) -> Option<zlocm_cuda::CUgraphExec> {
-    let (device, sel) = stream_selection(stream, false)?;
-    let green = green_context(device, &sel)?;
-    let g = zlocm_cuda::green()?;
+fn exec_for(
+    d: &Driver,
+    exec: hipGraphExec_t,
+    device: c_int,
+    sel: &[bool],
+    wide: bool,
+) -> Result<zlocm_cuda::CUgraphExec, zlocm_cuda::CUresult> {
+    const UNSUPPORTED: zlocm_cuda::CUresult = hipErrorNotSupported as zlocm_cuda::CUresult;
+    let green = green_context(device, sel).ok_or(UNSUPPORTED)?;
+    let g = zlocm_cuda::green().ok_or(UNSUPPORTED)?;
     let mut all = EXECS.lock().unwrap();
-    let (_, src) = all.iter_mut().find(|(e, _)| *e == exec as usize)?;
+    let (_, src) = all.iter_mut().find(|(e, _)| *e == exec as usize).ok_or(UNSUPPORTED)?;
+    if src.graph == 0 {
+        return Err(UNSUPPORTED);
+    }
     if let Some(&(_, made, _)) = src.made.iter().find(|(c, _, _)| *c == green) {
-        return Some(made as _);
+        return Ok(made as _);
     }
     let (mut context, mut copy, mut made) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: a copy of the source, its kernels set again with the green context current (CUDA binds a kernel node
     // set without a context to the current one), instantiated in the primary context; the copy lives as long.
     unsafe {
-        if (g.cuCtxFromGreenCtx)(&mut context, green as _) != 0 || (d.cuGraphClone)(&mut copy, src.graph as _) != 0 {
-            return None;
+        let sms = if wide {
+            let mut resource = DevResource::default();
+            let get = d.cuGreenCtxGetDevResource.ok_or(UNSUPPORTED)?;
+            let r = get(green as _, &mut resource, zlocm_cuda::DEV_RESOURCE_TYPE_SM);
+            if r != 0 {
+                return Err(r);
+            }
+            Some(resource.sm.sm_count)
+        } else {
+            None
+        };
+        let r = (g.cuCtxFromGreenCtx)(&mut context, green as _);
+        if r != 0 {
+            return Err(r);
+        }
+        let r = (d.cuGraphClone)(&mut copy, src.graph as _);
+        if r != 0 {
+            return Err(r);
+        }
+        if let Err(status) = super::graph::attach_wide_workspaces(d, src.graph as _, copy, sms) {
+            (d.cuGraphDestroy)(copy);
+            return Err(status as zlocm_cuda::CUresult);
         }
         let bound = (d.cuCtxPushCurrent_v2)(context) == 0 && {
             let ok = rebind(d, copy);
@@ -728,9 +936,10 @@ pub(crate) fn exec_for(d: &Driver, exec: hipGraphExec_t, stream: CUstream) -> Op
             (d.cuCtxPopCurrent_v2)(&mut popped);
             ok
         };
-        if !bound || (d.cuGraphInstantiateWithFlags)(&mut made, copy, src.flags) != 0 {
+        let r = if bound { (d.cuGraphInstantiateWithFlags)(&mut made, copy, src.flags) } else { UNSUPPORTED };
+        if r != 0 {
             (d.cuGraphDestroy)(copy);
-            return None;
+            return Err(r);
         }
         for &n in &src.disabled {
             let mut m = std::ptr::null_mut();
@@ -740,10 +949,19 @@ pub(crate) fn exec_for(d: &Driver, exec: hipGraphExec_t, stream: CUstream) -> Op
         }
     }
     src.made.push((green, made as usize, copy as usize));
-    Some(made)
+    Ok(made)
 }
 
 impl Partition {
+    /// The SMs available to the partition's stream for a cooperative grid.
+    pub(crate) fn sm_count(&self, d: &Driver) -> Result<u32, hipError_t> {
+        let get = d.cuStreamGetDevResource.ok_or(hipErrorNotSupported)?;
+        let mut resource = DevResource::default();
+        // SAFETY: the partition owns the live green stream, and CUDA fills the SM description.
+        ctx::check(unsafe { get(self.green as CUstream, &mut resource, zlocm_cuda::DEV_RESOURCE_TYPE_SM) })?;
+        Ok(resource.sm.sm_count)
+    }
+
     /// Runs `launch` on the green stream, ordered after what `stream` has and before what it is given next.
     pub(crate) fn run(
         &self,
@@ -790,7 +1008,7 @@ pub unsafe fn hipExtStreamCreateWithCUMask(
         return r;
     }
     let mask = unsafe { std::slice::from_raw_parts(cuMask, cuMaskSize as usize) }.to_vec();
-    MASKED.lock().unwrap().push((unsafe { *stream } as usize, mask));
+    MASKED.lock().unwrap().push((unsafe { *stream } as usize, StreamMask::Hip(mask)));
     MASKED_COUNT.fetch_add(1, Ordering::Relaxed);
     hipSuccess
 }
@@ -827,7 +1045,8 @@ pub unsafe fn hipExtStreamGetCUMask(stream: hipStream_t, cuMaskSize: u32, cuMask
     } else if global.is_some() {
         return hipSuccess;
     } else {
-        let own = MASKED.lock().unwrap().iter().rev().find(|(s, _)| *s == stream as usize).map(|(_, m)| m.clone());
+        let own =
+            MASKED.lock().unwrap().iter().rev().find(|(s, _)| *s == stream as usize).map(|(_, m)| m.words().to_vec());
         let m: Vec<u32> = own.unwrap_or_default().iter().zip(&every).map(|(a, b)| a & b).collect();
         if m.iter().all(|&w| w == 0) { every } else { m }
     };

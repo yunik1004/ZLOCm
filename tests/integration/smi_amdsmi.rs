@@ -303,6 +303,56 @@ fn clocks_pcie_and_metrics() {
 }
 
 #[test]
+fn pcie_error_counters_and_ecc_store_match_the_driver() {
+    let Some(t) = turn() else { return };
+    for (&h, d) in t.gpus.iter().zip(t.nv.devices()) {
+        let expected = match t.nv.ecc_store_validation(d) {
+            0 => AMDSMI_STATUS_SUCCESS,
+            2 => AMDSMI_STATUS_INVAL,
+            4 => AMDSMI_STATUS_NO_PERM,
+            6 => AMDSMI_STATUS_NOT_FOUND,
+            7 => AMDSMI_STATUS_INSUFFICIENT_SIZE,
+            10 => AMDSMI_STATUS_NO_DATA,
+            14 => AMDSMI_STATUS_CORRUPTED_EEPROM,
+            _ => AMDSMI_STATUS_NOT_SUPPORTED,
+        };
+        assert_eq!(st!(amdsmi_gpu_validate_ras_eeprom(h)), expected);
+        assert_eq!(st!(amdsmi_gpu_validate_ras_eeprom(null_mut())), AMDSMI_STATUS_INVAL);
+
+        let before = t.nv.pcie_error_counters(d);
+        let mut pcie = amdsmi_pcie_info_t::default();
+        ok!(amdsmi_get_pcie_info(h, &mut pcie));
+        let mut metrics = amdsmi_gpu_metrics_t::default();
+        ok!(amdsmi_get_gpu_metrics_info(h, &mut metrics));
+        let after = t.nv.pcie_error_counters(d);
+        let pcie = pcie.pcie_metric;
+        let composite = [
+            pcie.pcie_replay_roll_over_count,
+            pcie.pcie_l0_to_recovery_count,
+            pcie.pcie_nak_sent_count,
+            pcie.pcie_nak_received_count,
+        ];
+        let narrow = |value: u32| if value == u32::MAX { u64::MAX } else { u64::from(value) };
+        let table = [
+            metrics.pcie_replay_rover_count_acc,
+            metrics.pcie_l0_to_recov_count_acc,
+            narrow(metrics.pcie_nak_sent_count_acc),
+            narrow(metrics.pcie_nak_rcvd_count_acc),
+        ];
+        for (i, (first, last)) in before.into_iter().zip(after).enumerate() {
+            match (first, last) {
+                (Some(lo), Some(hi)) if lo <= hi && (i < 2 || hi < u64::from(u32::MAX)) => {
+                    assert!((lo..=hi).contains(&composite[i]), "PCIe field {i}: {lo}..={hi}, {}", composite[i]);
+                    assert!((lo..=hi).contains(&table[i]), "metrics field {i}: {lo}..={hi}, {}", table[i]);
+                }
+                (None, None) => assert_eq!((composite[i], table[i]), (u64::MAX, u64::MAX)),
+                _ => {} // The driver's counter can wrap between reads.
+            }
+        }
+    }
+}
+
+#[test]
 fn topology_and_processes() {
     let Some(t) = turn() else { return };
     let h = t.gpus[0];

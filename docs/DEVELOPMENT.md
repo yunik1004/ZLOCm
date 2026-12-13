@@ -106,8 +106,13 @@ over `nvidia-fs`, use a compatible NVMe driver. Systems that support native PCI 
 path for NVMe. [NVIDIA GDS storage requirements](https://docs.nvidia.com/gpudirect-storage/release-notes/mlnx-ofed-doca-and-file-system-requirements.html)
 
 Set `allow_compat_mode` and `force_compat_mode` to `false` in the cuFile configuration. Set
-`HIPFILE_ALLOW_COMPAT_MODE=false` to require direct I/O. With hipFile's default fallback enabled,
-it can use POSIX I/O and GPU copies when a direct request is unavailable.
+`HIPFILE_ALLOW_COMPAT_MODE=false` to require direct I/O for hipFile and HSA Infinity Storage (AIS).
+With compatibility mode enabled, either API can use POSIX I/O and GPU copies when direct I/O is unavailable.
+
+Run the AIS fixture with `ZLOCM_TEST_AIS_DIRECT_DIRECTORY` set to a writable directory on the target
+filesystem. The test opens its file with `O_DIRECT` and checks transferred bytes. With compatibility
+disabled, an unsupported path returns `-ENODEV` with zero bytes transferred. Confirm a direct transfer
+with the storage backend counters.
 
 ### Stage rocSHMEM device libraries for Triton
 
@@ -211,7 +216,12 @@ cargo zlocm-run -e ROCSHMEM_HEAP_SIZE=67108864 "$image" \
 | `ZLOCM_MODEL` | application suite (`image`) | local Hugging Face model directory for the SGLang decode test (Qwen2.5-0.5B-Instruct) |
 | `ZLOCM_FAULT_TESTS` | zlocm-hip tests | `1` enables the intentional GPU trap test, including when selected by the architecture test runner |
 | `HIPRTC_COMPILE_OPTIONS_APPEND`, `HIPRTC_LINK_OPTIONS_APPEND`, `HIPRTC_USE_RUNTIME_UNBUNDLER`, `GPU_ENABLE_WGP_MODE` | libhiprtc, libamdhip64 (`hipLink*`) | as AMD's: options appended to every hipRTC compile; (read, unused, as AMD's); `1` or `true`: bundled bitcode in links unbundled by the runtime; `0`: hipRTC compiles with `-mcumode` |
-| `ROC_GLOBAL_CU_MASK` | libamdhip64 | a hex CU mask every stream's kernels and graphs run under, as CLR's: and'ed with a stream's own mask, cooperative launches too; the device reports the CUs it leaves (SM partitions, `imp/cumask.rs`) |
+| `ROC_GLOBAL_CU_MASK` | libamdhip64 | Device-wide hexadecimal CU mask for kernel launches and graphs, including cooperative launches. HIP reports the CU count it leaves. |
+| `HSA_CU_MASK` | libhsa-runtime64, libamdhip64 | Per-GPU queue mask using ROCr syntax. Separate entries with semicolons. For example, `0:32-35,56-59;1:0xff` selects physical CU ranges on GPU 0 and a hexadecimal mask on GPU 1. |
+| `HSA_CU_MASK_SKIP_INIT` | libhsa-runtime64, libamdhip64 | Set to `1` to skip the HSA mask when creating an ordinary queue. Explicit queue masks and AQL mask resets still apply it. |
+| `HSA_COOP_CU_COUNT` | libhsa-runtime64 | With `1`, a GPU restricted by `HSA_CU_MASK` reports zero cooperative CUs through HSA. |
+| `GPU_MAX_HW_QUEUES` | libhsa-runtime64 | Maximum underlying counted queues per GPU and priority. The default is 4. Further acquisitions use the least-shared queue. |
+| `HSA_COUNTED_QUEUE_SIZE` | libhsa-runtime64 | Number of packets per counted queue ring. The default is 16,384. |
 | `HIP_HOST_COHERENT` | libamdhip64 | non-zero: hipHostMalloc's memory is coherent unless asked non-coherent (CLR's), as it already is with no flags |
 | `ROCM_PATH` | libamdhip64 (`__hipGetPCH`) | the ROCm whose clang and headers build the precompiled headers (`/opt/rocm` by default) |
 | `HIPBLASLT_BENCH_PERF`, `HIPBLASLT_BENCH_PERF_ALL` | libhipblaslt | set: each matmul records the benchmark client's values (`hipblasltGet*Granularity`, `hipblasltGetCUs`, ...), as hipBLASLt's do |
@@ -306,15 +316,47 @@ Add kernels to `cu/<family>.cu` and register each fat binary in `fatbins!` in `s
 `tests/integration/rocsparse_<family>.rs`. The helpers in `common/sparse.rs` build CSR inputs and CPU references
 for the four value types.
 
+The descriptor factorization tests exercise 32-bit and 64-bit index arrays, including mixed widths.
+Run `cargo test -p zlocm-rocsparse --test precond rocm714_descriptor` to check the CSR and BSR paths.
+
 ### RCCL
 
 Add exports by hand to `crates/zlocm-rccl/exports-rccl.txt` and implement them in `crates/zlocm-rccl/src/lib.rs`.
 Use `forward!` for calls that map to the NCCL function of the same name. `bias.rs` implements all-reduce with bias.
 Test in `tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
+The device test checks world, LSA and rail team queries, slot counts, and the LSA, LLA2A and GIN resource
+requirements. If NCCL omits its world-team helpers, ZLOCm uses the communicator's rank and rank count.
 
-Use `ZLOCM_RCCL_BACKEND=rocm` to select the vendor communicator, device resources and symmetric kernel
-scheduler. The selected RCCL still checks its own requirements for symmetric memory and peer transport.
-Keep its HIPK archive beside the original SDK packages to resolve the exported kernel launch tokens.
+Set `ZLOCM_RCCL_BACKEND=rocm` to select the vendor communicator and scheduler. Enable its VMM path
+with `NCCL_CUMEM_ENABLE=1` for device communicators and symmetric windows. ZLOCm uses pinned CUDA
+device VMM for RCCL's AMD uncached allocation type and preserves the allocation's sharing and RDMA
+flags. RCCL checks its peer transport requirements. ZLOCm initializes RCCL 2.30.4's AMD SMI function
+table through a single-rank communicator before concurrent rank initialization. Keep the provider's
+HIPK archive in the SDK package layout so HIP can load its kernels.
+
+Put the replacement libraries on the loader path and set `rocm_rccl` to the vendor `librccl.so.1` in the
+ROCm 7.14.1 SDK. The following test uses two ranks and grouped calls to `ncclCommInitRank` on one GPU.
+
+```sh
+ZLOCM_RCCL_BACKEND=rocm ZLOCM_RCCL_ORIGINAL="$rocm_rccl" RCCL_USE_AMD_SMI_LIB=1 \
+  NCCL_CUMEM_ENABLE=1 NCCL_CUMEM_HOST_ENABLE=0 NCCL_MULTI_RANK_GPU_ENABLE=1 \
+  python tests/image/rccl_device.py --ranks 2 --grouped-init
+```
+
+To check host symmetric windows with NCCL 2.32.7, leave `ZLOCM_RCCL_BACKEND` unset. The test registers
+a GPU allocation and checks a GPU write through the peer pointer.
+
+```sh
+NCCL_CUMEM_ENABLE=1 NCCL_CUMEM_HOST_ENABLE=0 NCCL_WIN_ENABLE=1 \
+  python tests/image/rccl_device.py --nccl-windows enabled
+```
+
+To check the fallback, set `ZLOCM_NCCL` to NCCL 2.27.5's `libnccl.so.2` and leave `ZLOCM_RCCL_BACKEND` unset.
+The test verifies the world team, rank conversion, slot counts, and one GPU AllReduce.
+
+```sh
+ZLOCM_NCCL="$older_nccl" python tests/image/rccl_device.py --legacy-host-teams
+```
 
 ### rocFFT, hipFFT and hipFFTW
 
@@ -344,16 +386,55 @@ device kernels, translated).
 `crates/zlocm-hsa`'s entry points are listed in `library_entry_points!` (`src/lib.rs`), each implemented in its
 module: `system.rs` (init, system information, extension tables), `info.rs` (agent, region, pool and cache
 information), `isa.rs` (ROCr's ISA table), `signal.rs` and `signal_ops.rs`, `memory.rs`, `queue.rs` (AQL queues and
-their packet processor), `exec.rs` (code objects, executables, the loader extension) and `ext.rs` (images, PC
-sampling, the rest); `hip.rs` holds the HIP functions it calls. Follow ROCr 7.2.4's source for values and errors and
-cite it. Tests go to `tests/integration/hsa.rs`, `tests/image/hsa_dispatch.c` (the `hsa_dispatch` test) and the
-`hsa_rocminfo` test. ROCm's rocminfo needs `HSA_ENABLE_DTIF=1` to skip its KFD check (zlocm-run mounts zlocm's own
-`rocminfo` over it otherwise).
+their packet processor), `exec.rs` (code objects, executables, the loader extension), `pc_sampling.rs`
+(sampling sessions) and `ext.rs` (other extensions). `hip.rs` loads the HIP functions HSA calls. Consult
+the matching ROCr source for values and error codes. Use `tests/integration/hsa.rs` and the `hsa_dispatch`
+and `hsa_rocminfo` image tests. The runner mounts ZLOCm's `rocminfo`. Set `HSA_ENABLE_DTIF=1` if you
+use ROCm's `rocminfo` to bypass its KFD check.
 
-HSA batch copy resolves indirect addresses after dependency waits, supports SWAP and raw memory notifications,
-and maps traffic classes to CUDA stream priorities. VMM fabric handles share a CUDA allocation between
-same-user processes on one host. Reserve with `HSA_AMD_VMEM_ADDRESS_NO_REGISTER` to discard anonymous
-host SVM pages asynchronously after the dependency signals clear.
+`queue_descriptor_and_setters_schedule_real_dispatches` checks the CUDA priority reported for each dispatched
+kernel and the physical SMs that ran it before and after updating the queue's mask.
+`queue_masks_keep_physical_indices_under_a_global_mask` exercises high physical CU indices with `ROC_GLOBAL_CU_MASK`.
+`hsa_cu_mask_limits_queue_creation_and_reset` checks those indices with both masks and the skip-init setting.
+`rocr_cu_mask_limits_ordinary_hip_queues` checks the same settings on default and explicit HIP streams and graph replay.
+`counted_queues_share_aql_rings_and_keep_published_work` checks shared ring and doorbell identity, least-used queue
+selection, and completion of work submitted through a released handle.
+The loader regression checks the reported GPU addresses against relocated variables, then modifies GPU memory and
+checks that the loader's host image retains the original bytes.
+`memory::exports_gpu_pool_as_a_dma_buf` checks CUDA-directed capability reporting, an unaligned subrange's byte offset,
+the Linux descriptor, and descriptor lifetime after freeing the HSA allocation.
+The VMM tests check concurrent mapping and free, callbacks registered on interior addresses, and the list of
+GPU agents with access to a mapping. They also check permission updates across contiguous mappings
+and reject updates that cross an unmapped gap.
+
+HSA batch copy resolves indirect addresses after dependency waits and supports SWAP and raw memory notifications.
+It maps traffic classes to CUDA stream priorities, which affect compute kernels on those streams.
+[CUDA stream priorities](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html)
+
+Reserve SVM with `HSA_AMD_VMEM_ADDRESS_NO_REGISTER`.
+After the dependency signals clear, HSA migrates GPU-backed pageable ranges to the CPU on HMM systems,
+then marks the pages reclaimable with `MADV_FREE`.
+
+By default, HSA fabric export passes a CUDA POSIX allocation descriptor to same-user processes on the same host.
+To use CUDA IMEX, give both processes access to the same IMEX channel and set `ZLOCM_HSA_FABRIC_DIR` to one
+shared directory owned by their effective user with mode `0700`. An HSA handle names the file containing the
+full CUDA handle. The export stays available while the allocation has an explicit HSA reference or an active
+virtual mapping. Use a fresh directory per job on a filesystem that supports hard links. The cross-process test
+ran on one A6000.
+Cross-node verification requires multiple IMEX nodes.
+[CUDA IMEX requirements](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-driver-api/group__CUDA__VA.html)
+
+With the ROCm 7.14.1 headers and the replacement libraries, compile the fabric test. In an environment with
+the IMEX channel already available, run it under Compute Sanitizer to check both directions of the GPU transfer.
+
+```sh
+cc -D__HIP_PLATFORM_AMD__ -I "$rocm_include" tests/image/hsa_fabric.c \
+  -L "$zlocm_lib" -l:libhsa-runtime64.so.1 -l:libamdhip64.so.7 -o /tmp/zlocm-hsa-fabric
+fabric_dir=$(mktemp -d)
+LD_LIBRARY_PATH="$zlocm_lib" ZLOCM_HSA_FABRIC_DIR="$fabric_dir" \
+  compute-sanitizer --target-processes all --tool memcheck --error-exitcode 1 /tmp/zlocm-hsa-fabric
+rmdir "$fabric_dir"
+```
 
 ### AMD SMI and ROCm SMI
 
@@ -390,6 +471,10 @@ Use `--replacement-dir DIR` with `zlocm-install` or `zlocm-check-compat` to reus
 rebuild. Pass `--all` to compare every recognized replacement ABI, including libraries the host installer skips
 because they use NVIDIA dependencies. The installer rolls back changes made during a failed install and reports
 the paths of any backups it could not restore. [Wheel audit and version results](WORK_ITEMS.md#compatibility)
+
+```sh
+cargo zlocm-check-compat --all --replacement-dir target/zlocm VENV
+```
 
 Use `cargo zlocm-diagnose PID` to see the ROCm and NVIDIA libraries a running program mapped. The report reads the
 process's `/proc` entries, including the source path of a ZLOCm library mounted over a packaged copy. Without a
@@ -562,15 +647,93 @@ tests. [Test inventory](../tests/README.md)
 | `cargo test -p zlocm-cli --test sanitizer -- --nocapture` | Compute Sanitizer memcheck on supported GPU test binaries |
 | `ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image` | application compatibility, including library consumers, PyTorch, Triton, SGLang and the HSA and SMI tools |
 
-Compile the cluster fixture with the ROCm 7.14.1 SDK's Clang. With the replacement HIP library on
-`LD_LIBRARY_PATH`, run the translation check and the GPU test with the gfx1250 profile.
+Set `rocm_clang` to the Clang executable from the ROCm 7.14.1 SDK to compile the cluster fixtures. With the
+replacement HIP library on `LD_LIBRARY_PATH`, run the translation checks and the GPU test with the gfx1250 profile.
+The cooperative case checks grid capacity on the full device and on a CU-masked stream, split barriers,
+early workgroup departure, and up to 320 KiB of LDS per workgroup. It reads back the captured kernel parameters,
+clones the graph, unloads the module, and verifies three replays across two executables.
 
 ```sh
 "$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
   tests/data/kernels/cluster.ll -o /tmp/cluster.hsaco
-ZLOCM_ARCH=gfx1250 target/release/zlocm check /tmp/cluster.hsaco
+sed 's/"2,1,1"/"1024,1024,1024"/' tests/data/kernels/cluster.ll > /tmp/cluster-dynamic.ll
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  /tmp/cluster-dynamic.ll -o /tmp/cluster-dynamic.hsaco
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  tests/data/kernels/cooperative_cluster.ll -o /tmp/cluster-cooperative.hsaco
+ZLOCM_ARCH=gfx1250 target/release/zlocm check /tmp/cluster.hsaco /tmp/cluster-dynamic.hsaco /tmp/cluster-cooperative.hsaco
 ZLOCM_ARCH=gfx1250 compute-sanitizer --tool memcheck --error-exitcode 1 \
-  python tests/image/hip_cluster.py /tmp/cluster.hsaco
+  python tests/image/hip_cluster.py /tmp/cluster.hsaco /tmp/cluster-dynamic.hsaco /tmp/cluster-cooperative.hsaco
+```
+
+The explicit node tests check cluster attributes, argument ownership, cloning, and executable updates. The wide
+test also checks independent barrier storage, child graph replacement, CU-masked execution, and capture of an
+already instantiated executable.
+
+```sh
+ZLOCM_ARCH=gfx1250 compute-sanitizer --tool memcheck --error-exitcode 1 \
+  python -B tests/image/hip_cluster_explicit_graph.py /tmp/cluster.hsaco /tmp/cluster-dynamic.hsaco
+ZLOCM_ARCH=gfx1250 compute-sanitizer --tool memcheck --error-exitcode 1 \
+  python -B tests/image/hip_cluster_wide_graph.py /tmp/cluster-cooperative.hsaco
+```
+
+The same flags build the multicast, tensor DMA, and call fixtures. They verify GPU results using fused blocks,
+separate blocks with shared LDS, and separate blocks with LDS in device memory.
+The named-barrier fixture checks that signaling returns before waiting and that each workgroup has its own state.
+
+```sh
+for case in multicast tensor local_call callable named workgroup; do
+  "$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+    "tests/data/kernels/cluster_$case.ll" -o "/tmp/cluster-$case.hsaco"
+  ZLOCM_ARCH=gfx1250 target/release/zlocm check "/tmp/cluster-$case.hsaco"
+  ZLOCM_ARCH=gfx1250 compute-sanitizer --tool memcheck --error-exitcode 1 \
+    python -B "tests/image/hip_cluster_$case.py" "/tmp/cluster-$case.hsaco"
+done
+```
+
+The HSA cluster tests check dispatch packet contents, dependency ordering, and peer data in fused and separate-block
+launches. The ordinary AQL test checks publication between split workgroup barrier operations, including in
+partial workgroups and called functions. The sampling fixture checks every logical workgroup and a sampled PC
+inside a called function.
+
+```sh
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  tests/data/kernels/cluster_aql.ll -o /tmp/cluster-aql.hsaco
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  tests/data/kernels/cluster_sampling.ll -o /tmp/cluster-sampling.hsaco
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  tests/data/kernels/cluster_workgroup.ll -o /tmp/cluster-workgroup.hsaco
+ZLOCM_ARCH=gfx1250 target/release/zlocm check /tmp/cluster-aql.hsaco /tmp/cluster-sampling.hsaco /tmp/cluster-workgroup.hsaco
+ZLOCM_ARCH=gfx1250 ZLOCM_TEST_CLUSTER_WORKGROUP_CODE_OBJECT=/tmp/cluster-workgroup.hsaco ZLOCM_SPLIT_BYTES=0 \
+  cargo test -p zlocm-hsa --test hsa cluster::ordinary_aql_workgroups_can_publish_after_a_split_signal -- --exact
+ZLOCM_ARCH=gfx1250 ZLOCM_TEST_CLUSTER_AQL_CODE_OBJECT=/tmp/cluster-aql.hsaco \
+  cargo test -p zlocm-hsa --test hsa cluster::extended_aql_packets_select_the_cluster_shape -- --exact
+ZLOCM_ARCH=gfx1250 ZLOCM_TEST_CLUSTER_SAMPLING_CODE_OBJECT=/tmp/cluster-sampling.hsaco \
+  cargo test -p zlocm-hsa --test hsa sampling::pc_sampling_records_cluster_workgroup_coordinates -- --exact
+```
+
+The HIP prefetch fixture checks both launch APIs, invalid descriptors, and stream capture. Set `rocm_sdk` to the
+ROCm 7.14.1 SDK root and `zlocm_lib` to the directory with the staged HIP library. The fixture tests expected CUDA
+API errors during capture invalidation, so run memcheck with API error reporting disabled.
+
+```sh
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  tests/data/kernels/prefetch.ll -o /tmp/prefetch.hsaco
+cc -std=c11 -D__HIP_PLATFORM_AMD__ -I "$rocm_sdk/include" tests/image/hip_prefetch.c \
+  -L "$zlocm_lib" -l:libamdhip64.so.7 -o /tmp/hip-prefetch
+ZLOCM_ARCH=gfx1250 LD_LIBRARY_PATH="$zlocm_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  compute-sanitizer --tool memcheck --report-api-errors no --error-exitcode 1 /tmp/hip-prefetch /tmp/prefetch.hsaco
+```
+
+Use `nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none` with the same environment
+to record GPU order. `nsys stats --report cuda_gpu_trace` shows the prefetch and user kernel on the same stream.
+
+The HSA fixture reuses `prefetch.hsaco` to exercise both metadata addressing modes and verify that a reused
+ring slot carries no stale prefetch request.
+
+```sh
+ZLOCM_ARCH=gfx1250 ZLOCM_TEST_PREFETCH_CODE_OBJECT=/tmp/prefetch.hsaco \
+  cargo test -p zlocm-hsa --test hsa metadata::metadata_prefetches_both_address_modes -- --exact
 ```
 
 Pass the case name and `-- --exact` to run a single application test. PyTorch OpInfo writes its per-case results to

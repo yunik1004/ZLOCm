@@ -28,6 +28,18 @@ pub struct Memory {
     pub used: c_ulonglong,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Field {
+    id: c_uint,
+    scope: c_uint,
+    timestamp: i64,
+    latency: i64,
+    kind: c_uint,
+    status: c_int,
+    value: u64,
+}
+
 pub struct Nvml {
     lib: libloading::Library,
 }
@@ -51,6 +63,57 @@ impl Nvml {
         let n = format!("{name}\0");
         // SAFETY: the caller names the function by its C type.
         unsafe { *self.lib.get::<T>(n.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}")) }
+    }
+
+    pub fn ecc_store_validation(&self, d: Device) -> c_int {
+        let mut version = [0 as c_char; 16];
+        // SAFETY: the functions match nvml.h and the version buffer has the required capacity.
+        unsafe {
+            let Ok(get) = self.lib.get::<unsafe extern "C" fn(Device, c_uint, *mut c_char, c_uint) -> c_int>(
+                b"nvmlDeviceGetInforomVersion\0",
+            ) else {
+                return 13;
+            };
+            let code = get(d, 1, version.as_mut_ptr(), version.len() as c_uint);
+            if code != 0 {
+                return code;
+            }
+            if version[0] == 0 {
+                return 3;
+            }
+            let Ok(validate) = self.lib.get::<unsafe extern "C" fn(Device) -> c_int>(b"nvmlDeviceValidateInforom\0")
+            else {
+                return 13;
+            };
+            validate(d)
+        }
+    }
+
+    pub fn pcie_error_counters(&self, d: Device) -> [Option<u64>; 4] {
+        let mut fields = [95, 169, 177, 174].map(|id| Field { id, ..Field::default() });
+        // SAFETY: `fields` contains four `nvmlFieldValue_t` outputs with the requested field IDs.
+        let code = unsafe {
+            let Ok(get) =
+                self.lib.get::<unsafe extern "C" fn(Device, c_int, *mut Field) -> c_int>(b"nvmlDeviceGetFieldValues\0")
+            else {
+                return [None; 4];
+            };
+            get(d, fields.len() as c_int, fields.as_mut_ptr())
+        };
+        if code != 0 {
+            return [None; 4];
+        }
+        fields.map(|f| {
+            if f.status != 0 {
+                return None;
+            }
+            match f.kind {
+                1 => Some(u64::from(f.value as u32)),
+                2 | 3 => Some(f.value),
+                6 => Some(u64::from(f.value as u16)),
+                _ => None,
+            }
+        })
     }
 
     pub fn count(&self) -> u32 {

@@ -15,6 +15,16 @@ pub const GPU_WALLCLOCK_HZ: u64 = 100_000_000;
 /// `HSA_PUBLIC_NAME_SIZE`.
 const NAME_SIZE: usize = 64;
 
+// ROCr 7.14 agent queries added since the baseline bindings.
+const KERNEL_WG_MAX_SIZE: hsa_agent_info_t = 0xA11D;
+const KERNEL_CLUSTER_MAX_DIM: hsa_agent_info_t = 0xA11E;
+const KERNEL_CLUSTER_MAX_SIZE: hsa_agent_info_t = 0xA11F;
+const CLUSTER_MAX_DIM: hsa_agent_info_t = 0xA120;
+const CLUSTER_MAX_SIZE: hsa_agent_info_t = 0xA121;
+const KERNEL_WG_MAX_DIM: hsa_agent_info_t = 0xA122;
+const MAX_DATA_PREFETCH_REGIONS: hsa_agent_info_t = 0xA123;
+const GRID_MAX_DIM: [u64; 3] = [i32::MAX as u64, u16::MAX as u64, u16::MAX as u64];
+
 /// Calls `f` on each item until it returns something other than `HSA_STATUS_SUCCESS`, which is returned.
 fn each<T: Copy>(items: impl IntoIterator<Item = T>, mut f: impl FnMut(T) -> hsa_status_t) -> hsa_status_t {
     for i in items {
@@ -136,6 +146,7 @@ unsafe fn cpu_info(a: &'static Agent, attribute: hsa_agent_info_t, value: *mut c
             HSA_AMD_AGENT_INFO_MEMORY_PROPERTIES | HSA_AMD_AGENT_INFO_AQL_EXTENSIONS => {
                 std::ptr::write_bytes(value.cast::<u8>(), 0, 8)
             }
+            MAX_DATA_PREFETCH_REGIONS => *u32v = 0,
             HSA_AMD_AGENT_INFO_SCRATCH_LIMIT_MAX | HSA_AMD_AGENT_INFO_SCRATCH_LIMIT_CURRENT => *value.cast::<u64>() = 0,
             HSA_AMD_AGENT_INFO_CLOCK_COUNTERS => {
                 *value.cast::<hsa_amd_clock_counters_t>() = hsa_amd_clock_counters_t::default()
@@ -171,7 +182,8 @@ unsafe fn gpu_info(a: &'static Agent, attribute: hsa_agent_info_t, value: *mut c
             HSA_AGENT_INFO_WORKGROUP_MAX_DIM => *value.cast::<[u16; 3]>() = [1024; 3],
             HSA_AGENT_INFO_WORKGROUP_MAX_SIZE => *u32v = 1024,
             HSA_AGENT_INFO_GRID_MAX_DIM => {
-                *value.cast::<hsa_dim3_t>() = hsa_dim3_t { x: i32::MAX as u32, y: u16::MAX as u32, z: u16::MAX as u32 }
+                let [x, y, z] = GRID_MAX_DIM.map(|n| n as u32);
+                *value.cast::<hsa_dim3_t>() = hsa_dim3_t { x, y, z }
             }
             HSA_AGENT_INFO_GRID_MAX_SIZE => *u32v = u32::MAX,
             HSA_AGENT_INFO_FBARRIER_MAX_SIZE => *u32v = 32,
@@ -189,7 +201,7 @@ unsafe fn gpu_info(a: &'static Agent, attribute: hsa_agent_info_t, value: *mut c
                 }
             }
             HSA_AGENT_INFO_ISA => (*value.cast::<hsa_isa_t>()).handle = isa as *const Isa as u64,
-            HSA_AGENT_INFO_EXTENSIONS => crate::system::extension_bits(value, false),
+            HSA_AGENT_INFO_EXTENSIONS => crate::system::extension_bits(value, crate::pc_sampling::available()),
             HSA_AGENT_INFO_VERSION_MAJOR | HSA_AGENT_INFO_VERSION_MINOR => *value.cast::<u16>() = 1,
             HSA_EXT_AGENT_INFO_IMAGE_1D_MAX_ELEMENTS
             | HSA_EXT_AGENT_INFO_IMAGE_1DA_MAX_ELEMENTS
@@ -207,9 +219,8 @@ unsafe fn gpu_info(a: &'static Agent, attribute: hsa_agent_info_t, value: *mut c
             HSA_EXT_AGENT_INFO_MAX_SAMPLER_HANDLERS => *u32v = if images { 16 } else { 0 },
             HSA_AMD_AGENT_INFO_CHIP_ID => *u32v = g.chip_id,
             HSA_AMD_AGENT_INFO_CACHELINE_SIZE => *u32v = 128,
-            HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT | HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT => {
-                *u32v = g.compute_units
-            }
+            HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT => *u32v = g.compute_units,
+            HSA_AMD_AGENT_INFO_COOPERATIVE_COMPUTE_UNIT_COUNT => *u32v = g.cooperative_cus,
             HSA_AMD_AGENT_INFO_MAX_CLOCK_FREQUENCY => *u32v = g.max_clock_mhz,
             HSA_AMD_AGENT_INFO_MAX_ADDRESS_WATCH_POINTS => *u32v = 1,
             HSA_AMD_AGENT_INFO_BDFID => *u32v = g.bdf,
@@ -258,7 +269,24 @@ unsafe fn gpu_info(a: &'static Agent, attribute: hsa_agent_info_t, value: *mut c
                         1 << (HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU % 8);
                 }
             }
-            HSA_AMD_AGENT_INFO_AQL_EXTENSIONS => std::ptr::write_bytes(value.cast::<u8>(), 0, 8),
+            HSA_AMD_AGENT_INFO_AQL_EXTENSIONS => {
+                // ROCr's GetAqlInfoProperties sets bit HSA_AMD_AQL_PROPERTY_EXT_DISPATCH (1).
+                let mut flags = [0u8; 8];
+                if a.cluster_workgroups() > 1 {
+                    flags[0] = 1 << 1;
+                }
+                *value.cast::<[u8; 8]>() = flags;
+            }
+            KERNEL_WG_MAX_DIM | KERNEL_CLUSTER_MAX_DIM => *value.cast::<[u64; 3]>() = GRID_MAX_DIM,
+            KERNEL_WG_MAX_SIZE | KERNEL_CLUSTER_MAX_SIZE => *value.cast::<u64>() = GRID_MAX_DIM.into_iter().product(),
+            CLUSTER_MAX_DIM => *value.cast::<[u64; 3]>() = [u64::from(a.cluster_workgroups()); 3],
+            CLUSTER_MAX_SIZE => *value.cast::<u64>() = u64::from(a.cluster_workgroups()),
+            MAX_DATA_PREFETCH_REGIONS => {
+                *u32v = a
+                    .device()
+                    .and_then(|device| crate::hip::hip().ok().map(|h| h.prefetch_regions(device)))
+                    .unwrap_or(0)
+            }
             HSA_AMD_AGENT_INFO_SCRATCH_LIMIT_MAX | HSA_AMD_AGENT_INFO_SCRATCH_LIMIT_CURRENT => {
                 *value.cast::<u64>() = crate::queue::scratch_limit(a)
             }

@@ -295,6 +295,11 @@ pub fn ipc_of(b: &Block) -> u64 {
 
 pub fn hsa_signal_destroy(signal: hsa_signal_t) -> hsa_status_t {
     is_open!();
+    retire(signal)
+}
+
+/// Retires a runtime-owned signal, including during final runtime shutdown.
+pub(crate) fn retire(signal: hsa_signal_t) -> hsa_status_t {
     match of(signal) {
         Some(b) => {
             destroy(b);

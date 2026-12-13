@@ -53,6 +53,13 @@ backend dependencies or pass a running process's PID to see which ROCm and NVIDI
   [Compatibility results](docs/WORK_ITEMS.md#compatibility)
 - Use the Kineto plugin for PyTorch profiling, the ROCProfiler bridge for `rocprofv3`, or
   `GPU_CLR_PROFILE_OUTPUT` for a HIP trace file. [GPU profiling](docs/DEVELOPMENT.md#record-a-hip-trace)
+- HSA samples AMD instruction addresses in translated AQL kernels, shares VMM allocations through CUDA IMEX,
+  and exports DMA-BUF descriptors for supported GPU allocations. [HSA runtime](docs/ARCHITECTURE.md#the-hsa-runtime) · [IMEX setup](docs/DEVELOPMENT.md#the-hsa-runtime)
+- gfx1250 clusters support split barriers and take their dimensions from the code object, HIP launches and graphs,
+  or extended HSA dispatch packets. HIP and HSA launches can prefetch strided regions into L2 on Ampere and later.
+  [Cluster translation](docs/ARCHITECTURE.md#5-ptx) · [Launch behavior](docs/ARCHITECTURE.md#7-launch)
+- rocSPARSE descriptor factorizations support strided CSR batches and both 32-bit and 64-bit indices.
+  [rocSPARSE tests](docs/DEVELOPMENT.md#rocsparse)
 - The staged rocSHMEM wrapper supports Triton symmetric memory across local PyTorch ranks. The tests
   exercise two processes on one NVIDIA GPU. [Triton rocSHMEM](docs/DEVELOPMENT.md#stage-rocshmem-device-libraries-for-triton)
 - hipFile can use cuFile for direct GPU file I/O on a supported GPUDirect Storage path. hipFile can fall back

@@ -7,6 +7,7 @@
 // The C functions' arguments, as HSA's headers declare them.
 #![allow(clippy::too_many_arguments)]
 
+mod ais;
 mod batch;
 mod compat;
 mod entry;
@@ -17,6 +18,8 @@ mod hip;
 mod info;
 mod isa;
 mod memory;
+mod metadata;
+mod pc_sampling;
 mod queue;
 mod runtime;
 mod signal;
@@ -25,12 +28,14 @@ mod system;
 
 /// Every implementation, as `library_entry_points!` calls them, and the entry wrappers.
 mod imp {
+    pub use crate::ais::*;
     #[allow(unused_imports)]
     pub use crate::entry::{FromC, call, unimplemented};
     pub use crate::exec::*;
     pub use crate::ext::*;
     pub use crate::info::*;
     pub use crate::memory::*;
+    pub use crate::pc_sampling::*;
     pub use crate::queue::*;
     pub use crate::signal::*;
     pub use crate::signal_ops::*;

@@ -3,6 +3,7 @@
 use super::conv::per_thread;
 use crate::imp::ctx::{self, cu, tri};
 use crate::kernel::{self, Args, Function, Loaded, Program, dim};
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::sync::{Arc, Mutex};
 use zlocm_hip_sys::*;
@@ -14,10 +15,16 @@ fn function<'a>(f: hipFunction_t) -> Result<&'a Function, hipError_t> {
 
 /// The kernel of a `hipFunction_t`, loaded on the current device.
 fn module_kernel(f: hipFunction_t) -> Result<Arc<Loaded>, hipError_t> {
+    module_kernel_with_cluster(f, None)
+}
+
+fn module_kernel_with_cluster(f: hipFunction_t, cluster: Option<[u32; 3]>) -> Result<Arc<Loaded>, hipError_t> {
     let function = function(f)?;
     match crate::callback::targets() {
-        Some(targets) => crate::callback::module_kernel_calling(&function.program()?, &function.name, &targets),
-        None => function.load(),
+        Some(targets) => {
+            crate::callback::module_kernel_calling(&function.program()?, &function.name, &targets, cluster)
+        }
+        None => function.program()?.load_with_cluster(&function.name, cluster),
     }
 }
 
@@ -162,6 +169,25 @@ pub unsafe fn hipModuleLaunchKernel(
 /// it is CLR's, not the packet processor's).
 pub const DISPATCH_PACKET: u32 = 1 << 31;
 
+#[derive(Clone, Copy)]
+struct AqlPacket {
+    extra: *mut *mut c_void,
+    bytes: [u8; zlocm_ptx::PACKET_BYTES],
+}
+
+thread_local! {
+    static AQL_PACKET: Cell<Option<AqlPacket>> = const { Cell::new(None) };
+}
+
+/// Keeps the ordinary AQL packet available through the public HIP launch and its tracing wrappers.
+struct AqlPacketScope(Option<AqlPacket>);
+
+impl Drop for AqlPacketScope {
+    fn drop(&mut self) {
+        AQL_PACKET.set(self.0);
+    }
+}
+
 pub unsafe fn hipExtModuleLaunchKernel(
     f: hipFunction_t,
     globalWorkSizeX: u32,
@@ -198,9 +224,73 @@ pub unsafe fn hipExtModuleLaunchKernel(
     }
     let Ok(shared) = c_uint::try_from(sharedMemBytes) else { return hipErrorInvalidValue };
     let block = dim(local[0], local[1], local[2]);
+    let packet =
+        if flags & DISPATCH_PACKET != 0 { AQL_PACKET.get().filter(|packet| packet.extra == extra) } else { None };
     with_events(startEvent, stopEvent, hStream, || {
-        kernel::launch_global(&l, global, block, shared, hStream as _, Args::new(kernelParams, extra))
+        kernel::launch_global(
+            &l,
+            global,
+            block,
+            shared,
+            hStream as _,
+            Args::new(kernelParams, extra),
+            packet.as_ref().map(|packet| &packet.bytes),
+        )
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_aql(
+    f: hipFunction_t,
+    global: [u32; 3],
+    mut block: [u32; 3],
+    cluster: Option<[u32; 3]>,
+    packet: &[u8; zlocm_ptx::PACKET_BYTES],
+    shared: u32,
+    stream: hipStream_t,
+    extra: *mut *mut c_void,
+    start: hipEvent_t,
+    stop: hipEvent_t,
+    prefetch: Option<&crate::prefetch::Config>,
+) -> hipError_t {
+    if cluster.is_none() && prefetch.is_none() {
+        let _scope = AqlPacketScope(AQL_PACKET.replace(Some(AqlPacket { extra, bytes: *packet })));
+        let [gx, gy, gz] = global;
+        let [bx, by, bz] = block;
+        // SAFETY: the AQL bridge's caller supplies these live HIP launch arguments and events.
+        return unsafe {
+            crate::hipExtModuleLaunchKernel(
+                f,
+                gx,
+                gy,
+                gz,
+                bx,
+                by,
+                bz,
+                shared as usize,
+                stream,
+                std::ptr::null_mut(),
+                extra,
+                start,
+                stop,
+                DISPATCH_PACKET,
+            )
+        };
+    }
+    if ctx::profile().family != zlocm_isa::Family::Gfx12 {
+        return hipErrorNotSupported;
+    }
+    if cluster.is_none() {
+        for (local, global) in block.iter_mut().zip(global) {
+            *local = (*local).min(global);
+        }
+    }
+    let loaded = tri!(module_kernel_with_cluster(f, cluster));
+    let [x, y, z] = block;
+    let sizes = kernel::Sizes::global(global, dim(x, y, z));
+    let mut launch = tri!(kernel::prepare_sized(&loaded, sizes, shared, Args::Extra(extra), 0));
+    launch.aql_packet(packet);
+    with_events(start, stop, stream, || launch.launch_with_prefetch(stream.cast(), false, prefetch))
 }
 
 /// The same as `hipExtModuleLaunchKernel`.
@@ -855,16 +945,23 @@ pub unsafe fn hipLaunchKernel_spt(
     unsafe { hipLaunchKernel(function_address, numBlocks, dimBlocks, args, sharedMemBytes, per_thread(stream).cast()) }
 }
 
-/// How CLR's `hipLaunchKernelExC` and `hipDrvLaunchKernelEx` take launch attributes: without any, a plain launch;
-/// the first cooperative one that is set makes a cooperative launch; any other list (only unset cooperative
-/// attributes, or other attributes, which CLR logs as not supported) is `hipErrorInvalidConfiguration`.
+#[derive(Default)]
+struct LaunchAttributes {
+    cooperative: bool,
+    cluster: Option<[u32; 3]>,
+    prefetch: Option<crate::prefetch::Config>,
+    packed_args: bool,
+}
+
+/// Reads the attributes shared by the two extended launch APIs.
 fn attribute_launch(
     attrs: *const hipLaunchAttribute,
     n: c_uint,
-    cluster: Option<[u32; 3]>,
-) -> Result<bool, hipError_t> {
+    check_cluster_on_read: bool,
+    driver_stream: Option<hipStream_t>,
+) -> Result<LaunchAttributes, hipError_t> {
     if n == 0 {
-        return Ok(false);
+        return Ok(LaunchAttributes::default());
     }
     if attrs.is_null() {
         return Err(hipErrorInvalidValue);
@@ -873,25 +970,62 @@ fn attribute_launch(
     let attrs = unsafe { std::slice::from_raw_parts(attrs, n as usize) };
     // ROCm 7.14's hipLaunchAttributeClusterDimension stores three unsigned dimensions in the union.
     const CLUSTER_DIMENSION: hipLaunchAttributeID = 4;
-    for a in attrs.iter().filter(|a| a.id == CLUSTER_DIMENSION) {
-        // SAFETY: this attribute's value starts with its three initialized u32 dimensions.
-        let requested = unsafe { *(&raw const a.__bindgen_anon_1).cast::<[u32; 3]>() };
-        if cluster != Some(requested) {
-            return Err(1054); // hipErrorInvalidClusterSize
+    // ROCm 7.2.4 looks for an enabled cooperative attribute and otherwise reports invalid configuration.
+    let prefetch = attrs.iter().any(|a| a.id == crate::prefetch::LAUNCH_ATTRIBUTE);
+    let extended = prefetch || attrs.iter().any(|a| a.id == CLUSTER_DIMENSION);
+    let capturing = if let Some(stream) = driver_stream.filter(|_| prefetch) {
+        let d = ctx::bind()?;
+        let mut s = hipStreamCaptureStatusNone;
+        // SAFETY: CUDA reports a status to this live out-pointer for the driver's launch stream.
+        ctx::check(unsafe { (d.cuStreamIsCapturing)(stream.cast(), &mut s) })?;
+        (s == hipStreamCaptureStatusActive).then_some(stream)
+    } else {
+        None
+    };
+    let mut cluster = None;
+    let mut prefetch = None;
+    for a in attrs {
+        match a.id {
+            CLUSTER_DIMENSION => {
+                // SAFETY: this attribute's value starts with its three initialized u32 dimensions.
+                let requested = unsafe { *(&raw const a.__bindgen_anon_1).cast::<[u32; 3]>() };
+                if (check_cluster_on_read || capturing.is_some()) && requested.contains(&0) {
+                    return Err(hipErrorInvalidConfiguration);
+                }
+                cluster = Some(requested);
+            }
+            hipLaunchAttributeCooperative => {
+                // SAFETY: this attribute uses the union's cooperative int.
+                if capturing.is_none() && unsafe { *(&raw const a.__bindgen_anon_1).cast::<c_int>() } != 0 {
+                    // CLR immediately uses the ordinary cooperative API, which reads the kernel's own geometry.
+                    return Ok(LaunchAttributes { cooperative: true, ..Default::default() });
+                }
+            }
+            crate::prefetch::LAUNCH_ATTRIBUTE => {
+                // SAFETY: the caller initialized this prefetch attribute's pointer.
+                let pointer = unsafe { crate::prefetch::pointer(a) };
+                if pointer.is_null() {
+                    return Err(hipErrorInvalidValue);
+                }
+                if let Some(stream) = capturing {
+                    super::capture::invalidate(&[stream as usize]);
+                    return Err(hipErrorStreamCaptureUnsupported);
+                }
+                // SAFETY: the caller provides the configuration selected by this launch attribute.
+                prefetch = Some(unsafe { crate::prefetch::config(pointer) }?);
+            }
+            id => {
+                crate::entry::warn_once(&format!("launch attribute {id} not supported"));
+                if extended {
+                    return Err(hipErrorInvalidValue);
+                }
+            }
         }
     }
-    if attrs.iter().all(|a| a.id == CLUSTER_DIMENSION) {
-        return Ok(false);
+    if !extended || cluster.is_some_and(|shape| shape.contains(&0)) {
+        return Err(hipErrorInvalidConfiguration);
     }
-    // SAFETY: the value of a cooperative attribute is its int.
-    let set = |a: &hipLaunchAttribute| unsafe { *(&raw const a.__bindgen_anon_1).cast::<c_int>() } != 0;
-    if attrs.iter().any(|a| a.id == hipLaunchAttributeCooperative && set(a)) {
-        return Ok(true);
-    }
-    for a in attrs.iter().filter(|a| a.id != hipLaunchAttributeCooperative) {
-        crate::entry::warn_once(&format!("launch attribute {} not supported (as in AMD's runtime)", a.id));
-    }
-    Err(hipErrorInvalidConfiguration)
+    Ok(LaunchAttributes { cooperative: false, cluster, prefetch, packed_args: true })
 }
 
 pub unsafe fn hipLaunchKernelExC(
@@ -903,35 +1037,51 @@ pub unsafe fn hipLaunchKernelExC(
         return hipErrorInvalidDeviceFunction;
     }
     let Some(c) = config else { return hipErrorInvalidConfiguration };
-    let l = tri!(kernel::loaded(fPtr));
-    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs, l.kernel.cluster_dims));
+    let attributes = tri!(attribute_launch(c.attrs, c.numAttrs, true, None));
+    let (program, name) = tri!(kernel::kernel_of(fPtr));
+    let l = tri!(program.load_with_cluster(&name, attributes.cluster));
     let shared = c.dynamicSmemBytes as u32;
-    if cooperative {
+    if attributes.cooperative {
         launch_cooperative(&l, c.gridDim, c.blockDim, shared, c.stream, Args::Pointers(args), None)
     } else {
-        kernel::launch(&l, c.gridDim, c.blockDim, shared, c.stream as _, Args::Pointers(args))
+        kernel::launch_configured(
+            &l,
+            c.gridDim,
+            c.blockDim,
+            shared,
+            c.stream as _,
+            Args::Pointers(args),
+            attributes.prefetch.as_ref(),
+        )
     }
 }
 
-/// As CLR's: the kernel's parameters come from `params` only (`extra` is not read).
+/// The extended non-cooperative path accepts either a parameter array or a packed argument buffer.
 pub unsafe fn hipDrvLaunchKernelEx(
     config: Option<&HIP_LAUNCH_CONFIG>,
     f: hipFunction_t,
     params: *mut *mut c_void,
-    _extra: *mut *mut c_void,
+    extra: *mut *mut c_void,
 ) -> hipError_t {
     if f.is_null() {
         return hipErrorInvalidResourceHandle;
     }
     let Some(c) = config else { return hipErrorInvalidValue };
     let (grid, block) = (dim(c.gridDimX, c.gridDimY, c.gridDimZ), dim(c.blockDimX, c.blockDimY, c.blockDimZ));
-    let l = tri!(module_kernel(f));
-    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs, l.kernel.cluster_dims));
-    let args = Args::Pointers(params);
-    if cooperative {
-        launch_cooperative(&l, grid, block, c.sharedMemBytes, c.hStream, args, None)
+    let attributes = tri!(attribute_launch(c.attrs, c.numAttrs, false, Some(c.hStream)));
+    let l = tri!(module_kernel_with_cluster(f, attributes.cluster));
+    if attributes.cooperative {
+        launch_cooperative(&l, grid, block, c.sharedMemBytes, c.hStream, Args::Pointers(params), None)
     } else {
-        kernel::launch(&l, grid, block, c.sharedMemBytes, c.hStream as _, args)
+        let args = if attributes.packed_args {
+            if !params.is_null() && !extra.is_null() {
+                return hipErrorInvalidValue;
+            }
+            Args::new(params, extra)
+        } else {
+            Args::Pointers(params)
+        };
+        kernel::launch_configured(&l, grid, block, c.sharedMemBytes, c.hStream as _, args, attributes.prefetch.as_ref())
     }
 }
 

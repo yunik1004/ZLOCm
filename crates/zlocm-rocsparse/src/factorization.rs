@@ -5,6 +5,7 @@ use crate::core::*;
 use crate::descr::{Handle, MatInfo, SpMat};
 use crate::entry::Out;
 use crate::precond::{self, BOOST, Boost, Fact};
+use crate::trm::{self, Idx};
 use std::ffi::c_void;
 use zlocm_kernels::args;
 use zlocm_rocsparse_sys::rocsparse_datatype_::*;
@@ -39,6 +40,8 @@ struct Pattern {
     nnz: i64,
     row: *mut c_void,
     col: *mut c_void,
+    offsets: Idx,
+    indices: Idx,
     base: rocsparse_index_base,
     bsr: bool,
     block_dir: rocsparse_direction,
@@ -176,23 +179,28 @@ impl Descriptor {
             return memset(h.stream, data, if by_position { 0xff } else { 0 }, pattern.batch_count * bytes);
         }
         let family = self.family.analysis().fam(pattern.bsr);
+        let wide = pattern.indices == Idx::I64;
         for batch in 0..pattern.batch_count {
             let out = data.cast::<u8>().wrapping_add(batch * bytes).cast::<c_void>();
             let pivot = if pattern.rows > 0 {
                 let index = if pattern.batch_stride == 0 { 0 } else { batch };
-                Some(crate::trm::pivot(h, &mut self.infos[index], family, false)?.ptr())
+                Some(trm::pivot(h, &mut self.infos[index], family, wide)?.ptr())
             } else {
                 None
             };
             if h.device_scalars() {
                 let position = i32::from(by_position);
-                unsafe {
-                    h.launch(&crate::kernels::prec, "sparse_factor_output", 1, &args![pivot.unwrap(), position, out])?
-                };
+                let kernel = if wide { "sparse_factor_output_i64" } else { "sparse_factor_output_i32" };
+                unsafe { h.launch(&crate::kernels::prec, kernel, 1, &args![pivot.unwrap(), position, out])? };
             } else {
                 let (kind, index) = if let Some(pivot) = pivot {
-                    let values = download(h.stream, pivot, 3)?;
-                    singularity(values[0], values[1], values[2])
+                    if wide {
+                        let v = download(h.stream, pivot.cast::<i64>(), 3)?;
+                        singularity(v[0], v[1], v[2], i64::MAX)
+                    } else {
+                        let v = download(h.stream, pivot, 3)?;
+                        singularity(v[0].into(), v[1].into(), v[2].into(), i32::MAX.into())
+                    }
                 } else {
                     (0, -1)
                 };
@@ -207,13 +215,13 @@ impl Descriptor {
     }
 }
 
-fn singularity(exact: i32, near: i32, symbolic: i32) -> (u32, i64) {
-    if symbolic <= exact && symbolic <= near && symbolic != i32::MAX {
-        (1, i64::from(symbolic))
-    } else if exact <= near && exact != i32::MAX {
-        (2, i64::from(exact))
-    } else if near != i32::MAX {
-        (3, i64::from(near))
+fn singularity(exact: i64, near: i64, symbolic: i64, none: i64) -> (u32, i64) {
+    if symbolic <= exact && symbolic <= near && symbolic != none {
+        (1, symbolic)
+    } else if exact <= near && exact != none {
+        (2, exact)
+    } else if near != none {
+        (3, near)
     } else {
         (0, -1)
     }
@@ -221,12 +229,12 @@ fn singularity(exact: i32, near: i32, symbolic: i32) -> (u32, i64) {
 
 fn supported(family: Family, matrix: &SpMat) -> Result {
     use rocsparse_format_::{rocsparse_format_bsr, rocsparse_format_csr};
-    use rocsparse_indextype_::rocsparse_indextype_i32;
     ensure!(
         matrix.format == rocsparse_format_csr || (matrix.format == rocsparse_format_bsr && family != Family::Ldlt),
         NOT_IMPLEMENTED
     );
-    ensure!(matrix.row_type == rocsparse_indextype_i32 && matrix.col_type == rocsparse_indextype_i32, NOT_IMPLEMENTED);
+    let offsets = Idx::of(matrix.row_type)?;
+    Idx::of(matrix.col_type)?;
     let element_size = match matrix.data_type {
         rocsparse_datatype_f32_r => 4,
         rocsparse_datatype_f64_r | rocsparse_datatype_f32_c => 8,
@@ -234,10 +242,14 @@ fn supported(family: Family, matrix: &SpMat) -> Result {
         _ => return Err(NOT_IMPLEMENTED),
     };
     ensure!(matrix.rows == matrix.cols, INVALID_SIZE);
-    ensure!(matrix.rows < i32::MAX.into() && matrix.nnz <= i32::MAX.into(), NOT_IMPLEMENTED);
+    ensure!(matrix.rows < i32::MAX.into(), NOT_IMPLEMENTED);
+    if offsets == Idx::I32 {
+        ensure!(matrix.nnz <= i64::from(i32::MAX) - i64::from(matrix.base), INVALID_SIZE);
+    }
     let dim = if matrix.format == rocsparse_format_bsr { matrix.block_dim } else { 1 };
     ensure!((1..=i32::MAX.into()).contains(&dim), INVALID_SIZE);
     let values = matrix.nnz.checked_mul(dim).and_then(|n| n.checked_mul(dim)).ok_or(INVALID_SIZE)?;
+    values.checked_mul(element_size).ok_or(INVALID_SIZE)?;
     if family == Family::Ldlt {
         let real_size =
             if matches!(matrix.data_type, rocsparse_datatype_f64_r | rocsparse_datatype_f64_c) { 8 } else { 4 };
@@ -283,22 +295,35 @@ unsafe fn execute<T: Scalar>(
 ) -> Result {
     let fact = descriptor.family.analysis();
     let family = fact.fam(pattern.bsr);
+    let pat = trm::Pattern {
+        m: pattern.rows,
+        nnz: pattern.nnz,
+        ptr: pattern.row,
+        ind: pattern.col,
+        i: pattern.offsets,
+        j: pattern.indices,
+        base: pattern.base.into(),
+    };
+    let wide = pat.j == Idx::I64;
+    let width = pat.j.size();
     if stage == ANALYSIS {
         let mut first = MatInfo::default();
-        unsafe { precond::factor_matrix(h, &mut first, fact, matrix, matrix.val.cast::<T>(), Some(FORCE), temp) }?;
-        let original = crate::trm::pivot(h, &mut first, family, false)?.ptr();
+        unsafe { precond::factor_matrix(h, &mut first, fact, matrix, pat, matrix.val.cast::<T>(), Some(FORCE), temp) }?;
+        let original = trm::pivot(h, &mut first, family, wide)?.mem.as_ptr::<u8>();
         // The legacy kernels retain two minima. The third slot keeps the symbolic minimum for subsequent runs.
-        unsafe { copy(h.stream, original.add(2).cast(), original.cast(), 4) }?;
+        unsafe { copy(h.stream, original.add(2 * width).cast(), original.cast(), width) }?;
         let mut infos = Vec::new();
         infos.try_reserve_exact(pattern.value_batches()).map_err(|_| MEMORY_ERROR)?;
         infos.push(first);
         for _ in 1..pattern.value_batches() {
             let mut next = infos[0].clone();
             next.clear(&crate::trm::pivot_key(family));
-            let pivot = crate::trm::pivot(h, &mut next, family, false)?.ptr();
-            copy(h.stream, pivot.cast(), original.cast(), 3 * size_of::<i32>())?;
+            let pivot = trm::pivot(h, &mut next, family, wide)?.ptr();
+            copy(h.stream, pivot.cast(), original.cast(), 3 * width)?;
             infos.push(next);
         }
+        // rocSPARSE's analysis stage has completed when it returns to the caller.
+        sync(h.stream)?;
         descriptor.infos = infos;
         return Ok(());
     }
@@ -306,17 +331,17 @@ unsafe fn execute<T: Scalar>(
     let diagonal_bytes = matrix.rows as usize * size_of::<T::Real>();
     let diagonal = descriptor.diagonal.cast::<u8>();
     for (batch, info) in descriptor.infos.iter_mut().enumerate() {
-        let pivot = crate::trm::pivot(h, info, family, false)?.ptr();
+        let pivot = trm::pivot(h, info, family, wide)?.mem.as_ptr::<u8>();
         unsafe {
-            copy(h.stream, pivot.cast(), pivot.add(2).cast(), 4)?;
-            copy(h.stream, pivot.add(1).cast(), pivot.add(2).cast(), 4)?;
+            copy(h.stream, pivot.cast(), pivot.add(2 * width).cast(), width)?;
+            copy(h.stream, pivot.add(width).cast(), pivot.add(2 * width).cast(), width)?;
         }
         let values = matrix.val.cast::<T>().wrapping_add(batch * pattern.batch_stride);
         if descriptor.family == Family::Ldlt {
             let dst = diagonal.wrapping_add(batch * diagonal_bytes).cast();
-            unsafe { precond::ldlt_csr(h, info, matrix, values, dst, info.ic0_tol, temp) }?;
+            unsafe { precond::ldlt_csr(h, info, &pat, values, dst, info.ic0_tol, temp) }?;
         } else {
-            unsafe { precond::factor_matrix(h, info, fact, matrix, values, None, temp) }?;
+            unsafe { precond::factor_matrix(h, info, fact, matrix, pat, values, None, temp) }?;
         }
     }
     if descriptor.family == Family::Ldlt && pattern.batch_stride == 0 {
@@ -355,6 +380,8 @@ unsafe fn run(
         nnz: matrix.nnz,
         row: matrix.row,
         col: matrix.col,
+        offsets: Idx::of(matrix.row_type)?,
+        indices: Idx::of(matrix.col_type)?,
         base: matrix.base,
         bsr: matrix.format == rocsparse_format_::rocsparse_format_bsr,
         block_dim: matrix.block_dim,

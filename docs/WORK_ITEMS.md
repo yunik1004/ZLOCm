@@ -60,22 +60,67 @@ GPU checks covered HIP execution contexts, managed globals and batch memory, HSA
 batch normalization, hipFFTW's 18 new planners, solver calls and sparse matrix operations. The HIP chunk profiler
 reported CUDA timestamps, launch arguments and copy addresses for submitted operations and graph replays. RCCL's one-rank
 reduction passed memcheck with device and immediate scalars. rocSPARSE's descriptor-based incomplete Cholesky,
-LU and LDLT factorizations passed strided CSR batch tests with independent pivots. The Cholesky path
-also passed block-size-two BSR tests in both block orders.
+LU and LDLT passed strided CSR batch tests with independent pivots. The CSR tests covered mixed-width index
+arrays. Cholesky and LU passed BSR tests with 64-bit indices in both block orders.
 
 With the Kineto plugin, PyTorch traced GPU kernels and a device-to-host copy alongside its CPU and HIP API
 events, including when its first CUDA allocation happened inside the profiling context.
 Two PyTorch ranks on one A6000 each verified the 243 words received from the peer via a Triton rocSHMEM
-kernel. A fixed gfx1250 cluster launch exchanged 256 words between logical workgroups while preserving
-separate LDS regions. Compute Sanitizer reported zero errors for both tests.
+kernel. Fixed and launch-selected gfx1250 cluster tests exchanged 256 words per launch and varied all three
+dimensions. The cooperative test ran 16 workgroups with 320 KiB of LDS each, checked residency on a CU-masked
+stream, and verified three graph replays after the module was unloaded. Multicast and tensor DMA loads preserved
+non-receiving workgroups' LDS. In 24 clustered launches, register multicast also preserved excluded workgroups'
+VGPRs. Nested functions read each workgroup's LDS and synchronized two cluster barrier
+generations. Named and workgroup barriers signaled and waited independently in each workgroup. Separate wide graph
+executables replayed captured parameter snapshots after the source executable was destroyed. Compute Sanitizer
+reported zero errors.
 
 HSA batch copy swapped GPU buffers, resolved device pointer slots and signaled a memory word after a
-masked wait. A second process mapped an HSA fabric allocation and wrote back to the parent's GPU memory.
-Compute Sanitizer reported zero errors. Linux marked 2 MiB of reserved host SVM pages reclaimable
-after the dependency signal cleared.
+masked wait. With both POSIX descriptors and CUDA IMEX, a second process imported a GPU allocation after
+the exporter released its last explicit handle. It read the parent's data and wrote back through the shared
+allocation. Both tests checked the read-only mapping permissions. A GPU wrote to a pageable SVM reservation
+before HSA moved its pages back to the CPU and marked them reclaimable. Compute Sanitizer reported zero errors.
+
+HIP batch waits held device streams for both unsigned widths. The maximum 256-operation batch completed in
+stream order. Atomic stream writes added and subtracted on device and coherent host allocations. Compute
+Sanitizer reported zero errors.
+
+AIS wrote and read a GPU buffer using its compatibility path and reported a short read at EOF. With
+compatibility disabled, the local NVMe file returned an unsupported-storage status and zero bytes.
+NVIDIA's native tool also rejected direct I/O on that file.
+
+HSA exported a GPU memory pool allocation as a Linux DMA-BUF. The kernel recognized the descriptor and kept
+it open after the HSA allocation was freed. The reported byte offset identified the requested subrange.
+
+The extended HSA packet test exchanged peer data with 2×1, 2×2, and 16×1 clusters and checked that an unsatisfied
+dependency held the queue before launch. Kernels read the original ordinary and extended AQL packet headers
+through their dispatch pointers, including in launches with metadata prefetch. Ordinary AQL workgroups
+published data between split barrier operations. The test covered partial groups, called functions, and
+LDS backed by both shared and device memory.
+
+Counted HSA handles shared a ring, doorbell, index counters, and CUDA stream. Work submitted before release
+still completed. The least-used selection and shutdown cleanup passed under Compute Sanitizer.
+
+Nsight traced both L2 prefetch policies on the target kernel's CUDA stream, including on a CU-masked stream and
+after device reset. The gfx1250 fixture checked the user kernel's output and capture behavior. Compute Sanitizer
+reported zero memory errors.
+
+The HSA metadata fixture traced prefetches from absolute addresses and kernarg pointers ahead of standard
+and extended dispatches. Reusing the ring slot without metadata launched only the user kernel.
 
 The RCCL ABI exposes 45 HIP launch tokens. All resolved to registered vendor kernels. A direct launch
 through the AllGather token copied 273 bytes with aligned and unaligned offsets under memcheck.
+Two vendor RCCL ranks on one A6000 created device communicators, registered symmetric windows, and
+verified the GPU write from each peer. The vendor allocated the LLA2A resource requested by the test.
+NCCL 2.32.7 registered a symmetric window and resolved its peer pointer. The test verified a GPU write
+through that pointer at byte offset 64. NCCL 2.27.5 passed the world-team fallback and a GPU AllReduce.
+Compute Sanitizer reported zero memory errors.
+
+HSA software PC sampling recorded AMD instruction addresses and logical wave state from gfx950 and gfx1250
+AQL dispatches. It reported all eight workgroups in both gfx1250 cluster layouts. Queue mask tests measured
+disjoint physical SM sets and CUDA stream priorities. `HSA_CU_MASK` also limited default and named HIP streams
+and graph replay to the allowed SMs. AMD SMI's PCIe replay, recovery, and NAK counts matched NVML, which also
+verified the ECC InfoROM checksum.
 
 The standalone ROCProfiler bridge recorded two PyTorch kernels and a 512-byte device-to-host copy
 in the native `rocprofv3` database. Perfetto parsed the same activities from the automatic HIP trace.
@@ -91,9 +136,9 @@ in the native `rocprofv3` database. Perfetto parsed the same activities from the
 
 ## Verification
 
-Before the ROCm 7.14.1 changes, the workspace run passed 2,845 tests, including the ABI export and Compute
-Sanitizer suites. The `torch_rocblas` assertion depended on the tuner selecting a rocBLAS solution. The corrected
-test passed in isolation, bringing the application total to 35 of 35. [Reproduce the checks](DEVELOPMENT.md#tests)
+The ROCm image suite passed all 35 tests in one run, including the application workloads and library consumers.
+The ABI export and host install and restore checks passed in the same workspace run.
+[Reproduce the checks](DEVELOPMENT.md#tests)
 
 The ROCm 7.14.1 changes passed format, Clippy, export, and host install and restore checks. Targeted
 Compute Sanitizer checks reported zero errors for HIP execution contexts and managed globals, HSA
@@ -111,4 +156,4 @@ rose by 360,448 bytes after warm-up. [Benchmark commands](DEVELOPMENT.md#runtime
 
 - AMD arithmetic bits, undocumented layouts and performance need `gfx950` and `gfx1250` hardware captures.
 - The MI455X XCC count and PCI device ID need authoritative specifications or device queries.
-- Multi-rank RCCL and inter-device topology checks need multiple GPUs.
+- RCCL's inter-device transports and topology checks need multiple GPUs.

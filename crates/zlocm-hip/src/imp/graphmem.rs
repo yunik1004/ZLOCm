@@ -13,7 +13,7 @@
 //! memory and its high watermark). Until memory backs it the address is mapped to one placeholder block per device,
 //! so CUDA takes it for device memory when copies are made (a copy captured on an unmapped address is a host copy).
 
-use super::ctx::{self, tri};
+use super::ctx::{self, cu, tri};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -354,26 +354,62 @@ pub(crate) fn marker(d: &Driver, node: hipGraphNode_t) -> Option<(bool, *const R
 
 /// `hipGraphMemAllocNodeGetParams`: CLR's node parameters, its address set.
 pub(crate) fn alloc_params(d: &Driver, node: hipGraphNode_t, out: *mut hipMemAllocNodeParams) -> hipError_t {
-    match marker(d, node) {
-        // SAFETY: a record its node keeps alive; the caller's buffer.
-        Some((true, rec)) if !out.is_null() => unsafe {
-            out.write((*rec).params);
-            hipSuccess
-        },
-        _ => hipErrorInvalidValue,
+    if out.is_null() {
+        return hipErrorInvalidValue;
     }
+    if let Some((true, rec)) = marker(d, node) {
+        // SAFETY: the memory node keeps the record alive and the caller supplies the output buffer.
+        unsafe { out.write((*rec).params) };
+        return hipSuccess;
+    }
+    let mut kind = 0;
+    // SAFETY: CUDA writes the type of the supplied graph node.
+    cu!((d.cuGraphNodeGetType)(node.cast(), &mut kind));
+    if kind as hipGraphNodeType != hipGraphNodeTypeMemAlloc {
+        return hipErrorInvalidValue;
+    }
+    // SAFETY: every field accepts zero before CUDA fills the descriptor.
+    let mut native: zlocm_cuda::MemAllocNodeParams = unsafe { std::mem::zeroed() };
+    cu!((d.cuGraphMemAllocNodeGetParams)(node.cast(), &mut native));
+    let params = hipMemAllocNodeParams {
+        poolProps: hipMemPoolProps {
+            allocType: native.pool.alloc_type as hipMemAllocationType,
+            handleTypes: native.pool.handle_types as hipMemAllocationHandleType,
+            location: hipMemLocation {
+                type_: native.pool.location.kind as hipMemLocationType,
+                id: native.pool.location.id,
+            },
+            win32SecurityAttributes: native.pool.win32_security_attributes,
+            maxSize: native.pool.max_size,
+            ..Default::default()
+        },
+        accessDescs: native.access.cast(),
+        accessDescCount: native.access_count,
+        bytesize: native.bytes,
+        dptr: native.address as *mut c_void,
+    };
+    // SAFETY: the caller supplies the output buffer.
+    unsafe { out.write(params) };
+    hipSuccess
 }
 
 /// `hipGraphMemFreeNodeGetParams`: the address freed, written where `out` points.
 pub(crate) fn free_params(d: &Driver, node: hipGraphNode_t, out: *mut c_void) -> hipError_t {
-    match marker(d, node) {
-        // SAFETY: as in `alloc_params`.
-        Some((false, rec)) if !out.is_null() => unsafe {
-            out.cast::<u64>().write((*rec).va);
-            hipSuccess
-        },
-        _ => hipErrorInvalidValue,
+    if out.is_null() {
+        return hipErrorInvalidValue;
     }
+    if let Some((false, rec)) = marker(d, node) {
+        // SAFETY: the memory node keeps the record alive and the caller supplies the output word.
+        unsafe { out.cast::<u64>().write((*rec).va) };
+        return hipSuccess;
+    }
+    let mut kind = 0;
+    cu!((d.cuGraphNodeGetType)(node.cast(), &mut kind));
+    if kind as hipGraphNodeType != hipGraphNodeTypeMemFree {
+        return hipErrorInvalidValue;
+    }
+    cu!((d.cuGraphMemFreeNodeGetParams)(node.cast(), out.cast()));
+    hipSuccess
 }
 
 pub(crate) fn graph_destroyed(graph: hipGraph_t) {

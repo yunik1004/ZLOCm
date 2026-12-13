@@ -1,8 +1,8 @@
 //! Graphs, as CUDA graphs: graphs, nodes and executable graphs are CUDA's handles, and node types, instantiation
 //! flags and results, update results, user-object flags and kernel node attributes have CUDA's numbers. Kernel
 //! nodes run the kernel's translation with the parameters a launch would have; memcpy and memset nodes take
-//! CUDA's descriptors. CUDA copies kernel parameters when it takes a node's, so the HIP parameters of kernel and
-//! memcpy nodes are kept to be read back.
+//! CUDA's descriptors. Kernel nodes read back the HIP arguments copied by CUDA and keep metadata that is not
+//! represented in its parameters, including the requested cluster dimensions.
 
 use super::conv::{dptr, hip_ptr, per_thread};
 use super::copy::parms_3d;
@@ -11,14 +11,25 @@ use super::graph_resources;
 use crate::kernel::{self, Args, Prepared, Program};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use zlocm_cuda::{CUgraphNode, ExecUpdateResultInfo, InstantiateParams, KernelNodeParams, MemsetNodeParams};
+use zlocm_cuda::{
+    CUgraph, CUgraphNode, Driver, ExecUpdateResultInfo, InstantiateParams, KernelNodeParams, MemsetNodeParams,
+};
 use zlocm_hip_sys::*;
+use zlocm_loader::kernel::Kernel;
 
-/// HIP parameters of a node, as given.
-#[derive(Clone, Copy)]
+#[path = "graph_workspace.rs"]
+mod workspace;
+
+pub(crate) fn remember_wide_launch(d: &Driver, prepared: &Prepared) -> Result<(), hipError_t> {
+    workspace::remember(d, prepared)
+}
+
+/// HIP state associated with a node.
+#[derive(Clone)]
 enum Saved {
-    Kernel(hipKernelNodeParams),
+    Kernel(KernelSource),
     Memcpy(hipMemcpy3DParms),
 }
 
@@ -27,12 +38,17 @@ unsafe impl Send for Saved {}
 
 static SAVED: Mutex<Option<HashMap<usize, Saved>>> = Mutex::new(None);
 
-fn save(node: hipGraphNode_t, s: Saved) {
+fn save_metadata(node: hipGraphNode_t, s: Saved) {
     SAVED.lock().unwrap().get_or_insert_with(HashMap::new).insert(node as usize, s);
 }
 
+fn save(node: hipGraphNode_t, s: Saved) {
+    save_metadata(node, s);
+    RETURNED_ARGS.lock().unwrap().remove(&(node as usize));
+}
+
 fn saved(node: hipGraphNode_t) -> Option<Saved> {
-    SAVED.lock().unwrap().as_ref()?.get(&(node as usize)).copied()
+    SAVED.lock().unwrap().as_ref()?.get(&(node as usize)).cloned()
 }
 
 /// Drops what was saved of `nodes`: they are gone, or their parameters were set another way.
@@ -42,9 +58,56 @@ fn forget(nodes: &[CUgraphNode]) {
             m.remove(&(*node as usize));
         }
     }
-    let mut pointers = ARG_POINTERS.lock().unwrap();
+    let mut pointers = RETURNED_ARGS.lock().unwrap();
     for node in nodes {
         pointers.remove(&(*node as usize));
+    }
+}
+
+// ROCm 7.14 adds this ID to both the launch and graph attribute APIs. Its value begins with three u32s.
+const CLUSTER_DIMENSION: hipLaunchAttributeID = 4;
+const UNIT_CLUSTER: [u32; 3] = [1; 3];
+static NEXT_KERNEL_NODE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A HIP kernel and its requested parameters that cannot be recovered from the CUDA function and launch.
+#[derive(Clone)]
+struct KernelSource {
+    /// The graph itself owns the program, including its variants.
+    program: Weak<Program>,
+    kernel: Arc<Kernel>,
+    func: usize,
+    shared: u32,
+    cluster: [u32; 3],
+    wide: bool,
+    cooperative: bool,
+    /// Packed argument bytes to return in the same ABI form, if supplied as extra.
+    extra: Option<Arc<[u8]>>,
+    /// Identifies corresponding kernels even when their handles in a cloned graph differ.
+    id: u64,
+}
+
+impl KernelSource {
+    fn get(node: hipGraphNode_t) -> Option<Self> {
+        match saved(node)? {
+            Saved::Kernel(source) => Some(source),
+            Saved::Memcpy(_) => None,
+        }
+    }
+
+    fn prepare(&self, sizes: kernel::Sizes, args: Args) -> Result<KernelNode, hipError_t> {
+        if [sizes.grid.x, sizes.grid.y, sizes.grid.z]
+            .into_iter()
+            .zip(self.cluster)
+            .any(|(grid, cluster)| cluster == 0 || grid % cluster != 0)
+        {
+            return Err(hipErrorInvalidConfiguration);
+        }
+        let program = self.program.upgrade().ok_or(hipErrorInvalidResourceHandle)?;
+        // CLR records the graph attribute separately. The fixed size, if any, takes effect at launch.
+        let effective = self.kernel.cluster_dims.unwrap_or(self.cluster);
+        let loaded = program.load_with_cluster(&self.kernel.name, (effective != UNIT_CLUSTER).then_some(effective))?;
+        let prepared = kernel::prepare_sized(&loaded, sizes, self.shared, args, 0)?;
+        Ok(KernelNode { prepared, params: [std::ptr::null_mut(); 5], scratch: 0 })
     }
 }
 
@@ -52,34 +115,82 @@ fn forget(nodes: &[CUgraphNode]) {
 struct KernelNode {
     prepared: Prepared,
     /// Pointers into `prepared`, set by `cuda` once it no longer moves.
-    params: [*mut c_void; 4],
+    params: [*mut c_void; 5],
+    scratch: u64,
 }
 
 impl KernelNode {
-    fn new(p: &hipKernelNodeParams) -> Result<KernelNode, hipError_t> {
+    fn new(
+        p: &hipKernelNodeParams,
+        cluster: [u32; 3],
+        id: u64,
+        cooperative: bool,
+    ) -> Result<(Self, KernelSource), hipError_t> {
         // The function is a host stub, or (as HIP also takes) a module function handle.
-        let l = kernel::loaded(p.func)?;
+        let (program, name) = kernel::kernel_of(p.func)?;
         let args = Args::new(p.kernelParams, p.extra);
-        let prepared = kernel::prepare(&l, p.gridDim, p.blockDim, p.sharedMemBytes, args, 0)?;
-        Ok(KernelNode { prepared, params: [std::ptr::null_mut(); 4] })
+        let extra = match args.extra_buffer()? {
+            Some((buf, size)) if id != 0 => {
+                if size > isize::MAX as usize || (buf.is_null() && size != 0) {
+                    return Err(hipErrorInvalidValue);
+                }
+                // SAFETY: HIP receives a readable packed buffer of this length from the caller.
+                let bytes = if size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(buf, size) } };
+                Some(Arc::from(bytes))
+            }
+            _ => None,
+        };
+        let mut source = KernelSource {
+            program: Arc::downgrade(&program),
+            kernel: program.kernels.get(&name).ok_or(hipErrorNotFound)?.clone(),
+            func: p.func as usize,
+            shared: p.sharedMemBytes,
+            cluster,
+            wide: false,
+            cooperative,
+            extra,
+            id,
+        };
+        let node = source.prepare(kernel::Sizes::whole(p.gridDim, p.blockDim), args)?;
+        source.wide = node.prepared.cluster_bytes != 0;
+        Ok((node, source))
     }
 
-    fn cuda(&mut self) -> KernelNodeParams {
-        self.params = self.prepared.params();
-        let p = &self.prepared;
-        KernelNodeParams {
-            func: p.func,
-            grid_dim_x: p.grid.x,
-            grid_dim_y: p.grid.y,
-            grid_dim_z: p.grid.z,
-            block_dim_x: p.threads,
-            block_dim_y: 1,
-            block_dim_z: 1,
-            shared_mem_bytes: p.lds,
-            kernel_params: self.params.as_mut_ptr(),
-            extra: std::ptr::null_mut(),
+    fn cuda(&mut self, d: &Driver) -> Result<KernelNodeParams, hipError_t> {
+        self.params[..4].copy_from_slice(&self.prepared.params());
+        if let Some((slot, _)) = self.prepared.graph_cluster_layout() {
+            workspace::remember(d, &self.prepared)?;
+            self.params[slot] = (&raw mut self.scratch).cast();
         }
+        Ok(self.prepared.node_params(self.params.as_mut_ptr()))
     }
+}
+
+fn set_cooperative(d: &Driver, node: CUgraphNode, enabled: bool) -> Result<(), hipError_t> {
+    let mut value = hipLaunchAttributeValue::default();
+    value.cooperative = c_int::from(enabled);
+    // SAFETY: the HIP and CUDA cooperative attributes have the same type and number.
+    ctx::check(unsafe {
+        (d.cuGraphKernelNodeSetAttribute)(node, hipLaunchAttributeCooperative as c_int, (&raw const value).cast())
+    })
+}
+
+fn set_cluster_params(
+    d: &Driver,
+    node: hipGraphNode_t,
+    params: &KernelNodeParams,
+    before: bool,
+    after: bool,
+) -> Result<(), hipError_t> {
+    if before != after {
+        set_cooperative(d, node.cast(), after)?;
+    }
+    // SAFETY: live source node and parameters which CUDA copies in this call.
+    let status = ctx::check(unsafe { (d.cuGraphKernelNodeSetParams)(node.cast(), params) });
+    if status.is_err() && before != after {
+        let _ = set_cooperative(d, node.cast(), before);
+    }
+    status
 }
 
 fn memset_params(p: &hipMemsetParams) -> MemsetNodeParams {
@@ -117,42 +228,81 @@ pub unsafe fn hipGraphCreate(pGraph: Option<&mut hipGraph_t>, flags: c_uint) -> 
     hipSuccess
 }
 
+pub(super) fn graph_nodes(d: &zlocm_cuda::Driver, graph: hipGraph_t) -> Result<Vec<CUgraphNode>, hipError_t> {
+    let mut n = 0;
+    // SAFETY: CUDA writes the count and then the nodes belonging to this graph.
+    ctx::check(unsafe { (d.cuGraphGetNodes)(graph.cast(), std::ptr::null_mut(), &mut n) })?;
+    let mut nodes = vec![std::ptr::null_mut(); n];
+    if n > 0 {
+        ctx::check(unsafe { (d.cuGraphGetNodes)(graph.cast(), nodes.as_mut_ptr(), &mut n) })?;
+    }
+    nodes.truncate(n);
+    Ok(nodes)
+}
+
+fn embedded_graph(d: &Driver, node: CUgraphNode) -> Option<CUgraph> {
+    let mut kind = 0;
+    let mut child = std::ptr::null_mut();
+    // SAFETY: CUDA inspects the live node and writes its type and, for a child node, its embedded graph.
+    unsafe {
+        ((d.cuGraphNodeGetType)(node, &mut kind) == 0
+            && kind == hipGraphNodeTypeGraph as c_int
+            && (d.cuGraphChildGraphNodeGetGraph)(node, &mut child) == 0)
+            .then_some(child)
+    }
+}
+
+fn graph_tree_nodes(d: &Driver, graph: hipGraph_t) -> Result<Vec<CUgraphNode>, hipError_t> {
+    let mut nodes = graph_nodes(d, graph)?;
+    let mut index = 0;
+    while let Some(node) = nodes.get(index).copied() {
+        index += 1;
+        if let Some(child) = embedded_graph(d, node) {
+            nodes.extend(graph_nodes(d, child.cast())?);
+        }
+    }
+    Ok(nodes)
+}
+
+fn copy_metadata(d: &Driver, original: hipGraph_t, copy: hipGraph_t) {
+    let mut pending = vec![(original, copy)];
+    while let Some((src, dst)) = pending.pop() {
+        for node in graph_nodes(d, src).unwrap_or_default() {
+            let data = saved(node.cast());
+            let child = embedded_graph(d, node);
+            if data.is_none() && child.is_none() {
+                continue;
+            }
+            let mut target = std::ptr::null_mut();
+            // SAFETY: the source node and its corresponding clone are still live.
+            if unsafe { (d.cuGraphNodeFindInClone)(&mut target, node, dst.cast()) } == 0 {
+                if let Some(data) = data {
+                    save(target.cast(), data);
+                }
+                if let Some((from, to)) = child.zip(embedded_graph(d, target)) {
+                    pending.push((from.cast(), to.cast()));
+                }
+            }
+        }
+    }
+}
+
 pub unsafe fn hipGraphDestroy(graph: hipGraph_t) -> hipError_t {
     let d = tri!(ctx::bind());
     // Its nodes' HIP parameters go with it (CUDA may reuse the nodes' addresses).
-    let mut n = 0;
-    cu!((d.cuGraphGetNodes)(graph.cast(), std::ptr::null_mut(), &mut n));
-    let mut nodes = vec![std::ptr::null_mut(); n];
-    // CUDA refuses a buffer for no nodes.
-    if n > 0 {
-        cu!((d.cuGraphGetNodes)(graph.cast(), nodes.as_mut_ptr(), &mut n));
-    }
+    let nodes = tri!(graph_tree_nodes(d, graph));
     cu!((d.cuGraphDestroy)(graph.cast()));
-    forget(&nodes[..n]);
+    forget(&nodes);
     super::graphmem::graph_destroyed(graph);
     hipSuccess
 }
 
 pub unsafe fn hipGraphClone(pGraphClone: *mut hipGraph_t, originalGraph: hipGraph_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    // Read the source nodes before creating a clone. An empty graph needs only the count query.
-    let mut n = 0;
-    cu!((d.cuGraphGetNodes)(originalGraph.cast(), std::ptr::null_mut(), &mut n));
-    let mut nodes = vec![std::ptr::null_mut(); n];
-    if n > 0 {
-        cu!((d.cuGraphGetNodes)(originalGraph.cast(), nodes.as_mut_ptr(), &mut n));
-    }
     cu!((d.cuGraphClone)(pGraphClone.cast(), originalGraph.cast()));
-    super::graphmem::graph_cloned(originalGraph, unsafe { *pGraphClone });
-    // Kernel and memcpy nodes of the clone have the originals' HIP parameters.
-    for &node in &nodes[..n] {
-        if let Some(s) = saved(node.cast()) {
-            let mut copy = std::ptr::null_mut();
-            if unsafe { (d.cuGraphNodeFindInClone)(&mut copy, node, (*pGraphClone).cast()) } == 0 {
-                save(copy.cast(), s);
-            }
-        }
-    }
+    let copy = unsafe { *pGraphClone };
+    super::graphmem::graph_cloned(originalGraph, copy);
+    copy_metadata(d, originalGraph, copy);
     hipSuccess
 }
 
@@ -164,62 +314,68 @@ pub unsafe fn hipGraphAddKernelNode(
     pNodeParams: Option<&hipKernelNodeParams>,
 ) -> hipError_t {
     let Some(p) = pNodeParams else { return hipErrorInvalidValue };
-    let mut k = tri!(KernelNode::new(p));
+    let id = NEXT_KERNEL_NODE_ID.fetch_add(1, Ordering::Relaxed);
+    let (mut k, source) = tri!(KernelNode::new(p, UNIT_CLUSTER, id, false));
     let d = tri!(ctx::bind());
     let hold = tri!(graph_resources::retain(d, graph.cast(), k.prepared.owner()));
-    let c = k.cuda();
+    let c = tri!(k.cuda(d));
     cu!((d.cuGraphAddKernelNode)(pGraphNode.cast(), graph.cast(), pDependencies.cast(), numDependencies, &c));
+    if source.wide
+        && let Err(status) = set_cooperative(d, unsafe { *pGraphNode }.cast(), true)
+    {
+        // SAFETY: the node was just made and has no dependents.
+        unsafe {
+            (d.cuGraphDestroyNode)((*pGraphNode).cast());
+            *pGraphNode = std::ptr::null_mut();
+        }
+        return status;
+    }
     hold.commit();
-    save(unsafe { *pGraphNode }, Saved::Kernel(*p));
+    save(unsafe { *pGraphNode }, Saved::Kernel(source));
     hipSuccess
 }
 
-/// The parameters given for the node; for a node HIP did not make (a captured launch), those of the launch, as
-/// CLR's captured node keeps them: its function (host stub or function handle), sizes and explicit arguments.
+/// Reads the HIP function, sizes and explicit arguments of a node or captured launch.
 pub unsafe fn hipGraphKernelNodeGetParams(
     node: hipGraphNode_t,
     pNodeParams: Option<&mut hipKernelNodeParams>,
 ) -> hipError_t {
     let Some(pNodeParams) = pNodeParams else { return hipErrorInvalidValue };
-    if let Some(Saved::Kernel(p)) = saved(node) {
-        *pNodeParams = p;
-        return hipSuccess;
-    }
     let d = tri!(ctx::bind());
     // SAFETY: CUDA fills the struct; zero is a valid value of every field.
     let mut c: KernelNodeParams = unsafe { std::mem::zeroed() };
     cu!((d.cuGraphKernelNodeGetParams)(node.cast(), &mut c));
-    let (func, kernel) = kernel::handle_of(c.func).map_or((std::ptr::null(), None), |(f, k)| (f, Some(k)));
+    let source = KernelSource::get(node);
+    let (func, kernel) = source
+        .as_ref()
+        .map(|s| (s.func as *const c_void, s.kernel.clone()))
+        .or_else(|| kernel::handle_of(c.func))
+        .map_or((std::ptr::null(), None), |(f, k)| (f, Some(k)));
     // The explicit arguments in CUDA's copy of the translation's kernarg bytes (its first parameter), which lives
     // as long as the node's parameters (as CLR's node keeps its copies).
-    let mut kernel_params = std::ptr::null_mut();
+    let (mut kernel_params, mut extra) = (std::ptr::null_mut(), std::ptr::null_mut());
     let mut grid = dim3 { x: c.grid_dim_x, y: c.grid_dim_y, z: c.grid_dim_z };
     let mut block = dim3 { x: c.block_dim_x, y: c.block_dim_y, z: c.block_dim_z };
     let mut shared = c.shared_mem_bytes;
     if let (Some(k), false) = (kernel, c.kernel_params.is_null()) {
-        // SAFETY: CUDA's parameter list starts with the kernarg bytes and the dispatch packet, whose workgroup size,
-        // grid size in work-items and LDS bytes are the launch's (the CUDA block is the translation's).
-        let (kernarg, packet) = unsafe { (*c.kernel_params as *mut u8, *c.kernel_params.add(1) as *const u8) };
-        let u16_at = |o: usize| unsafe { packet.add(o).cast::<u16>().read_unaligned() } as u32;
-        let u32_at = |o: usize| unsafe { packet.add(o).cast::<u32>().read_unaligned() };
-        block = dim3 { x: u16_at(4), y: u16_at(6), z: u16_at(8) };
-        grid = dim3 {
-            x: u32_at(12).div_ceil(block.x.max(1)),
-            y: u32_at(16).div_ceil(block.y.max(1)),
-            z: u32_at(20).div_ceil(block.z.max(1)),
-        };
-        shared = u32_at(28).saturating_sub(k.group_segment_fixed_size);
-        let args: Vec<usize> =
-            k.args.iter().filter(|a| !a.hidden()).map(|a| unsafe { kernarg.add(a.offset as usize) } as usize).collect();
-        let mut all = ARG_POINTERS.lock().unwrap();
-        let list = all.entry(node as usize).or_default();
-        *list = args;
-        // Addresses as pointers, which they have the layout of.
-        kernel_params = list.as_mut_ptr().cast();
+        // SAFETY: this is a known translation and CUDA owns its parameters until the node changes.
+        let (sizes, lds, args) = unsafe { kernel_node_args(&c, &k) };
+        block = sizes.block;
+        grid = sizes.grid;
+        shared = source.as_ref().map_or(lds.saturating_sub(k.group_segment_fixed_size), |s| s.shared);
+        let mut all = RETURNED_ARGS.lock().unwrap();
+        let view = all.entry(node as usize).or_default();
+        if let Some(bytes) = source.as_ref().and_then(|s| s.extra.as_deref()) {
+            extra = view.extra.get_or_insert_with(|| PackedArguments::new(bytes)).fields.as_mut_ptr().cast();
+        } else {
+            view.pointers.clear();
+            view.pointers.extend(args.into_iter().map(|arg| arg as usize));
+            kernel_params = view.pointers.as_mut_ptr().cast();
+        }
     }
     let p = hipKernelNodeParams {
         blockDim: block,
-        extra: std::ptr::null_mut(),
+        extra,
         func: func as *mut c_void,
         gridDim: grid,
         kernelParams: kernel_params,
@@ -229,8 +385,51 @@ pub unsafe fn hipGraphKernelNodeGetParams(
     hipSuccess
 }
 
-/// The lists of argument pointers handed out for kernel nodes HIP did not make, by node.
-static ARG_POINTERS: Mutex<std::collections::BTreeMap<usize, Vec<usize>>> =
+/// Reads the logical geometry and argument addresses from a translated kernel's CUDA-owned parameter list.
+unsafe fn kernel_node_args(c: &KernelNodeParams, k: &Kernel) -> (kernel::Sizes, u32, Vec<*mut c_void>) {
+    // SAFETY: a known translation's first two parameters are the kernarg bytes and its AQL dispatch packet.
+    let (kernarg, packet) = unsafe { (*c.kernel_params as *mut u8, *c.kernel_params.add(1) as *const u8) };
+    let u16_at = |o: usize| u16::from_le(unsafe { packet.add(o).cast::<u16>().read_unaligned() }) as u32;
+    let u32_at = |o: usize| u32::from_le(unsafe { packet.add(o).cast::<u32>().read_unaligned() });
+    let block = kernel::dim(u16_at(4), u16_at(6), u16_at(8));
+    let sizes = kernel::Sizes::global([u32_at(12), u32_at(16), u32_at(20)], block);
+    let args = k
+        .args
+        .iter()
+        .filter(|arg| !arg.hidden())
+        .map(|arg| unsafe { kernarg.add(arg.offset as usize).cast() })
+        .collect();
+    (sizes, u32_at(28), args)
+}
+
+#[derive(Default)]
+struct ReturnedArguments {
+    pointers: Vec<usize>,
+    extra: Option<Box<PackedArguments>>,
+}
+
+struct PackedArguments {
+    bytes: Box<[u8]>,
+    size: usize,
+    fields: [usize; 5],
+}
+
+impl PackedArguments {
+    fn new(bytes: &[u8]) -> Box<Self> {
+        let mut extra = Box::new(Self { bytes: bytes.into(), size: bytes.len(), fields: [0; 5] });
+        extra.fields = [
+            kernel::LAUNCH_PARAM_BUFFER_POINTER,
+            extra.bytes.as_mut_ptr() as usize,
+            kernel::LAUNCH_PARAM_BUFFER_SIZE,
+            (&raw mut extra.size) as usize,
+            kernel::LAUNCH_PARAM_END,
+        ];
+        extra
+    }
+}
+
+/// The argument pointer lists returned to callers, by node.
+static RETURNED_ARGS: Mutex<std::collections::BTreeMap<usize, ReturnedArguments>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 pub unsafe fn hipGraphKernelNodeSetParams(
@@ -238,38 +437,122 @@ pub unsafe fn hipGraphKernelNodeSetParams(
     pNodeParams: Option<&hipKernelNodeParams>,
 ) -> hipError_t {
     let Some(p) = pNodeParams else { return hipErrorInvalidValue };
-    let mut k = tri!(KernelNode::new(p));
+    let previous = KernelSource::get(node);
+    let (cluster, id, cooperative) = previous.as_ref().map_or_else(
+        || (UNIT_CLUSTER, NEXT_KERNEL_NODE_ID.fetch_add(1, Ordering::Relaxed), false),
+        |s| (s.cluster, s.id, s.cooperative),
+    );
+    let (mut k, source) = tri!(KernelNode::new(p, cluster, id, cooperative));
     let d = tri!(ctx::bind());
     // SAFETY: `node` is the caller's kernel graph node.
     let graph = tri!(unsafe { zlocm_cuda::containing_graph(d, node.cast()) }.transpose().map_err(ctx::hip));
     let hold = tri!(graph.map(|g| graph_resources::retain(d, g, k.prepared.owner())).transpose());
-    let c = k.cuda();
-    cu!((d.cuGraphKernelNodeSetParams)(node.cast(), &c));
+    let c = tri!(k.cuda(d));
+    let before = previous.as_ref().is_some_and(|s| s.wide || s.cooperative);
+    tri!(set_cluster_params(d, node, &c, before, source.wide || source.cooperative));
     if let Some(hold) = hold {
         hold.commit();
     } else {
         k.prepared.keep_legacy_graph();
     }
-    save(node, Saved::Kernel(*p));
+    save(node, Saved::Kernel(source));
     hipSuccess
 }
 
-type ExecOwners = Mutex<Vec<Arc<Program>>>;
-
-/// Each executable owns a separate list of replacement programs for direct node edits. CUDA holds the list as a
-/// user object, so old owners survive edits and the executable's queued work. The index only looks up that list.
-static EXEC_OWNERS: Mutex<Option<HashMap<usize, Weak<ExecOwners>>>> = Mutex::new(None);
-
-fn exec_owners(exec: hipGraphExec_t) -> Option<Arc<ExecOwners>> {
-    EXEC_OWNERS.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&(exec as usize))?.upgrade()
+struct ExecState {
+    owners: Mutex<Vec<Arc<Program>>>,
+    buffers: workspace::Buffers,
+    wide: AtomicBool,
+    /// Direct edits name nodes in the graph originally used to instantiate the executable.
+    originals: Arc<HashMap<usize, u64>>,
+    kernels: HashMap<usize, ExecKernel>,
 }
 
-fn register_exec(exec: hipGraphExec_t, owners: &Arc<ExecOwners>) {
-    EXEC_OWNERS
+struct ExecKernel {
+    /// An independent replacement graph can have several applicable nodes with distinct shapes.
+    cluster: Option<[u32; 3]>,
+    /// The corresponding node in the latest source graph, needed for the CU mask clone.
+    mirror: Option<usize>,
+}
+
+impl ExecState {
+    /// An executable keeps the attributes it was instantiated or updated with, independently of later graph edits.
+    fn snapshot(
+        d: &Driver,
+        graph: hipGraph_t,
+        previous: Option<&Self>,
+        buffers: workspace::Buffers,
+    ) -> Result<Arc<Self>, hipError_t> {
+        let mut kernels = HashMap::new();
+        if ctx::profile().family == zlocm_isa::Family::Gfx12 {
+            for node in graph_nodes(d, graph)? {
+                if let Some(source) = KernelSource::get(node.cast()) {
+                    kernels.insert(node as usize, (source.id, source.cluster));
+                    continue;
+                }
+                let mut kind = 0;
+                // SAFETY: node belongs to the graph being instantiated or updated.
+                ctx::check(unsafe { (d.cuGraphNodeGetType)(node, &mut kind) })?;
+                if kind == hipGraphNodeTypeKernel as c_int {
+                    kernels.insert(node as usize, (0, UNIT_CLUSTER));
+                }
+            }
+        }
+        let (originals, kernels) = if let Some(old) = previous {
+            (old.originals.clone(), old.updated_kernels(kernels))
+        } else {
+            let originals = Arc::new(kernels.iter().map(|(&node, &(id, _))| (node, id)).collect());
+            let kernels = kernels
+                .into_iter()
+                .map(|(node, (_, shape))| (node, ExecKernel { cluster: Some(shape), mirror: Some(node) }))
+                .collect();
+            (originals, kernels)
+        };
+        let wide = AtomicBool::new(!buffers.is_empty());
+        Ok(Arc::new(Self { owners: Mutex::default(), buffers, wide, originals, kernels }))
+    }
+
+    fn updated_kernels(&self, mut kernels: HashMap<usize, (u64, [u32; 3])>) -> HashMap<usize, ExecKernel> {
+        let by_id: HashMap<_, _> =
+            kernels.iter().filter(|&(_, &(id, _))| id != 0).map(|(&node, &(id, _))| (id, node)).collect();
+        let mut updated = HashMap::new();
+        for (&node, id) in self.originals.iter() {
+            let same = kernels.remove(&node).map(|(_, shape)| (node, shape));
+            let replacement = same.or_else(|| {
+                let mirror = *by_id.get(id)?;
+                kernels.remove(&mirror).map(|(_, shape)| (mirror, shape))
+            });
+            if let Some((mirror, shape)) = replacement {
+                updated.insert(node, ExecKernel { cluster: Some(shape), mirror: Some(mirror) });
+            }
+        }
+        // CUDA pairs independent replacement graphs by ordered edges and sinks, not by its node listing order.
+        // All unresolved pairs still have a known shape when every remaining candidate has that shape.
+        let mut remaining = kernels.into_iter();
+        let first = remaining.next();
+        let mirror = first.filter(|_| remaining.len() == 0).map(|(node, _)| node);
+        let shape =
+            first.map(|(_, (_, shape))| shape).filter(|shape| remaining.all(|(_, (_, candidate))| candidate == *shape));
+        for &node in self.originals.keys() {
+            updated.entry(node).or_insert(ExecKernel { cluster: shape, mirror });
+        }
+        updated
+    }
+}
+
+/// CUDA holds the state as a user object, so replacement programs survive edits and queued work.
+static EXEC_STATE: Mutex<Option<HashMap<usize, Weak<ExecState>>>> = Mutex::new(None);
+
+fn exec_state(exec: hipGraphExec_t) -> Option<Arc<ExecState>> {
+    EXEC_STATE.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&(exec as usize))?.upgrade()
+}
+
+fn register_exec(exec: hipGraphExec_t, state: &Arc<ExecState>) {
+    EXEC_STATE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_or_insert_with(HashMap::new)
-        .insert(exec as usize, Arc::downgrade(owners));
+        .insert(exec as usize, Arc::downgrade(state));
 }
 
 pub unsafe fn hipGraphExecKernelNodeSetParams(
@@ -278,16 +561,30 @@ pub unsafe fn hipGraphExecKernelNodeSetParams(
     pNodeParams: Option<&hipKernelNodeParams>,
 ) -> hipError_t {
     let Some(p) = pNodeParams else { return hipErrorInvalidValue };
-    let mut k = tri!(KernelNode::new(p));
+    let state = exec_state(hGraphExec);
+    let (cluster, mirror) = match state.as_ref().and_then(|s| s.kernels.get(&(node as usize))) {
+        Some(k) => {
+            let Some(cluster) = k.cluster else { return hipErrorNotSupported };
+            (cluster, k.mirror.map(|node| node as hipGraphNode_t))
+        }
+        None => (UNIT_CLUSTER, Some(node)),
+    };
+    let (mut k, _) = tri!(KernelNode::new(p, cluster, 0, false));
     let d = tri!(ctx::bind());
-    let c = k.cuda();
+    let scratch = state.as_ref().and_then(|s| s.kernels.get(&(node as usize))?.mirror.and_then(|n| s.buffers.get(&n)));
+    if (k.prepared.cluster_bytes != 0) != scratch.is_some() {
+        // CUDA's executable parameter setter cannot change the cooperative kernel attribute.
+        return hipErrorNotSupported;
+    }
+    k.scratch = scratch.map_or(0, |s| s.address);
+    let c = tri!(k.cuda(d));
     cu!((d.cuGraphExecKernelNodeSetParams)(hGraphExec.cast(), node.cast(), &c));
     if crate::profiler_ext::active() {
         crate::profiler_ext::update_kernel_node(hGraphExec, node.cast(), k.prepared.profile_hint());
     }
-    if let Some(owners) = exec_owners(hGraphExec) {
+    if let Some(state) = state {
         let owner = k.prepared.owner();
-        let mut list = owners.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut list = state.owners.lock().unwrap_or_else(PoisonError::into_inner);
         if !list.iter().any(|p| Arc::ptr_eq(p, &owner)) {
             list.push(owner);
         }
@@ -295,12 +592,42 @@ pub unsafe fn hipGraphExecKernelNodeSetParams(
         // An executable instantiated directly through CUDA has no user object that can own this program.
         k.prepared.keep_legacy_graph();
     }
-    // The private clone inherits the executable's owner list and needs only the CUDA parameters.
-    super::cumask::exec_changed(d, hGraphExec, node, |n| {
-        // SAFETY: `n` is the clone's corresponding kernel node and `c` refers to live parameters.
-        ctx::hip(unsafe { (d.cuGraphKernelNodeSetParams)(n.cast(), &c) })
-    });
+    if let Some(mirror) = mirror {
+        // A green executable uses private scratch. Its source copy keeps the placeholder and the program's owner.
+        k.scratch = 0;
+        let c = k.prepared.node_params(k.params.as_mut_ptr());
+        super::cumask::exec_changed(d, hGraphExec, mirror, |n| {
+            // SAFETY: `n` is the clone's corresponding kernel node and `c` refers to live parameters.
+            ctx::hip(unsafe { (d.cuGraphKernelNodeSetParams)(n.cast(), &c) })
+        });
+    } else {
+        super::cumask::exec_unmirrored(d, hGraphExec);
+    }
     hipSuccess
+}
+
+/// Specializes a new CUDA kernel using the existing node's logical packet and copied HIP arguments.
+fn prepare_cluster_attribute(
+    d: &zlocm_cuda::Driver,
+    node: hipGraphNode_t,
+    source: &mut KernelSource,
+    cluster: [u32; 3],
+) -> Result<Option<KernelNode>, hipError_t> {
+    if cluster == source.cluster {
+        return Ok(None);
+    }
+    // SAFETY: CUDA fills the struct and the argument list lives until the node's parameters change.
+    let mut c: KernelNodeParams = unsafe { std::mem::zeroed() };
+    ctx::check(unsafe { (d.cuGraphKernelNodeGetParams)(node.cast(), &mut c) })?;
+    if c.kernel_params.is_null() {
+        return Err(hipErrorInvalidValue);
+    }
+    // SAFETY: source describes this translated kernel node and CUDA's owned argument block.
+    let (sizes, _, mut args) = unsafe { kernel_node_args(&c, &source.kernel) };
+    source.cluster = cluster;
+    let updated = source.prepare(sizes, Args::Pointers(args.as_mut_ptr()))?;
+    source.wide = updated.prepared.cluster_bytes != 0;
+    Ok(Some(updated))
 }
 
 pub unsafe fn hipGraphKernelNodeGetAttribute(
@@ -308,6 +635,26 @@ pub unsafe fn hipGraphKernelNodeGetAttribute(
     attr: hipLaunchAttributeID,
     value: *mut hipLaunchAttributeValue,
 ) -> hipError_t {
+    if attr == hipLaunchAttributeCooperative
+        && let Some(source) = KernelSource::get(hNode)
+    {
+        if value.is_null() {
+            return hipErrorInvalidValue;
+        }
+        // SAFETY: the caller provided space for the cooperative member of the attribute union.
+        unsafe { value.cast::<c_int>().write(c_int::from(source.cooperative)) };
+        return hipSuccess;
+    }
+    if attr == CLUSTER_DIMENSION
+        && let Some(source) = KernelSource::get(hNode)
+    {
+        if value.is_null() {
+            return hipErrorInvalidValue;
+        }
+        // SAFETY: this HIP 7.14 attribute's union member is its three unsigned dimensions.
+        unsafe { value.cast::<[u32; 3]>().write(source.cluster) };
+        return hipSuccess;
+    }
     let d = tri!(ctx::bind());
     cu!((d.cuGraphKernelNodeGetAttribute)(hNode.cast(), attr as c_int, value.cast()));
     hipSuccess
@@ -319,13 +666,63 @@ pub unsafe fn hipGraphKernelNodeSetAttribute(
     value: *const hipLaunchAttributeValue,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
+    if attr == hipLaunchAttributeCooperative
+        && let Some(mut source) = KernelSource::get(hNode)
+    {
+        if value.is_null() {
+            return hipErrorInvalidValue;
+        }
+        // SAFETY: the attribute's active union member is the cooperative flag.
+        let requested = unsafe { value.cast::<c_int>().read() };
+        if !matches!(requested, 0 | 1) {
+            return hipErrorInvalidValue;
+        }
+        source.cooperative = requested != 0;
+        tri!(set_cooperative(d, hNode.cast(), source.wide || source.cooperative));
+        save_metadata(hNode, Saved::Kernel(source));
+        return hipSuccess;
+    }
+    if attr == CLUSTER_DIMENSION
+        && let Some(mut source) = KernelSource::get(hNode)
+    {
+        if value.is_null() {
+            return hipErrorInvalidValue;
+        }
+        // SAFETY: this HIP 7.14 attribute's union member is its three unsigned dimensions.
+        let cluster = unsafe { value.cast::<[u32; 3]>().read() };
+        let before = source.wide || source.cooperative;
+        if let Some(mut k) = tri!(prepare_cluster_attribute(d, hNode, &mut source, cluster)) {
+            let c = tri!(k.cuda(d));
+            tri!(set_cluster_params(d, hNode, &c, before, source.wide || source.cooperative));
+            save(hNode, Saved::Kernel(source));
+        }
+        return hipSuccess;
+    }
     cu!((d.cuGraphKernelNodeSetAttribute)(hNode.cast(), attr as c_int, value.cast()));
     hipSuccess
 }
 
 pub unsafe fn hipGraphKernelNodeCopyAttributes(hSrc: hipGraphNode_t, hDst: hipGraphNode_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphKernelNodeCopyAttributes)(hDst.cast(), hSrc.cast()));
+    match (KernelSource::get(hSrc), KernelSource::get(hDst)) {
+        (Some(src), Some(mut dst)) => {
+            let changed = tri!(prepare_cluster_attribute(d, hDst, &mut dst, src.cluster));
+            cu!((d.cuGraphKernelNodeCopyAttributes)(hDst.cast(), hSrc.cast()));
+            dst.cooperative = src.cooperative;
+            if let Some(mut k) = changed {
+                let c = tri!(k.cuda(d));
+                tri!(set_cluster_params(d, hDst, &c, src.wide || src.cooperative, dst.wide || dst.cooperative));
+                save(hDst, Saved::Kernel(dst));
+            } else {
+                if (src.wide || src.cooperative) != (dst.wide || dst.cooperative) {
+                    tri!(set_cooperative(d, hDst.cast(), dst.wide || dst.cooperative));
+                }
+                save_metadata(hDst, Saved::Kernel(dst));
+            }
+        }
+        (Some(s), None) | (None, Some(s)) if s.cluster != UNIT_CLUSTER => return hipErrorNotSupported,
+        _ => cu!((d.cuGraphKernelNodeCopyAttributes)(hDst.cast(), hSrc.cast())),
+    }
     hipSuccess
 }
 
@@ -761,6 +1158,9 @@ pub unsafe fn hipGraphAddChildGraphNode(
         numDependencies,
         childGraph.cast()
     ));
+    if let Some(copy) = embedded_graph(d, unsafe { *pGraphNode }.cast()) {
+        copy_metadata(d, childGraph, copy.cast());
+    }
     super::graphmem::graph_nested(graph, childGraph);
     hipSuccess
 }
@@ -777,7 +1177,21 @@ pub unsafe fn hipGraphExecChildGraphNodeSetParams(
     childGraph: hipGraph_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphExecChildGraphNodeSetParams)(hGraphExec.cast(), node.cast(), childGraph.cast()));
+    let plan = tri!(workspace::Plan::find(d, childGraph.cast()));
+    let wide = !plan.is_empty();
+    let copy = if wide {
+        let buffers = tri!(plan.buffers(d, false));
+        let copy = tri!(plan.patched_clone(d, &buffers));
+        tri!(graph_resources::retain(d, copy.graph as CUgraph, buffers)).commit();
+        Some(copy)
+    } else {
+        None
+    };
+    let replacement = copy.as_ref().map_or(childGraph.cast(), |g| g.graph as CUgraph);
+    cu!((d.cuGraphExecChildGraphNodeSetParams)(hGraphExec.cast(), node.cast(), replacement));
+    if wide && let Some(state) = exec_state(hGraphExec) {
+        state.wide.store(true, Ordering::Release);
+    }
     super::graphmem::exec_nested(hGraphExec, childGraph);
     super::cumask::exec_child_changed(d, hGraphExec, node, childGraph);
     hipSuccess
@@ -1172,8 +1586,12 @@ pub unsafe fn hipGraphRemoveDependencies(
 
 pub unsafe fn hipGraphDestroyNode(node: hipGraphNode_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    let mut nodes = vec![node.cast()];
+    if let Some(child) = embedded_graph(d, node.cast()) {
+        nodes.extend(tri!(graph_tree_nodes(d, child.cast())));
+    }
     cu!((d.cuGraphDestroyNode)(node.cast()));
-    forget(&[node.cast()]);
+    forget(&nodes);
     hipSuccess
 }
 
@@ -1213,7 +1631,10 @@ pub unsafe fn hipGraphNodeSetEnabled(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphNodeSetEnabled)(hGraphExec.cast(), hNode.cast(), isEnabled));
-    super::cumask::exec_enabled(d, hGraphExec, hNode, isEnabled != 0);
+    let mirror = exec_state(hGraphExec)
+        .and_then(|s| s.kernels.get(&(hNode as usize))?.mirror)
+        .map_or(hNode, |n| n as hipGraphNode_t);
+    super::cumask::exec_enabled(d, hGraphExec, mirror, isEnabled != 0);
     hipSuccess
 }
 
@@ -1335,26 +1756,25 @@ unsafe fn profile_kernel_node(d: &zlocm_cuda::Driver, node: CUgraphNode) -> Opti
         }
         c
     };
-    let (_, k) = kernel::handle_of(c.func)?;
+    let k = KernelSource::get(node.cast())
+        .map(|source| source.kernel)
+        .or_else(|| kernel::handle_of(c.func).map(|(_, k)| k))?;
     if c.kernel_params.is_null() {
         return None;
     }
     // SAFETY: only a known translated kernel gets here. Its first two parameters are the used kernarg and packet.
-    let (args, packet) = unsafe { (*c.kernel_params as *const u8, *c.kernel_params.add(1) as *const u8) };
+    let (sizes, _, args) = unsafe { kernel_node_args(&c, &k) };
     let mut packed = Vec::new();
-    for a in k.args.iter().filter(|a| !a.hidden()) {
+    for (a, arg) in k.args.iter().filter(|a| !a.hidden()).zip(args) {
         packed.extend_from_slice(&a.size.to_ne_bytes());
         // SAFETY: metadata describes the parameter bytes CUDA copied from the translated launch.
-        packed.extend_from_slice(unsafe { std::slice::from_raw_parts(args.add(a.offset as usize), a.size as usize) });
+        packed.extend_from_slice(unsafe { std::slice::from_raw_parts(arg.cast(), a.size as usize) });
     }
-    let block = std::array::from_fn::<_, 3, _>(|i| {
-        // SAFETY: the dispatch packet holds the three original HIP block dimensions as u16.
-        u32::from(unsafe { packet.add(4 + 2 * i).cast::<u16>().read_unaligned() })
-    });
+    let (g, b) = (sizes.grid, sizes.block);
     Some(Hint {
         name: std::ffi::CString::new(k.name.as_str()).ok(),
         args: (!packed.is_empty()).then(|| packed.into_boxed_slice()),
-        dims: Some([c.grid_dim_x, c.grid_dim_y, c.grid_dim_z, block[0], block[1], block[2]]),
+        dims: Some([g.x, g.y, g.z, b.x, b.y, b.z]),
         ..Default::default()
     })
 }
@@ -1367,17 +1787,35 @@ pub unsafe fn hipGraphInstantiateWithFlags(
     let Some(pGraphExec) = pGraphExec else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     tri!(super::graphmem::may_instantiate(graph));
-    let owners = Arc::<ExecOwners>::default();
+    let plan = tri!(workspace::Plan::find(d, graph.cast()));
+    let state = tri!(ExecState::snapshot(d, graph, None, tri!(plan.buffers(d, true))));
     // Only the executable and its internal clones inherit this reference.
-    let _hold = tri!(graph_resources::retain(d, graph.cast(), owners.clone()));
+    let _hold = tri!(graph_resources::retain(d, graph.cast(), state.clone()));
     // CUDA's auto-free flag is for its own memory nodes; zlocm's are host nodes.
     let cuda_flags = flags & !(hipGraphInstantiateFlagAutoFreeOnLaunch as c_ulonglong);
-    cu!((d.cuGraphInstantiateWithFlags)(std::ptr::from_mut(pGraphExec).cast(), graph.cast(), cuda_flags));
-    register_exec(*pGraphExec, &owners);
+    let mut exec = std::ptr::null_mut();
+    cu!((d.cuGraphInstantiateWithFlags)(&mut exec, graph.cast(), cuda_flags));
+    tri!(finish_wide_instantiation(d, exec, &plan, &state));
+    *pGraphExec = exec.cast();
+    register_exec(*pGraphExec, &state);
     super::graphmem::instantiated(*pGraphExec, graph, flags);
     super::cumask::exec_instantiated(d, *pGraphExec, graph, cuda_flags);
     profile_graph(d, *pGraphExec, graph);
     hipSuccess
+}
+
+fn finish_wide_instantiation(
+    d: &Driver,
+    exec: zlocm_cuda::CUgraphExec,
+    plan: &workspace::Plan,
+    state: &ExecState,
+) -> Result<(), hipError_t> {
+    let status = plan.patch_exec(d, exec, &state.buffers);
+    if status.is_err() {
+        // SAFETY: this candidate has not been published to the caller.
+        unsafe { (d.cuGraphExecDestroy)(exec) };
+    }
+    status
 }
 
 pub unsafe fn hipGraphInstantiateWithParams(
@@ -1385,29 +1823,39 @@ pub unsafe fn hipGraphInstantiateWithParams(
     graph: hipGraph_t,
     instantiateParams: *mut hipGraphInstantiateParams,
 ) -> hipError_t {
-    let Some(p) = (unsafe { instantiateParams.as_mut() }) else { return hipErrorInvalidValue };
+    let (Some(p), Some(pGraphExec)) = (unsafe { (instantiateParams.as_mut(), pGraphExec.as_mut()) }) else {
+        return hipErrorInvalidValue;
+    };
     let d = tri!(ctx::bind());
     tri!(super::graphmem::may_instantiate(graph));
-    let owners = Arc::<ExecOwners>::default();
-    let hold = graph_resources::retain(d, graph.cast(), owners.clone());
+    let plan = tri!(workspace::Plan::find(d, graph.cast()));
+    let buffers = tri!(plan.buffers(d, true));
+    let state = tri!(ExecState::snapshot(d, graph, None, buffers));
+    let hold = graph_resources::retain(d, graph.cast(), state.clone());
     let mut c = InstantiateParams {
         flags: p.flags & !(hipGraphInstantiateFlagAutoFreeOnLaunch as u64),
         upload_stream: p.uploadStream.cast(),
         err_node_out: std::ptr::null_mut(),
         result_out: hipGraphInstantiateError as c_int,
     };
+    let mut exec = std::ptr::null_mut();
     let status = match &hold {
         // SAFETY: the caller's graph and executable output, and the CUDA parameter block above.
-        Ok(_) => ctx::hip(unsafe { (d.cuGraphInstantiateWithParams)(pGraphExec.cast(), graph.cast(), &mut c) }),
+        Ok(_) => ctx::hip(unsafe { (d.cuGraphInstantiateWithParams)(&mut exec, graph.cast(), &mut c) }),
         Err(e) => *e,
     };
     p.errNode_out = c.err_node_out.cast();
     p.result_out = c.result_out as hipGraphInstantiateResult;
     if status == hipSuccess {
-        register_exec(unsafe { *pGraphExec }, &owners);
-        super::graphmem::instantiated(unsafe { *pGraphExec }, graph, p.flags);
-        super::cumask::exec_instantiated(d, unsafe { *pGraphExec }, graph, c.flags);
-        profile_graph(d, unsafe { *pGraphExec }, graph);
+        if let Err(error) = finish_wide_instantiation(d, exec, &plan, &state) {
+            p.result_out = hipGraphInstantiateError;
+            return error;
+        }
+        *pGraphExec = exec.cast();
+        register_exec(*pGraphExec, &state);
+        super::graphmem::instantiated(*pGraphExec, graph, p.flags);
+        super::cumask::exec_instantiated(d, *pGraphExec, graph, c.flags);
+        profile_graph(d, *pGraphExec, graph);
     }
     status
 }
@@ -1427,8 +1875,13 @@ pub unsafe fn hipGraphExecUpdate(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     // CUDA keeps the old references for pending launches and takes this new list for subsequent edits.
-    let owners = Arc::<ExecOwners>::default();
-    let hold = graph_resources::retain(d, hGraph.cast(), owners.clone());
+    let old = exec_state(hGraphExec);
+    let plan = tri!(workspace::Plan::find(d, hGraph.cast()));
+    let buffers = tri!(plan.buffers(d, true));
+    let copy = if plan.is_empty() { None } else { Some(tri!(plan.patched_clone(d, &buffers))) };
+    let replacement = copy.as_ref().map_or(hGraph.cast(), |g| g.graph as CUgraph);
+    let state = tri!(ExecState::snapshot(d, hGraph, old.as_deref(), buffers));
+    let hold = graph_resources::retain(d, replacement, state.clone());
     let mut info = ExecUpdateResultInfo {
         result: hipGraphExecUpdateError as c_int,
         error_node: std::ptr::null_mut(),
@@ -1436,17 +1889,22 @@ pub unsafe fn hipGraphExecUpdate(
     };
     let status = match &hold {
         // SAFETY: the caller's graph handles and writable result information.
-        Ok(_) => ctx::hip(unsafe { (d.cuGraphExecUpdate_v2)(hGraphExec.cast(), hGraph.cast(), &mut info) }),
+        Ok(_) => ctx::hip(unsafe { (d.cuGraphExecUpdate_v2)(hGraphExec.cast(), replacement, &mut info) }),
         Err(e) => *e,
     };
     if !hErrorNode_out.is_null() {
-        unsafe { hErrorNode_out.write(info.error_node.cast()) };
+        let node = if copy.is_some() {
+            workspace::original_node(d, hGraph.cast(), replacement, info.error_node).unwrap_or(std::ptr::null_mut())
+        } else {
+            info.error_node
+        };
+        unsafe { hErrorNode_out.write(node.cast()) };
     }
     if !updateResult_out.is_null() {
         unsafe { updateResult_out.write(info.result as hipGraphExecUpdateResult) };
     }
     if status == hipSuccess {
-        register_exec(hGraphExec, &owners);
+        register_exec(hGraphExec, &state);
         super::graphmem::updated(hGraphExec, hGraph);
         super::cumask::exec_instantiated(d, hGraphExec, hGraph, 0);
         profile_graph(d, hGraphExec, hGraph);
@@ -1460,10 +1918,45 @@ pub unsafe fn hipGraphExecDestroy(graphExec: hipGraphExec_t) -> hipError_t {
     super::graphmem::exec_destroyed(graphExec);
     cu!((d.cuGraphExecDestroy)(graphExec.cast()));
     crate::profiler_ext::forget_graph(graphExec);
-    if let Some(execs) = EXEC_OWNERS.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+    if let Some(execs) = EXEC_STATE.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
         execs.remove(&(graphExec as usize));
     }
     hipSuccess
+}
+
+fn capture_wide_exec(
+    d: &Driver,
+    exec: hipGraphExec_t,
+    stream: zlocm_cuda::CUstream,
+    state: &ExecState,
+) -> Result<(), hipError_t> {
+    let copy = super::cumask::capture_source(d, exec)?;
+    let (mut status, mut graph, mut deps, mut count) = (0, std::ptr::null_mut(), std::ptr::null(), 0);
+    // SAFETY: CUDA returns the capture graph and its current dependency list for the given stream.
+    ctx::check(unsafe {
+        (d.cuStreamGetCaptureInfo_v2)(stream, &mut status, std::ptr::null_mut(), &mut graph, &mut deps, &mut count)
+    })?;
+    if status != hipStreamCaptureStatusActive {
+        return Err(hipErrorStreamCaptureInvalidated);
+    }
+    // Direct executable edits can introduce programs absent from the original graph's user objects.
+    let owners = state.owners.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let child = copy.graph as CUgraph;
+    let _hold = (!owners.is_empty()).then(|| graph_resources::retain(d, child, owners)).transpose()?;
+    let mut node = std::ptr::null_mut();
+    // SAFETY: the dependencies are the capture's active frontier and CUDA clones the child before returning.
+    ctx::check(unsafe { (d.cuGraphAddChildGraphNode)(&mut node, graph, deps, count, child) })?;
+    // SAFETY: the newly added node belongs to this capture and now represents its preceding operations.
+    let updated =
+        unsafe { (d.cuStreamUpdateCaptureDependencies)(stream, &mut node, 1, hipStreamSetCaptureDependencies) };
+    if let Err(error) = ctx::check(updated) {
+        // SAFETY: no caller can access the provisional child and the capture did not adopt it as its frontier.
+        if unsafe { (d.cuGraphDestroyNode)(node) } != 0 {
+            super::capture::invalidate(&[stream as usize]);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// A graph launched on a CU-masked stream (or with `ROC_GLOBAL_CU_MASK` set) runs its kernels on the stream's SM
@@ -1471,18 +1964,32 @@ pub unsafe fn hipGraphExecDestroy(graphExec: hipGraphExec_t) -> hipError_t {
 /// that partition (`imp::cumask::exec_for`). A launch into a capture is a node of the execution itself.
 pub unsafe fn hipGraphLaunch(graphExec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    let state = exec_state(graphExec).filter(|s| s.wide.load(Ordering::Acquire));
     let mut capturing = 0;
     // SAFETY: a stream of the current context, or a null or special one, which CUDA answers for.
     let captured = unsafe { (d.cuStreamIsCapturing)(stream.cast(), &mut capturing) } != 0 || capturing != 0;
     if captured {
-        cu!((d.cuGraphLaunch)(graphExec.cast(), stream.cast()));
+        if let Some(state) = state {
+            tri!(capture_wide_exec(d, graphExec, stream.cast(), &state));
+        } else {
+            cu!((d.cuGraphLaunch)(graphExec.cast(), stream.cast()));
+        }
         super::graphmem::exec_captured(d, graphExec, stream.cast());
     } else {
         tri!(super::graphmem::before_launch(d, graphExec));
         let _profile = crate::profiler_ext::graph_launch(graphExec, stream.cast());
-        tri!(ctx::check(super::cumask::launch(d, graphExec, stream.cast())));
+        tri!(ctx::check(super::cumask::launch(d, graphExec, stream.cast(), state.is_some())));
     }
     hipSuccess
+}
+
+pub(super) fn attach_wide_workspaces(
+    d: &Driver,
+    source: CUgraph,
+    copy: CUgraph,
+    sms: Option<u32>,
+) -> Result<(), hipError_t> {
+    workspace::attach(d, source, copy, sms)
 }
 
 pub unsafe fn hipGraphLaunch_spt(graphExec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {

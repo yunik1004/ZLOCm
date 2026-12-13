@@ -79,6 +79,13 @@ pub struct GpuInfo {
     pub product: String,
     pub wave: u32,
     pub compute_units: u32,
+    pub physical_cus: u32,
+    /// The mask allowed by the underlying HIP device, including `ROC_GLOBAL_CU_MASK`.
+    pub cu_mask: Vec<u32>,
+    /// The additional restriction for this AQL agent, already intersected with the HIP device mask.
+    pub hsa_cu_mask: Option<Vec<u32>>,
+    pub skip_cu_mask_init: bool,
+    pub cooperative_cus: u32,
     pub max_clock_mhz: u32,
     pub memory_clock_mhz: u32,
     pub memory_width: u32,
@@ -138,6 +145,14 @@ impl Agent {
             Kind::Cpu => None,
         }
     }
+
+    pub(crate) fn cluster_workgroups(&self) -> u32 {
+        if self.isa.is_some_and(|isa| isa.processor() == "gfx1250") {
+            zlocm_isa::GFX1250_MAX_CLUSTER_WORKGROUPS
+        } else {
+            1
+        }
+    }
 }
 
 /// Every agent, CPU first, and every pool.
@@ -154,16 +169,6 @@ impl Topology {
     /// The GPU agent of a HIP device.
     pub fn gpu(&self, device: c_int) -> Option<&'static Agent> {
         self.agents.iter().copied().find(|a| a.kind == Kind::Gpu(device))
-    }
-
-    /// The kernarg pool of the CPU agent.
-    pub fn kernarg_pool(&self) -> &'static Pool {
-        self.cpu()
-            .pools()
-            .iter()
-            .copied()
-            .find(|p| p.grain == Grain::Kernarg)
-            .expect("the CPU agent has a kernarg pool")
     }
 }
 
@@ -192,8 +197,23 @@ fn discover() -> Topology {
             count = 0;
         }
     }
-    for device in 0..count {
-        let Ok(gpu) = gpu_info(device) else { continue };
+    let gpus: Vec<_> = (0..count).filter_map(|device| gpu_info(device).ok().map(|gpu| (device, gpu))).collect();
+    let max_cus = gpus.iter().map(|(_, gpu)| gpu.physical_cus).max().unwrap_or(0);
+    let mut cu_masks = std::env::var("HSA_CU_MASK")
+        .ok()
+        .map_or_else(Default::default, |text| zlocm_isa::hsa_cu_mask::parse(&text, count.max(0) as u32, max_cus));
+    let skip_cu_mask_init = std::env::var("HSA_CU_MASK_SKIP_INIT").is_ok_and(|value| value == "1");
+    let coop_cu_count = std::env::var("HSA_COOP_CU_COUNT").is_ok_and(|value| value == "1");
+    for (device, mut gpu) in gpus {
+        if let Some(restriction) = cu_masks.remove(&(device as u32)) {
+            let mask =
+                gpu.cu_mask.iter().enumerate().map(|(word, value)| value & restriction.get(word).copied().unwrap_or(0));
+            gpu.hsa_cu_mask = Some(mask.collect());
+            gpu.skip_cu_mask_init = skip_cu_mask_init;
+            if coop_cu_count {
+                gpu.cooperative_cus = 0;
+            }
+        }
         let isa = crate::isa::for_device(&gpu.arch, gpu.wave);
         let caches = if gpu.l2 != 0 {
             vec![Cache { name: format!("{} L2\0", isa.processor()), level: 2, size: gpu.l2 }]
@@ -256,11 +276,27 @@ fn gpu_info(device: c_int) -> Result<GpuInfo, hipError_t> {
         unsafe { (h.hipDeviceGetUuid)(&mut uuid, device) };
         let uuid_bytes: Vec<u8> = uuid.bytes.iter().map(|&b| b as u8).collect();
         let (bus, dev) = (attr(hipDeviceAttributePciBusId), attr(hipDeviceAttributePciDeviceId));
+        let physical_cus = attr(hipDeviceAttributePhysicalMultiProcessorCount).max(p.multiProcessorCount as u32);
+        let mut cu_mask = vec![0u32; physical_cus.div_ceil(32) as usize];
+        // SAFETY: the slice covers the device's physical mask, including high bits left by a global mask.
+        if unsafe { (h.hipExtStreamGetCUMask)(std::ptr::null_mut(), cu_mask.len() as u32, cu_mask.as_mut_ptr()) }
+            != hipSuccess
+        {
+            for (word, mask) in cu_mask.iter_mut().enumerate() {
+                let bits = (physical_cus - word as u32 * 32).min(32);
+                *mask = ((1u64 << bits) - 1) as u32;
+            }
+        }
         Ok(GpuInfo {
             arch: text(&p.gcnArchName),
             product: text(&p.name),
             wave: p.warpSize as u32,
             compute_units: p.multiProcessorCount as u32,
+            physical_cus,
+            cu_mask,
+            hsa_cu_mask: None,
+            skip_cu_mask_init: false,
+            cooperative_cus: p.multiProcessorCount as u32,
             max_clock_mhz: (p.clockRate / 1000) as u32,
             memory_clock_mhz: (p.memoryClockRate / 1000) as u32,
             memory_width: p.memoryBusWidth as u32,
@@ -352,12 +388,15 @@ pub fn acquire() -> hsa_status_t {
 
 /// `hsa_shut_down`: releases a reference; the last runs the system event handlers' shutdown event.
 pub fn release() -> hsa_status_t {
-    let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match REFS.load(Ordering::Acquire) {
         0 => HSA_STATUS_ERROR_NOT_INITIALIZED,
         1 => {
             crate::system::shutdown_event();
             REFS.store(0, Ordering::Release);
+            let counted = crate::queue::detach_counted();
+            drop(lock);
+            counted.finish();
             HSA_STATUS_SUCCESS
         }
         _ => {

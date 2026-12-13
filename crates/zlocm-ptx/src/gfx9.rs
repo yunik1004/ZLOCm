@@ -2731,10 +2731,10 @@ fn access(name: &str) -> Option<Access> {
         "sshort" => (1, "s16", None),
         "byte" => (1, "b8", None),
         "short" => (1, "b16", None),
-        "dword" => (1, "b32", None),
-        "dwordx2" => (2, "b32", None),
+        "dword" | "b32" => (1, "b32", None),
+        "dwordx2" | "b64" => (2, "b32", None),
         "dwordx3" => (3, "b32", None),
-        "dwordx4" => (4, "b32", None),
+        "dwordx4" | "b128" => (4, "b32", None),
         "ubyte_d16" => (1, "u8", Some(hi)),
         "sbyte_d16" => (1, "s8", Some(hi)),
         "short_d16" => (1, "b16", Some(hi)),
@@ -2834,11 +2834,22 @@ fn flat(em: &mut Em, i: &Inst) -> Result<()> {
     if i.format == Format::Flat {
         return flat_apertures(em, i, acc);
     }
-    let coherent = coherence(i, acc.load).filter(|_| i.format == Format::Global).map(|o| format!("{o}.global"));
-    let space = coherent.as_deref().unwrap_or(space);
+    let receive = (em.cluster.is_some() && i.name.starts_with("cluster_load_"))
+        .then(|| crate::cluster::receives_load(em, &format!("%s{M0}")));
+    let load_space = if receive.is_some() {
+        Some(cluster_load_space(i))
+    } else {
+        coherence(i, acc.load).filter(|_| i.format == Format::Global).map(|o| format!("{o}.global"))
+    };
+    let space = load_space.as_deref().unwrap_or(space);
     for h in 0..em.halves {
         let a = address(em, i, h)?;
-        let e = em.exec(h);
+        let mut e = em.exec(h);
+        if let Some(receive) = &receive {
+            let active = em.p();
+            em.line(format!("and.pred {active}, {receive}, {e}"));
+            e = active;
+        }
         access_half(em, i, acc, space, &a, &e, h)?;
     }
     Ok(())
@@ -3291,7 +3302,8 @@ fn transpose(em: &mut Em, w: u32, bits: u32) -> Result<Vec<String>> {
 /// LDS at its destination VGPR's address, `global_store_async_from_lds_b<n>` the other way, data VGPR holding the
 /// LDS address. The immediate offset moves both.
 pub(crate) fn async_lds(em: &mut Em, i: &Inst) -> Result<()> {
-    let load = i.name.starts_with("global_load");
+    let multicast = i.name.starts_with("cluster_load") && em.cluster.is_some();
+    let load = i.name.starts_with("global_load") || i.name.starts_with("cluster_load");
     let bits: u32 = i.name.rsplit_once("_b").and_then(|(_, b)| b.parse().ok()).unwrap_or(0);
     let lds = if load { i.dst } else { i.src[1] };
     let Operand::V(l) = lds else { return unsupported("async LDS address") };
@@ -3301,14 +3313,22 @@ pub(crate) fn async_lds(em: &mut Em, i: &Inst) -> Result<()> {
     let ty = if bits == 8 { "u8" } else { "b32" };
     let (n, step) = if bits == 8 { (1, 1) } else { (bits / 32, 4) };
     let global = Inst { imm: 0, ..i.clone() };
+    let space = if multicast { cluster_load_space(i) } else { ".global".into() };
     for h in 0..em.halves {
         let g = address(em, &global, h)?;
-        let (a, e) = (lds_address(em, l, h), em.exec(h));
+        let (a, mut e) = (lds_address(em, l, h), em.exec(h));
+        if multicast {
+            // CDNA5 §10.7 delivers results to requesting waves. It may satisfy them separately at
+            // timeout, and the zero mask delivers to the requesting workgroup.
+            let allowed = crate::cluster::receives_load(em, &format!("%s{M0}"));
+            em.line(format!("and.pred {allowed}, {allowed}, {e}"));
+            e = allowed;
+        }
         for k in 0..n {
             let (r, off) = (em.t(), i.imm + (step * k) as i32);
             em.line(format!("mov.b32 {r}, 0"));
             if load {
-                mem_access(em, &e, ".global", &g, off, &r, ty, true);
+                mem_access(em, &e, &space, &g, off, &r, ty, true);
                 lds_access(em, &e, &a, off, &r, if bits == 8 { "b8" } else { ty }, false);
             } else {
                 lds_access(em, &e, &a, off, &r, ty, true);
@@ -3317,6 +3337,11 @@ pub(crate) fn async_lds(em: &mut Em, i: &Inst) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A cluster load bypasses the workgroup cache and honors its instruction's coherence scope.
+pub(crate) fn cluster_load_space(i: &Inst) -> String {
+    coherence(i, true).map_or_else(|| ".global.cg".into(), |scope| format!("{scope}.global"))
 }
 
 /// The LDS atomic `name` (`ds_<op>[_rtn]_<type>`): its PTX atom operation, whether it is 64-bit, and whether it

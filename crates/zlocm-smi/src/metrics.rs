@@ -131,6 +131,21 @@ pub fn rsmi(d: &Dev) -> Result<rsmi_gpu_metrics_t, S> {
     if nv!(nvmlDeviceGetPcieReplayCounter(d.handle, &mut replay)).is_ok() {
         m.pcie_replay_count_acc = u64::from(replay);
     }
+    let mut counters = [
+        nvml::FI_DEV_PCIE_REPLAY_ROLLOVER_COUNTER,
+        nvml::FI_DEV_PCIE_L0_TO_RECOVERY_COUNTER,
+        nvml::FI_DEV_PCIE_COUNT_NAKS_SENT,
+        nvml::FI_DEV_PCIE_COUNT_NAKS_RECEIVED,
+    ]
+    .map(|field_id| nvml::FieldValue { field_id, ..Default::default() });
+    if nv!(nvmlDeviceGetFieldValues(d.handle, counters.len() as i32, counters.as_mut_ptr())).is_ok() {
+        let [rollover, recovery, sent, received] = counters.map(nvml::FieldValue::unsigned);
+        m.pcie_replay_rover_count_acc = rollover.unwrap_or(u64::MAX);
+        m.pcie_l0_to_recov_count_acc = recovery.unwrap_or(u64::MAX);
+        let nak = |n: Option<u64>| n.and_then(|n| u32::try_from(n).ok()).unwrap_or(u32::MAX);
+        m.pcie_nak_sent_count_acc = nak(sent);
+        m.pcie_nak_rcvd_count_acc = nak(received);
+    }
     m.vram_max_bandwidth = vram_bandwidth(d).unwrap_or(u64::MAX);
     // The time the GPU was held back by its power cap (PPT) or temperature (socket thermal), in microseconds.
     for (policy, field) in [

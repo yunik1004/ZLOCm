@@ -378,7 +378,7 @@ fn cut(run: &Region, body: &Body, name: &str, em: &mut Em, out: &mut String) -> 
     if !entries.is_empty() {
         let _ = writeln!(out, "\tmov.b32 %zxc, 0;\nZE_{name}:");
     }
-    out.push_str(&call_sequence(name, &regs, em.halves, !exits.is_empty(), !entries.is_empty(), 0));
+    out.push_str(&call_sequence(name, &regs, em.halves, !exits.is_empty(), !entries.is_empty(), 0, Default::default()));
     // VSKIP is off at every cut (`Em::cut_point`), whatever it is at the end of the code.
     let vskip = em.vskip.take();
     em.refresh_exec();

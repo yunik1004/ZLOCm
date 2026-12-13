@@ -25,6 +25,21 @@ macro_rules! ok {
     }};
 }
 
+#[path = "hsa/ais.rs"]
+mod ais;
+#[path = "hsa/cluster.rs"]
+mod cluster;
+#[path = "hsa/counted.rs"]
+mod counted;
+#[path = "hsa/memory.rs"]
+mod memory;
+#[path = "hsa/metadata.rs"]
+mod metadata;
+#[path = "hsa/sampling.rs"]
+mod sampling;
+#[path = "hsa/scheduling.rs"]
+mod scheduling;
+
 /// The runtime open (closed when dropped), with the agents it found.
 struct Open {
     _lock: MutexGuard<'static, ()>,
@@ -59,6 +74,16 @@ fn device_type(a: hsa_agent_t) -> u32 {
 /// zlocm-hsa finds them (else it would load the system's libamdhip64).
 fn link_hip() {
     use amdhip64::*;
+    unsafe extern "C" {
+        fn zlocmModuleGetCodeImageV1(
+            module: zlocm_hip_sys::hipModule_t,
+            device: std::ffi::c_int,
+            load: std::ffi::c_uint,
+            origin: *mut u64,
+            host: *mut u8,
+            len: usize,
+        ) -> zlocm_hip_sys::hipError_t;
+    }
     std::hint::black_box([
         hipDeviceCanAccessPeer as *const (),
         hipDeviceEnablePeerAccess as *const (),
@@ -70,10 +95,12 @@ fn link_hip() {
         hipEventElapsedTime as *const (),
         hipExtMallocWithFlags as *const (),
         hipExtModuleLaunchKernel as *const (),
+        hipExtStreamGetCUMask as *const (),
         hipFree as *const (),
         hipGetDevice as *const (),
         hipGetDeviceCount as *const (),
         hipGetDevicePropertiesR0600 as *const (),
+        hipGetProcAddress as *const (),
         hipHostFree as *const (),
         hipHostGetDevicePointer as *const (),
         hipHostMalloc as *const (),
@@ -112,6 +139,7 @@ fn link_hip() {
         hipStreamCreateWithPriority as *const (),
         hipStreamDestroy as *const (),
         hipStreamSynchronize as *const (),
+        zlocmModuleGetCodeImageV1 as *const (),
     ]);
 }
 
@@ -260,6 +288,29 @@ fn agents_pools_caches_isas() {
     assert_eq!(u32_info(g, HSA_AGENT_INFO_QUEUE_MAX_SIZE), 0x20000);
     assert_eq!(u32_info(g, HSA_AGENT_INFO_NODE), 1);
     assert!(u32_info(g, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) > 0);
+    let gfx1250 = gfx == "gfx1250";
+    let mut aql = [u8::MAX; 8];
+    ok!(h::hsa_agent_get_info(g, HSA_AMD_AGENT_INFO_AQL_EXTENSIONS, aql.as_mut_ptr().cast()));
+    assert_eq!(aql, [if gfx1250 { 2 } else { 0 }, 0, 0, 0, 0, 0, 0, 0]);
+    // ROCr 7.14 defines dimension queries as three u64 values and size queries as one u64.
+    let limit = if gfx1250 { 16 } else { 1 };
+    let grid = [i32::MAX as u64, u16::MAX as u64, u16::MAX as u64];
+    for (attribute, expected) in [(0xA11E, grid), (0xA120, [limit; 3]), (0xA122, grid)] {
+        let mut dimensions = [0u64; 3];
+        ok!(h::hsa_agent_get_info(g, attribute, dimensions.as_mut_ptr().cast()));
+        assert_eq!(dimensions, expected);
+    }
+    for (attribute, expected) in
+        [(0xA11D, grid.into_iter().product()), (0xA11F, grid.into_iter().product()), (0xA121, limit)]
+    {
+        let mut size = 0u64;
+        ok!(h::hsa_agent_get_info(g, attribute, (&raw mut size).cast()));
+        assert_eq!(size, expected);
+    }
+    let mut regions = 0;
+    assert_eq!(unsafe { amdhip64::hipDeviceGetAttribute(&mut regions, 10022, 0) }, zlocm_hip_sys::hipSuccess);
+    assert_eq!(u32_info(g, 0xA123), regions as u32);
+    assert_eq!(u32_info(o.cpu, 0xA123), 0);
     let mut uuid = [0u8; 32];
     ok!(h::hsa_agent_get_info(g, HSA_AMD_AGENT_INFO_UUID, uuid.as_mut_ptr().cast()));
     assert!(uuid.starts_with(b"GPU-"));
@@ -431,78 +482,12 @@ fn signals() {
     assert_eq!(unsafe { h::hsa_signal_destroy(s) }, HSA_STATUS_ERROR_INVALID_SIGNAL);
 }
 
-#[test]
-fn memory() {
-    let Some(o) = open(true) else { return };
-    let g = o.gpus[0];
-    let system = pool_with(o.cpu, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED);
-    let vram = pool_with(g, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED);
-    const N: usize = 4096;
-    let host: *mut u32 = alloc(system, N);
-    let dev: *mut u32 = alloc(vram, N);
-    let back: *mut u32 = alloc(system, N);
-    let h = unsafe { std::slice::from_raw_parts_mut(host, N) };
-    let b = unsafe { std::slice::from_raw_parts_mut(back, N) };
-    for (i, x) in h.iter_mut().enumerate() {
-        *x = i as u32 * 3;
-    }
-    ok!(h::hsa_memory_copy(dev.cast(), host.cast(), N * 4));
-    ok!(h::hsa_memory_copy(back.cast(), dev.cast(), N * 4));
-    assert_eq!(h, b);
-    // A fill of device memory, then an asynchronous copy that waits for its dependency.
-    ok!(h::hsa_amd_memory_fill(dev.cast(), 0xabcd, N));
-    let (dep, done) = (signal(1), signal(1));
-    let mut deps = [dep];
-    ok!(h::hsa_amd_memory_async_copy(back.cast(), o.cpu, dev.cast(), g, N * 4, 1, deps.as_mut_ptr(), done));
-    assert_eq!(
-        unsafe { h::hsa_signal_wait_scacquire(done, HSA_SIGNAL_CONDITION_EQ, 0, freq() / 20, HSA_WAIT_STATE_BLOCKED) },
-        1
-    );
-    assert_eq!(b[0], 0);
-    unsafe { h::hsa_signal_store_screlease(dep, 0) };
-    assert_eq!(
-        unsafe { h::hsa_signal_wait_scacquire(done, HSA_SIGNAL_CONDITION_EQ, 0, u64::MAX, HSA_WAIT_STATE_BLOCKED) },
-        0
-    );
-    assert!(b.iter().all(|&x| x == 0xabcd));
-    // Pointer information of a VRAM allocation, inside it.
-    let mut info = hsa_amd_pointer_info_t { size: size_of::<hsa_amd_pointer_info_t>() as u32, ..Default::default() };
-    ok!(h::hsa_amd_pointer_info(dev.wrapping_add(10).cast(), &mut info, None, null_mut(), null_mut()));
-    assert_eq!(info.type_, HSA_EXT_POINTER_TYPE_HSA);
-    assert_eq!(info.agentBaseAddress, dev.cast());
-    assert_eq!(info.sizeInBytes, N * 4);
-    assert_eq!(info.agentOwner.handle, g.handle);
-    ok!(h::hsa_amd_pointer_info_set_userdata(dev.cast(), 7 as *mut c_void));
-    ok!(h::hsa_amd_pointer_info(dev.cast(), &mut info, None, null_mut(), null_mut()));
-    assert_eq!(info.userData as usize, 7);
-    // Locked host memory: its device address reaches it.
-    let mut plain = vec![5u32; N];
-    let mut agent_ptr: *mut c_void = null_mut();
-    ok!(h::hsa_amd_memory_lock(plain.as_mut_ptr().cast(), N * 4, null_mut(), 0, &mut agent_ptr));
-    ok!(h::hsa_memory_copy(dev.cast(), agent_ptr, N * 4));
-    ok!(h::hsa_amd_pointer_info(plain.as_ptr().cast(), &mut info, None, null_mut(), null_mut()));
-    assert_eq!(info.type_, HSA_EXT_POINTER_TYPE_LOCKED);
-    ok!(h::hsa_amd_memory_unlock(plain.as_mut_ptr().cast()));
-    ok!(h::hsa_memory_copy(back.cast(), dev.cast(), N * 4));
-    assert!(b.iter().all(|&x| x == 5));
-    // Deallocation callbacks run when the memory is freed.
-    static FREED: AtomicU32 = AtomicU32::new(0);
-    unsafe extern "C" fn freed(_: *mut c_void, data: *mut c_void) {
-        FREED.store(data as u32, Ordering::Release);
-    }
-    ok!(h::hsa_amd_register_deallocation_callback(dev.cast(), Some(freed), 3 as *mut c_void));
-    ok!(h::hsa_amd_memory_pool_free(dev.cast()));
-    assert_eq!(FREED.load(Ordering::Acquire), 3);
-    assert_eq!(unsafe { h::hsa_amd_memory_pool_free(dev.cast()) }, HSA_STATUS_ERROR_INVALID_ALLOCATION);
-    let mut x: *mut c_void = null_mut();
-    assert_eq!(unsafe { h::hsa_amd_memory_pool_allocate(vram, 0, 0, &mut x) }, HSA_STATUS_ERROR_INVALID_ARGUMENT);
-    ok!(h::hsa_amd_memory_pool_free(host.cast()));
-    ok!(h::hsa_amd_memory_pool_free(back.cast()));
-}
-
 /// The executable of `data/gfx950/basic.co` loaded for an agent.
 fn executable(g: hsa_agent_t) -> hsa_executable_t {
-    let code = include_bytes!("../data/gfx950/basic.co");
+    executable_from(g, include_bytes!("../data/gfx950/basic.co"))
+}
+
+fn executable_from(g: hsa_agent_t, code: &[u8]) -> hsa_executable_t {
     let mut reader = hsa_code_object_reader_t { handle: 0 };
     ok!(h::hsa_code_object_reader_create_from_memory(code.as_ptr().cast(), code.len(), &mut reader));
     let mut exe = hsa_executable_t { handle: 0 };
@@ -600,6 +585,98 @@ fn executables() {
     assert_eq!(unsafe { h::hsa_executable_destroy(exe) }, HSA_STATUS_ERROR_INVALID_EXECUTABLE);
 }
 
+#[test]
+fn loader_maps_real_gpu_code_and_relocated_variables() {
+    let Some(o) = open(true) else { return };
+    let g = o.gpus[0];
+    let code = include_bytes!("../data/gfx950/relocs.co");
+    let image = zlocm_loader::kernel::image(code).unwrap();
+    let address = |symbol| image.symbols.iter().find(|(name, _, _)| name == symbol).unwrap().1;
+    let mut t = std::mem::MaybeUninit::<hsa_ven_amd_loader_1_03_pfn_t>::zeroed();
+    ok!(h::hsa_system_get_major_extension_table(
+        HSA_EXTENSION_AMD_LOADER as u16,
+        1,
+        size_of::<hsa_ven_amd_loader_1_03_pfn_t>(),
+        t.as_mut_ptr().cast()
+    ));
+    let t = unsafe { t.assume_init() };
+    let mut exe = hsa_executable_t { handle: 0 };
+    let mut reader = hsa_code_object_reader_t { handle: 0 };
+    let mut loaded = hsa_loaded_code_object_t { handle: 0 };
+    ok!(h::hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, null(), &mut exe));
+    ok!(h::hsa_code_object_reader_create_from_memory(code.as_ptr().cast(), code.len(), &mut reader));
+    ok!(h::hsa_executable_load_agent_code_object(exe, g, reader, null(), &mut loaded));
+    ok!(h::hsa_code_object_reader_destroy(reader));
+    ok!(h::hsa_executable_freeze(exe, null()));
+    let get_loaded = t.hsa_ven_amd_loader_loaded_code_object_get_info.unwrap();
+    let get = |attribute| {
+        let mut out = 0u64;
+        ok!(get_loaded(loaded, attribute, (&raw mut out).cast()));
+        out
+    };
+    let delta = get(HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_DELTA);
+    let base = get(HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_BASE);
+    let size = get(HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_LOAD_SIZE);
+    let lowest = image.segments.iter().map(|(address, _)| *address).min().unwrap();
+    assert_ne!(base, 0);
+    assert_eq!((base, size), (delta + lowest, image.size - lowest));
+    let storage = get(HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_MEMORY_BASE);
+    assert_eq!(get(HSA_VEN_AMD_LOADER_LOADED_CODE_OBJECT_INFO_CODE_OBJECT_STORAGE_MEMORY_SIZE), code.len() as u64);
+    assert_eq!(unsafe { std::slice::from_raw_parts(storage as *const u8, code.len()) }, code);
+
+    let global = |name: &CStr| {
+        let mut sym = hsa_executable_symbol_t { handle: 0 };
+        let mut out = 0u64;
+        ok!(h::hsa_executable_get_symbol_by_name(exe, name.as_ptr(), &g, &mut sym));
+        ok!(h::hsa_executable_symbol_get_info(sym, HSA_EXECUTABLE_SYMBOL_INFO_VARIABLE_ADDRESS, (&raw mut out).cast()));
+        out
+    };
+    let (table, values) = (global(c"table"), global(c"values"));
+    assert_eq!(table, delta + address("table"));
+    assert_eq!(values, delta + address("values"));
+    let mut actual = [0u64; 2];
+    ok!(h::hsa_memory_copy(actual.as_mut_ptr().cast(), table as *const c_void, size_of_val(&actual)));
+    assert_eq!(actual, [values + 4, values + 12]);
+    let cleared = [0u64; 2];
+    ok!(h::hsa_memory_copy(table as *mut c_void, cleared.as_ptr().cast(), size_of_val(&cleared)));
+    let mut host = null();
+    let get_host = t.hsa_ven_amd_loader_query_host_address.unwrap();
+    ok!(get_host(table as *const c_void, &mut host));
+    // The first host lookup occurs after a device write. ROCr exposes the initial relocated host image.
+    assert_eq!(unsafe { host.cast::<[u64; 2]>().read_unaligned() }, actual);
+
+    let pc = address("read_table") + 4;
+    let mut owner = hsa_executable_t { handle: 0 };
+    let query = t.hsa_ven_amd_loader_query_executable.unwrap();
+    ok!(query((delta + pc) as *const c_void, &mut owner));
+    assert_eq!(owner.handle, exe.handle);
+    let (start, bytes) =
+        image.segments.iter().find(|(start, bytes)| *start <= pc && pc < start + bytes.len() as u64).unwrap();
+    let offset = (pc - start) as usize;
+    ok!(get_host((delta + pc) as *const c_void, &mut host));
+    assert_eq!(unsafe { std::slice::from_raw_parts(host.cast::<u8>(), 4) }, &bytes[offset..offset + 4]);
+
+    let segments = t.hsa_ven_amd_loader_query_segment_descriptors.unwrap();
+    let mut count = 0;
+    ok!(segments(null_mut(), &mut count));
+    assert_eq!(count, 1);
+    let mut descriptors = [hsa_ven_amd_loader_segment_descriptor_t::default(); 2];
+    let mut wrong_count = descriptors.len();
+    assert_eq!(
+        unsafe { segments(descriptors.as_mut_ptr(), &mut wrong_count) },
+        HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS
+    );
+    ok!(segments(descriptors.as_mut_ptr(), &mut count));
+    let segment = descriptors[0];
+    assert_eq!(segment.executable.handle, exe.handle);
+    assert_eq!(segment.agent.handle, g.handle);
+    assert_eq!(segment.code_object_storage_type, HSA_VEN_AMD_LOADER_CODE_OBJECT_STORAGE_TYPE_MEMORY);
+    assert_eq!((segment.code_object_storage_base as u64, segment.code_object_storage_size), (storage, code.len()));
+    assert_eq!((segment.segment_base as u64, segment.segment_size as u64), (base, size));
+    ok!(h::hsa_executable_destroy(exe));
+    assert_eq!(unsafe { query((delta + pc) as *const c_void, &mut owner) }, HSA_STATUS_ERROR_INVALID_ARGUMENT);
+}
+
 /// `hsa_executable_create` as ROCr's: the state asked (frozen ones refuse code objects and a second freeze) and the
 /// default rounding mode; `hsa_executable_create_alt` the rounding mode asked, unfrozen.
 #[test]
@@ -653,6 +730,32 @@ fn header(ty: u32) -> u32 {
         | 1 << HSA_PACKET_HEADER_BARRIER
         | HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_ACQUIRE_FENCE_SCOPE
         | HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_RELEASE_FENCE_SCOPE
+}
+
+fn extended_header() -> u32 {
+    header(HSA_PACKET_TYPE_VENDOR_SPECIFIC) | 3 << 16 | 2 << 24
+}
+
+/// Wire layout of ROCr 7.14.1's extended kernel dispatch, published using its AMD format and setup bytes.
+fn extended_packet(p: hsa_kernel_dispatch_packet_t, counts: [u32; 3], shape: [u8; 3]) -> [u8; 64] {
+    let mut raw = [0; 64];
+    for (at, value) in [
+        (4, p.workgroup_size_x),
+        (6, p.workgroup_size_y),
+        (8, p.workgroup_size_z),
+        (16, counts[1] as u16),
+        (18, counts[2] as u16),
+    ] {
+        raw[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    raw[12..16].copy_from_slice(&counts[0].to_le_bytes());
+    raw[20..23].copy_from_slice(&shape);
+    raw[24..28].copy_from_slice(&p.private_segment_size.to_le_bytes());
+    raw[28..32].copy_from_slice(&p.group_segment_size.to_le_bytes());
+    raw[32..40].copy_from_slice(&p.kernel_object.to_le_bytes());
+    raw[40..48].copy_from_slice(&(p.kernarg_address as usize).to_le_bytes());
+    raw[56..64].copy_from_slice(&p.completion_signal.handle.to_le_bytes());
+    raw
 }
 
 #[test]
@@ -790,6 +893,18 @@ fn queues() {
     let mut agent = hsa_agent_t { handle: 0 };
     ok!(h::hsa_amd_queue_get_info(q, HSA_AMD_QUEUE_INFO_AGENT, (&raw mut agent).cast()));
     assert_eq!(agent.handle, g.handle);
+    // ROCr 7.14 queue capability entries use byte-sized versions and an eight-byte property mask.
+    for attribute in 4..=7 {
+        let mut result = [0u8, 7];
+        ok!(h::hsa_amd_queue_get_info(q, attribute, result.as_mut_ptr().cast()));
+        assert_eq!(result, [u8::MAX, 7]);
+    }
+    let mut metadata = u64::MAX;
+    ok!(h::hsa_amd_queue_get_info(q, 8, (&raw mut metadata).cast()));
+    assert_eq!(metadata, 0);
+    let mut properties = [u8::MAX; 8];
+    ok!(h::hsa_amd_queue_get_info(q, 9, properties.as_mut_ptr().cast()));
+    assert_eq!(properties, [0; 8]);
     ok!(h::hsa_queue_destroy(q));
     ok!(h::hsa_executable_destroy(exe));
 }

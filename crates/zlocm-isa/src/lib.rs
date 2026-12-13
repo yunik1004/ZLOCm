@@ -2,6 +2,7 @@
 
 pub mod gfx12;
 pub mod gfx9;
+pub mod hsa_cu_mask;
 mod inst;
 
 /// Instruction-encoding family; each has its own decoder namespace in LLVM's AMDGPU TableGen.
@@ -19,6 +20,9 @@ pub enum MatrixIsa {
     Mfma,
     Wmma,
 }
+
+/// The translated gfx1250 cluster state has a four-bit workgroup count minus one.
+pub const GFX1250_MAX_CLUSTER_WORKGROUPS: u32 = 16;
 
 /// What a source architecture is, as the translator and the fake device report need it. Every value was checked
 /// against ROCm 7.2.4's compiler: wave size from code object metadata, the LDS limit from

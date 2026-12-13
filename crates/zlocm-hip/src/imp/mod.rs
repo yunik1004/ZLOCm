@@ -5,7 +5,7 @@
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 mod arrays;
-mod capture;
+pub(crate) mod capture;
 mod compat;
 mod context;
 mod conv;
@@ -16,7 +16,7 @@ pub(crate) mod device;
 mod errors;
 mod execution;
 mod extmem;
-mod graph;
+pub(crate) mod graph;
 pub(crate) mod graph_resources;
 pub(crate) mod graphmem;
 mod launch;

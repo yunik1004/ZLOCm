@@ -4,3 +4,14 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, clippy::all)]
 
 include!("hip.rs");
+
+/// A region passed by ZLOCm's versioned HSA dispatch bridge. A zero width leaves the slot unused.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AqlPrefetchRegion {
+    pub address: u64,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+    pub high: u32,
+}

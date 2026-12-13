@@ -1913,11 +1913,21 @@ pub fn amdsmi_get_gpu_ras_feature_info(processor_handle: H, ras_feature: Option<
     })
 }
 
+/// Validates the checksum of the persistent store that contains the GPU's ECC data.
 pub fn amdsmi_gpu_validate_ras_eeprom(processor_handle: H) -> A {
     run(|| {
-        check_init()?;
-        gpu(processor_handle)?;
-        Err(AMDSMI_STATUS_NOT_SUPPORTED)
+        let device = gpu_dev(processor_handle)?;
+        let nvml_status = |status| match status {
+            nvml::ERROR_CORRUPTED_INFOROM => AMDSMI_STATUS_CORRUPTED_EEPROM,
+            status => map(rsmi::status(status)),
+        };
+        let mut version = [0 as c_char; 16];
+        nv!(nvmlDeviceGetInforomVersion(device.handle, nvml::INFOROM_ECC, version.as_mut_ptr(), 16))
+            .map_err(nvml_status)?;
+        if version[0] == 0 {
+            return Err(AMDSMI_STATUS_NOT_SUPPORTED);
+        }
+        nv!(nvmlDeviceValidateInforom(device.handle)).map_err(nvml_status)
     })
 }
 

@@ -55,7 +55,7 @@ type Callback = unsafe extern "C" fn(hsa_status_t, *mut hsa_queue_t, *mut c_void
 
 entry!(hsa_amd_counted_queue_acquire(
     handle: hsa_agent_t, kind: hsa_queue_type_t, priority: hsa_amd_queue_priority_t,
-    _callback: Option<Callback>, _data: *mut c_void, _flags: u64, queue: *mut *mut hsa_queue_t
+    callback: Option<Callback>, data: *mut c_void, _flags: u64, queue: *mut *mut hsa_queue_t
 ) {
     is_open!();
     if queue.is_null() || priority > HSA_AMD_QUEUE_PRIORITY_HIGH {
@@ -64,17 +64,19 @@ entry!(hsa_amd_counted_queue_acquire(
     if kind != HSA_QUEUE_TYPE_MULTI {
         return HSA_STATUS_ERROR_INVALID_QUEUE_CREATION;
     }
-    if agent!(handle).device().is_none() {
-        return HSA_STATUS_ERROR_INVALID_AGENT;
+    match queue::acquire_counted(agent!(handle), priority, callback, data) {
+        Ok(acquired) => {
+            // SAFETY: the caller supplied a writable output pointer.
+            unsafe { *queue = acquired };
+            HSA_STATUS_SUCCESS
+        }
+        Err(status) => status,
     }
-    // Counted queues share an AMD hardware ring and require distinct, trackable references to it.
-    HSA_STATUS_ERROR_INVALID_QUEUE_CREATION
 });
 
-entry!(hsa_amd_counted_queue_release(_queue: *mut hsa_queue_t) {
+entry!(hsa_amd_counted_queue_release(queue: *mut hsa_queue_t) {
     is_open!();
-    // No counted hardware queue can be acquired on this backend.
-    HSA_STATUS_ERROR_INVALID_ARGUMENT
+    queue::release_counted(queue)
 });
 
 #[repr(C)]
@@ -127,23 +129,22 @@ fn create_queue(handle: hsa_agent_t, desc: &mut QueueDescriptor) -> hsa_status_t
     {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    // The current AQL backend creates a stream with default priority and SM selection.
-    if desc.priority != HSA_AMD_QUEUE_PRIORITY_NORMAL || compute.cu_mask_count != 0 {
-        return HSA_STATUS_ERROR_INVALID_QUEUE_CREATION;
-    }
-    // SAFETY: the output is this descriptor's queue field and callback arguments are supplied by the caller.
-    unsafe {
-        queue::hsa_queue_create(
-            handle,
-            desc.queue_size_bytes / 64,
-            compute.queue_type,
-            desc.callback,
-            desc.callback_data,
-            compute.private_segment_size,
-            u32::MAX,
-            &mut desc.queue,
-        )
-    }
+    let mask = if compute.cu_mask_count == 0 {
+        &[]
+    } else {
+        // SAFETY: the validated descriptor describes this many mask bits in 32-bit words.
+        unsafe { std::slice::from_raw_parts(compute.cu_mask, (compute.cu_mask_count / 32) as usize) }
+    };
+    queue::create_with_schedule(
+        handle,
+        desc.queue_size_bytes / 64,
+        compute.queue_type,
+        desc.callback,
+        desc.callback_data,
+        desc.priority,
+        mask,
+        &mut desc.queue,
+    )
 }
 
 entry!(hsa_amd_queue_create(handle: hsa_agent_t, descs: *mut QueueDescriptor, count: u32) {
@@ -226,10 +227,8 @@ entry!(hsa_amd_vmem_import_fabric_handle(fabric: FabricHandle, output: *mut hsa_
     if output.is_null() {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    use std::os::fd::AsRawFd;
-    let Ok(fd) = crate::fabric::import(fabric.handle) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
-    // SAFETY: the received descriptor stays open through import and the output was checked.
-    unsafe { crate::memory::hsa_amd_vmem_import_shareable_handle(fd.as_raw_fd(), output) }
+    // SAFETY: the output was checked.
+    unsafe { crate::memory::import_fabric(fabric.handle, output) }
 });
 
 entry!(hsa_amd_svm_discard_batch_async(

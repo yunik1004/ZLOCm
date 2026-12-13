@@ -175,7 +175,9 @@ impl Lib {
 /// Destroys the real handle of a zlocm handle being destroyed, if one was made.
 pub fn destroyed(h: &Handle) {
     let r = h.real.replace(std::ptr::null_mut());
-    if let (Some(l), false) = (lib(), r.is_null()) {
+    if !r.is_null()
+        && let Some(l) = lib()
+    {
         // SAFETY: the real handle made for `h`.
         zlocm_kernels::device::outside(|| unsafe { (l.destroy)(r) });
     }

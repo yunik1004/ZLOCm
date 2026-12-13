@@ -112,7 +112,7 @@ fn global() -> Vec<usize> {
 
 /// Invalidates the captures of `streams`: a query of a capturing stream, which CUDA refuses whatever the thread's
 /// mode, invalidates its capture; in relaxed mode nothing else is touched.
-fn invalidate(streams: &[usize]) {
+pub(crate) fn invalidate(streams: &[usize]) {
     let Ok(d) = ctx::initialized() else { return };
     let _relaxed = RelaxedCapture::new(d);
     for &s in streams {

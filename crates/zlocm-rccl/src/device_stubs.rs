@@ -39,7 +39,12 @@ pub(super) fn original() -> Result<&'static Library, &'static str> {
             if own.and_then(|path| path.canonicalize().ok()).as_ref() == Some(&canonical) {
                 return Err(format!("{} is the replacement RCCL library", path.display()));
             }
-            zlocm_entry::open_rocm(&canonical, &["libamdhip64.so.7"])
+            let dependencies: &[&str] = if super::use_rocm() {
+                &["libamdhip64.so.7", "libhsa-runtime64.so.1", "libamd_smi.so.26"]
+            } else {
+                &["libamdhip64.so.7"]
+            };
+            zlocm_entry::open_rocm(&canonical, dependencies)
         })
         .as_ref()
         .copied()

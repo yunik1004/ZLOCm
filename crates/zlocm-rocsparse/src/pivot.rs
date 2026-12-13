@@ -37,7 +37,7 @@ pub struct Pivot {
 
 impl Pivot {
     fn new(h: &Handle) -> Result<Self> {
-        let p = Self { mem: DevMem::new(h.stream, 16)?, wide: std::cell::Cell::new(false) };
+        let p = Self { mem: DevMem::new(h.stream, 3 * size_of::<i64>())?, wide: std::cell::Cell::new(false) };
         p.reset(h)?;
         Ok(p)
     }
@@ -78,7 +78,7 @@ impl Pivot {
 
     /// A copy of these pivots, copied on `stream`.
     pub fn duplicate(&self, stream: zlocm_cuda::CUstream) -> Result<Self> {
-        let own = Self { mem: DevMem::new(stream, 16)?, wide: self.wide.clone() };
+        let own = Self { mem: DevMem::new(stream, 3 * size_of::<i64>())?, wide: self.wide.clone() };
         copy(stream, own.mem.as_ptr(), self.mem.as_ptr(), 16)?;
         Ok(own)
     }

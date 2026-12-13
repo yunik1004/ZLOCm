@@ -5,12 +5,13 @@
 use super::conv::{dptr, hip_ptr, location};
 use super::ctx::{self, cu, tri};
 use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
+use std::sync::OnceLock;
 use zlocm_cuda::{IpcHandle, MemAccessDesc, MemAllocationProp, MemPoolProps};
 use zlocm_hip_sys::*;
 
 fn prop(p: &hipMemAllocationProp) -> MemAllocationProp {
     MemAllocationProp {
-        kind: p.type_ as c_int,
+        kind: allocation_kind(p) as c_int,
         // SAFETY: both union members are the same enum.
         requested_handle_types: unsafe { p.__bindgen_anon_1.requestedHandleTypes } as c_int,
         location: location(p.location),
@@ -19,6 +20,21 @@ fn prop(p: &hipMemAllocationProp) -> MemAllocationProp {
         gpu_direct_rdma_capable: p.allocFlags.gpuDirectRDMACapable,
         usage: p.allocFlags.usage,
         reserved: [0; 4],
+    }
+}
+
+fn allocation_kind(p: &hipMemAllocationProp) -> hipMemAllocationType {
+    static ROCM_RCCL: OnceLock<bool> = OnceLock::new();
+    let rocm_rccl = || std::env::var("ZLOCM_RCCL_BACKEND").is_ok_and(|backend| backend == "rocm");
+    // RCCL uses pinned VMM when the HIP build lacks its uncached allocation extension.
+    // Use CUDA's pinned VMM for that device allocation and preserve its sharing and RDMA flags.
+    if p.type_ == hipMemAllocationTypeUncached
+        && p.location.type_ == hipMemLocationTypeDevice
+        && *ROCM_RCCL.get_or_init(rocm_rccl)
+    {
+        hipMemAllocationTypePinned
+    } else {
+        p.type_
     }
 }
 

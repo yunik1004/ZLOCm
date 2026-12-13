@@ -306,70 +306,102 @@ pub unsafe fn hipStreamWaitValue64(
     hipSuccess
 }
 
-pub unsafe fn hipStreamWriteValue32(stream: hipStream_t, ptr: *mut c_void, value: u32, flags: c_uint) -> hipError_t {
-    if !super::wait::cuda_reaches(ptr) {
-        tri!(super::wait::ready());
-        // SAFETY: the caller's memory, as the API requires.
-        return unsafe { super::wait::write(stream, ptr, value as u64, false) };
+// Extension flags in ROCm's hip_runtime_api.h, implemented by CLR's __amd_streamOpsIncrement/Decrement.
+const WRITE_INCREMENT: c_uint = 0x1000;
+const WRITE_DECREMENT: c_uint = 0x1001;
+
+/// HIP writes with the default flag and atomic increments or decrements by the supplied operand.
+unsafe fn write_value(stream: hipStream_t, ptr: *mut c_void, value: u64, flags: c_uint, wide: bool) -> hipError_t {
+    if ptr.is_null() || !matches!(flags, 0 | WRITE_INCREMENT | WRITE_DECREMENT) {
+        return hipErrorInvalidValue;
+    }
+    if flags != 0 || !super::wait::cuda_reaches(ptr) {
+        let operand = if flags == WRITE_DECREMENT { value.wrapping_neg() } else { value };
+        // SAFETY: the caller's GPU-accessible memory, as the API requires.
+        return unsafe { super::wait::write(stream, ptr, operand, wide, flags != 0) };
     }
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamWriteValue32_v2)(stream.cast(), dptr(ptr), value, flags));
+    if wide {
+        cu!((d.cuStreamWriteValue64_v2)(stream.cast(), dptr(ptr), value, 0));
+    } else {
+        cu!((d.cuStreamWriteValue32_v2)(stream.cast(), dptr(ptr), value as u32, 0));
+    }
     hipSuccess
+}
+
+pub unsafe fn hipStreamWriteValue32(stream: hipStream_t, ptr: *mut c_void, value: u32, flags: c_uint) -> hipError_t {
+    // SAFETY: the caller's memory and stream.
+    unsafe { write_value(stream, ptr, u64::from(value), flags, false) }
 }
 
 pub unsafe fn hipStreamWriteValue64(stream: hipStream_t, ptr: *mut c_void, value: u64, flags: c_uint) -> hipError_t {
-    if !super::wait::cuda_reaches(ptr) {
-        tri!(super::wait::ready());
-        // SAFETY: the caller's memory, as the API requires.
-        return unsafe { super::wait::write(stream, ptr, value, true) };
-    }
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamWriteValue64_v2)(stream.cast(), dptr(ptr), value, flags));
-    hipSuccess
+    // SAFETY: the caller's memory and stream.
+    unsafe { write_value(stream, ptr, value, flags, true) }
 }
 
-/// The parameters are `CUstreamBatchMemOpParams`: the same 48-byte union with the same operation numbers.
+/// CLR batches use unsigned greater-or-equal and also accept coherent and managed memory.
 pub unsafe fn hipStreamBatchMemOp(
     stream: hipStream_t,
     count: c_uint,
     paramArray: *mut hipStreamBatchMemOpParams,
     flags: c_uint,
 ) -> hipError_t {
+    if flags != 0 || !(1..=256).contains(&count) || paramArray.is_null() {
+        return hipErrorInvalidValue;
+    }
     let d = tri!(ctx::bind());
-    if count > 0 && !paramArray.is_null() {
-        // SAFETY: the caller's `count` operations.
-        let ops = unsafe { std::slice::from_raw_parts(paramArray, count as usize) };
-        // SAFETY: every member starts with the operation's type, then its address (unused by barriers).
-        let managed = ops.iter().any(|o| unsafe {
-            matches!(o.operation, 1 | 2 | 4 | 5) && !super::wait::cuda_reaches(o.waitValue.address)
-        });
-        if managed {
-            // CUDA refuses managed memory, which AMD's runtime takes: zlocm's batch kernel, in order.
-            let mut list = Vec::with_capacity(ops.len());
-            for o in ops {
-                // SAFETY: as above; waits and writes share their layout, their value's width set by the type.
-                let (kind, w) = unsafe { (o.operation, o.writeValue) };
-                let value = unsafe {
-                    if matches!(kind, 4 | 5) { w.__bindgen_anon_1.value64 } else { w.__bindgen_anon_1.value as u64 }
-                };
-                match kind {
-                    1 | 2 | 4 | 5 => list.push((kind, w.flags, w.address as u64, value)),
-                    3 | 6 => list.push((kind, 0, 0, 0)),
-                    _ => return hipErrorInvalidValue,
+    // SAFETY: the caller's array of `count` operations.
+    let ops = unsafe { std::slice::from_raw_parts(paramArray, count as usize) };
+    // CLR accepts 256 operations. CUDA requires fewer than 256.
+    let mut native = count < 256;
+    for op in ops {
+        // SAFETY: every union member starts with its operation type.
+        let (wait, wide) = match unsafe { op.operation } {
+            hipStreamMemOpWaitValue32 => (true, false),
+            hipStreamMemOpWaitValue64 => (true, true),
+            hipStreamMemOpWriteValue32 => (false, false),
+            hipStreamMemOpWriteValue64 => (false, true),
+            _ => return hipErrorInvalidValue,
+        };
+        // SAFETY: waits and writes have the same ABI layout. The caller may leave the other fields uninitialized.
+        let (address, flags) = unsafe { (op.writeValue.address, op.writeValue.flags) };
+        if address.is_null() || (wait && flags > hipStreamWaitValueNor) {
+            return hipErrorInvalidValue;
+        }
+        let full = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        // CLR ignores the flags on batch writes. CUDA interprets them as memory ordering flags.
+        let native_op = if wait { super::wait::native(flags, full, full) } else { flags == 0 };
+        native &= native_op && super::wait::cuda_reaches(address);
+    }
+    if native {
+        // CUDA's 48-byte union has the same layout and operation numbers for these waits and writes.
+        cu!((d.cuStreamBatchMemOp_v2)(stream.cast(), count, paramArray.cast(), 0));
+    } else {
+        let mut list = Vec::with_capacity(ops.len());
+        for op in ops {
+            // SAFETY: the previous pass accepted only waits and writes.
+            let (kind, address, flags) = unsafe { (op.operation, op.writeValue.address, op.writeValue.flags) };
+            let wide = matches!(kind, hipStreamMemOpWaitValue64 | hipStreamMemOpWriteValue64);
+            // SAFETY: only the selected width is required to be initialized.
+            let value = unsafe {
+                if wide {
+                    op.writeValue.__bindgen_anon_1.value64
+                } else {
+                    u64::from(op.writeValue.__bindgen_anon_1.value)
                 }
+            };
+            let address = tri!(super::wait::address(d, address, wide));
+            list.push((kind, flags, address, value));
+        }
+        tri!(super::wait::ready());
+        for chunk in list.chunks(super::wait::BATCH_OPS) {
+            // SAFETY: the caller's validated GPU addresses, which must stay live while the batch executes.
+            let r = unsafe { super::wait::batch(stream, chunk) };
+            if r != hipSuccess {
+                return r;
             }
-            tri!(super::wait::ready());
-            for chunk in list.chunks(super::wait::BATCH_OPS) {
-                // SAFETY: the caller's memory, as the API requires.
-                let r = unsafe { super::wait::batch(stream, chunk) };
-                if r != hipSuccess {
-                    return r;
-                }
-            }
-            return hipSuccess;
         }
     }
-    cu!((d.cuStreamBatchMemOp_v2)(stream.cast(), count, paramArray.cast(), flags));
     hipSuccess
 }
 

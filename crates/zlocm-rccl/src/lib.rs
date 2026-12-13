@@ -14,7 +14,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub mod arch;
 pub mod bias;
@@ -108,7 +108,63 @@ fn rocm_symbol(slot: &OnceLock<Option<usize>>, name: &[u8]) -> Option<usize> {
     })
 }
 
+fn prepare_rocm_smi() -> ncclResult_t {
+    static PREPARED: Mutex<bool> = Mutex::new(false);
+    let mut prepared = PREPARED.lock().unwrap();
+    if *prepared {
+        return result::SUCCESS;
+    }
+    let status = (|| {
+        type Version = unsafe extern "C" fn(*mut c_int) -> ncclResult_t;
+        type Init = unsafe extern "C" fn(*mut ncclComm_t, c_int, *const c_int) -> ncclResult_t;
+        type Destroy = unsafe extern "C" fn(ncclComm_t) -> ncclResult_t;
+        let Ok(library) = device_stubs::original() else { return result::INVALID_USAGE };
+        // SAFETY: these public functions use the standard RCCL communicator ABI.
+        let (Ok(version), Ok(init), Ok(destroy)) = (unsafe {
+            (
+                library.get::<Version>(b"ncclGetVersion\0"),
+                library.get::<Init>(b"ncclCommInitAll\0"),
+                library.get::<Destroy>(b"ncclCommDestroy\0"),
+            )
+        }) else {
+            return result::INVALID_USAGE;
+        };
+        let mut version_code = 0;
+        // SAFETY: the version query writes one integer.
+        let status = unsafe { version(&mut version_code) };
+        if status != result::SUCCESS || version_code != 23004 {
+            return status;
+        }
+        // RCCL 2.30.4 can publish its AMD SMI initialization flag before filling the function table.
+        // Initialize it with a single rank on a thread outside any caller's RCCL group.
+        std::thread::Builder::new()
+            .name("zlocm-rccl-init".into())
+            .spawn(move || {
+                let mut comm = std::ptr::null_mut();
+                // SAFETY: one communicator output and the default device list for a single rank.
+                let status = unsafe { init(&mut comm, 1, std::ptr::null()) };
+                if status != result::SUCCESS {
+                    return status;
+                }
+                // SAFETY: init returned a live communicator owned by this thread.
+                unsafe { destroy(comm) }
+            })
+            .map_or(result::SYSTEM_ERROR, |thread| thread.join().unwrap_or(result::INTERNAL_ERROR))
+    })();
+    *prepared = status == result::SUCCESS;
+    status
+}
+
 macro_rules! rocm_call {
+    (init $name:ident($($arg:expr),* $(,)?)) => {
+        if use_rocm() {
+            let status = prepare_rocm_smi();
+            if status != result::SUCCESS {
+                return status;
+            }
+        }
+        rocm_call!($name($($arg),*));
+    };
     ($name:ident($($arg:expr),* $(,)?)) => {
         rocm_call!(@symbol concat!(stringify!($name), "\0").as_bytes(), $($arg),*)
     };
@@ -274,12 +330,12 @@ fn symbol(slot: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
 
 /// Entry points that are NCCL's function of the same name, with the same arguments.
 macro_rules! forward {
-    ($( $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $(@ $c:ident)?; )*) => {$(
+    ($( $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $(@ $c:ident)? $(=> $mode:ident)?; )*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name($($arg: $ty),*) -> ncclResult_t {
             static F: OnceLock<Option<usize>> = OnceLock::new();
             call(stringify!($name), || {
-                rocm_call!($name($($arg),*));
+                rocm_call!($($mode)? $name($($arg),*));
                 $( bias::note_comm($c); )?
                 let Some(f) = symbol(&F, &CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes()).unwrap())
                 else {
@@ -325,9 +381,9 @@ internal! {
 
 forward! {
     ncclGetUniqueId(id: *mut c_void);
-    ncclCommInitRank(comm: *mut ncclComm_t, nranks: c_int, id: UniqueId, rank: c_int);
-    ncclCommInitRankConfig(comm: *mut ncclComm_t, nranks: c_int, id: UniqueId, rank: c_int, config: *mut c_void);
-    ncclCommInitAll(comms: *mut ncclComm_t, ndev: c_int, devices: *const c_int);
+    ncclCommInitRank(comm: *mut ncclComm_t, nranks: c_int, id: UniqueId, rank: c_int) => init;
+    ncclCommInitRankConfig(comm: *mut ncclComm_t, nranks: c_int, id: UniqueId, rank: c_int, config: *mut c_void) => init;
+    ncclCommInitAll(comms: *mut ncclComm_t, ndev: c_int, devices: *const c_int) => init;
     ncclCommSplit(comm: ncclComm_t, color: c_int, key: c_int, newcomm: *mut ncclComm_t, config: *mut c_void);
     ncclCommCount(comm: ncclComm_t, count: *mut c_int);
     ncclCommCuDevice(comm: ncclComm_t, device: *mut c_int);
@@ -341,6 +397,8 @@ forward! {
     ncclCommResume(comm: ncclComm_t);
     ncclCommMemStats(comm: ncclComm_t, stat: c_int, value: *mut u64);
     ncclWinGetUserPtr(comm: ncclComm_t, window: *mut c_void, ptr: *mut *mut c_void);
+    ncclGetLsaDevicePointer(window: *mut c_void, offset: usize, rank: c_int, ptr: *mut *mut c_void);
+    ncclGetPeerDevicePointer(window: *mut c_void, offset: usize, peer: c_int, ptr: *mut *mut c_void);
     ncclPutSignal(local: *const c_void, count: usize, datatype: c_int, peer: c_int, window: *mut c_void,
         offset: usize, signal: c_int, context: c_int, flags: u32, comm: ncclComm_t, stream: Stream) @ comm;
     ncclSignal(peer: c_int, signal: c_int, context: c_int, flags: u32, comm: ncclComm_t, stream: Stream) @ comm;
@@ -833,7 +891,7 @@ pub unsafe extern "C" fn ncclCommInitRankScalable(
     type Scalable = unsafe extern "C" fn(*mut ncclComm_t, c_int, c_int, c_int, *mut UniqueId, *mut c_void) -> c_int;
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommInitRankScalable", || {
-        rocm_call!(ncclCommInitRankScalable(comm, nranks, rank, nid, ids, config));
+        rocm_call!(init ncclCommInitRankScalable(comm, nranks, rank, nid, ids, config));
         // SAFETY: NCCL's function of this name has this type (nccl.h).
         if let Some(f) = unsafe { nccl_fn::<Scalable>(&F, c"ncclCommInitRankScalable") } {
             // SAFETY: the caller's arguments.
@@ -849,8 +907,7 @@ pub unsafe extern "C" fn ncclCommInitRankScalable(
     })
 }
 
-/// RCCL's window registration, which on ROCm registers nothing (`ncclCuMemEnable()` is 0 there,
-/// `src/misc/rocmwrap.cc:70-78`): the window is null and the call succeeds (`src/register/register.cc:237-290`).
+/// Register an opaque window with the communicator's provider, which decides if symmetric memory is enabled.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclCommWindowRegister(
     comm: ncclComm_t,
@@ -859,9 +916,15 @@ pub unsafe extern "C" fn ncclCommWindowRegister(
     win: *mut *mut c_void,
     flags: c_int,
 ) -> ncclResult_t {
+    type Register = unsafe extern "C" fn(ncclComm_t, *mut c_void, usize, *mut *mut c_void, c_int) -> ncclResult_t;
+    static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommWindowRegister", || {
         rocm_call!(ncclCommWindowRegister(comm, buff, size, win, flags));
-        // SAFETY: the caller's place for the window, if not null (RCCL writes it unchecked).
+        // SAFETY: NCCL uses the same host ABI. The communicator and any returned window stay with NCCL.
+        if let Some(register) = unsafe { nccl_fn::<Register>(&F, c"ncclCommWindowRegister") } {
+            return from_nccl(unsafe { register(comm, buff, size, win, flags) });
+        }
+        // SAFETY: a non-null output points to one writable window handle.
         if let Some(w) = unsafe { win.as_mut() } {
             *w = std::ptr::null_mut();
         }
@@ -869,12 +932,17 @@ pub unsafe extern "C" fn ncclCommWindowRegister(
     })
 }
 
-/// RCCL's window deregistration: nothing to undo for the null windows RCCL makes on ROCm
-/// (`src/register/register.cc:296-317`).
+/// Deregister a window with the provider that registered it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclCommWindowDeregister(comm: ncclComm_t, win: *mut c_void) -> ncclResult_t {
+    type Deregister = unsafe extern "C" fn(ncclComm_t, *mut c_void) -> ncclResult_t;
+    static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommWindowDeregister", || {
         rocm_call!(ncclCommWindowDeregister(comm, win));
+        // SAFETY: NCCL's host deregistration takes its own communicator and opaque window.
+        if let Some(deregister) = unsafe { nccl_fn::<Deregister>(&F, c"ncclCommWindowDeregister") } {
+            return from_nccl(unsafe { deregister(comm, win) });
+        }
         result::SUCCESS
     })
 }

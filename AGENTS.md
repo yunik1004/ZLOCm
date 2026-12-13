@@ -21,9 +21,9 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
 - For translation changes involving calls, split PTX, state or addressing, start with `cargo test -p zlocm-ptx`
   and `target/release/zlocm check FILE`. Then run the affected GPU tests under `compute-sanitizer --tool memcheck`.
 - The trap test deliberately faults the GPU. Run it only with `ZLOCM_FAULT_TESTS=1` on a GPU reserved for the test.
-- To verify direct GPU file I/O, disable compatibility mode in both hipFile and cuFile, then check the
-  transfer and the storage backend counters. A file round trip in compatibility mode exercises the POSIX
-  path. [GPU file I/O requirements](docs/DEVELOPMENT.md#use-direct-gpu-file-io)
+- To verify direct GPU file I/O, disable compatibility mode for hipFile or HSA AIS and in cuFile.
+  Check the transfer and the storage backend counters. A file round trip in compatibility mode exercises
+  the POSIX path. [GPU file I/O requirements](docs/DEVELOPMENT.md#use-direct-gpu-file-io)
 - Put tests under `tests/`. Link unit tests from the module with `#[cfg(test)] #[path = "..."] mod tests;`. Put
   public API tests under `tests/integration/` and use the crate's `[[test]]` targets. [Test inventory](tests/README.md)
 
@@ -51,6 +51,11 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
   linked symbol versions and data exports. [Library registry](crates/zlocm-libs/src/lib.rs)
 - Exercise profiling through the consumer that reads the trace. Build the standalone ROCProfiler bridge
   against the SDK that loads it. [Profiling commands](docs/DEVELOPMENT.md#profile-gpu-activity-with-rocprofv3)
+- Use the fabric fixture to check GPU reads, writes and mapping lifetime across processes. The IMEX case needs
+  access to the same CUDA IMEX channel in both processes. [HSA fabric test](docs/DEVELOPMENT.md#the-hsa-runtime)
+- Check clustered kernels with `zlocm check` and run the cluster fixtures under Compute Sanitizer. Include the
+  cooperative path when changing cluster barriers, LDS, or graph capture. For HSA dispatch changes, also run the
+  extended AQL packet fixture. [Cluster fixtures](docs/DEVELOPMENT.md#tests)
 
 ## Work with ROCm artifacts
 

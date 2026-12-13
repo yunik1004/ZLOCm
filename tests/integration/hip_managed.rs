@@ -9,7 +9,11 @@ mod common;
 use common::*;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use zlocm_hip_sys::{dim3, hipGraph_t, hipGraphExec_t, hipStream_t, hipStreamCaptureModeGlobal};
+
+// A global capture can be invalidated by a legacy-stream launch from the other test.
+static LOCK: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" {
     fn hipLibraryGetManaged(
@@ -44,6 +48,7 @@ unsafe extern "C" {
 
 #[test]
 fn standalone_library_managed_globals() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !have_device() {
         return;
     }
@@ -113,6 +118,7 @@ static STUB: u8 = 0;
 
 #[test]
 fn managed_variables_are_shared_by_host_and_device() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !have_device() {
         return;
     }

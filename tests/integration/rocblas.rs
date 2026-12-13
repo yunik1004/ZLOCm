@@ -427,6 +427,36 @@ fn real() -> (&'static libloading::os::unix::Library, *mut c_void) {
     (lib, h)
 }
 
+#[test]
+fn destroying_an_unused_handle_leaves_the_vendor_loader_uninitialized() {
+    const CHILD: &str = "ZLOCM_ROCBLAS_UNUSED_HANDLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(&exe)
+            .args(["--exact", "destroying_an_unused_handle_leaves_the_vendor_loader_uninitialized", "--nocapture"])
+            .env(CHILD, "1")
+            .env("ZLOCM_ROCBLAS", exe.join("unavailable"))
+            .env("ZLOCM_ARCH", "gfx950")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    if !context() {
+        return;
+    }
+    let mut handle = null_mut();
+    ok!(rocblas_create_handle(&mut handle));
+    ok!(rocblas_destroy_handle(handle));
+
+    let Some((_lock, handle)) = setup() else { return };
+    let ty = rocblas_datatype_f32_r;
+    let mut count = 0;
+    ok!(rocblas_gemm_ex_get_solutions_by_type(handle, ty, ty, ty, 0, null_mut(), &mut count));
+    assert!(count > 1);
+    ok!(rocblas_destroy_handle(handle));
+}
+
 /// The solutions are ROCm's rocBLAS's, on gfx950: the lists of `get_solutions` and `get_solutions_by_type` are its
 /// library's, each listed solution gives the product (on cuBLAS), an index it does not have is an invalid value
 /// (checked alone or with the product), and the fitness query is answered as rocBLAS answers it, nothing computed.

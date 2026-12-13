@@ -35,6 +35,13 @@ pub fn decode(code: &[u8], offset: u32) -> Result<Inst, Error> {
             // K, the literal after the instruction, as src2.
             i.src[2] = Operand::Special(255);
         }
+        if matches!(
+            i.name,
+            "s_barrier_signal" | "s_barrier_signal_isfirst" | "s_barrier_init" | "s_barrier_join" | "s_barrier_leave"
+        ) {
+            // These barrier operations have no ordinary SGPR destination; SIGNAL_ISFIRST writes SCC.
+            i.dst = Operand::None;
+        }
     } else if w >> 26 == 0b111101 {
         smem(&mut i, &words)?;
     } else if w == 0 {

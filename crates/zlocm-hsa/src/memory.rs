@@ -37,11 +37,15 @@ pub struct Allocation {
 
 static MAP: Mutex<BTreeMap<usize, Allocation>> = Mutex::new(BTreeMap::new());
 
+fn allocation_at(map: &BTreeMap<usize, Allocation>, p: usize) -> Option<(usize, Allocation)> {
+    let (&base, a) = map.range(..=p).next_back()?;
+    (p - base < a.size.max(1)).then_some((base, *a))
+}
+
 /// The allocation holding an address: its base and itself.
 pub fn find(p: usize) -> Option<(usize, Allocation)> {
     let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
-    let (&base, a) = m.range(..=p).next_back()?;
-    (p < base + a.size.max(1)).then_some((base, *a))
+    allocation_at(&m, p)
 }
 
 /// Allocates `size` bytes of a pool.
@@ -79,9 +83,17 @@ pub fn allocate(p: &'static Pool, size: usize) -> Result<*mut c_void, hsa_status
     Ok(ptr)
 }
 
-/// Deallocation callbacks: (allocation base, callback, user data).
+/// Deallocation callbacks receive the registered pointer and the caller's data.
 type Dealloc = unsafe extern "C" fn(ptr: *mut c_void, user_data: *mut c_void);
-static DEALLOC: Mutex<Vec<(usize, Dealloc, usize)>> = Mutex::new(Vec::new());
+type DeallocEntry = (usize, Dealloc, usize);
+static DEALLOC: Mutex<Vec<DeallocEntry>> = Mutex::new(Vec::new());
+
+fn invoke_dealloc(callbacks: Vec<DeallocEntry>) {
+    for (p, cb, user) in callbacks {
+        // SAFETY: the program's registered callback and data.
+        unsafe { cb(p as *mut c_void, user as *mut c_void) };
+    }
+}
 
 /// Frees an allocation of a pool (`hsa_memory_free`); a null pointer is nothing to free.
 pub fn free(ptr: *mut c_void) -> hsa_status_t {
@@ -102,10 +114,7 @@ pub fn free(ptr: *mut c_void) -> hsa_status_t {
         *d = rest;
         mine
     };
-    for (p, cb, user) in callbacks {
-        // SAFETY: the program's callback with its data.
-        unsafe { cb(p as *mut c_void, user as *mut c_void) };
-    }
+    invoke_dealloc(callbacks);
     let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
     // SAFETY: memory of `allocate`.
     let e = unsafe {
@@ -195,6 +204,9 @@ pub unsafe fn hsa_amd_agents_allow_access(
     for a in list {
         let Some(a) = Agent::of(*a) else { return HSA_STATUS_ERROR_INVALID_AGENT };
         devices.extend(a.device());
+    }
+    if let Some(status) = vmem_allow_access(ptr as usize, &devices, devices.len() != list.len()) {
+        return status;
     }
     // A GPU's memory reached from another GPU needs peer access.
     if let Some((_, alloc)) = find(ptr as usize)
@@ -683,6 +695,7 @@ pub unsafe fn hsa_amd_pointer_info(
     let mut r =
         hsa_amd_pointer_info_t { size: given.min(size_of::<hsa_amd_pointer_info_t>()) as u32, ..Default::default() };
     let mut owners: Vec<hsa_agent_t> = Vec::new();
+    let list_agents = alloc.is_some() && !num_agents_accessible.is_null() && !accessible.is_null();
     if let Some((base, a)) = find(ptr as usize) {
         r.registered = true;
         r.sizeInBytes = a.size;
@@ -714,17 +727,9 @@ pub unsafe fn hsa_amd_pointer_info(
             }
         }
         owners = t.agents.iter().map(|a| a.handle()).collect();
-    } else if let Some((base, reservation)) = reservation_at(ptr as usize) {
-        r.type_ = HSA_EXT_POINTER_TYPE_RESERVED_ADDR;
-        r.registered = !reservation.host;
-        r.sizeInBytes = reservation.size;
-        r.agentBaseAddress = base as _;
-        if reservation.host {
-            r.hostBaseAddress = base as _;
-            r.agentOwner = t.cpu().handle();
-            owners.push(r.agentOwner);
-        }
-    } else if let Ok(h) = hip::hip() {
+    } else if !vmem_pointer_info(ptr, &mut r, &t.agents, list_agents.then_some(&mut owners))
+        && let Ok(h) = hip::hip()
+    {
         // Memory HIP allocated (the HIP runtime allocates through ROCr in AMD's stack).
         let mut attr = hipPointerAttribute_t {
             type_: 0,
@@ -766,11 +771,16 @@ pub unsafe fn hsa_amd_pointer_info(
     if let (Some(alloc), false, false) = (alloc, num_agents_accessible.is_null(), accessible.is_null()) {
         // SAFETY: the program's allocator, then its `owners.len()` agents.
         unsafe {
-            let p = alloc(owners.len() * size_of::<hsa_agent_t>()).cast::<hsa_agent_t>();
-            if p.is_null() && !owners.is_empty() {
-                return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
-            }
-            std::ptr::copy_nonoverlapping(owners.as_ptr(), p, owners.len());
+            let p = if owners.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                let p = alloc(owners.len() * size_of::<hsa_agent_t>()).cast::<hsa_agent_t>();
+                if p.is_null() {
+                    return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+                }
+                std::ptr::copy_nonoverlapping(owners.as_ptr(), p, owners.len());
+                p
+            };
             *accessible = p;
             *num_agents_accessible = owners.len() as u32;
         }
@@ -802,11 +812,20 @@ pub fn hsa_amd_register_deallocation_callback(
     if ptr.is_null() {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    match find(ptr as usize) {
-        Some((base, _)) if base == ptr as usize => {}
-        _ => return HSA_STATUS_ERROR_INVALID_ALLOCATION,
+    let address = ptr as usize;
+    let entry = (address, cb, user_data as usize);
+    {
+        let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(callbacks) = reservation_callbacks(&mut reserved, address) {
+            callbacks.push(entry);
+            return HSA_STATUS_SUCCESS;
+        }
     }
-    DEALLOC.lock().unwrap_or_else(|e| e.into_inner()).push((ptr as usize, cb, user_data as usize));
+    let map = MAP.lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(&address) {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+    }
+    DEALLOC.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
     HSA_STATUS_SUCCESS
 }
 
@@ -816,11 +835,19 @@ pub fn hsa_amd_deregister_deallocation_callback(
 ) -> hsa_status_t {
     is_open!();
     let Some(cb) = callback else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
-    let mut d = DEALLOC.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = d.iter().position(|(p, c, _)| *p == ptr as usize && std::ptr::fn_addr_eq(*c, cb)) else {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool_callbacks;
+    let callbacks = if let Some(callbacks) = reservation_callbacks(&mut reserved, ptr as usize) {
+        callbacks
+    } else {
+        drop(reserved);
+        pool_callbacks = DEALLOC.lock().unwrap_or_else(|e| e.into_inner());
+        &mut pool_callbacks
+    };
+    let Some(i) = callbacks.iter().position(|(p, c, _)| *p == ptr as usize && std::ptr::fn_addr_eq(*c, cb)) else {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     };
-    d.remove(i);
+    callbacks.remove(i);
     HSA_STATUS_SUCCESS
 }
 
@@ -1176,52 +1203,161 @@ pub unsafe fn hsa_amd_ipc_signal_attach(
 
 /// A physical allocation of `hsa_amd_vmem_handle_create`.
 struct VmemHandle {
-    hip: zlocm_hip_sys::hipMemGenericAllocationHandle_t,
-    pool: &'static Pool,
+    hip: usize,
+    pool: Option<&'static Pool>,
     ty: hsa_amd_memory_type_t,
-    imported: bool,
-    ownership: Mutex<(usize, Option<crate::fabric::Export>)>,
+    native_fabric: Option<&'static std::fs::File>,
+    references: usize,
+    mappings: usize,
+    export: Option<crate::fabric::Export>,
 }
 
-static VMEM: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+impl VmemHandle {
+    fn hip(&self) -> zlocm_hip_sys::hipMemGenericAllocationHandle_t {
+        self.hip as _
+    }
+
+    fn release(&self, h: &hip::Hip) -> hsa_status_t {
+        // SAFETY: the registry holds one HIP reference while either an explicit handle or a mapping exists.
+        if unsafe { (h.hipMemRelease)(self.hip()) } == hipSuccess {
+            HSA_STATUS_SUCCESS
+        } else {
+            HSA_STATUS_ERROR_INVALID_ALLOCATION
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
+struct VmemMapping {
+    size: usize,
+    handle: u64,
+}
+
+/// Explicit references and mappings share one underlying HIP allocation reference and the fabric export.
+struct Vmem {
+    next_handle: u64,
+    handles: BTreeMap<u64, VmemHandle>,
+    mapped: BTreeMap<usize, VmemMapping>,
+}
+
+impl Vmem {
+    fn mapping_at(&self, addr: usize) -> Option<(usize, VmemMapping)> {
+        self.mapped.range(..=addr).next_back().filter(|(start, map)| addr - **start < map.size).map(|(&s, &m)| (s, m))
+    }
+}
+
+static VMEM: Mutex<Vmem> = Mutex::new(Vmem { next_handle: 1, handles: BTreeMap::new(), mapped: BTreeMap::new() });
+
+/// Bytes left in an HSA allocation or virtual mapping containing the address.
+pub(crate) fn allocation_remaining(address: usize) -> Option<usize> {
+    if let Some((base, allocation)) = find(address) {
+        return allocation.size.checked_sub(address - base);
+    }
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, mapping) = vmem.mapped.range(..=address).next_back()?;
+    mapping.size.checked_sub(address - base).filter(|&remaining| remaining != 0)
+}
+
+fn register_vmem(
+    hip: zlocm_hip_sys::hipMemGenericAllocationHandle_t,
+    pool: Option<&'static Pool>,
+    ty: hsa_amd_memory_type_t,
+    native_fabric: Option<&'static std::fs::File>,
+) -> u64 {
+    let mut vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = vmem.next_handle;
+    vmem.next_handle += 1;
+    vmem.handles.insert(
+        handle,
+        VmemHandle { hip: hip as usize, pool, ty, native_fabric, references: 1, mappings: 0, export: None },
+    );
+    handle
+}
 struct Reservation {
+    sequence: u64,
     size: usize,
     host: bool,
+    callbacks: Vec<DeallocEntry>,
 }
+static RESERVATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static RESERVED: Mutex<BTreeMap<usize, Reservation>> = Mutex::new(BTreeMap::new());
-/// Mapped ranges: base → (size, handle).
-static MAPPED: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
-fn reservation_at(address: usize) -> Option<(usize, Reservation)> {
+fn vmem_pointer_info(
+    ptr: *const c_void,
+    info: &mut hsa_amd_pointer_info_t,
+    agents: &[&'static Agent],
+    owners: Option<&mut Vec<hsa_agent_t>>,
+) -> bool {
+    let address = ptr as usize;
     let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let (&base, &range) = reserved.range(..=address).next_back()?;
-    (address - base < range.size
-        && (range.host
-            || MAPPED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .range(..=address)
-                .next_back()
-                .is_none_or(|(&start, &(size, _))| address - start >= size)))
-    .then_some((base, range))
+    let Some((&base, range)) =
+        reserved.range(..=address).next_back().filter(|(base, range)| address - **base < range.size)
+    else {
+        return false;
+    };
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((start, mapping)) = vmem.mapping_at(address) else {
+        info.type_ = HSA_EXT_POINTER_TYPE_RESERVED_ADDR;
+        info.hostBaseAddress = base as *mut c_void;
+        info.sizeInBytes = range.size;
+        info.registered = !range.host;
+        return true;
+    };
+    info.type_ = HSA_EXT_POINTER_TYPE_HSA_VMEM;
+    info.agentBaseAddress = ptr.cast_mut();
+    info.hostBaseAddress = ptr.cast_mut();
+    info.sizeInBytes = mapping.size;
+    info.registered = true;
+    if let Some(pool) = vmem.handles.get(&mapping.handle).and_then(|handle| handle.pool) {
+        info.agentOwner = pool.owner.handle();
+        info.global_flags = match pool.grain {
+            Grain::Coarse => HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
+            Grain::Kernarg => {
+                HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED | HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT
+            }
+            Grain::ExtendedFine => {
+                HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED
+                    | HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED
+            }
+            _ => HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED,
+        };
+    }
+    if let (Some(owners), Ok(h)) = (owners, hip::hip()) {
+        for agent in agents {
+            let Some(device) = agent.device() else { continue };
+            let location = zlocm_hip_sys::hipMemLocation { type_: zlocm_hip_sys::hipMemLocationTypeDevice, id: device };
+            let mut flags = 0;
+            // SAFETY: the location and output are live. The driver validates the queried virtual address.
+            let status = unsafe { (h.hipMemGetAccess)(&mut flags, &location, start as *mut c_void) };
+            if status == hipSuccess && flags != 0 {
+                owners.push(agent.handle());
+            }
+        }
+    }
+    true
 }
 
-fn vmem_of(h: hsa_amd_vmem_alloc_handle_t) -> Option<&'static VmemHandle> {
-    let list = VMEM.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: a listed handle is the address of a leaked `VmemHandle`.
-    list.contains(&(h.handle as usize)).then(|| unsafe { &*(h.handle as *const VmemHandle) })
+fn reservation_callbacks(
+    reserved: &mut BTreeMap<usize, Reservation>,
+    address: usize,
+) -> Option<&mut Vec<DeallocEntry>> {
+    let (&base, range) = reserved.range_mut(..=address).next_back()?;
+    (address - base < range.size).then_some(&mut range.callbacks)
 }
 
-fn granularity(device: c_int) -> usize {
-    let mut prop =
-        zlocm_hip_sys::hipMemAllocationProp { type_: zlocm_hip_sys::hipMemAllocationTypePinned, ..Default::default() };
-    prop.location.type_ = zlocm_hip_sys::hipMemLocationTypeDevice;
-    prop.location.id = device;
+fn vmem_alloc_prop(device: c_int) -> zlocm_hip_sys::hipMemAllocationProp {
+    zlocm_hip_sys::hipMemAllocationProp {
+        type_: zlocm_hip_sys::hipMemAllocationTypePinned,
+        location: zlocm_hip_sys::hipMemLocation { type_: zlocm_hip_sys::hipMemLocationTypeDevice, id: device },
+        ..Default::default()
+    }
+}
+
+fn granularity(prop: &zlocm_hip_sys::hipMemAllocationProp) -> usize {
     let mut g = 0usize;
     if let Ok(h) = hip::hip() {
         // SAFETY: valid pointers.
-        unsafe { (h.hipMemGetAllocationGranularity)(&mut g, &prop, zlocm_hip_sys::hipMemAllocationGranularityMinimum) };
+        unsafe { (h.hipMemGetAllocationGranularity)(&mut g, prop, zlocm_hip_sys::hipMemAllocationGranularityMinimum) };
     }
     if g == 0 { 2 << 20 } else { g }
 }
@@ -1240,7 +1376,7 @@ pub unsafe fn hsa_amd_vmem_address_reserve_align(
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
     let host = flags & NO_REGISTER != 0;
-    let g = if host { host_page() } else { granularity(0) };
+    let g = if host { host_page() } else { granularity(&vmem_alloc_prop(0)) };
     if size == 0 || !size.is_multiple_of(g) || (alignment != 0 && !alignment.is_power_of_two()) {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
@@ -1260,7 +1396,11 @@ pub unsafe fn hsa_amd_vmem_address_reserve_align(
         }
         p
     };
-    RESERVED.lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, Reservation { size, host });
+    let sequence = RESERVATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    RESERVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(p as usize, Reservation { sequence, size, host, callbacks: Vec::new() });
     // SAFETY: checked not null.
     unsafe { *va = p };
     HSA_STATUS_SUCCESS
@@ -1278,13 +1418,17 @@ pub unsafe fn hsa_amd_vmem_address_reserve(
 
 pub fn hsa_amd_vmem_address_free(va: *mut c_void, size: usize) -> hsa_status_t {
     is_open!();
-    let mut r = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&reservation) = r.get(&(va as usize)) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+    if va.is_null() || size == 0 {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let start = va as usize;
+    let Some(reservation) = reserved.get(&start) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
     if reservation.size != size {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    // Mapped memory must be unmapped first.
-    if MAPPED.lock().unwrap_or_else(|e| e.into_inner()).range(va as usize..va as usize + size).next().is_some() {
+    // The reservation lock excludes new mappings until the address has been freed.
+    if VMEM.lock().unwrap_or_else(|e| e.into_inner()).mapped.range(start..start + size).next().is_some() {
         return HSA_STATUS_ERROR_RESOURCE_FREE;
     }
     if reservation.host {
@@ -1292,11 +1436,16 @@ pub fn hsa_amd_vmem_address_free(va: *mut c_void, size: usize) -> hsa_status_t {
         if unsafe { libc::munmap(va, size) } != 0 {
             return HSA_STATUS_ERROR;
         }
-    } else if let Ok(h) = hip::hip() {
+    } else {
+        let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
         // SAFETY: a range of `hipMemAddressReserve`.
-        unsafe { (h.hipMemAddressFree)(va, size) };
+        if unsafe { (h.hipMemAddressFree)(va, size) } != hipSuccess {
+            return HSA_STATUS_ERROR;
+        }
     }
-    r.remove(&(va as usize));
+    let callbacks = reserved.remove(&start).unwrap().callbacks;
+    drop(reserved);
+    invoke_dealloc(callbacks);
     HSA_STATUS_SUCCESS
 }
 
@@ -1341,6 +1490,13 @@ fn reserve_host(address: usize, size: usize, alignment: usize) -> Option<*mut c_
     Some(base as _)
 }
 
+struct DiscardRange {
+    address: usize,
+    size: usize,
+    reservation: usize,
+    sequence: u64,
+}
+
 pub(crate) unsafe fn svm_discard(
     ptrs: *mut *mut c_void,
     sizes: *mut usize,
@@ -1370,20 +1526,60 @@ pub(crate) unsafe fn svm_discard(
         if !range.host || ptr >= start + range.size || limit > start + range.size {
             return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         }
-        spans.push((base, limit - base, start));
+        spans.push(DiscardRange { address: base, size: limit - base, reservation: start, sequence: range.sequence });
     }
     drop(reserved);
     // SAFETY: dependency handles are borrowed during scheduling and the batch owns its ranges.
     unsafe {
         async_batch([vec![spans]], num_deps, dependencies, completion, |spans| {
             let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-            spans.into_iter().all(|(base, size, start)| {
-                let still_reserved = reserved.get(&start).is_some_and(|r| r.host && base + size <= start + r.size);
-                // SAFETY: under the reservation lock the address is still a host mapping.
-                still_reserved && libc::madvise(base as _, size, libc::MADV_FREE) == 0
-            })
+            if !spans.iter().all(|span| {
+                reserved.get(&span.reservation).is_some_and(|reservation| reservation.sequence == span.sequence)
+            }) {
+                return false;
+            }
+            if let Some(device) = pageable_memory_device()
+                && !prefetch_to_host(device, &spans)
+            {
+                return false;
+            }
+            // SAFETY: under the reservation lock every address is still a host mapping.
+            spans.iter().all(|span| libc::madvise(span.address as _, span.size, libc::MADV_FREE) == 0)
         })
     }
+}
+
+fn pageable_memory_device() -> Option<c_int> {
+    let hip = hip::hip().ok()?;
+    let topology = topology().ok()?;
+    topology.agents.iter().filter_map(|agent| agent.device()).find(|&device| {
+        let mut accessible = 0;
+        // SAFETY: the topology supplies a live device and accessible is a writable integer.
+        let status = unsafe {
+            (hip.hipDeviceGetAttribute)(&mut accessible, zlocm_hip_sys::hipDeviceAttributePageableMemoryAccess, device)
+        };
+        status == hipSuccess && accessible != 0
+    })
+}
+
+fn prefetch_to_host(device: c_int, spans: &[DiscardRange]) -> bool {
+    hip::on_device(device, |hip| {
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: the caller holds the host reservations while the worker prefetches them.
+        unsafe {
+            if (hip.hipStreamCreateWithFlags)(&mut stream, zlocm_hip_sys::hipStreamNonBlocking) != hipSuccess {
+                return false;
+            }
+            let submitted = spans.iter().filter(|span| span.size != 0).all(|span| {
+                (hip.hipMemPrefetchAsync)(span.address as _, span.size, HIP_CPU_DEVICE, stream) == hipSuccess
+            });
+            // Drain any earlier successful submission before releasing the reservations.
+            let synchronized = (hip.hipStreamSynchronize)(stream) == hipSuccess;
+            (hip.hipStreamDestroy)(stream);
+            submitted && synchronized
+        }
+    })
+    .unwrap_or(false)
 }
 
 pub unsafe fn hsa_amd_vmem_handle_create(
@@ -1396,50 +1592,52 @@ pub unsafe fn hsa_amd_vmem_handle_create(
     let _ = flags;
     is_open!();
     bad_ptr!(memory_handle);
-    let Some(p) = Pool::of(pool.handle) else { return HSA_STATUS_ERROR_INVALID_MEMORY_POOL };
-    let Some(device) = p.owner.device() else { return HSA_STATUS_ERROR_INVALID_MEMORY_POOL };
-    if size == 0 || !size.is_multiple_of(granularity(device)) {
+    if !matches!(ty, MEMORY_TYPE_NONE | MEMORY_TYPE_PINNED) {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let mut prop =
-        zlocm_hip_sys::hipMemAllocationProp { type_: zlocm_hip_sys::hipMemAllocationTypePinned, ..Default::default() };
-    prop.location.type_ = zlocm_hip_sys::hipMemLocationTypeDevice;
-    prop.location.id = device;
-    prop.__bindgen_anon_1.requestedHandleTypes = zlocm_hip_sys::hipMemHandleTypePosixFileDescriptor;
+    let Some(p) = Pool::of(pool.handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+    if p.grain == Grain::Group {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+    }
+    let Some(device) = p.owner.device() else { return HSA_STATUS_ERROR_INVALID_MEMORY_POOL };
+    let mut prop = vmem_alloc_prop(device);
+    let Ok(native_fabric) = crate::fabric::native_directory() else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+    let mut handle_types = zlocm_hip_sys::hipMemHandleTypePosixFileDescriptor;
+    if native_fabric.is_some() {
+        handle_types |= crate::fabric::FABRIC_HANDLE_TYPE;
+    }
+    prop.__bindgen_anon_1.requestedHandleTypes = handle_types;
+    if size == 0 || !size.is_multiple_of(granularity(&prop)) {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
     let mut handle: zlocm_hip_sys::hipMemGenericAllocationHandle_t = std::ptr::null_mut();
     let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
     // SAFETY: valid pointers.
     if unsafe { (h.hipMemCreate)(&mut handle, size, &prop, 0) } != hipSuccess {
         return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
     }
-    let v = Box::into_raw(Box::new(VmemHandle {
-        hip: handle,
-        pool: p,
-        ty,
-        imported: false,
-        ownership: Mutex::new((1, None)),
-    }));
-    VMEM.lock().unwrap_or_else(|e| e.into_inner()).push(v as usize);
+    let handle = register_vmem(handle, Some(p), ty, native_fabric);
     // SAFETY: checked not null.
-    unsafe { (*memory_handle).handle = v as u64 };
+    unsafe { (*memory_handle).handle = handle };
     HSA_STATUS_SUCCESS
 }
 
 pub fn hsa_amd_vmem_handle_release(memory_handle: hsa_amd_vmem_alloc_handle_t) -> hsa_status_t {
     is_open!();
-    let Some(v) = vmem_of(memory_handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
-    let mut ownership = v.ownership.lock().unwrap_or_else(|e| e.into_inner());
-    if ownership.0 == 0 {
+    let mut vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = vmem.handles.get_mut(&memory_handle.handle) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+    if v.references == 0 {
         return HSA_STATUS_ERROR_INVALID_ALLOCATION;
     }
-    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
-    // SAFETY: the handle's HIP allocation; HIP keeps it while mapped.
-    if unsafe { (h.hipMemRelease)(v.hip) } != hipSuccess {
-        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
-    }
-    ownership.0 -= 1;
-    if ownership.0 == 0 {
-        ownership.1 = None;
+    if v.references == 1 && v.mappings == 0 {
+        let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
+        let status = v.release(h);
+        if status != HSA_STATUS_SUCCESS {
+            return status;
+        }
+        vmem.handles.remove(&memory_handle.handle);
+    } else {
+        v.references -= 1;
     }
     HSA_STATUS_SUCCESS
 }
@@ -1452,27 +1650,61 @@ pub fn hsa_amd_vmem_map(
     flags: u64,
 ) -> hsa_status_t {
     is_open!();
-    if flags != 0 || va.is_null() {
+    if flags != 0 || va.is_null() || size == 0 {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let Some(v) = vmem_of(memory_handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+    let start = va as usize;
+    let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&base, range)) = reserved.range(..=start).next_back() else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+    let offset = start - base;
+    if range.host || offset >= range.size || size > range.size - offset {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+    let mut vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = vmem.handles.get_mut(&memory_handle.handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
     let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
     // SAFETY: a reserved range and the handle's allocation.
-    if unsafe { (h.hipMemMap)(va, size, in_offset, v.hip, 0) } != hipSuccess {
+    if unsafe { (h.hipMemMap)(va, size, in_offset, v.hip(), 0) } != hipSuccess {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    MAPPED.lock().unwrap_or_else(|e| e.into_inner()).insert(va as usize, (size, memory_handle.handle as usize));
+    v.mappings += 1;
+    vmem.mapped.insert(start, VmemMapping { size, handle: memory_handle.handle });
     HSA_STATUS_SUCCESS
 }
 
 pub fn hsa_amd_vmem_unmap(va: *mut c_void, size: usize) -> hsa_status_t {
     is_open!();
-    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
-    // SAFETY: a mapped range.
-    if unsafe { (h.hipMemUnmap)(va, size) } != hipSuccess {
+    let start = va as usize;
+    let Some(end) = start.checked_add(size).filter(|_| !va.is_null() && size != 0) else {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    };
+    let mut vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut offset = start;
+    let mut mappings = Vec::new();
+    while offset < end {
+        let Some(&mapping) = vmem.mapped.get(&offset).filter(|mapping| mapping.size <= end - offset) else {
+            return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+        };
+        mappings.push((offset, mapping));
+        offset += mapping.size;
     }
-    MAPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(va as usize));
+    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
+    for (addr, mapping) in mappings {
+        // SAFETY: each mapping has the exact address and size passed to HIP at map time.
+        if unsafe { (h.hipMemUnmap)(addr as *mut c_void, mapping.size) } != hipSuccess {
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        }
+        vmem.mapped.remove(&addr);
+        let v = vmem.handles.get_mut(&mapping.handle).unwrap();
+        v.mappings -= 1;
+        if v.references == 0 && v.mappings == 0 {
+            let rest = vmem.handles.remove(&mapping.handle).unwrap();
+            let status = rest.release(h);
+            if status != HSA_STATUS_SUCCESS {
+                return status;
+            }
+        }
+    }
     HSA_STATUS_SUCCESS
 }
 
@@ -1483,32 +1715,95 @@ pub unsafe fn hsa_amd_vmem_set_access(
     desc_cnt: usize,
 ) -> hsa_status_t {
     is_open!();
-    bad_ptr!(desc);
+    bad_ptr!(va, desc);
+    let start = va as usize;
+    let Some(end) = start.checked_add(size).filter(|_| size != 0 && desc_cnt != 0) else {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    };
     // SAFETY: the caller's `desc_cnt` descriptors.
     let list = unsafe { std::slice::from_raw_parts(desc, desc_cnt) };
-    let mut hd = Vec::new();
+    let mut devices = BTreeMap::new();
     for d in list {
         let Some(a) = Agent::of(d.agent_handle) else { return HSA_STATUS_ERROR_INVALID_AGENT };
+        let flags = match d.permissions {
+            HSA_ACCESS_PERMISSION_NONE => zlocm_hip_sys::hipMemAccessFlagsProtNone,
+            HSA_ACCESS_PERMISSION_RO => zlocm_hip_sys::hipMemAccessFlagsProtRead,
+            HSA_ACCESS_PERMISSION_RW => zlocm_hip_sys::hipMemAccessFlagsProtReadWrite,
+            // CUDA VMM cannot represent write-only access.
+            HSA_ACCESS_PERMISSION_WO => return HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS,
+            _ => return HSA_STATUS_ERROR_INVALID_ARGUMENT,
+        };
         // The CPU reaches device memory only through copies here.
-        let Some(dev) = a.device() else { continue };
-        hd.push(zlocm_hip_sys::hipMemAccessDesc {
-            location: zlocm_hip_sys::hipMemLocation { type_: zlocm_hip_sys::hipMemLocationTypeDevice, id: dev },
-            flags: if d.permissions == HSA_ACCESS_PERMISSION_NONE {
-                0
-            } else {
-                zlocm_hip_sys::hipMemAccessFlagsProtReadWrite
-            },
-        });
+        let Some(dev) = a.device() else {
+            if d.permissions == HSA_ACCESS_PERMISSION_NONE {
+                continue;
+            }
+            return HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS;
+        };
+        devices.insert(dev, flags);
     }
+    let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&base, reservation)) = reserved.range(..=start).next_back() else {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    };
+    if end - base > reservation.size {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let mut addr = start;
+    let mut mappings = Vec::new();
+    // ROCr validates the entire range before assigning permissions. A range ending inside the last mapping
+    // changes permissions for that mapping in full.
+    while addr < end {
+        let Some(mapping) = vmem.mapped.get(&addr) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+        mappings.push((addr, mapping.size));
+        addr += mapping.size;
+    }
+    apply_vmem_access(&mappings, devices)
+}
+
+/// Changes the given GPU permissions for complete mappings. The caller holds the VMEM lock for all the mappings.
+fn apply_vmem_access(
+    mappings: &[(usize, usize)],
+    devices: BTreeMap<c_int, zlocm_hip_sys::hipMemAccessFlags>,
+) -> hsa_status_t {
+    let hd: Vec<_> = devices
+        .into_iter()
+        .map(|(id, flags)| zlocm_hip_sys::hipMemAccessDesc {
+            location: zlocm_hip_sys::hipMemLocation { type_: zlocm_hip_sys::hipMemLocationTypeDevice, id },
+            flags,
+        })
+        .collect();
     if hd.is_empty() {
         return HSA_STATUS_SUCCESS;
     }
     let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
-    // SAFETY: a mapped range and descriptors.
-    if unsafe { (h.hipMemSetAccess)(va, size, hd.as_ptr(), hd.len()) } != hipSuccess {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    for &(addr, size) in mappings {
+        // SAFETY: a live complete mapping and the descriptors for its requested GPU locations.
+        if unsafe { (h.hipMemSetAccess)(addr as *mut c_void, size, hd.as_ptr(), hd.len()) } != hipSuccess {
+            return HSA_STATUS_ERROR;
+        }
     }
     HSA_STATUS_SUCCESS
+}
+
+/// The VMM path of ROCr's agents_allow_access, which starts at the containing mapping and grants RW on
+/// every contiguous mapping that follows it. None lets the caller use its regular allocation path.
+fn vmem_allow_access(addr: usize, devices: &[c_int], cpu: bool) -> Option<hsa_status_t> {
+    let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    reserved.range(..=addr).next_back().filter(|(start, range)| addr - **start < range.size)?;
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((mut start, _)) = vmem.mapping_at(addr) else { return Some(HSA_STATUS_ERROR_INVALID_ALLOCATION) };
+    if cpu {
+        return Some(HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS);
+    }
+    let mut mappings = Vec::new();
+    while let Some(mapping) = vmem.mapped.get(&start) {
+        mappings.push((start, mapping.size));
+        start += mapping.size;
+    }
+    let permissions = devices.iter().map(|&d| (d, zlocm_hip_sys::hipMemAccessFlagsProtReadWrite)).collect();
+    Some(apply_vmem_access(&mappings, permissions))
 }
 
 pub unsafe fn hsa_amd_vmem_get_access(
@@ -1517,22 +1812,30 @@ pub unsafe fn hsa_amd_vmem_get_access(
     agent_handle: hsa_agent_t,
 ) -> hsa_status_t {
     is_open!();
-    bad_ptr!(perms);
+    bad_ptr!(va, perms);
+    // SAFETY: checked not null, matching ROCr's out value on an invalid mapping or agent.
+    unsafe { *perms = HSA_ACCESS_PERMISSION_NONE };
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((start, _)) = vmem.mapping_at(va as usize) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
     let a = agent!(agent_handle);
     let Some(dev) = a.device() else {
-        // SAFETY: checked not null.
-        unsafe { *perms = HSA_ACCESS_PERMISSION_NONE };
         return HSA_STATUS_SUCCESS;
     };
     let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
     let loc = zlocm_hip_sys::hipMemLocation { type_: zlocm_hip_sys::hipMemLocationTypeDevice, id: dev };
     let mut f = 0u64;
-    // SAFETY: valid pointers.
-    if unsafe { (h.hipMemGetAccess)(&mut f, &loc, va) } != hipSuccess {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    // SAFETY: the base of a live mapping under the VMEM lock and valid input and output pointers.
+    if unsafe { (h.hipMemGetAccess)(&mut f, &loc, start as *mut c_void) } != hipSuccess {
+        return HSA_STATUS_ERROR;
     }
+    let access = match f as zlocm_hip_sys::hipMemAccessFlags {
+        zlocm_hip_sys::hipMemAccessFlagsProtNone => HSA_ACCESS_PERMISSION_NONE,
+        zlocm_hip_sys::hipMemAccessFlagsProtRead => HSA_ACCESS_PERMISSION_RO,
+        zlocm_hip_sys::hipMemAccessFlagsProtReadWrite => HSA_ACCESS_PERMISSION_RW,
+        _ => return HSA_STATUS_ERROR,
+    };
     // SAFETY: checked not null.
-    unsafe { *perms = if f == 0 { HSA_ACCESS_PERMISSION_NONE } else { HSA_ACCESS_PERMISSION_RW } };
+    unsafe { *perms = access };
     HSA_STATUS_SUCCESS
 }
 
@@ -1546,24 +1849,38 @@ pub unsafe fn hsa_amd_vmem_export_shareable_handle(
     if flags != 0 {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let Some(v) = vmem_of(handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
-    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
+    // SAFETY: checked not null. ROCr reports -1 when the handle cannot be exported.
+    unsafe { *dmabuf_fd = -1 };
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = vmem.handles.get(&handle.handle) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+    let fd = match export_vmem_fd(v) {
+        Ok(fd) => fd,
+        Err(status) => return status,
+    };
+    // SAFETY: checked not null.
+    unsafe { *dmabuf_fd = fd };
+    HSA_STATUS_SUCCESS
+}
+
+fn export_vmem_fd(v: &VmemHandle) -> Result<c_int, hsa_status_t> {
+    if v.pool.is_none() {
+        return Err(HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS);
+    }
+    let h = hip::hip().map_err(|_| HSA_STATUS_ERROR)?;
     let mut fd: c_int = -1;
     // SAFETY: a valid out-pointer and the handle's allocation.
     if unsafe {
         (h.hipMemExportToShareableHandle)(
             (&raw mut fd).cast(),
-            v.hip,
+            v.hip(),
             zlocm_hip_sys::hipMemHandleTypePosixFileDescriptor,
             0,
         )
     } != hipSuccess
     {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
     }
-    // SAFETY: checked not null.
-    unsafe { *dmabuf_fd = fd };
-    HSA_STATUS_SUCCESS
+    Ok(fd)
 }
 
 pub unsafe fn hsa_amd_vmem_import_shareable_handle(
@@ -1572,31 +1889,26 @@ pub unsafe fn hsa_amd_vmem_import_shareable_handle(
 ) -> hsa_status_t {
     is_open!();
     bad_ptr!(handle);
+    // SAFETY: the descriptor's value is passed as the handle, as for POSIX descriptors.
+    unsafe {
+        import_vmem(dmabuf_fd as isize as *mut c_void, zlocm_hip_sys::hipMemHandleTypePosixFileDescriptor, handle)
+    }
+}
+
+unsafe fn import_vmem(
+    external: *mut c_void,
+    handle_type: zlocm_hip_sys::hipMemAllocationHandleType,
+    handle: *mut hsa_amd_vmem_alloc_handle_t,
+) -> hsa_status_t {
     let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
     let mut hh: zlocm_hip_sys::hipMemGenericAllocationHandle_t = std::ptr::null_mut();
-    // SAFETY: a valid out-pointer; the descriptor's value is passed as the handle, as for POSIX descriptors.
-    if unsafe {
-        (h.hipMemImportFromShareableHandle)(
-            &mut hh,
-            dmabuf_fd as isize as *mut c_void,
-            zlocm_hip_sys::hipMemHandleTypePosixFileDescriptor,
-        )
-    } != hipSuccess
-    {
+    // SAFETY: the caller supplies a handle of the given type and a writable output.
+    if unsafe { (h.hipMemImportFromShareableHandle)(&mut hh, external, handle_type) } != hipSuccess {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let Ok(t) = topology() else { return HSA_STATUS_ERROR };
-    let pool = t.gpu(0).and_then(|a| a.pools().first().copied()).unwrap_or(t.kernarg_pool());
-    let v = Box::into_raw(Box::new(VmemHandle {
-        hip: hh,
-        pool,
-        ty: MEMORY_TYPE_NONE,
-        imported: true,
-        ownership: Mutex::new((1, None)),
-    }));
-    VMEM.lock().unwrap_or_else(|e| e.into_inner()).push(v as usize);
+    let id = register_vmem(hh, None, MEMORY_TYPE_NONE, None);
     // SAFETY: checked not null.
-    unsafe { (*handle).handle = v as u64 };
+    unsafe { (*handle).handle = id };
     HSA_STATUS_SUCCESS
 }
 
@@ -1606,24 +1918,13 @@ pub unsafe fn hsa_amd_vmem_retain_alloc_handle(
 ) -> hsa_status_t {
     is_open!();
     bad_ptr!(memory_handle);
-    let m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_, &(_, handle))) = m.range(..=addr as usize).next_back().filter(|(b, (s, _))| (addr as usize) < *b + s)
-    else {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
-    };
-    let Some(v) = vmem_of(hsa_amd_vmem_alloc_handle_t { handle: handle as u64 }) else {
+    let mut vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&VmemMapping { handle, .. }) = vmem.mapped.get(&(addr as usize)) else {
         return HSA_STATUS_ERROR_INVALID_ALLOCATION;
     };
-    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
-    let mut ownership = v.ownership.lock().unwrap_or_else(|e| e.into_inner());
-    let mut hh = std::ptr::null_mut();
-    // SAFETY: a mapped address; one more reference on the allocation, released by `handle_release`.
-    if unsafe { (h.hipMemRetainAllocationHandle)(&mut hh, addr) } != hipSuccess {
-        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
-    }
-    ownership.0 += 1;
+    vmem.handles.get_mut(&handle).unwrap().references += 1;
     // SAFETY: checked not null.
-    unsafe { (*memory_handle).handle = handle as u64 };
+    unsafe { (*memory_handle).handle = handle };
     HSA_STATUS_SUCCESS
 }
 
@@ -1634,10 +1935,11 @@ pub unsafe fn hsa_amd_vmem_get_alloc_properties_from_handle(
 ) -> hsa_status_t {
     is_open!();
     bad_ptr!(pool, ty);
-    let Some(v) = vmem_of(memory_handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+    let vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = vmem.handles.get(&memory_handle.handle) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
     // SAFETY: checked not null.
     unsafe {
-        (*pool).handle = v.pool.handle();
+        (*pool).handle = v.pool.map_or(0, Pool::handle);
         *ty = v.ty;
     }
     HSA_STATUS_SUCCESS
@@ -1645,35 +1947,75 @@ pub unsafe fn hsa_amd_vmem_get_alloc_properties_from_handle(
 
 pub(crate) fn export_fabric(handle: hsa_amd_vmem_alloc_handle_t) -> Result<[u8; 16], hsa_status_t> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    let v = vmem_of(handle).ok_or(HSA_STATUS_ERROR_INVALID_ALLOCATION)?;
-    let mut ownership = v.ownership.lock().unwrap_or_else(|e| e.into_inner());
-    if ownership.0 == 0 {
-        return Err(HSA_STATUS_ERROR_INVALID_ALLOCATION);
-    }
-    if v.imported {
+    let mut vmem = VMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let v = vmem.handles.get_mut(&handle.handle).ok_or(HSA_STATUS_ERROR_INVALID_ALLOCATION)?;
+    if v.pool.is_none() {
         return Err(HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS);
     }
-    if let Some(export) = &ownership.1 {
+    if let Some(export) = &v.export {
         return Ok(export.token);
     }
-    let mut fd = -1;
-    // SAFETY: valid allocation handle and writable descriptor output.
-    let status = unsafe { hsa_amd_vmem_export_shareable_handle(&mut fd, handle, 0) };
-    if status != HSA_STATUS_SUCCESS {
-        return Err(status);
+    let export = match v.native_fabric {
+        Some(directory) => {
+            let h = hip::hip().map_err(|_| HSA_STATUS_ERROR)?;
+            let mut native: crate::fabric::NativeHandle = [0; 64];
+            // SAFETY: the allocation lives under the registry lock, and the buffer holds 64 writable bytes.
+            let status = unsafe {
+                (h.hipMemExportToShareableHandle)(
+                    native.as_mut_ptr().cast(),
+                    v.hip(),
+                    crate::fabric::FABRIC_HANDLE_TYPE,
+                    0,
+                )
+            };
+            if status != hipSuccess {
+                return Err(HSA_STATUS_ERROR_INVALID_ALLOCATION);
+            }
+            crate::fabric::Export::native(directory, &native)
+        }
+        None => {
+            let fd = export_vmem_fd(v)?;
+            // SAFETY: HIP exported a new descriptor and transferred ownership.
+            crate::fabric::Export::new(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
     }
-    // SAFETY: HIP exported a new descriptor and transferred ownership.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let export = crate::fabric::Export::new(fd).map_err(|_| HSA_STATUS_ERROR_OUT_OF_RESOURCES)?;
+    .map_err(|_| HSA_STATUS_ERROR_OUT_OF_RESOURCES)?;
     let token = export.token;
-    ownership.1 = Some(export);
+    v.export = Some(export);
     Ok(token)
+}
+
+pub(crate) unsafe fn import_fabric(token: [u8; 16], output: *mut hsa_amd_vmem_alloc_handle_t) -> hsa_status_t {
+    use std::os::fd::AsRawFd;
+    match crate::fabric::native_directory() {
+        Ok(Some(directory)) => {
+            let Ok(mut native) = crate::fabric::import_native(directory, token) else {
+                return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+            };
+            // SAFETY: the native buffer lives through the import, and the caller checked the output.
+            unsafe { import_vmem(native.as_mut_ptr().cast(), crate::fabric::FABRIC_HANDLE_TYPE, output) }
+        }
+        Ok(None) => {
+            let Ok(fd) = crate::fabric::import(token) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+            // SAFETY: the received descriptor lives through the import, and the caller checked the output.
+            unsafe { hsa_amd_vmem_import_shareable_handle(fd.as_raw_fd(), output) }
+        }
+        Err(()) => HSA_STATUS_ERROR_INVALID_ARGUMENT,
+    }
 }
 
 const MEMORY_TYPE_NONE: hsa_amd_memory_type_t = MEMORY_TYPE_NONE_;
 const MEMORY_TYPE_NONE_: hsa_amd_memory_type_t = 0;
 
 // dma-buf, graphics interop, AMD infinity storage.
+
+pub(crate) fn dmabuf_supported(device: c_int) -> bool {
+    let Ok(d) = zlocm_cuda::driver() else { return false };
+    let mut supported = 0;
+    // SAFETY: `device` belongs to the current topology and CUDA writes one integer.
+    (unsafe { (d.cuDeviceGetAttribute)(&mut supported, zlocm_cuda::attr::DMA_BUF_SUPPORTED, device) } == 0)
+        && supported != 0
+}
 
 pub unsafe fn hsa_amd_portable_export_dmabuf_v2(
     ptr: *const c_void,
@@ -1682,21 +2024,61 @@ pub unsafe fn hsa_amd_portable_export_dmabuf_v2(
     offset: *mut u64,
     flags: u64,
 ) -> hsa_status_t {
-    let _ = flags;
     is_open!();
     bad_ptr!(ptr, dmabuf, offset);
     if size == 0 {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    match find(ptr as usize) {
-        Some((base, a)) if ptr as usize - base + size <= a.size => match a.pool {
-            Some(p) if p.owner.kind == Kind::Cpu => HSA_STATUS_ERROR_INVALID_AGENT,
-            // The device has no dma-buf export (`HSA_AMD_SYSTEM_INFO_DMABUF_SUPPORTED` false): the driver call
-            // fails as KFD's does without it.
-            Some(_) => HSA_STATUS_ERROR,
-            None => HSA_STATUS_ERROR_INVALID_ALLOCATION,
-        },
-        _ => HSA_STATUS_ERROR_INVALID_ALLOCATION,
+    // Serialize export against freeing the allocation, as ROCr does.
+    let map = MAP.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((base, a)) = allocation_at(&map, ptr as usize) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+    let start = ptr as usize - base;
+    let Some(p) = a.pool.filter(|_| size <= a.size.saturating_sub(start)) else {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+    };
+    let Some(device) = p.owner.device() else { return HSA_STATUS_ERROR_INVALID_AGENT };
+    if !dmabuf_supported(device) {
+        return HSA_STATUS_ERROR;
+    }
+    let Ok(d) = zlocm_cuda::driver() else { return HSA_STATUS_ERROR };
+    // CUDA takes whole host pages. ROCr returns an offset into the allocation's dma-buf.
+    let Some(export_size) = a.size.checked_next_multiple_of(host_page()) else { return HSA_STATUS_ERROR };
+    let mut context = std::ptr::null_mut::<c_void>();
+    const POINTER_CONTEXT: c_int = 1;
+    // SAFETY: the allocation is live under `map`. CUDA writes its owning context.
+    if unsafe { (d.cuPointerGetAttribute)((&raw mut context).cast(), POINTER_CONTEXT, base as u64) } != 0
+        || context.is_null()
+        || unsafe { (d.cuCtxPushCurrent_v2)(context) } != 0
+    {
+        return HSA_STATUS_ERROR;
+    }
+    let mut fd: c_int = -1;
+    // Both APIs use bit zero for the PCIe mapping request. ROCr ignores other bits.
+    let flags = flags & u64::from(HSA_AMD_DMABUF_MAPPING_TYPE_PCIE);
+    // SAFETY: CUDA owns the allocation in the current context and writes one descriptor.
+    let status = unsafe {
+        (d.cuMemGetHandleForAddressRange)(
+            (&raw mut fd).cast(),
+            base as u64,
+            export_size,
+            zlocm_hip_sys::hipMemRangeHandleTypeDmaBufFd as c_int,
+            flags,
+        )
+    };
+    // SAFETY: this call pushed one context on this thread.
+    unsafe { (d.cuCtxPopCurrent_v2)(&mut context) };
+    drop(map);
+    if status == 0 {
+        // SAFETY: the outputs are nonnull and the caller owns the exported descriptor.
+        unsafe {
+            dmabuf.write(fd);
+            offset.write(start as u64);
+        }
+        HSA_STATUS_SUCCESS
+    } else if status == zlocm_hip_sys::hipErrorNotSupported as c_int && flags != 0 {
+        HSA_STATUS_ERROR_NOT_SUPPORTED
+    } else {
+        HSA_STATUS_ERROR
     }
 }
 
@@ -1710,14 +2092,9 @@ pub unsafe fn hsa_amd_portable_export_dmabuf(
     unsafe { hsa_amd_portable_export_dmabuf_v2(ptr, size, dmabuf, offset, 0) }
 }
 
-unsafe extern "C" {
-    fn close(fd: c_int) -> c_int;
-}
-
 pub fn hsa_amd_portable_close_dmabuf(dmabuf: c_int) -> hsa_status_t {
-    is_open!();
     // SAFETY: closing the program's descriptor, as ROCr does.
-    if unsafe { close(dmabuf) } == 0 { HSA_STATUS_SUCCESS } else { HSA_STATUS_ERROR_RESOURCE_FREE }
+    if unsafe { libc::close(dmabuf) } == 0 { HSA_STATUS_SUCCESS } else { HSA_STATUS_ERROR_RESOURCE_FREE }
 }
 
 pub unsafe fn hsa_amd_interop_map_buffer(
@@ -1746,83 +2123,6 @@ pub fn hsa_amd_interop_unmap_buffer(ptr: *mut c_void) -> hsa_status_t {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
     HSA_STATUS_ERROR_INVALID_ARGUMENT
-}
-
-/// AMD infinity storage moves file data straight to device memory; here through a host buffer.
-fn ais(handle: hsa_amd_ais_file_handle_t, device: *mut c_void, size: u64, offset: i64, write: bool) -> Result<u64, ()> {
-    use std::os::fd::BorrowedFd;
-    use std::os::unix::fs::FileExt;
-    // SAFETY: the handle's descriptor (the union's `fd` member on Linux).
-    let fd = unsafe { handle.__bindgen_anon_1.fd };
-    if fd < 0 || offset < 0 {
-        return Err(());
-    }
-    // SAFETY: the program's open file, borrowed for the call.
-    let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|_| ())?);
-    let mut buf = vec![0u8; size as usize];
-    if write {
-        if copy(buf.as_mut_ptr().cast(), device, buf.len()) != HSA_STATUS_SUCCESS {
-            return Err(());
-        }
-        file.write_all_at(&buf, offset as u64).map_err(|_| ())?;
-        Ok(size)
-    } else {
-        let n = file.read_at(&mut buf, offset as u64).map_err(|_| ())?;
-        if copy(device, buf.as_ptr().cast(), n) != HSA_STATUS_SUCCESS {
-            return Err(());
-        }
-        Ok(n as u64)
-    }
-}
-
-pub unsafe fn hsa_amd_ais_file_write(
-    handle: hsa_amd_ais_file_handle_t,
-    device_ptr: *mut c_void,
-    size: u64,
-    file_offset: i64,
-    size_copied: *mut u64,
-    status: *mut i32,
-) -> hsa_status_t {
-    is_open!();
-    if device_ptr.is_null() || size == 0 {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
-    }
-    let r = ais(handle, device_ptr, size, file_offset, true);
-    // SAFETY: the caller's out-pointers, if given.
-    unsafe {
-        if let Some(c) = size_copied.as_mut() {
-            *c = *r.as_ref().unwrap_or(&0);
-        }
-        if let Some(s) = status.as_mut() {
-            *s = if r.is_ok() { 0 } else { -1 };
-        }
-    }
-    if r.is_ok() { HSA_STATUS_SUCCESS } else { HSA_STATUS_ERROR }
-}
-
-pub unsafe fn hsa_amd_ais_file_read(
-    handle: hsa_amd_ais_file_handle_t,
-    device_ptr: *mut c_void,
-    size: u64,
-    file_offset: i64,
-    size_copied: *mut u64,
-    status: *mut i32,
-) -> hsa_status_t {
-    is_open!();
-    if device_ptr.is_null() || size == 0 {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
-    }
-    let r = ais(handle, device_ptr, size, file_offset, false);
-    // SAFETY: the caller's out-pointers, if given.
-    unsafe {
-        if let Some(c) = size_copied.as_mut() {
-            *c = *r.as_ref().unwrap_or(&0);
-        }
-        if let Some(s) = status.as_mut() {
-            *s = if r.is_ok() { 0 } else { -1 };
-        }
-    }
-    if r.is_ok() { HSA_STATUS_SUCCESS } else { HSA_STATUS_ERROR }
 }
 
 pub fn hsa_amd_agent_set_async_scratch_limit(agent: hsa_agent_t, threshold: usize) -> hsa_status_t {

@@ -38,19 +38,33 @@ legacy_param!(rcclParamDdaEnable, "_Z18rcclParamDdaEnablev", c"RCCL_DDA_ENABLE",
 legacy_param!(rcclParamDdaThreshold, "_Z21rcclParamDdaThresholdv", c"RCCL_DDA_THRESHOLD", 67_108_864);
 legacy_param!(rcclParamAlltoAllPivotEnable, "_Z28rcclParamAlltoAllPivotEnablev", c"RCCL_ALL_TO_ALL_PIVOT_ENABLE", 0);
 
-// DDA eligibility in RCCL requires AMD IPC transport state, which NCCL communicators do not own.
-// Callers that already selected the private entry points can use the same collective through NCCL.
+// Only the vendor communicator can be eligible for DDA. NCCL communicators use the equivalent public collective.
+macro_rules! dda_eligible {
+    ($trace:ident, $export:literal, ($($arg:ident: $ty:ty),*)) => {
+        zlocm_entry::call::<Rccl, _>(stringify!($trace), || {
+            static F: OnceLock<Option<usize>> = OnceLock::new();
+            if !use_rocm() {
+                return false;
+            }
+            let name = CStr::from_bytes_with_nul(concat!($export, "\0").as_bytes()).unwrap();
+            // SAFETY: the vendor symbol uses the pinned C++ signature and the caller's live buffers and communicator.
+            unsafe { nccl_fn::<unsafe extern "C" fn($($ty),*) -> bool>(&F, name).is_some_and(|f| f($($arg),*)) }
+        })
+    };
+}
+
 macro_rules! dda_collective {
     ($name:ident, $export:literal, $eligible:ident, $eligible_export:literal, $collective:ident) => {
         #[unsafe(export_name = $eligible_export)]
         pub extern "C" fn $eligible(
-            _comm: ncclComm_t,
-            _send: *const c_void,
-            _recv: *mut c_void,
-            _count: usize,
-            _datatype: c_int,
+            comm: ncclComm_t,
+            send: *const c_void,
+            recv: *mut c_void,
+            count: usize,
+            datatype: c_int,
         ) -> bool {
-            zlocm_entry::call::<Rccl, _>(stringify!($eligible), || false)
+            dda_eligible!($eligible, $eligible_export, (comm: ncclComm_t, send: *const c_void, recv: *mut c_void,
+                count: usize, datatype: c_int))
         }
 
         #[unsafe(export_name = $export)]
@@ -62,8 +76,11 @@ macro_rules! dda_collective {
             comm: ncclComm_t,
             stream: Stream,
         ) -> ncclResult_t {
-            // SAFETY: the entry point has the same buffers and ordering as this collective.
-            call(stringify!($name), || unsafe { $collective(send, recv, count, datatype, comm, stream) })
+            call(stringify!($name), || {
+                rocm_call!(@symbol concat!($export, "\0").as_bytes(), send, recv, count, datatype, comm, stream);
+                // SAFETY: the entry point has the same buffers and ordering as this collective.
+                unsafe { $collective(send, recv, count, datatype, comm, stream) }
+            })
         }
     };
 }
@@ -72,14 +89,15 @@ macro_rules! dda_reduction {
     ($name:ident, $export:literal, $eligible:ident, $eligible_export:literal, $collective:ident) => {
         #[unsafe(export_name = $eligible_export)]
         pub extern "C" fn $eligible(
-            _comm: ncclComm_t,
-            _send: *const c_void,
-            _recv: *mut c_void,
-            _count: usize,
-            _datatype: c_int,
-            _op: c_int,
+            comm: ncclComm_t,
+            send: *const c_void,
+            recv: *mut c_void,
+            count: usize,
+            datatype: c_int,
+            op: c_int,
         ) -> bool {
-            zlocm_entry::call::<Rccl, _>(stringify!($eligible), || false)
+            dda_eligible!($eligible, $eligible_export, (comm: ncclComm_t, send: *const c_void, recv: *mut c_void,
+                count: usize, datatype: c_int, op: c_int))
         }
 
         #[unsafe(export_name = $export)]
@@ -88,11 +106,12 @@ macro_rules! dda_reduction {
             recv: *mut c_void,
             count: usize,
             datatype: c_int,
-            _op: c_int,
+            op: c_int,
             comm: ncclComm_t,
             stream: Stream,
         ) -> ncclResult_t {
             call(stringify!($name), || {
+                rocm_call!(@symbol concat!($export, "\0").as_bytes(), send, recv, count, datatype, op, comm, stream);
                 if !matches!(datatype, 6 | 7 | 9) {
                     return result::INVALID_ARGUMENT;
                 }

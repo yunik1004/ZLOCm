@@ -1,15 +1,34 @@
-//! Same-host VMM fabric handles carry a capability for a CUDA POSIX allocation descriptor.
+//! HSA tokens name either a same-host POSIX descriptor or a native CUDA IMEX fabric handle.
 
+use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+// ROCm 7.14 and CUDA use value 8 and 64 bytes for HIP/CUDA native fabric handles.
+pub(crate) const FABRIC_HANDLE_TYPE: zlocm_hip_sys::hipMemAllocationHandleType = 8;
+pub(crate) type NativeHandle = [u8; 64];
 
 pub(crate) struct Export {
     pub token: [u8; 16],
-    _lifetime: UnixStream,
+    _lifetime: Lease,
+}
+
+enum Lease {
+    Local { _stream: UnixStream },
+    Fabric { _ticket: Ticket },
+}
+
+fn token() -> io::Result<[u8; 16]> {
+    let mut token = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut token)?;
+    Ok(token)
 }
 
 fn address(token: [u8; 16]) -> io::Result<SocketAddr> {
@@ -20,8 +39,7 @@ fn address(token: [u8; 16]) -> io::Result<SocketAddr> {
 
 impl Export {
     pub(crate) fn new(fd: OwnedFd) -> io::Result<Self> {
-        let mut token = [0; 16];
-        File::open("/dev/urandom")?.read_exact(&mut token)?;
+        let token = token()?;
         let listener = UnixListener::bind_addr(&address(token)?)?;
         listener.set_nonblocking(true)?;
         let (lifetime, stop) = UnixStream::pair()?;
@@ -52,8 +70,94 @@ impl Export {
                 }
             }
         })?;
-        Ok(Self { token, _lifetime: lifetime })
+        Ok(Self { token, _lifetime: Lease::Local { _stream: lifetime } })
     }
+
+    pub(crate) fn native(directory: &'static File, handle: &NativeHandle) -> io::Result<Self> {
+        let token = token()?;
+        let name = filename(token, "");
+        let temp = filename(token, ".tmp");
+        let mut file = open_at(directory, &temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+        let temporary = Ticket { directory, name: temp };
+        file.write_all(handle)?;
+        drop(file);
+        // Publish only a complete handle and never overwrite an existing ticket.
+        // SAFETY: both names are NUL-terminated; the directory stays open.
+        let result = unsafe {
+            libc::linkat(directory.as_raw_fd(), temporary.name.as_ptr(), directory.as_raw_fd(), name.as_ptr(), 0)
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ticket = Ticket { directory, name };
+        Ok(Self { token, _lifetime: Lease::Fabric { _ticket: ticket } })
+    }
+}
+
+pub(crate) fn native_directory() -> Result<Option<&'static File>, ()> {
+    static DIRECTORY: OnceLock<Option<io::Result<File>>> = OnceLock::new();
+    let configured = DIRECTORY.get_or_init(|| {
+        let path = std::env::var_os("ZLOCM_HSA_FABRIC_DIR").filter(|p| !p.is_empty())?;
+        Some((|| {
+            let directory =
+                OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+            let metadata = directory.metadata()?;
+            // SAFETY: geteuid takes no arguments.
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(directory)
+        })())
+    });
+    configured.as_ref().map(|result| result.as_ref().map_err(|_| ())).transpose()
+}
+
+struct Ticket {
+    directory: &'static File,
+    name: CString,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        // SAFETY: name is NUL-terminated and the directory stays open.
+        unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
+    }
+}
+
+fn filename(token: [u8; 16], suffix: &str) -> CString {
+    CString::new(format!("{:032x}{suffix}", u128::from_be_bytes(token))).unwrap()
+}
+
+fn open_at(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: name is NUL-terminated and this call either returns a new owned file descriptor or fails.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(crate) fn import_native(directory: &File, token: [u8; 16]) -> io::Result<NativeHandle> {
+    let mut file = open_at(directory, &filename(token, ""), libc::O_RDONLY)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut bytes = [0; 64];
+    if metadata.len() != bytes.len() as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn same_user(socket: &UnixStream) -> bool {

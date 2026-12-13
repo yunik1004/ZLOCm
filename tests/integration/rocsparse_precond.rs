@@ -1365,7 +1365,23 @@ factorization_api!(
     rocsparse_spildlt0
 );
 
+fn factor_indices(values: &[i32], wide: bool) -> (*mut c_void, rocsparse_indextype) {
+    use rocsparse_indextype_::{rocsparse_indextype_i32, rocsparse_indextype_i64};
+    if wide {
+        let widened: Vec<i64> = values.iter().copied().map(i64::from).collect();
+        (dev(&widened).cast(), rocsparse_indextype_i64)
+    } else {
+        (dev(values).cast(), rocsparse_indextype_i32)
+    }
+}
+
 fn descriptor_factorization<T: V>() {
+    for (wide_offsets, wide_indices) in [(false, false), (true, false), (true, true), (false, true)] {
+        descriptor_factorization_indices::<T>(wide_offsets, wide_indices);
+    }
+}
+
+fn descriptor_factorization_indices<T: V>(wide_offsets: bool, wide_indices: bool) {
     use rocsparse_datatype_::*;
     let Some(h) = setup() else { return };
     let datatype = match T::C {
@@ -1377,7 +1393,8 @@ fn descriptor_factorization<T: V>() {
     let dense = [4.0, 2.0, 0.0, 2.0, 5.0, 1.0, 0.0, 1.0, 3.0].map(|x| T::new(x, 0.0));
     let a = csr_of(&dense, 3, |i, j| dense[i * 3 + j] != T::zero());
     let (row, col) = a.based(1);
-    let (row, col) = (dev(&row), dev(&col));
+    let (row, row_type) = factor_indices(&row, wide_offsets);
+    let (col, col_type) = factor_indices(&col, wide_indices);
     for (api, expected) in [(&SPIC0, ic0_ref(&a)), (&SPILU0, ilu0_ref(&a))] {
         let values = dev(&a.val);
         let mut matrix = null_mut();
@@ -1389,8 +1406,8 @@ fn descriptor_factorization<T: V>() {
             row.cast(),
             col.cast(),
             values.cast(),
-            2,
-            2,
+            row_type,
+            col_type,
             1,
             datatype
         ));
@@ -1488,6 +1505,12 @@ fn rocm714_descriptor_factorization_reports_symbolic_and_numeric_pivots() {
 }
 
 fn descriptor_ldlt<T: V>() {
+    for wide in [false, true] {
+        descriptor_ldlt_indices::<T>(wide);
+    }
+}
+
+fn descriptor_ldlt_indices<T: V>(wide: bool) {
     use rocsparse_datatype_::*;
     let Some(h) = setup() else { return };
     let datatype = match T::C {
@@ -1530,10 +1553,22 @@ fn descriptor_ldlt<T: V>() {
         })
         .collect();
     let values = dev(&a);
-    let row = dev(&[1i32, 4, 7, 10]);
-    let col = dev(&[1i32, 2, 3, 1, 2, 3, 1, 2, 3]);
+    let (row, row_type) = factor_indices(&[1, 4, 7, 10], wide);
+    let (col, col_type) = factor_indices(&[1, 2, 3, 1, 2, 3, 1, 2, 3], wide);
     let mut matrix = null_mut();
-    ok!(rocsparse_create_csr_descr(&mut matrix, 3, 3, 9, row.cast(), col.cast(), values.cast(), 2, 2, 1, datatype));
+    ok!(rocsparse_create_csr_descr(
+        &mut matrix,
+        3,
+        3,
+        9,
+        row.cast(),
+        col.cast(),
+        values.cast(),
+        row_type,
+        col_type,
+        1,
+        datatype
+    ));
     let mut descriptor = null_mut();
     let api = &SPILDLT0;
     ok!((api.create)(h, &mut descriptor, null_mut()));
@@ -1600,6 +1635,12 @@ fn run_descriptor_factorization(
 
 #[test]
 fn rocm714_descriptor_csr_batches_compute_separate_factors_and_pivots() {
+    for wide in [false, true] {
+        descriptor_csr_batches(wide);
+    }
+}
+
+fn descriptor_csr_batches(wide: bool) {
     let Some(h) = setup() else { return };
     let input = [4.0, 2.0, 2.0, 5.0, 77.0, 78.0, 9.0, 3.0, 3.0, 5.0, 79.0, 80.0, 1.0, 0.0, 0.0, 0.0];
     let cases = [
@@ -1607,7 +1648,8 @@ fn rocm714_descriptor_csr_batches_compute_separate_factors_and_pivots() {
         (&SPILU0, false, [4.0, 2.0, 0.5, 4.0], [9.0, 3.0, 1.0 / 3.0, 4.0]),
         (&SPILDLT0, true, [0.0, 2.0, 0.5, 0.0], [0.0, 3.0, 1.0 / 3.0, 0.0]),
     ];
-    let (row, col) = (dev(&[0i32, 2, 4]), dev(&[0i32, 1, 0, 1]));
+    let (row, row_type) = factor_indices(&[0, 2, 4], wide);
+    let (col, col_type) = factor_indices(&[0, 1, 0, 1], wide);
     for (api, ldlt, first, second) in cases {
         let values = dev(&input);
         let mut matrix = null_mut();
@@ -1619,8 +1661,8 @@ fn rocm714_descriptor_csr_batches_compute_separate_factors_and_pivots() {
             row.cast(),
             col.cast(),
             values.cast(),
-            2,
-            2,
+            row_type,
+            col_type,
             0,
             rocsparse_datatype_::rocsparse_datatype_f64_r
         ));
@@ -1651,38 +1693,48 @@ fn rocm714_descriptor_csr_batches_compute_separate_factors_and_pivots() {
 }
 
 #[test]
-fn rocm714_descriptor_bsr_ic0_matches_cpu_for_both_block_directions() {
+fn rocm714_descriptor_bsr_factors_match_cpu_for_both_block_directions() {
+    for wide in [false, true] {
+        descriptor_bsr_factors(wide);
+    }
+}
+
+fn descriptor_bsr_factors(wide: bool) {
     let Some(h) = setup() else { return };
     let dense = [4.0, 2.0, 2.0, 0.0, 2.0, 5.0, 1.0, 2.0, 2.0, 1.0, 5.0, 2.0, 0.0, 2.0, 2.0, 9.0];
     let (mb, bs) = (2, 2);
-    for column in [false, true] {
-        let (ptr, ind, val) = bsr_of(&dense, mb, bs, column, |i, j| i >= j);
-        let expected = bsr_amd(&BsrRef { mb, bs, column, ptr: &ptr, ind: &ind, val: &val }, true, None).0;
-        let (row, col, values) = (dev(&ptr), dev(&ind), dev(&val));
-        let mut matrix = null_mut();
-        ok!(rocsparse_create_bsr_descr(
-            &mut matrix,
-            mb as i64,
-            mb as i64,
-            ind.len() as i64,
-            u32::from(column),
-            bs as i64,
-            row.cast(),
-            col.cast(),
-            values.cast(),
-            2,
-            2,
-            0,
-            rocsparse_datatype_::rocsparse_datatype_f64_r,
-        ));
-        let descriptor = run_descriptor_factorization(&SPIC0, h, matrix, None);
-        let mut position = 99i64;
-        ok!((SPIC0.get)(h, descriptor, 1, (&raw mut position).cast(), size_of::<i64>(), null_mut()));
-        assert_eq!(position, -1);
-        close(&get(values, val.len()), &expected, "descriptor BSR IC0");
-        free(&[row.cast(), col.cast()]);
-        ok!((SPIC0.destroy)(h, descriptor, null_mut()));
-        ok!(rocsparse_destroy_spmat_descr(matrix));
+    for (api, ic0) in [(&SPIC0, true), (&SPILU0, false)] {
+        for column in [false, true] {
+            let (ptr, ind, val) = bsr_of(&dense, mb, bs, column, |i, j| !ic0 || i >= j);
+            let expected = bsr_amd(&BsrRef { mb, bs, column, ptr: &ptr, ind: &ind, val: &val }, ic0, None).0;
+            let (row, row_type) = factor_indices(&ptr, wide);
+            let (col, col_type) = factor_indices(&ind, wide);
+            let values = dev(&val);
+            let mut matrix = null_mut();
+            ok!(rocsparse_create_bsr_descr(
+                &mut matrix,
+                mb as i64,
+                mb as i64,
+                ind.len() as i64,
+                u32::from(column),
+                bs as i64,
+                row.cast(),
+                col.cast(),
+                values.cast(),
+                row_type,
+                col_type,
+                0,
+                rocsparse_datatype_::rocsparse_datatype_f64_r,
+            ));
+            let descriptor = run_descriptor_factorization(api, h, matrix, None);
+            let mut position = 99i64;
+            ok!((api.get)(h, descriptor, 1, (&raw mut position).cast(), size_of::<i64>(), null_mut()));
+            assert_eq!(position, -1);
+            close(&get(values, val.len()), &expected, "descriptor BSR factorization");
+            free(&[row.cast(), col.cast()]);
+            ok!((api.destroy)(h, descriptor, null_mut()));
+            ok!(rocsparse_destroy_spmat_descr(matrix));
+        }
     }
     ok!(rocsparse_destroy_handle(h));
 }

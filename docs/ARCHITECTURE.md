@@ -146,8 +146,9 @@ mapped, NUMA-user and uncached flags, as CLR decides) and fine-grained device me
 between host and device on PCIe GPUs, managed memory is (`imp/memory.rs`). Coherent host memory prefers the host,
 every device maps it, and pointer queries report it as host memory; non-coherent host memory is pinned. Copies use
 `cuMemcpy` / `cuMemcpyAsync` whatever the `hipMemcpyKind`, since with unified addressing every pointer says where it
-lives. CUDA's stream memory operations refuse managed memory, so waits, writes and batches of them on it run as
-zlocm's one-thread kernels on the stream (`imp/wait.rs`; a batch in order, in one launch per 160 operations).
+lives. Stream memory operations that need unsigned comparisons, atomic add or subtract, or managed memory use
+single-thread kernels on the same stream. A batch keeps operation order and can span several kernel launches
+(`imp/wait.rs`).
 
 CU masks (`hipExtStreamCreateWithCUMask`, `ROC_GLOBAL_CU_MASK`) are SM partitions of CUDA green contexts
 (`imp/cumask.rs`). Each device's SMs are split once into the smallest groups CUDA allows (2 SMs before compute
@@ -157,9 +158,10 @@ stream of the green context, ordered with it by two events; a graph launched on 
 its kernel nodes bound to the green context (CLR runs a graph's kernels on the launching stream's queue); graph
 nodes' graphs are inlined there (edges keep their data), since CUDA keeps their kernels' context, and changes to the
 execution (child graphs included) are mirrored on zlocm's copy of its graph. A launch of a different execution than
-the last one made of the same execution waits for that launch, as CUDA orders one execution's launches. A global mask
-applies to every stream, and the device reports the CUs it leaves; cooperative launches use the global mask's
-partition, not a stream's.
+the last one made of the same execution waits for that launch, as CUDA orders one execution's launches.
+`ROC_GLOBAL_CU_MASK` applies to every stream and sets the CU count HIP reports. Cooperative launches use the
+device-wide partition. ROCr's per-device `HSA_CU_MASK` further limits scheduling on ordinary HIP streams,
+explicitly masked streams, and graph replay. HIP's CU count and stream mask queries still report CLR's masks.
 
 Graph memory nodes are zlocm's, as CLR's are its own (`imp/graphmem.rs`), not CUDA's memory nodes, which CUDA
 neither clones, nests, nor instantiates twice. An allocation node (`hipGraphAddMemAllocNode`, or `hipMallocAsync`
@@ -521,12 +523,31 @@ size, since two lanes per thread double register use.
   - Buffer resources hold a 57-bit base and a 45-bit record count.
   - `v_permlane16` / `v_permlanex16` are shuffles; scalar float ops are PTX float ops.
   - The asynchronous global-LDS copies are made as the instruction runs.
-  - A fixed cluster from the code object's `.cluster_dims` runs in one CUDA block. Thread ranges in the block
-    preserve the workgroups' wave numbers and receive separate LDS allocations. TTMP6 records the workgroup
-    coordinates and cluster dimensions. PTX barrier 0 synchronizes the cluster, and each logical workgroup has
-    its own barrier number. A cluster can contain at most 15 whole workgroups and must fit the CUDA block's
-    thread and shared memory limits. The translator accepts adjacent cluster signal and wait instructions.
-    It rejects clustered calls, named barriers, tensor DMA and cooperative launches.
+  - A cluster gets its shape from the code object's `.cluster_dims` or from `hipLaunchAttributeClusterDimension`.
+    The runtime caches each shape separately. When up to 15 whole workgroups fit in a single CUDA block and
+    execute a paired cluster signal and wait, each receives its own thread range, LDS allocation, and workgroup
+    barrier number. PTX barrier 0 synchronizes the cluster. Explicit kernel graph nodes support this layout with
+    fixed metadata or a cluster dimension attribute. The graph owns copies of the arguments and can rebuild the
+    kernel node from them if its shape changes.
+  - For larger clusters or separate signal and wait instructions, CUDA schedules one block per workgroup
+    cooperatively. The grid must fit the GPU's simultaneous block capacity. Each cluster of up to 16 workgroups
+    owns a global barrier record with its generation, arrivals, and departures. The last wave to leave a
+    workgroup updates that record so the remaining workgroups can complete the barrier. A workgroup that exceeds
+    CUDA shared memory takes a slot from the device's LDS pool. Direct launches on CU-masked streams check
+    residency against the assigned SMs. Both explicit and captured kernel nodes use separate barrier buffers for
+    each native graph executable, including masked variants. Graphs can be cloned and instantiated independently.
+    The last workgroup to leave clears its cluster's record for replay.
+    Capturing the launch of a wide executable embeds a snapshot of its kernel parameters and child graphs.
+    The outer executable gives that snapshot its own barrier storage. The source must be cloneable. CUDA's native
+    allocation nodes prevent cloning, and the captured child uses CUDA's kernel parameters and attributes.
+  - Multicast LDS issues independent loads for requesting workgroups. Register multicast leaves the destination
+    unchanged in workgroups outside the receive mask and bypasses the workgroup cache. Tensor DMA applies the
+    requester mask to loads, ignores it for stores, and completes each workgroup's notification. Calls retain the
+    logical workgroup's LDS and return its barrier state to the caller. Cooperative workgroups keep independent named barriers.
+    A signal records arrival and returns. A wait observes the generation its wave joined. Named leave reduces
+    membership. State queries report arrivals and members for named and ordinary workgroup barriers. Workgroup
+    `signal_isfirst` reports the first arriving wave of each generation and accounts for retiring waves.
+    [CDNA5 ISA sections 2.3, 5.6, 10.7, and 10.11](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna5-instruction-set-architecture.pdf)
   - For kernels without clusters, named barriers follow LLVM's model. They maintain
     an expected count of waves per id, set by `s_barrier_init` or a signal whose M0 gives one, lowered by
     `s_barrier_leave`, kept in a small `.shared` array with the counts `s_barrier_signal_isfirst` needs. A signal
@@ -588,6 +609,10 @@ above 48 KiB). A kernel needing more than the architecture's LDS fails its launc
 dimension is partial, with the remainder as its size (`hidden_remainder_*`, the packet), as on AMD; a kernel compiled
 with uniform workgroups (`uniform_work_group_size`) refuses such a launch with `hipErrorInvalidValue`, as CLR does.
 `hipExtAnyOrderLaunch` keeps the stream's order (CUDA has no unordered launch), a stronger ordering than it allows.
+
+On Ampere and later CUDA devices, the gfx1250 HIP profile accepts up to two strided L2 prefetch regions on a
+launch. A utility kernel issues the requested L2 eviction policy on the target stream immediately before the user
+kernel. Driver-side stream capture rejects prefetch descriptors. Runtime-side capture records the user kernel.
 
 The hidden arguments AMD's device library reads are filled as CLR fills them (`kernel.rs`, `write_hidden`): the
 hostcall buffer, the heap of device `malloc` (`hidden_heap_v1`, starting at `hipLimitMallocHeapSize`: 8 MiB unless
@@ -689,38 +714,31 @@ first use during capture.
 ### RCCL
 
 `librccl.so.1` links against the versioned `librocm_smi64.so.1`. Its runpath covers the directory containing
-RCCL and the sibling core package used by split ROCm SDK wheels. PyTorch 2.15 also imports lowercase all-to-all
-aliases and newer communicator and signal APIs. The aliases reuse the grouped implementations, and the newer
-APIs forward to NCCL when available. The RCCL-specific C++ communicator dump returns `ncclInvalidUsage`.
+RCCL and the sibling core package in split ROCm SDK wheels. The default backend forwards public
+collectives to NCCL. HIP streams and devices use the CUDA handles and ordinals NCCL expects.
+The wrapper maps `ncclTimeout` to `ncclRemoteError` and unknown result codes to `ncclInternalError`.
+It returns RCCL 2.27.7 from `ncclGetVersion`, uses RCCL's error text, and returns a null window from
+`ncclCommWindowRegister`. With `ZLOCM_LOG=trace`, `ncclCommDump` logs the rank, rank count and CUDA device.
 
-RCCL 7.14's private launch stubs pass their 4 KiB packets to the original RCCL library. HIP registers and
-translates that library's device code. The stubs look for the original saved by `zlocm-install` or the file
-named by `ZLOCM_RCCL_ORIGINAL`. The runner preserves the host RCCL library beside the device archives
-it finds in split SDKs. NCCL communicators have no AMD symmetric kernel metadata. Set
-`ZLOCM_KEEP=librccl.so.1` to use RCCL's own scheduler and matching communicator layout in the runner.
+Set `ZLOCM_RCCL_BACKEND=rocm` to use the vendor communicator, scheduler and device resources. Set
+`NCCL_CUMEM_ENABLE=1` to enable RCCL's VMM path for symmetric windows. RCCL's private stubs pass their
+4 KiB packets to the vendor library, and HIP resolves the launch tokens to that library's registered
+kernels. ZLOCm loads the original saved by `zlocm-install` or the file named by `ZLOCM_RCCL_ORIGINAL`.
+The runner preserves the original library and HIPK archives in split SDKs. Use `ZLOCM_KEEP=librccl.so.1`
+to load the vendor library directly in the runner. [RCCL setup](DEVELOPMENT.md#rccl)
 
-RCCL is NCCL ported to HIP, with NCCL's API, values and structures (`ncclConfig_t` of RCCL 2.27 is NCCL 2.27's, which
-later NCCLs read by its `size` and `version`). Under zlocm a HIP stream is a CUDA stream and a HIP device the CUDA
-device of the same number in its primary context, so `crates/zlocm-rccl` passes nearly every call to NCCL as it came
-(`forward!`), mapping NCCL's later results to RCCL's (`ncclTimeout` to `ncclRemoteError`, as RCCL reports a peer that
-does not answer; anything else to `ncclInternalError`). What programs read of the library is RCCL 2.27.7's:
-`ncclGetVersion` (22707) and `ncclGetErrorString`'s texts; windows register nothing (`ncclCommWindowRegister` gives a
-null window, as RCCL does on ROCm, where it does not use the virtual memory API), and NCCL gets RCCL's default for that
-(`NCCL_CUMEM_ENABLE=0`, unless set); `RCCL_*` settings, which choose RCCL's own algorithms, transports and diagnostics,
-are reported once as having no effect, but for those NCCL has an equivalent of, which set it (unless the program did):
-`RCCL_LL128_FORCE_ENABLE` names LL128 in `NCCL_PROTO`, and `RCCL_LOG_ROCTX` (RCCL's profiler ranges, off by default)
-is `NCCL_NVTX_DISABLE`'s inverse. `ncclCommInitRankScalable` falls back to `ncclCommInitRankConfig` with the
-first identifier on NCCLs before 2.23; `ncclResetDebugInit` is NCCL's. All-to-all, all-to-all-v, gather and scatter
-are grouped sends and receives, as RCCL's are (its pivot all-to-all is off by default; a failed send returns at once,
-leaving the group open, as RCCL's `NCCLCHECK` inside its group does). RCCL's own calls answer as its release build
-does: `ncclAllReduceWithBias` is NCCL's all-reduce followed by a PTX kernel combining the result with the bias by the
-operation on the same stream (`bias.rs`: an average or pre-multiplied sum adds it after the division or the scaling,
-as RCCL's store does; inside a group, once the outermost `ncclGroupEnd` has enqueued the collectives; on a nonblocking
-communicator, once the program's `ncclCommGetAsyncError` finds them enqueued, so no call waits). A null bias is
-`ncclInvalidArgument`; a communicator of one rank runs RCCL's one-rank collective, a copy without the bias; a device
-whose `gcnArchName` is not gfx942 or gfx950 is `ncclInvalidUsage`, RCCL having the kernels for those only, found where
-RCCL prepares a group's tasks: at once alone, at the end of the caller's group inside one, whose operations are then
-discarded (NCCL's group is made to fail by a send to no rank, and its end answers RCCL's error).
+With NCCL, ZLOCm defaults `NCCL_CUMEM_ENABLE` to 0, adds LL128 to `NCCL_PROTO` for
+`RCCL_LL128_FORCE_ENABLE`, and maps `RCCL_LOG_ROCTX` to the inverse of `NCCL_NVTX_DISABLE`.
+Explicit NCCL settings take precedence. On NCCL versions before 2.23, `ncclCommInitRankScalable`
+uses the first identifier with `ncclCommInitRankConfig`. The all-to-all aliases, all-to-all-v, gather,
+and scatter use grouped sends and receives.
+
+For `ncclAllReduceWithBias`, NCCL enqueues the reduction and ZLOCm launches a PTX kernel to add the
+bias on the same stream. For grouped calls, the outermost group end enqueues the bias. For nonblocking
+communicators, the async error query enqueues the bias once the reduction is ready. A one-rank
+reduction copies the data. A null bias returns `ncclInvalidArgument`. A device whose `gcnArchName`
+falls outside gfx942 and gfx950 returns `ncclInvalidUsage`. For grouped calls, the group end reports the
+error and discards the group's operations.
 
 fp8 reductions (all-reduce, reduce, reduce-scatter, and the all-reduce with bias), which NCCL refuses below sm_90, are
 zlocm's (`fp8.rs`): each rank's bytes move with NCCL as 8-bit integers (an all-gather, a gather to the root, an
@@ -736,9 +754,9 @@ remaining rank sends its unique id to the others over the parent, and
 each joins a new communicator; `ncclGroupSimulateEnd` closes a level, and at the outermost checks the record and
 discards the group as above, the estimate left as the program set it. MSCCL's
 `mscclLoadAlgo`, `mscclRunAlgo` and `mscclUnloadAlgo`, deprecated in RCCL 2.27, do nothing and succeed; and
-`rcclGetAlgoInfo` returns `ncclInvalidUsage`, as RCCL built without `RCCL_EXPOSE_STATIC` does. Translating RCCL's
-kernels instead works but is no use: its six generic kernels are 5,445 functions, 9.8 GB of PTX, hours of ptxas. NCCL
-is loaded at first use from `ZLOCM_NCCL`, the `nvidia-nccl` wheel beside torch, or the loader's path.
+`rcclGetAlgoInfo` returns `ncclInvalidUsage`, as RCCL built without `RCCL_EXPOSE_STATIC` does. RCCL's six generic
+kernels translated into 5,445 functions and 9.8 GB of PTX. NCCL loads at first use from `ZLOCM_NCCL`, the
+`nvidia-nccl` wheel beside torch, or the loader's path.
 
 ### hipBLAS and hipBLASLt
 
@@ -1091,17 +1109,16 @@ query. Both answer from NVML, loaded at run time, as ROCm 7.2.4's libraries answ
   and its composite queries (activity, power, clocks, PCIe, violation status) from the GPU metrics table, which
   `metrics.rs` fills from NVML (accumulators kept per device for the activity counters; power-cap and thermal
   throttling time as the PPT and socket-thermal residencies).
-- **What NVIDIA has no counterpart for** returns what the real library returns on a GPU without it: `NOT_SUPPORTED`
-  for voltages, overdrive, power profiles, GTT memory, firmware versions, XGMI errors and hive, partitions, PTL,
-  SoC P-states, XGMI power-down, process isolation, performance counters, RAS EEPROM, bad-page threshold and CPER
-  collection from the GPU. Setters with no NVML counterpart refuse after the root check. On the CPU side (E-SMI),
-  initialization with CPUs returns `ESMI_NO_DRV` and CPU queries return an E-SMI error.
-- **CPER decoding.** `amdsmi_get_afids_from_cper` parses a supplied record without reading the GPU's error ring.
-  The parser checks the header and section bounds before passing register arrays to AMD SMI 26.2.2's AFID decoder.
-  It writes as many IDs as fit in the caller's array and reports the total count.
+- Queries without an NVML equivalent return `NOT_SUPPORTED`. These include voltages, overdrive, XGMI error and
+  hive IDs, and the AMD driver's bad-page threshold. Setters with no NVML equivalent first check for root.
+  On the CPU side, initialization returns `ESMI_NO_DRV` and CPU queries return an E-SMI error.
+- **RAS diagnostics.** `amdsmi_gpu_validate_ras_eeprom` checks the ECC InfoROM through NVML. CPER collection
+  requires root and `nvmlSystemGetCPER_v1`. `amdsmi_get_afids_from_cper` checks a supplied record's header
+  and section bounds before passing register arrays to AMD SMI 26.2.2's AFID decoder. It writes as many IDs as
+  fit in the caller's array and reports the total count.
 - **Setters** that NVML has (power cap, locked graphics and memory clocks, fan speed) need root, as ROCm SMI's do.
-- libamd_smi exports only the `amdsmi_*` functions; the real one also exports its C++ internals and E-SMI's
-  functions, which nothing outside it calls.
+- `libamd_smi` exports the `amdsmi_*` functions and the versioned `rsmi_init@AMDSMI_1` and
+  `rsmi_is_P2P_accessible@AMDSMI_1` aliases.
 
 ### hipSPARSE and hipSPARSELt
 
@@ -1297,10 +1314,11 @@ their order, quick returns, pointer modes, the device memory protocol.
   which rocBLAS never calls, so its `StochasticRounding: true` solutions, gfx942's fp8 logic only, are never chosen.)
   Solutions are ROCm's rocBLAS's (`real.rs`): ROCm 7.2.4's librocblas (MIT), taken by the build with
   gfx950's Tensile library files (`rocblas/library/*gfx950*`, the fallback `.dat`s) from ROCm's rocBLAS package
-  (`ZLOCM_ROCBLAS_DEB`) as libhipblaslt is (its `DT_NEEDED` on libhipblaslt patched to `libhipblaslt.rocm`, so
-  that its hipBLASLt is ROCm's too), opened from `ZLOCM_ROCBLAS` with `RTLD_DEEPBIND`, one real handle per zlocm
-  handle (made on first use; its stream, pointer, atomics and math modes and the fitness query mirrored before
-  each call, which runs outside the contexts zlocm's entry pushed). On gfx950 `rocblas_gemm_ex_get_solutions`
+  (`ZLOCM_ROCBLAS_DEB`). The build patches its `DT_NEEDED` entry for hipBLASLt to `libhipblaslt.rocm`.
+  ZLOCm opens the library from `ZLOCM_ROCBLAS` with `RTLD_DEEPBIND` on the first call that needs a vendor
+  handle. Each such handle mirrors the stream, pointer, atomics and math modes and the fitness query.
+  Calls into the vendor library run outside the contexts the ZLOCm entry point pushed.
+  On gfx950 `rocblas_gemm_ex_get_solutions`
   and `_by_type` (and the batched and strided forms) are its answers; a call naming a solution index other than
   0 and -1, or with `rocblas_gemm_flags_check_solution_index`, is checked by it (an index it has not is
   `rocblas_status_invalid_value`, as rocBLAS answers), and a call while the fitness query is set is its call
@@ -2225,33 +2243,72 @@ ROCr's sources (`runtime.cpp`, `amd_gpu_agent.cpp`, `amd_cpu_agent.cpp`, `amd_me
   `hipExtMallocWithFlags`, recorded in an allocation map that pointer info, user data, deallocation callbacks and IPC
   read (HIP's own allocations answer through `hipPointerGetAttributes`). Copies are `hipMemcpy`; asynchronous copies
   (plain, on an engine, rectangular), fills and prefetches run on worker threads once their dependency signals are 0,
-  then decrement their completion signal. Locking is `hipHostRegister`; virtual memory HIP's VMM functions; IPC memory
-  and IPC signals name shared memory files (HIP's 64-byte IPC handle does not fit HSA's 32 bytes).
+  then decrement their completion signal. Memory locking uses `hipHostRegister`, and virtual memory uses HIP's VMM
+  functions. The 32-byte HSA IPC handles name shared memory files that hold the 64-byte HIP handles. The 16-byte
+  HSA VMM fabric handle names a same-user Unix socket for a CUDA file descriptor by default, or a file in a
+  private rendezvous directory containing the CUDA IMEX fabric handle. A mapping keeps the allocation and its
+  export alive after the last explicit handle release. Permission updates cover complete mapped ranges and
+  retain the permissions of agents omitted from the update. HSA read-only access maps to CUDA read protection.
+  Pointer queries distinguish reserved ranges from mappings and report which GPU agents have access.
+  Deallocation callbacks receive their registered address after the reservation is freed.
 - **Signals.** An `amd_signal_t` in page-locked memory (the handle is its address, as ROCr's), so kernels can read and
   write it too. Waits follow `Signal::WaitMultiple`: conditions, timeouts in system ticks, polling for 200 µs, then
   sleeping between polls (woken at once by any change made through the API). Asynchronous handlers run on one thread.
 - **Queues.** An `amd_queue_v2_t` and its ring of AQL packets in page-locked memory, a doorbell signal, and a packet
   processor thread per queue: it waits for the packet at the read index to get a valid header, runs it, signals its
   completion signal, then marks it invalid and advances the read index, as ROCr's packet processors do. A kernel
-  dispatch packet names a kernel object (below); its kernarg segment goes to `hipExtModuleLaunchKernel` with
-  `HIP_LAUNCH_PARAM_BUFFER_POINTER` on the queue's stream (zlocm's HIP writes the hidden arguments itself), dynamic
-  LDS is the packet's group size minus the kernel's fixed size, and the processor waits for the kernel before the next
-  packet (packets run in order). Barrier-AND, barrier-OR and AMD barrier-value packets wait on the host. With
+  dispatch packet names a kernel object. The queue passes the kernarg segment on its CUDA stream and supplies
+  dynamic LDS as the packet's group size minus the kernel's fixed size. Kernels that read the dispatch pointer see
+  the original 64-byte AQL packet. The launcher computes its grid separately from those bytes.
+  The processor waits for each kernel before reading the next packet. AMD extended dispatch packets carry cluster
+  counts, cluster dimensions and a dependency signal. The processor waits for that signal before launching.
+  The gfx1250 agent advertises this packet format and its launch limits.
+  Barrier-AND, barrier-OR and AMD barrier-value packets wait on the host. With
   profiling on, the completion signal carries the kernel's start and end (HIP events anchored to the host clock). An
   unknown packet or kernel object inactivates the queue and calls its error callback (ROCr's default prints the
   error and aborts).
+  Queue descriptors and the legacy setters select a CUDA stream priority and map CU masks to green-context SM
+  groups. `HSA_CU_MASK` and `ROC_GLOBAL_CU_MASK` intersect on physical indices. The queue applies the HSA mask at
+  creation unless `HSA_CU_MASK_SKIP_INIT=1`. Explicit masks and resets still honor that limit.
+  Reconfiguration keeps the previous stream alive through its current dispatch. Priority is a CUDA scheduling hint.
+  Counted queue handles share a packet ring, doorbell, and CUDA stream when the per-device, per-priority pool
+  reaches its limit. The queue index APIs use the shared counters. Releasing a handle leaves published work and
+  the underlying queue alive until shutdown.
+  On gfx1250 with Ampere or later CUDA hardware, a version 0.0 metadata ring follows the AQL ring. Standard and
+  extended dispatches read the corresponding launch descriptor and prefetch strided regions before the user
+  kernel. The descriptor supports absolute and kernarg-relative addresses, device-scoped reads, and regular and
+  high temporal policies. AMD-specific scheduling overrides return `HSA_STATUS_ERROR_NOT_SUPPORTED`.
 - **Executables.** A code object loaded for a GPU agent is loaded as a HIP module on its device (`hipModuleLoadData`,
   translated as any other). Its symbols are its non-local `.kd` kernel descriptors and variables, agent symbols named
-  as in the ELF (`add.kd`). A kernel's object is its 64-byte descriptor copied to page-locked memory (so programs can
-  read its fields, as they read ROCr's), mapped to the module's function; a variable's address is the module's global
-  (`hipModuleGetGlobal`). Legacy code objects, readers from files and memory, and the AMD loader extension (loaded code
-  objects, URIs, the executable of an address) are there; segment descriptors are none, the code living in HIP's
-  modules.
-- **What ROCr would refuse here.** The finalizer is absent (`hsa_ext_null`: not initialized), PC sampling, SPM and
-  graphics interop fail as ROCr does without the KFD support, dma-buf export fails (`HSA_AMD_SYSTEM_INFO_DMABUF_SUPPORTED`
-  is false), pool migration returns ROCr's own "not implemented" result, and there are no SDMA engines (copies are
-  blits). `_amdgpu_r_debug` exports an empty loader map with version zero. Translated kernels run on the CUDA device
-  without ROCr's debugger protocol.
+  as in the ELF (`add.kd`). A kernel object points to its 64-byte descriptor and identifies the module function.
+  Variables use their HIP module addresses. The AMD loader extension exposes the GPU load range and ELF relocation
+  delta, resolves GPU addresses to their executable, and materializes the original relocated image for host address
+  queries. Readers accept files or memory.
+- **Streaming performance monitoring.** ROCr's three SPM exports control the AMD KFD ring and exchange
+  its raw buffers. AQLProfile programs AMD-specific selectors and decodes 16-bit samples using a map of
+  the GPU's shader engines and global counters. CUPTI PM sampling takes an NVIDIA metric configuration
+  and returns a counter data image. HSA SPM returns `HSA_STATUS_ERROR` for a valid NVIDIA-backed GPU agent.
+  [ROCr SPM thunk](https://github.com/ROCm/rocm-systems/blob/ca887ee80abfb82671fe1d6d8da708a713438e05/projects/rocr-runtime/libhsakmt/src/spm.c) ·
+  [AQLProfile stream decoder](https://github.com/ROCm/rocm-systems/blob/ca887ee80abfb82671fe1d6d8da708a713438e05/projects/aqlprofile/src/core/spm_decode.cpp) ·
+  [CUPTI PM sampling](https://docs.nvidia.com/cupti/api/group__CUPTI__PM__SAMPLING__API.html)
+- **HSA PC sampling.** A session selects a sampling interval in microseconds. A separate PTX variant samples the
+  original AMD instruction address, EXEC mask, workgroup and wave at translated instruction boundaries, including
+  inside called functions.
+  Both cluster layouts record logical workgroup coordinates. A cooperative grid that exceeds the sampled kernel's
+  residency limit runs without sampling. A bounded GPU buffer feeds the HSA host-trap callback and reports
+  overflow. Queue completion anchors device timestamps. The dispatch correlation uses the virtual doorbell byte
+  address and AQL ring slot. AMD hardware IDs and chiplet fields are zero. Stochastic sampling and KFD session
+  import are unavailable.
+  [HSA PC sampling ABI](https://github.com/ROCm/rocm-systems/blob/ca887ee80abfb82671fe1d6d8da708a713438e05/projects/rocr-runtime/runtime/hsa-runtime/inc/hsa_ven_amd_pc_sampling.h)
+- **DMA-BUF export.** `HSA_AMD_SYSTEM_INFO_DMABUF_SUPPORTED` reflects the CUDA devices' export capability. For a
+  supported device allocation, HSA returns a Linux DMA-BUF descriptor and the byte offset of the requested range.
+  It passes explicit PCIe mapping requests to CUDA. The desktop CUDA driver lacks the DMA-BUF external-memory
+  import available on Jetson Thor. [CUDA external memory](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-driver-api/group__CUDA__EXTRES__INTEROP.html)
+- **Infinity Storage.** HSA AIS uses HIP's cuFile path for aligned transfers through an `O_DIRECT` descriptor.
+  The compatibility path uses bounded, page-aligned staging buffers. Both paths report the bytes transferred
+  and the I/O status. [Direct GPU file I/O](DEVELOPMENT.md#use-direct-gpu-file-io)
+- The finalizer reports that it is uninitialized. Pool migration returns ROCr's unimplemented status. Copies use
+  blits in place of AMD SDMA engines. `_amdgpu_r_debug` exports an empty loader map with version zero.
 
 ## Relation to ZLUDA
 

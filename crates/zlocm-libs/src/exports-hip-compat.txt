@@ -1,6 +1,10 @@
 # Later HIP exports with the versions used in ROCm 7.14.
 __hipOnError hip_4.2
 zlocmProfilerVisitGpuRecordsV1 zlocm_profiler_1.0
+zlocmAqlDispatchV1 zlocm_loader_1.0
+zlocmStreamSetCUMaskV1 zlocm_queue_1.0
+zlocmStreamSetHsaCUMaskV2 zlocm_queue_2.0
+zlocmModuleGetCodeImageV1 zlocm_loader_1.0
 hipDevResourceGenerateDesc hip_7.14
 hipDevSmResourceSplit hip_7.14
 hipDevSmResourceSplitByCount hip_7.14

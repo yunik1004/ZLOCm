@@ -1,7 +1,7 @@
 //! Exports of the real libamdhip64 that no public header declares: the registration calls hipcc puts in every
 //! HIP binary's constructors, launch configuration for `<<<>>>`, two C++-mangled launch functions, legacy `R0000`
-//! variants, GL interop, and helpers. Signatures follow ROCm's CLR (hipamd/src). Those HIP's dispatch tables hold are
-//! `#[dispatched]`: the export calls through the table, as the generated ones do.
+//! variants, GL interop, and helpers. Signatures follow ROCm's CLR (hipamd/src). These exports use the HIP
+//! dispatch table where CLR does. This module also holds private entry points used by ZLOCm's other libraries.
 
 use crate::entry::call;
 use crate::tracer::traced;
@@ -10,6 +10,120 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::Mutex;
 use zlocm_hip_macros::dispatched;
 use zlocm_hip_sys::*;
+
+/// Stages an HSA queue's mask before its new priority stream becomes visible to dispatch.
+///
+/// # Safety
+/// The caller supplies a fresh HIP stream on the current device and `words` readable mask words.
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zlocmStreamSetCUMaskV1(stream: hipStream_t, words: u32, mask: *const u32) -> hipError_t {
+    call("zlocmStreamSetCUMaskV1", || {
+        if words == 0 {
+            hipErrorInvalidValue
+        } else {
+            unsafe { crate::imp::cumask::stage_hsa_stream(stream, words, mask) }
+        }
+    })
+}
+
+/// Configures an AQL queue's own HIP stream. Zero words mark an AQL queue using the HIP baseline.
+///
+/// # Safety
+/// The caller supplies a fresh HIP stream on the current device and `words` readable mask words if nonzero.
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zlocmStreamSetHsaCUMaskV2(stream: hipStream_t, words: u32, mask: *const u32) -> hipError_t {
+    call("zlocmStreamSetHsaCUMaskV2", || unsafe { crate::imp::cumask::stage_hsa_stream(stream, words, mask) })
+}
+
+/// Launches a published AQL kernel packet with optional cluster dimensions, L2 prefetch and PC sampling.
+///
+/// # Safety
+/// The HSA caller supplies the live launch arguments, a writable `attached` byte, and device-accessible addresses
+/// for the prefetch regions and optional nonzero sampling buffer.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zlocmAqlDispatchV1(
+    function: hipFunction_t,
+    global: &[u32; 3],
+    block: &[u32; 3],
+    cluster: Option<&[u32; 3]>,
+    packet: &[u8; zlocm_ptx::PACKET_BYTES],
+    shared: u32,
+    stream: hipStream_t,
+    extra: *mut *mut c_void,
+    start: hipEvent_t,
+    stop: hipEvent_t,
+    samples: u64,
+    attached: *mut u8,
+    regions: Option<&[AqlPrefetchRegion; 2]>,
+) -> hipError_t {
+    call("zlocmAqlDispatchV1", || {
+        let prefetch = crate::imp::ctx::tri!(regions.map(crate::prefetch::aql_config).transpose());
+        // SAFETY: the HSA caller supplies the queue's live launch arguments and output byte.
+        unsafe {
+            crate::pc_sampling::dispatch(samples, attached, || {
+                crate::imp::launch_aql(
+                    function,
+                    *global,
+                    *block,
+                    cluster.copied(),
+                    packet,
+                    shared,
+                    stream,
+                    extra,
+                    start,
+                    stop,
+                    prefetch.as_ref(),
+                )
+            })
+        }
+    })
+}
+
+/// Reports the address added to a standalone module's ELF virtual addresses. An HSA loader can request
+/// allocation on first use, or reconstruct the initial relocated bytes into a host buffer.
+///
+/// # Safety
+/// `origin` is writable. A non-null `host` must point to `len` writable bytes and requires `load` on the current
+/// device. The output locations must not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zlocmModuleGetCodeImageV1(
+    module: hipModule_t,
+    device: c_int,
+    load: c_uint,
+    origin: *mut u64,
+    host: *mut u8,
+    len: usize,
+) -> hipError_t {
+    call("zlocmModuleGetCodeImageV1", || {
+        use crate::imp::ctx::{self, tri};
+        if origin.is_null() || load > 1 || (host.is_null() != (len == 0)) || len > isize::MAX as usize {
+            return hipErrorInvalidValue;
+        }
+        let program = tri!(crate::kernel::Program::of_module(module.cast()));
+        let address = if load != 0 {
+            if device != ctx::current() {
+                return hipErrorInvalidDevice;
+            }
+            tri!(program.device_image())
+        } else {
+            if !host.is_null() {
+                return hipErrorInvalidValue;
+            }
+            let Some(address) = program.existing_device_image(device) else { return hipErrorNotFound };
+            address
+        };
+        if !host.is_null() {
+            // SAFETY: the caller supplies a separate writable host buffer of `len` bytes.
+            tri!(program.host_device_image(address, unsafe { std::slice::from_raw_parts_mut(host, len) }));
+        }
+        // SAFETY: the caller supplies an output for the address.
+        unsafe { origin.write(address) };
+        hipSuccess
+    })
+}
 
 /// A debugger breakpoint for HIP API failures.
 #[unsafe(no_mangle)]

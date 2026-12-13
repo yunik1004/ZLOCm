@@ -55,6 +55,7 @@ hip_functions! {
     hipMemsetD32: fn(hipDeviceptr_t, c_int, usize) -> hipError_t;
     hipMemPrefetchAsync: fn(*const c_void, usize, c_int, hipStream_t) -> hipError_t;
     hipMemAdvise: fn(*const c_void, usize, hipMemoryAdvise, c_int) -> hipError_t;
+    hipExtStreamGetCUMask: fn(hipStream_t, u32, *mut u32) -> hipError_t;
     hipStreamCreateWithFlags: fn(*mut hipStream_t, c_uint) -> hipError_t;
     hipStreamCreateWithPriority: fn(*mut hipStream_t, c_uint, c_int) -> hipError_t;
     hipDeviceGetStreamPriorityRange: fn(*mut c_int, *mut c_int) -> hipError_t;
@@ -86,11 +87,110 @@ hip_functions! {
         -> hipError_t;
     hipMemImportFromShareableHandle: fn(*mut hipMemGenericAllocationHandle_t, *mut c_void,
         hipMemAllocationHandleType) -> hipError_t;
-    hipMemRetainAllocationHandle: fn(*mut hipMemGenericAllocationHandle_t, *mut c_void) -> hipError_t;
 }
 
 const RTLD_NOW: c_int = 2;
 const RTLD_NOLOAD: c_int = 4;
+
+type AqlDispatch = unsafe extern "C" fn(
+    hipFunction_t,
+    &[u32; 3],
+    &[u32; 3],
+    Option<&[u32; 3]>,
+    &[u8; 64],
+    u32,
+    hipStream_t,
+    *mut *mut c_void,
+    hipEvent_t,
+    hipEvent_t,
+    u64,
+    *mut u8,
+    Option<&[AqlPrefetchRegion; 2]>,
+) -> hipError_t;
+
+impl Hip {
+    pub(crate) fn file_transfer(&self, write: bool) -> Option<crate::ais::FileTransfer> {
+        type Get = unsafe extern "C" fn(
+            *const c_char,
+            *mut *mut c_void,
+            c_int,
+            u64,
+            *mut hipDriverProcAddressQueryResult,
+        ) -> hipError_t;
+        static FILE: [OnceLock<Option<crate::ais::FileTransfer>>; 2] = [const { OnceLock::new() }; 2];
+        *FILE[usize::from(write)].get_or_init(|| {
+            // SAFETY: the declaration matches HIP's entry point and private file transfer ABI.
+            unsafe {
+                let get = self._lib.get::<Get>(b"hipGetProcAddress\0").ok()?;
+                let name = if write { c"hipAmdFileWrite" } else { c"hipAmdFileRead" };
+                let mut address = std::ptr::null_mut();
+                check(get(name.as_ptr(), &mut address, 0, 0, std::ptr::null_mut())).ok()?;
+                (!address.is_null()).then(|| std::mem::transmute::<*mut c_void, crate::ais::FileTransfer>(address))
+            }
+        })
+    }
+
+    /// The device address corresponding to ELF virtual address zero. A nonempty host buffer receives the
+    /// initial relocated image. Query-only calls do not create a device allocation.
+    pub fn module_code_image(
+        &self,
+        module: hipModule_t,
+        device: c_int,
+        load: bool,
+        host: &mut [u8],
+    ) -> Result<u64, hipError_t> {
+        type Get = unsafe extern "C" fn(hipModule_t, c_int, c_uint, *mut u64, *mut u8, usize) -> hipError_t;
+        static GET: OnceLock<Option<Get>> = OnceLock::new();
+        // SAFETY: this is the declared signature of the private HIP export.
+        let get = GET
+            .get_or_init(|| unsafe { self._lib.get(b"zlocmModuleGetCodeImageV1\0").ok().map(|symbol| *symbol) })
+            .ok_or(hipErrorNotSupported)?;
+        let mut origin = 0;
+        let buffer = if host.is_empty() { std::ptr::null_mut() } else { host.as_mut_ptr() };
+        // SAFETY: both output locations are live and disjoint. The caller selects the device for loading.
+        check(unsafe { get(module, device, load.into(), &mut origin, buffer, host.len()) })?;
+        Ok(origin)
+    }
+
+    pub fn set_stream_cu_mask(&self, stream: hipStream_t, mask: &[u32]) -> hipError_t {
+        type Set = unsafe extern "C" fn(hipStream_t, u32, *const u32) -> hipError_t;
+        static SET: OnceLock<(Option<Set>, Option<Set>)> = OnceLock::new();
+        // SAFETY: these two versions of ZLOCm's private queue configuration export have the same signature.
+        let (current, legacy) = SET.get_or_init(|| unsafe {
+            let get = |name| self._lib.get::<Set>(name).ok().map(|proc| *proc);
+            (get(b"zlocmStreamSetHsaCUMaskV2\0"), get(b"zlocmStreamSetCUMaskV1\0"))
+        });
+        let set = if let Some(current) = current {
+            Some(*current)
+        } else if mask.is_empty() {
+            // Older HIP libraries have no additional HSA stream policy to opt out of.
+            return hipSuccess;
+        } else {
+            *legacy
+        };
+        // SAFETY: the new HIP stream and borrowed mask are live through the call.
+        set.map_or(hipErrorNotSupported, |set| unsafe { set(stream, mask.len() as u32, mask.as_ptr()) })
+    }
+
+    pub fn aql_dispatch(&self) -> Option<AqlDispatch> {
+        static LAUNCH: OnceLock<Option<AqlDispatch>> = OnceLock::new();
+        // SAFETY: ZLOCm's private HIP export and this signature share the versioned dispatch ABI.
+        *LAUNCH.get_or_init(|| unsafe { self._lib.get(b"zlocmAqlDispatchV1\0").ok().map(|proc| *proc) })
+    }
+
+    pub fn prefetch_regions(&self, device: c_int) -> u32 {
+        if self.aql_dispatch().is_none() {
+            return 0;
+        }
+        let mut regions = 0;
+        // SAFETY: HIP 7.14's hipDeviceAttributeMaxDynDataPrefetchRegions writes one int.
+        if unsafe { (self.hipDeviceGetAttribute)(&mut regions, 10022, device) } == hipSuccess {
+            regions.clamp(0, 2) as u32
+        } else {
+            0
+        }
+    }
+}
 
 /// The HIP runtime: the `libamdhip64.so.7` already loaded, else the program's own (HIP linked in), else the one the
 /// loader finds (ROCm's directory last).

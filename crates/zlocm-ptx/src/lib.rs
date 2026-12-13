@@ -6,12 +6,14 @@
 //! keeps its own, identical copy of the scalar registers. A lane mask in a scalar register pair holds half `h`'s lanes
 //! in register `h`, at bit `%laneid`: one ballot per half writes it, one AND reads a lane's bit.
 //!
-//! The entry takes two parameters: the kernarg segment, whose generic address the kernel gets in its kernarg
-//! SGPRs, and an HSA kernel dispatch packet, which holds the workgroup size and is what the dispatch pointer
-//! points to.
+//! The entry takes the kernarg segment and the launch geometry. Kernels that read the dispatch pointer also
+//! receive the ABI-visible packet alongside that geometry.
 
+mod cluster;
+mod cluster_named;
 mod gfx12;
 mod gfx9;
+mod pc_sampling;
 mod split;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,8 +25,10 @@ use zlocm_loader::kernel::{Image, Kernel, UserSgpr};
 /// The PTX entry's name.
 pub const ENTRY: &str = "zlocm_kernel";
 
-/// Size of the dispatch packet parameter.
+/// Size of a published AQL packet.
 pub const PACKET_BYTES: usize = 64;
+/// Host storage for one logical packet and one ABI-visible dispatch packet.
+pub const PACKET_PARAM_BYTES: usize = 2 * PACKET_BYTES;
 /// The module constant (a weak `.const .u64`, one for all the parts of a module) holding the factor from SM clocks
 /// to the 1 GHz counter AMD's runtime reports `s_memtime` running at (`clockInstructionRate`), as a 32.32 fixed-point
 /// number (1.0 until the loader sets it): `s_memtime` reads `%clock64` times it.
@@ -63,6 +67,8 @@ pub struct Module {
     /// `LDS_SHARED_BYTES` of shared memory. Each workgroup takes a free slot at its start and gives it back when its
     /// last wave ends.
     pub global_lds: bool,
+    /// Whether each clustered workgroup takes a separate cooperative CUDA block.
+    pub cluster_blocks: bool,
 }
 
 /// The pool of LDS slots a `Module::global_lds` kernel takes its workgroups' LDS from: a header of `u32`s (the
@@ -152,18 +158,61 @@ pub(crate) const TRAP_SGPRS: usize = 24;
 /// functions the kernel calls are. Where that is loaded in device memory (what `s_getpc_b64` returns addresses in)
 /// is the entry's `codebase` parameter, so the PTX is the same in every process and caches.
 pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
-    translate_cut(kernel, image, profile, sm, split::run_lines(), false, false)
+    translate_cut(kernel, image, profile, sm, split::run_lines(), false, TranslateMode::Plain)
 }
 
 /// Translates a kernel with AMD instruction locations on the generated PTX lines for compiler diagnostics.
 pub fn translate_with_locations(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
-    translate_cut(kernel, image, profile, sm, split::run_lines(), false, true)
+    translate_cut(kernel, image, profile, sm, split::run_lines(), false, TranslateMode::Locations)
 }
 
 /// `translate` with the kernel's LDS in global memory (`Module::global_lds`), for a kernel that needs more than a
 /// block can have on the GPU.
 pub fn translate_global_lds(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
-    translate_cut(kernel, image, profile, sm, split::run_lines(), true, false)
+    translate_cut(kernel, image, profile, sm, split::run_lines(), true, TranslateMode::Plain)
+}
+
+/// Translates a cluster with one CUDA block per workgroup and one synchronization word per cluster.
+pub fn translate_cluster_blocks(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
+    translate_cooperative_cluster(kernel, image, profile, sm, false)
+}
+
+/// Translates a cooperative cluster using the device LDS slot pool for each workgroup's LDS.
+pub fn translate_cluster_global_lds(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
+    translate_cooperative_cluster(kernel, image, profile, sm, true)
+}
+
+fn translate_cooperative_cluster(
+    kernel: &Kernel,
+    image: &Image,
+    profile: &Profile,
+    sm: u32,
+    global_lds: bool,
+) -> Result<Module> {
+    if kernel.cluster_dims.is_none() {
+        return unsupported("separate CUDA blocks require a cluster geometry");
+    }
+    translate_cut(kernel, image, profile, sm, None, global_lds, TranslateMode::ClusterBlocks)
+}
+
+/// Translates a wave sampler into the kernel's entry. An extra parameter points at the session's device buffer.
+pub fn translate_sampled(
+    kernel: &Kernel,
+    image: &Image,
+    profile: &Profile,
+    sm: u32,
+    global_lds: bool,
+    cluster_blocks: bool,
+) -> Result<Module> {
+    translate_cut(kernel, image, profile, sm, None, global_lds, TranslateMode::Sampled { cluster_blocks })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranslateMode {
+    Plain,
+    Locations,
+    Sampled { cluster_blocks: bool },
+    ClusterBlocks,
 }
 
 /// `translate`, with regions of `run_lines` lines or more cut into pieces (`split::split`), and LDS in global
@@ -175,8 +224,12 @@ fn translate_cut(
     sm: u32,
     run_lines: Option<usize>,
     global_lds: bool,
-    locations: bool,
+    mode: TranslateMode,
 ) -> Result<Module> {
+    let sampled = matches!(mode, TranslateMode::Sampled { .. });
+    let locations = mode == TranslateMode::Locations;
+    let mut cluster_blocks =
+        matches!(mode, TranslateMode::ClusterBlocks | TranslateMode::Sampled { cluster_blocks: true });
     let family = profile.family;
     let d = &kernel.descriptor;
     let wave = if family == Family::Gfx12 { 32 } else { 64 };
@@ -188,32 +241,15 @@ fn translate_cut(
     // The kernel and the functions it calls (and they call), each translated once: a function is a PTX `.func`.
     let mut units = vec![unit(image, kernel.entry as u32, Some(kernel), family)?];
     let cluster = kernel.cluster_dims;
-    if let Some(dims) = cluster {
-        if family != Family::Gfx12
-            || global_lds
-            || dims.iter().try_fold(1u32, |n, &d| n.checked_mul(d)).is_none_or(|n| n > 15)
-        {
-            return unsupported("cluster shape or LDS backing cannot be mapped to one CUDA block");
-        }
-        let unit = &units[0];
-        if !unit.calls.is_empty()
-            || !unit.local_calls.is_empty()
-            || unit.insts.iter().any(|i| gfx12::is_named_barrier(i) || i.name.starts_with("tensor_"))
-        {
-            return unsupported("cluster kernels with calls, named barriers or tensor DMA");
-        }
-        for (index, inst) in unit.insts.iter().enumerate() {
-            if inst.name == "s_barrier_signal"
-                && inst.src[0] == Operand::Int(-3)
-                && unit.insts.get(index + 1).is_none_or(|next| {
-                    next.name != "s_barrier_wait"
-                        || next.imm as u16 != (-3i16) as u16
-                        || next.offset != inst.offset + inst.len
-                })
-            {
-                return unsupported("cluster barrier signal without an adjacent cluster wait");
-            }
-        }
+    if let Some(dims) = cluster
+        && (family != Family::Gfx12
+            || (global_lds && !cluster_blocks)
+            || dims
+                .into_iter()
+                .try_fold(1u32, u32::checked_mul)
+                .is_none_or(|n| n == 0 || n > zlocm_isa::GFX1250_MAX_CLUSTER_WORKGROUPS))
+    {
+        return unsupported("cluster shape or LDS backing");
     }
     let run_lines = if cluster.is_some() { None } else { run_lines };
     let mut index = std::collections::HashMap::from([(kernel.entry as u32, 0usize)]);
@@ -243,6 +279,20 @@ fn translate_cut(
         }
         next += 1;
     }
+    let (clustered_named, split_workgroup) = if let Some(dims) = cluster {
+        let (named, split_workgroup) = validate_cluster_code(kernel, &units)?;
+        cluster_blocks |= dims.into_iter().product::<u32>() == zlocm_isa::GFX1250_MAX_CLUSTER_WORKGROUPS
+            || named.is_some()
+            || split_workgroup
+            || units.iter().any(|unit| split_barrier(unit, -3));
+        (named, split_workgroup)
+    } else {
+        (None, family == Family::Gfx12 && has_split_workgroup(&units))
+    };
+    let named_allocation = (d.compute_pgm_rsrc3 >> 14) & 7;
+    if split_workgroup && named_allocation > 4 {
+        return unsupported("invalid gfx1250 named barrier allocation");
+    }
     // A kernel of millions of instructions takes all cores and gigabytes: one at a time in the process.
     let large = units.iter().map(|u| u.insts.len()).sum::<usize>() > LARGE_INSTS;
     let _one = large.then(|| LARGE.lock().unwrap_or_else(|e| e.into_inner()));
@@ -251,8 +301,16 @@ fn translate_cut(
         n => n.min(1024),
     };
     let trace_at = trace_points(&kernel.name);
+    let sample_calls = sampled && units.len() > 1;
     let mut shared = Shared {
-        uses_named_barriers: units.iter().flat_map(|u| &u.insts).any(gfx12::is_named_barrier),
+        uses_named_barriers: cluster.is_none()
+            && units
+                .iter()
+                .flat_map(|u| &u.insts)
+                .any(|i| gfx12::is_named_barrier(i) && !(split_workgroup && cluster_named::uses_workgroup_state(i))),
+        cluster_blocks,
+        clustered_named: clustered_named.is_some_and(|count| count > 0),
+        split_workgroup,
         ..Shared::default()
     };
     let plan =
@@ -263,6 +321,11 @@ fn translate_cut(
         em.family = family;
         em.global_lds = global_lds;
         em.cluster = cluster;
+        em.cluster_blocks = cluster_blocks;
+        em.clustered_named = clustered_named;
+        em.split_workgroup = split_workgroup.then_some(named_allocation * 4);
+        em.sampled = sampled;
+        em.sample_calls = sample_calls;
         em.func = k > 0;
         em.jumps = u.jumps.clone();
         em.calls = u.calls.clone();
@@ -286,7 +349,8 @@ fn translate_cut(
         em.traces = traces;
         let traces_before = em.traces.len();
         if k == 0 {
-            em.max_threads = (max_group.div_ceil(wave) * 32 * cluster.map_or(1, |d| d.into_iter().product())).min(1024);
+            let groups = cluster.filter(|_| !cluster_blocks).map_or(1, |d| d.into_iter().product());
+            em.max_threads = (max_group.div_ceil(wave) * 32 * groups).min(1024);
             // Granules of 8 (unified VGPRs and AGPRs on gfx950; AGPRs are not indexed here), of 16 on gfx1250
             // (1024 VGPRs).
             let (granule, most) = if family == Family::Gfx12 { (16, 1024) } else { (8, 256) };
@@ -299,6 +363,13 @@ fn translate_cut(
             em.function_prologue();
         }
         gfx9::scalar::start(&mut em, &plan, &u.insts, k == 0);
+        if sampled {
+            if k == 0 {
+                pc_sampling::init(&mut em, sample_calls);
+            } else {
+                pc_sampling::called(&mut em);
+            }
+        }
         let _ = writeln!(em.body, "{}", split::BEGIN);
         let mut end = None;
         for i in &u.insts {
@@ -315,6 +386,12 @@ fn translate_cut(
             }
             if skips.contains(&i.offset) {
                 continue;
+            }
+            if sampled {
+                pc_sampling::sample(&mut em, i.offset);
+                if matches!(i.name, "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done") {
+                    pc_sampling::finish(&mut em);
+                }
             }
             let i = &agprs_as_vgprs(i);
             let start = em.body.len();
@@ -396,7 +473,10 @@ fn translate_cut(
         }
     }
     let kernarg_bytes = kernel.kernarg_size.max(d.kernarg_size).max(8).next_multiple_of(8);
-    shared.large_params = kernarg_bytes as usize + PACKET_BYTES + 8 > 4352;
+    let has_dispatch = d.user_sgprs().iter().any(|(reg, _)| *reg == UserSgpr::DispatchPtr);
+    let packet_bytes = if has_dispatch { PACKET_PARAM_BYTES } else { PACKET_BYTES };
+    let pointer_bytes = 8 * (1 + usize::from(global_lds) + usize::from(cluster_blocks) + usize::from(sampled));
+    shared.large_params = kernarg_bytes as usize + packet_bytes + pointer_bytes > 4352;
     let scratch = kernel.private_segment_fixed_size.max(d.private_segment_fixed_size);
     let uses_scratch = shared.uses_scratch;
     // Each unit's definition, now that every callee's state is known: the entry's, then each function's with its
@@ -416,6 +496,10 @@ fn translate_cut(
                         false,
                         false,
                         delta,
+                        CallContext {
+                            cluster: cluster.map(|_| cluster::CallContext { blocks: cluster_blocks, global_lds }),
+                            sampled: sample_calls,
+                        },
                     ));
                 }
                 Some("cut" | "begin") => {
@@ -423,7 +507,12 @@ fn translate_cut(
                     body.push('\n');
                 }
                 Some("load") => body.push_str(&move_state(&layout(k), "zi", true)),
-                Some("store") => body.push_str(&move_state(&layout(k), "zo", false)),
+                Some("store") => {
+                    if sample_calls {
+                        body.push_str(pc_sampling::SAVE_DEADLINE);
+                    }
+                    body.push_str(&move_state(&layout(k), "zo", false));
+                }
                 _ => {
                     body.push_str(line);
                     body.push('\n');
@@ -432,22 +521,31 @@ fn translate_cut(
         }
         // Smaller pieces keep CUDA's optimizer from spending minutes on large straight-line MFMA loops.
         let lines = run_lines.unwrap_or(if body.len() > 4 << 20 { 2048 } else { 16_000 });
-        let (body, pieces) = split::split(&body, units[k].entry, em, lines);
+        // Cluster, split barrier and sampling state require the enclosing function.
+        let (body, pieces) = if cluster.is_some() || split_workgroup || sampled {
+            (body, String::new())
+        } else {
+            split::split(&body, units[k].entry, em, lines)
+        };
         em.body = body;
         let em = std::mem::replace(em, Em::new(em.halves));
         let vregs = vgprs(&closure[k]);
         if k == 0 {
+            let lds_param = if global_lds { ", .param .u64 ldspool" } else { "" };
+            let cluster_param = if cluster_blocks { ", .param .u64 cluster_state" } else { "" };
+            let sample_param = if sampled { ", .param .u64 pcs_buffer" } else { "" };
             let head = format!(
-                ".visible .entry {ENTRY}(.param .align 16 .b8 kernarg[{kernarg_bytes}], .param .align 8 .b8 packet[{PACKET_BYTES}], .param .u64 codebase{})\n.maxntid {}, 1, 1",
-                if global_lds { ", .param .u64 ldspool" } else { "" },
+                ".visible .entry {ENTRY}(.param .align 16 .b8 kernarg[{kernarg_bytes}], .param .align 8 .b8 packet[{packet_bytes}], .param .u64 codebase{lds_param}{cluster_param}{sample_param})\n.maxntid {}, 1, 1",
                 em.max_threads
             );
             let scratch = (uses_scratch || scratch > 0).then_some(scratch);
             (String::new(), format!("{pieces}{}", em.function(&head, &vregs, scratch)))
         } else {
             let bytes = state_bytes(closure[k].len());
+            let cluster_param = if cluster.is_some() { cluster::CALL_PARAM } else { "" };
+            let sample_param = if sample_calls { pc_sampling::CALL_PARAM } else { "" };
             let head = format!(
-                ".func (.param .align 16 .b8 zo[{bytes}]) zlocm_f{}(.param .align 16 .b8 zi[{bytes}], .param .b64 zc, .param .b64 zp0, .param .b64 zp1)",
+                ".func (.param .align 16 .b8 zo[{bytes}]) zlocm_f{}(.param .align 16 .b8 zi[{bytes}], .param .b64 zc, .param .b64 zp0, .param .b64 zp1{cluster_param}{sample_param})",
                 units[k].entry
             );
             let mut def = match pieces.is_empty() {
@@ -473,13 +571,19 @@ fn translate_cut(
     let in_parts = !defs.is_empty()
         && funcs_bytes >= split_bytes().max(1)
         && shared.traces.is_empty()
-        && !shared.uses_named_barriers;
+        && cluster.is_none()
+        && !sampled
+        && !shared.uses_named_barriers
+        && !split_workgroup;
     // The whole module, unless only parts can be compiled.
     let ptx = if in_parts && funcs_bytes > WHOLE_BYTES {
         String::new()
     } else {
         let protos: String = defs.iter().map(|(k, _)| format!("{};\n", heads[&units[*k].entry])).collect();
         let mut funcs = String::with_capacity(funcs_bytes);
+        if sampled {
+            funcs.push_str(pc_sampling::WRITE);
+        }
         for (_, def) in &defs {
             funcs.push_str(&def.replace(split::MARK, ""));
         }
@@ -514,6 +618,7 @@ fn translate_cut(
         kernarg_bytes,
         uses_clock: shared.uses_clock,
         global_lds,
+        cluster_blocks,
     })
 }
 
@@ -641,6 +746,10 @@ enum Reg {
     S(u8),
     V(u16, u8),
     Scc,
+    ClusterEpoch,
+    NamedBarrier,
+    NamedEpoch,
+    WorkgroupEpoch,
 }
 
 impl Reg {
@@ -650,6 +759,10 @@ impl Reg {
             Reg::S(n) => format!("%s{n}"),
             Reg::V(n, h) => format!("%v{n}_{h}"),
             Reg::Scc => "%sccw".into(),
+            Reg::ClusterEpoch => "%cluster_epoch".into(),
+            Reg::NamedBarrier => "%named_id".into(),
+            Reg::NamedEpoch => "%named_epoch".into(),
+            Reg::WorkgroupEpoch => "%workgroup_epoch".into(),
         }
     }
 }
@@ -679,6 +792,18 @@ fn registers(text: &str) -> BTreeSet<Reg> {
             }
             Some(b's') if text[at..].starts_with("scc") => {
                 out.insert(Reg::Scc);
+            }
+            Some(b'c') if text[at..].starts_with("cluster_epoch") => {
+                out.insert(Reg::ClusterEpoch);
+            }
+            Some(b'n') if text[at..].starts_with("named_id") => {
+                out.insert(Reg::NamedBarrier);
+            }
+            Some(b'n') if text[at..].starts_with("named_epoch") => {
+                out.insert(Reg::NamedEpoch);
+            }
+            Some(b'w') if text[at..].starts_with("workgroup_epoch") => {
+                out.insert(Reg::WorkgroupEpoch);
             }
             Some(b'v') => {
                 if let (Some(n), end) = num(at + 1)
@@ -713,12 +838,26 @@ fn move_state(regs: &[Reg], param: &str, load: bool) -> String {
     o
 }
 
+#[derive(Default)]
+struct CallContext {
+    cluster: Option<cluster::CallContext>,
+    sampled: bool,
+}
+
 /// A call of the function `callee` (`zlocm_f<address>`, or a piece), whose state is `regs`: the state goes in and
 /// comes back, with the code base and the private segments of the `halves` lanes (generic addresses; with one, it
 /// is passed for both). With `exit`, the callee (a piece) returns the exit it took after its state, into `%zxc`;
 /// with `entry`, `%zxc` says where it starts, passed after the state. The callee's code base is this code's plus
 /// `delta` (`Em::call_deltas`).
-fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: bool, delta: i64) -> String {
+fn call_sequence(
+    callee: &str,
+    regs: &[Reg],
+    halves: usize,
+    exit: bool,
+    entry: bool,
+    delta: i64,
+    context: CallContext,
+) -> String {
     // Names apart from the calling function's own parameters (zi, zo, zc, zp0, zp1), which PTX does not let a
     // block's shadow.
     let bytes = state_bytes(regs.len());
@@ -727,6 +866,13 @@ fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: b
     let mut o = format!(
         "\t{{\n\t.param .align 16 .b8 ci[{input}];\n\t.param .align 16 .b8 co[{out}];\n\t.param .b64 cc;\n\t.param .b64 cp0;\n\t.param .b64 cp1;\n"
     );
+    if context.cluster.is_some() {
+        o.push_str("\t.param .align 8 .b8 ccluster[40];\n");
+    }
+    if context.sampled {
+        o.push_str("\t.param .u64 csample;\n\tst.param.u64 [csample], %pcs_generic;\n");
+        o.push_str(pc_sampling::SAVE_DEADLINE);
+    }
     o.push_str(&move_state(regs, "ci", false));
     if entry {
         let _ = writeln!(o, "\tst.param.b32 [ci+{bytes}], %zxc;");
@@ -741,7 +887,17 @@ fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: b
         "\tcvta.local.u64 %zpg, %priv0;\n\tst.param.b64 [cp0], %zpg;\n\tcvta.local.u64 %zpg, %priv{};\n\tst.param.b64 [cp1], %zpg;\n",
         halves - 1
     );
-    let _ = writeln!(o, "\tcall.uni (co), {callee}, (ci, cc, cp0, cp1);");
+    let cluster_arg = if let Some(context) = context.cluster {
+        context.store(&mut o);
+        ", ccluster"
+    } else {
+        ""
+    };
+    let sample_arg = if context.sampled { ", csample" } else { "" };
+    let _ = writeln!(o, "\tcall.uni (co), {callee}, (ci, cc, cp0, cp1{cluster_arg}{sample_arg});");
+    if context.sampled {
+        o.push_str(pc_sampling::LOAD_DEADLINE);
+    }
     o.push_str(&move_state(regs, "co", true));
     if exit {
         let _ = writeln!(o, "\tld.param.b32 %zxc, [co+{bytes}];");
@@ -750,10 +906,8 @@ fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: b
     o
 }
 
-/// The code of a kernel or function: what is reachable from its entry, following branches and the jumps of
-/// `s_setpc_b64` to addresses the code computes. Calls (`s_swappc_b64`) are to other functions; `s_call_b64` in a
-/// kernel is to a subroutine of the kernel's own code (as hand-written kernels use it, MIOpen's), elsewhere to a
-/// function.
+/// The code of a kernel or function, following branches and jumps to computed addresses. In a kernel, `s_call_b64`
+/// normally reaches a local subroutine. Clustered kernels can also call a separate function by its symbol address.
 struct Unit {
     entry: u32,
     insts: Vec<Inst>,
@@ -769,6 +923,65 @@ struct Unit {
     /// Where the kernel's other `s_setpc_b64`s may go, when it has any: the return addresses of its subroutine
     /// calls and the addresses its code computes from `s_getpc_b64`.
     indirect: BTreeSet<u32>,
+}
+
+/// Checks clustered call and barrier forms and selects the required workgroup state.
+fn validate_cluster_code(kernel: &Kernel, units: &[Unit]) -> Result<(Option<u32>, bool)> {
+    let entry = &units[0];
+    if !entry.local_calls.is_empty() && entry.insts.iter().any(|i| !in_kernel(kernel, i.offset, i.len)) {
+        return unsupported("cluster local subroutine leaves the kernel entry");
+    }
+    if units.iter().skip(1).flat_map(|u| &u.insts).any(|i| i.name.starts_with("s_endpgm") || i.name == "s_setkill") {
+        return unsupported("cluster callable function ending the dispatch");
+    }
+    let insts = || units.iter().flat_map(|u| &u.insts);
+    if insts().any(|i| {
+        matches!(i.name, "s_get_barrier_state" | "s_barrier_signal_isfirst")
+            && matches!(i.src[0], Operand::Int(id) if id < 0)
+            && !cluster_named::uses_workgroup_state(i)
+    }) {
+        return unsupported("cluster barrier query or signal-is-first with a special barrier ID");
+    }
+    let split_workgroup = has_split_workgroup(units);
+    if !insts()
+        .any(|i| (gfx12::is_named_barrier(i) && !cluster_named::is_workgroup_first(i)) || cluster_named::is_wait(i))
+    {
+        return Ok((None, split_workgroup));
+    }
+    // COMPUTE_PGM_RSRC3.NAMED_BAR_CNT allocates up to four groups of four barriers.
+    let count = (kernel.descriptor.compute_pgm_rsrc3 >> 14) & 7;
+    if count > 4 {
+        return unsupported("invalid gfx1250 named barrier allocation");
+    }
+    Ok((Some(count * 4), split_workgroup))
+}
+
+fn has_split_workgroup(units: &[Unit]) -> bool {
+    units.iter().flat_map(|u| &u.insts).any(cluster_named::uses_workgroup_state)
+        || units.iter().any(|unit| split_barrier(unit, -1))
+}
+
+/// A hardware barrier can combine only signal/wait pairs that execute together in each wave.
+fn split_barrier(unit: &Unit, id: i16) -> bool {
+    let signal = |i: &Inst| i.name == "s_barrier_signal" && i.src[0] == Operand::Int(i32::from(id));
+    let wait = |i: &Inst| i.name == "s_barrier_wait" && i.imm as i16 == id;
+    let paired = |a: &Inst, b: &Inst| signal(a) && wait(b) && a.offset + a.len == b.offset;
+    let waits: BTreeSet<_> = unit.insts.iter().filter(|i| wait(i)).map(|i| i.offset).collect();
+    unit.insts.iter().any(|i| gfx9::is_branch(i) && waits.contains(&i.target()))
+        || unit
+            .jumps
+            .values()
+            .chain(unit.local_calls.values())
+            .chain(unit.indirect.iter())
+            .any(|addr| waits.contains(addr))
+        || unit.insts.iter().enumerate().any(|(index, i)| {
+            (signal(i) && unit.insts.get(index + 1).is_none_or(|next| !paired(i, next)))
+                || (wait(i) && index.checked_sub(1).is_none_or(|prev| !paired(&unit.insts[prev], i)))
+        })
+}
+
+fn in_kernel(kernel: &Kernel, offset: u32, len: u32) -> bool {
+    u64::from(offset).checked_sub(kernel.entry).is_some_and(|start| start + u64::from(len) <= kernel.code.len() as u64)
 }
 
 /// The addresses `insts` compute from `s_getpc_b64` and constants, as far as each sequence goes, that are in the
@@ -915,7 +1128,13 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
             {
                 continue;
             }
-            if i.name == "s_call_b64" && kernel.is_some() {
+            if i.name == "s_call_b64"
+                && kernel.is_some_and(|k| {
+                    k.cluster_dims.is_none()
+                        || in_kernel(k, i.target(), 4)
+                        || !image.functions.contains(&u64::from(i.target()))
+                })
+            {
                 local_calls.insert(i.offset, i.target());
                 indirect.insert(i.offset + i.len);
                 if !code.contains_key(&i.target()) {
@@ -1017,6 +1236,9 @@ struct Shared {
     uses_clock: bool,
     /// The kernel has named barriers, whose state is `gfx12::NAMED`.
     uses_named_barriers: bool,
+    cluster_blocks: bool,
+    clustered_named: bool,
+    split_workgroup: bool,
     uses_unaligned: bool,
     uses_scratch: bool,
     helpers: std::collections::BTreeMap<String, Helper>,
@@ -1035,6 +1257,18 @@ impl Shared {
         let _ = writeln!(o, ".extern .shared .align 16 .b8 lds[];\n");
         if self.uses_named_barriers {
             let _ = writeln!(o, ".shared .align 4 .u32 zlocm_nbar[{}];\n", gfx12::NAMED_WORDS);
+        }
+        if self.cluster_blocks {
+            o.push_str(".shared .u32 cluster_exits;\n");
+        }
+        if self.clustered_named {
+            o.push_str(".shared .align 8 .u64 cluster_named[17];\n");
+        }
+        if self.split_workgroup {
+            o.push_str(".shared .align 8 .b64 cluster_workgroup;\n");
+            if !self.cluster_blocks {
+                o.push_str(".shared .u32 workgroup_barrier_size;\n");
+            }
         }
         if self.uses_clock {
             let _ = writeln!(o, ".weak .const .align 8 .u64 {CLOCK_SCALE} = {};\n", 1u64 << 32);
@@ -1465,8 +1699,14 @@ pub(crate) struct Em {
     pub global_lds: bool,
     /// Whether this function prints ZLOCM_TRACE points.
     uses_tracebuf: bool,
-    /// Logical workgroups resident together in one CUDA block on a clustered launch.
+    /// Logical workgroups in an AMD cluster.
     pub cluster: Option<[u32; 3]>,
+    pub cluster_blocks: bool,
+    clustered_named: Option<u32>,
+    /// Named-barrier allocation reported by a split ordinary workgroup barrier.
+    split_workgroup: Option<u32>,
+    sampled: bool,
+    sample_calls: bool,
     pub uses_scratch: bool,
     pub uses_trap_print: bool,
     /// Whether the byte-by-byte functions for unaligned accesses are called.
@@ -1594,6 +1834,11 @@ impl Em {
             uses_scratch: false,
             global_lds: false,
             cluster: None,
+            cluster_blocks: false,
+            clustered_named: None,
+            split_workgroup: None,
+            sampled: false,
+            sample_calls: false,
             uses_trap_print: false,
             uses_unaligned: false,
             traces: Vec::new(),
@@ -1755,6 +2000,7 @@ impl Em {
 
     fn prologue(&mut self, k: &Kernel) -> Result<()> {
         let d = &k.descriptor;
+        let user_sgprs = d.user_sgprs();
         // Scalar registers start out equal in every thread: a branch on one the kernel never wrote stays uniform.
         for n in 0..128 {
             self.line(format!("mov.b32 %s{n}, 0"));
@@ -1764,7 +2010,7 @@ impl Em {
         // lanes inside the workgroup.
         self.lane_values();
         self.line("ld.param.u16 %bx, [packet+4]; ld.param.u16 %by, [packet+6]; ld.param.u16 %bz, [packet+8]");
-        if let Some(dims) = self.cluster {
+        if let Some(dims) = self.cluster.filter(|_| !self.cluster_blocks) {
             self.cluster_values(dims);
         }
         // A grid size that is not a multiple of the workgroup size leaves a partial last workgroup in that
@@ -1772,7 +2018,8 @@ impl Em {
         // waves by its own size).
         for (b, at, id) in [("%bx", 12, "x"), ("%by", 16, "y"), ("%bz", 20, "z")] {
             let (g, u) = (self.t(), self.t());
-            self.line(format!("ld.param.u32 {g}, [packet+{at}]; mov.u32 {u}, %ctaid.{id}; mul.lo.u32 {u}, {u}, {b}"));
+            self.line(format!("ld.param.u32 {g}, [packet+{at}]"));
+            self.line(format!("mov.u32 {u}, %ctaid.{id}; mul.lo.u32 {u}, {u}, {b}"));
             self.line(format!("sub.u32 {g}, {g}, {u}; min.u32 {b}, {b}, {g}"));
         }
         self.line("mul.lo.u32 %bsize, %bx, %by; mul.lo.u32 %bsize, %bsize, %bz");
@@ -1792,12 +2039,17 @@ impl Em {
         }
         self.refresh_exec();
         let mut s = 0usize;
-        for (u, n) in d.user_sgprs() {
+        for (u, n) in user_sgprs {
             match u {
                 UserSgpr::KernargSegmentPtr | UserSgpr::DispatchPtr => {
-                    let (a, param) = (self.d(), if u == UserSgpr::DispatchPtr { "packet" } else { "kernarg" });
+                    let a = self.d();
+                    let (param, offset) = if u == UserSgpr::DispatchPtr {
+                        ("packet", format!(" add.u64 {a}, {a}, {PACKET_BYTES};"))
+                    } else {
+                        ("kernarg", String::new())
+                    };
                     self.line(format!(
-                        "mov.u64 {a}, {param}; cvta.param.u64 {a}, {a}; mov.b64 {{%s{s}, %s{}}}, {a}",
+                        "mov.u64 {a}, {param}; cvta.param.u64 {a}, {a};{offset} mov.b64 {{%s{s}, %s{}}}, {a}",
                         s + 1
                     ));
                 }
@@ -1821,11 +2073,16 @@ impl Em {
             // workgroup's place in it, zero for no clusters (as HW_REG_IB_STS2 reads); ttmp8[29:25] is the wave's
             // number in the workgroup.
             let t = self.t();
-            self.line("mov.u32 %s117, %ctaid.x; shl.b32 %s116, %wave, 25");
-            if self.cluster.is_none() {
-                self.line("mov.u32 %s114, 0");
+            if self.cluster_blocks {
+                self.line("shl.b32 %s116, %wave, 25");
+                cluster::init(self, self.cluster.unwrap());
+            } else {
+                self.line("mov.u32 %s117, %ctaid.x; shl.b32 %s116, %wave, 25");
+                if self.cluster.is_none() {
+                    self.line("mov.u32 %s114, 0");
+                }
+                self.line(format!("mov.u32 %s115, %ctaid.y; mov.u32 {t}, %ctaid.z; bfi.b32 %s115, {t}, %s115, 16, 16"));
             }
-            self.line(format!("mov.u32 %s115, %ctaid.y; mov.u32 {t}, %ctaid.z; bfi.b32 %s115, {t}, %s115, 16, 16"));
         } else {
             self.workgroup_sgprs(d, s);
         }
@@ -1834,12 +2091,15 @@ impl Em {
             self.take_lds_slot();
         }
         self.lds_values();
+        if self.has_split_workgroup_state() {
+            cluster_named::init(self);
+        }
         // Waves past a partial workgroup's work-items do not exist on AMD: they end here (after the workgroup's
         // LDS slot is taken, which all its threads wait for).
         let (first, within) = (self.t(), self.p());
         self.line(format!("mul.lo.u32 {first}, %wave, {}; setp.lt.u32 {within}, {first}, %bsize", 32 * self.halves));
         self.line(format!("@{within} bra ZWAVE"));
-        self.end_program();
+        self.end_cuda_wave();
         let _ = writeln!(self.body, "ZWAVE:");
         Ok(())
     }
@@ -1851,7 +2111,7 @@ impl Em {
             self.line("mov.u32 %ldsbase, 0; ld.shared.u32 %ldsend, [lds+16]; ld.shared.u64 %ldsg, [lds]");
         } else {
             self.line("mov.u32 %ldsbase, lds");
-            if self.cluster.is_some() {
+            if self.cluster.is_some() && !self.cluster_blocks {
                 let stride = self.t();
                 self.line("ld.param.u32 %ldsend, [packet+28]");
                 self.line(format!(
@@ -1880,7 +2140,7 @@ impl Em {
     }
 
     pub(crate) fn workgroup_barrier(&mut self) {
-        if self.cluster.is_some() {
+        if self.cluster.is_some() && !self.cluster_blocks {
             let barrier = self.t();
             self.line(format!("add.u32 {barrier}, %cluster_wg, 1; bar.sync {barrier}, %cluster_threads"));
         } else {
@@ -1917,6 +2177,16 @@ impl Em {
     /// The end of the wave (`s_endpgm`). With LDS in global memory the workgroup's last wave to end gives its slot
     /// back first.
     pub fn end_program(&mut self) {
+        if self.split_workgroup.is_some() {
+            cluster_named::retire(self);
+        }
+        self.end_cuda_wave();
+    }
+
+    fn end_cuda_wave(&mut self) {
+        if self.cluster_blocks {
+            cluster::leave(self);
+        }
         if self.global_lds {
             let (lane0, last, ended, waves, slot) = (self.p(), self.p(), self.t(), self.t(), self.t());
             let (pool, flag) = (self.d(), self.d());
@@ -1978,7 +2248,22 @@ impl Em {
             self.line(format!("ld.param.u64 %priv{h}, [zp{h}]; cvta.to.local.u64 %priv{h}, %priv{h}"));
         }
         self.lane_values();
-        self.lds_values();
+        if self.cluster.is_some() {
+            cluster::CallContext { blocks: self.cluster_blocks, global_lds: self.global_lds }.load(self);
+            if self.has_split_workgroup_state() {
+                cluster_named::set_active(self);
+            }
+        } else {
+            self.lds_values();
+            if self.split_workgroup.is_some() {
+                self.line("ld.shared.u32 %bsize, [workgroup_barrier_size]");
+                cluster_named::set_active(self);
+            }
+        }
+    }
+
+    fn has_split_workgroup_state(&self) -> bool {
+        self.split_workgroup.is_some() || self.clustered_named.is_some_and(|count| count > 0)
     }
 
     /// `%lane` (the thread's lane in its warp), its bit `%lmask`, the bits below it `%lmasklt`, and `%wave`, the
@@ -1996,6 +2281,27 @@ impl Em {
         o.push_str(&state_regs("%scc", "%bx, %by, %bz, %bsize, %ldsbase, %ldsend, %sccw"));
         if self.cluster.is_some() {
             o.push_str("\t.reg .b32 %cluster_wg, %cluster_threads;\n");
+        }
+        if self.cluster_blocks {
+            o.push_str(cluster::REGS);
+        }
+        if self.clustered_named.is_some_and(|count| count > 0) {
+            o.push_str(cluster_named::REGS);
+        }
+        if self.split_workgroup.is_some() {
+            o.push_str("\t.reg .b32 %workgroup_epoch;\n");
+        }
+        if self.has_split_workgroup_state() {
+            o.push_str("\t.reg .pred %barrier_active;\n");
+        }
+        if self.sampled {
+            o.push_str(pc_sampling::REGS);
+        }
+        if self.sample_calls {
+            o.push_str(pc_sampling::CALL_REGS);
+            if !self.func {
+                o.push_str("\t.local .align 8 .b8 pcs_state[40];\n");
+            }
         }
         // The exit a piece (`split::split`) took, where one has exits.
         if self.body.contains("%zxc") {

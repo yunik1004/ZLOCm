@@ -1,7 +1,6 @@
 //! The extensions without a device path here: images (zlocm's HIP has no texture path, so every format's capability
 //! is 0 and image creation reports the format unsupported, as ROCr does for a format the device lacks; samplers are
-//! kept as their descriptors), the finalizer (ROCr 7 has none: `hsa_ext_null` answers not initialized), PC sampling
-//! (no sampling hardware: ROCr's KFD query fails), and SPM (streaming performance monitor, a KFD feature).
+//! kept as their descriptors), the finalizer (ROCr 7 exposes no finalizer), and SPM.
 
 use crate::runtime::{Agent, Kind, agent, bad_ptr, is_open};
 use std::ffi::{c_char, c_void};
@@ -328,88 +327,6 @@ pub fn hsa_ext_program_finalize(
 ) -> hsa_status_t {
     let _ = (program, isa, call_convention, control_directives, options, code_object_type, code_object);
     HSA_STATUS_ERROR_NOT_INITIALIZED
-}
-
-// PC sampling: ROCr asks KFD for the device's sampling methods, of which there are none.
-
-pub fn hsa_ven_amd_pcs_iterate_configuration(
-    agent: hsa_agent_t,
-    configuration_callback: hsa_ven_amd_pcs_iterate_configuration_callback_t,
-    callback_data: *mut c_void,
-) -> hsa_status_t {
-    let _ = (configuration_callback, callback_data);
-    is_open!();
-    let _ = gpu!(agent);
-    HSA_STATUS_ERROR
-}
-
-pub fn hsa_ven_amd_pcs_create(
-    agent: hsa_agent_t,
-    method: hsa_ven_amd_pcs_method_kind_t,
-    units: hsa_ven_amd_pcs_units_t,
-    interval: usize,
-    latency: usize,
-    buffer_size: usize,
-    data_ready_callback: hsa_ven_amd_pcs_data_ready_callback_t,
-    client_callback_data: *mut c_void,
-    pc_sampling: *mut hsa_ven_amd_pcs_t,
-) -> hsa_status_t {
-    let _ = (method, units, interval, latency, buffer_size, data_ready_callback, client_callback_data, pc_sampling);
-    is_open!();
-    let _ = gpu!(agent);
-    HSA_STATUS_ERROR
-}
-
-pub fn hsa_ven_amd_pcs_create_from_id(
-    pcs_id: u32,
-    agent: hsa_agent_t,
-    method: hsa_ven_amd_pcs_method_kind_t,
-    units: hsa_ven_amd_pcs_units_t,
-    interval: usize,
-    latency: usize,
-    buffer_size: usize,
-    data_ready_callback: hsa_ven_amd_pcs_data_ready_callback_t,
-    client_callback_data: *mut c_void,
-    pc_sampling: *mut hsa_ven_amd_pcs_t,
-) -> hsa_status_t {
-    let _ = pcs_id;
-    hsa_ven_amd_pcs_create(
-        agent,
-        method,
-        units,
-        interval,
-        latency,
-        buffer_size,
-        data_ready_callback,
-        client_callback_data,
-        pc_sampling,
-    )
-}
-
-/// No session exists, so every session handle is invalid.
-fn no_session() -> hsa_status_t {
-    is_open!();
-    HSA_STATUS_ERROR_INVALID_ARGUMENT
-}
-
-pub fn hsa_ven_amd_pcs_destroy(pc_sampling: hsa_ven_amd_pcs_t) -> hsa_status_t {
-    let _ = pc_sampling;
-    no_session()
-}
-
-pub fn hsa_ven_amd_pcs_start(pc_sampling: hsa_ven_amd_pcs_t) -> hsa_status_t {
-    let _ = pc_sampling;
-    no_session()
-}
-
-pub fn hsa_ven_amd_pcs_stop(pc_sampling: hsa_ven_amd_pcs_t) -> hsa_status_t {
-    let _ = pc_sampling;
-    no_session()
-}
-
-pub fn hsa_ven_amd_pcs_flush(pc_sampling: hsa_ven_amd_pcs_t) -> hsa_status_t {
-    let _ = pc_sampling;
-    no_session()
 }
 
 // SPM: a KFD interface (`hsaKmtSPMAcquire`), which fails without KFD.

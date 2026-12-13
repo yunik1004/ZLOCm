@@ -3,14 +3,14 @@
 //! unsigned. As AMD's runtime does by default (`__amd_streamOpsWait`, a one-work-item blit kernel), a kernel of one
 //! thread polls the value until the condition holds: `x = *ptr & mask`, then Gte `x >= value`, Eq `x == value`,
 //! And `(x & value) != 0`, Nor `((x | value) & mask) != mask`. CUDA's waits and writes also refuse managed memory
-//! (hipMallocManaged's, and hipHostMalloc's coherent memory), which AMD's take: a wait there is the polling kernel,
-//! a write a one-thread kernel that fences at system scope, then stores.
+//! (hipMallocManaged's, and hipHostMalloc's coherent memory), which AMD's take. The write kernels fence at system
+//! scope, then store or add an operand to the word atomically.
 
 use super::ctx::{self, cu, tri};
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_uint, c_void};
 use std::sync::Mutex;
-use zlocm_cuda::{CUfunction, Driver};
+use zlocm_cuda::{CUdeviceptr, CUfunction, Driver, pointer_attr};
 use zlocm_hip_sys::*;
 
 /// The polling kernels `wait32` and `wait64` (pointer, value, mask, condition).
@@ -31,9 +31,12 @@ fn ptx() -> String {
     }
     for (bits, r) in [(32, "r"), (64, "rd")] {
         s += &format!(
-            "\n.visible .entry write{bits}(.param .u64 p, .param .u{bits} v)\n{{\n  .reg .b64 %a;\n  .reg .b{bits} %{r}1;\n  \
-             ld.param.u64 %a, [p];\n  ld.param.u{bits} %{r}1, [v];\n  cvta.to.global.u64 %a, %a;\n  fence.sc.sys;\n  \
-             st.relaxed.sys.global.u{bits} [%a], %{r}1;\n  ret;\n}}\n"
+            "\n.visible .entry write{bits}(.param .u64 p, .param .u{bits} v, .param .u32 add)\n{{\n  \
+             .reg .pred %atomic;\n  .reg .b32 %op;\n  .reg .b64 %a;\n  .reg .b{bits} %{r}1;\n  \
+             ld.param.u64 %a, [p];\n  ld.param.u{bits} %{r}1, [v];\n  ld.param.u32 %op, [add];\n  \
+             cvta.to.global.u64 %a, %a;\n  setp.ne.u32 %atomic, %op, 0;\n  fence.sc.sys;\n  \
+             @%atomic red.relaxed.sys.global.add.u{bits} [%a], %{r}1;\n  \
+             @!%atomic st.relaxed.sys.global.u{bits} [%a], %{r}1;\n  ret;\n}}\n"
         );
     }
     s += BATCH;
@@ -44,7 +47,7 @@ fn ptx() -> String {
 pub const BATCH_OPS: usize = 160;
 
 /// `batch(ops, n)`: a batch of stream memory operations in order, on one thread: waits poll as `wait32` / `wait64`
-/// (the flags' condition, no mask), writes fence at system scope and store, flushes and barriers fence.
+/// (the flags' condition, no mask), writes fence at system scope and store.
 const BATCH: &str = r"
 .visible .entry batch(.param .align 8 .b8 ops[3840], .param .u32 n)
 {
@@ -64,7 +67,6 @@ next:
   ld.param.u64 %a, [%o+8];
   ld.param.u64 %v, [%o+16];
   add.u32 %i, %i, 1;
-  and.b32 %f, %f, 3;
   cvta.to.global.u64 %a, %a;
   setp.eq.u32 %p1, %k, 2;
   @%p1 bra w32;
@@ -74,7 +76,6 @@ next:
   @%p1 bra p32;
   setp.eq.u32 %p1, %k, 4;
   @%p1 bra p64;
-  fence.sc.sys;
   bra next;
 w32:
   fence.sc.sys;
@@ -172,17 +173,30 @@ pub fn cuda_reaches(ptr: *const c_void) -> bool {
     r != 0 || m == 0
 }
 
-/// Enqueues the write kernel on `stream`: `value` (32-bit unless `wide`) to `ptr` after the stream's work.
+/// The aligned device address of a word used by a stream kernel, including the device alias of pinned memory.
+pub fn address(d: &Driver, ptr: *const c_void, wide: bool) -> Result<CUdeviceptr, hipError_t> {
+    let mut address = 0;
+    // SAFETY: DEVICE_POINTER returns one CUdeviceptr, including for registered and managed pointers.
+    ctx::check(unsafe {
+        (d.cuPointerGetAttribute)((&raw mut address).cast(), pointer_attr::DEVICE_POINTER, ptr as u64)
+    })?;
+    let align = if wide { 8 } else { 4 };
+    if address == 0 || address % align != 0 { Err(hipErrorInvalidValue) } else { Ok(address) }
+}
+
+/// Enqueues a store or atomic addition after the stream's prior work (32-bit unless `wide`).
 ///
 /// # Safety
 /// `ptr` is device-accessible memory holding the value.
-pub unsafe fn write(stream: hipStream_t, ptr: *mut c_void, value: u64, wide: bool) -> hipError_t {
+pub unsafe fn write(stream: hipStream_t, ptr: *mut c_void, value: u64, wide: bool, atomic: bool) -> hipError_t {
     let d = tri!(ctx::bind());
+    let p = tri!(address(d, ptr, wide));
     let f = tri!(all_kernels(d));
-    let (p, v32) = (ptr as u64, value as u32);
-    let mut params: [*mut c_void; 2] = [
+    let (op, v32) = (u32::from(atomic), value as u32);
+    let mut params: [*mut c_void; 3] = [
         (&raw const p).cast_mut().cast(),
         if wide { (&raw const value).cast_mut().cast() } else { (&raw const v32).cast_mut().cast() },
+        (&raw const op).cast_mut().cast(),
     ];
     let k = if wide { f[3] } else { f[2] };
     // SAFETY: the kernel's parameters, read at the launch; one thread on the caller's stream.
@@ -225,7 +239,7 @@ pub unsafe fn poll(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     let (k32, k64) = tri!(kernels(d));
-    let (p, op) = (ptr as u64, flags);
+    let (p, op) = (tri!(address(d, ptr, wide)), flags);
     let (v32, m32) = (value as u32, mask as u32);
     let mut params: [*mut c_void; 4] = if wide {
         [

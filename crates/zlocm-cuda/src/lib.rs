@@ -157,6 +157,16 @@ pub struct MemPoolProps {
     pub reserved: [u8; 54],
 }
 
+/// `CUDA_MEM_ALLOC_NODE_PARAMS`.
+#[repr(C)]
+pub struct MemAllocNodeParams {
+    pub pool: MemPoolProps,
+    pub access: *const MemAccessDesc,
+    pub access_count: usize,
+    pub bytes: usize,
+    pub address: CUdeviceptr,
+}
+
 /// `CUDA_KERNEL_NODE_PARAMS` (version 1).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -257,10 +267,12 @@ pub mod attr {
     pub const PAGEABLE_MEMORY_ACCESS: c_int = 88;
     pub const CONCURRENT_MANAGED_ACCESS: c_int = 89;
     pub const CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
+    pub const COOPERATIVE_LAUNCH: c_int = 95;
     pub const PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: c_int = 100;
     pub const DIRECT_MANAGED_MEM_ACCESS_FROM_HOST: c_int = 101;
     pub const VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
     pub const MEMPOOL_SUPPORTED_HANDLE_TYPES: c_int = 119;
+    pub const DMA_BUF_SUPPORTED: c_int = 124;
     pub const HOST_NUMA_ID: c_int = 134;
 }
 
@@ -272,6 +284,7 @@ pub mod jit {
 }
 
 /// `CUfunction_attribute` values zlocm reads and sets.
+pub const FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
 pub const FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
 pub const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
@@ -544,7 +557,7 @@ driver! {
     cuGraphEventWaitNodeSetEvent(CUgraphNode, CUevent);
     cuGraphExecEventWaitNodeSetEvent(CUgraphExec, CUgraphNode, CUevent);
     cuGraphAddMemAllocNode(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, *mut c_void);
-    cuGraphMemAllocNodeGetParams(CUgraphNode, *mut c_void);
+    cuGraphMemAllocNodeGetParams(CUgraphNode, *mut MemAllocNodeParams);
     cuGraphAddMemFreeNode(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, CUdeviceptr);
     cuGraphMemFreeNodeGetParams(CUgraphNode, *mut CUdeviceptr);
     cuGraphAddBatchMemOpNode(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, *const c_void);

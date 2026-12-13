@@ -642,26 +642,27 @@ __device__ __forceinline__ double ld_cg(const double* p) { return __ldcg(p); }
 template <class R> __device__ __forceinline__ cplx<R> ld_cg(const cplx<R>* p) { return {__ldcg(&p->x), __ldcg(&p->y)}; }
 
 // Waits until row `c` is done, then orders the reads after it.
-__device__ __forceinline__ void wait_done(const int32_t* done, int32_t c) {
+__device__ __forceinline__ void wait_done(const int32_t* done, int64_t c) {
     while (((volatile const int32_t*)done)[c] == 0) {
     }
     __threadfence();
 }
 
 // Marks `row` done once the warp's writes are visible.
-__device__ __forceinline__ void mark_done(int32_t* done, int32_t row) {
+__device__ __forceinline__ void mark_done(int32_t* done, int64_t row) {
     __syncwarp();
     __threadfence();
     if ((threadIdx.x & 31) == 0) ((volatile int32_t*)done)[row] = 1;
 }
 
 // The position of column `col` (with base) in [l, r] of a sorted row, -1 when absent.
-__device__ __forceinline__ int32_t find_col(const int32_t* ind, int32_t l, int32_t r, int32_t col) {
+template <class I, class J>
+__device__ __forceinline__ I find_col(const J* ind, I l, I r, J col) {
     while (l < r) {
-        int32_t mid = (l + r) >> 1;
+        I mid = l + (r - l) / 2;
         if (ind[mid] < col) l = mid + 1; else r = mid;
     }
-    return (l <= r && ind[l] == col) ? l : -1;
+    return (l <= r && ind[l] == col) ? l : I(-1);
 }
 
 // csric0, one warp per row in row order, each waiting on the rows it reads (`done`, zeroed): for each entry j of
@@ -674,39 +675,39 @@ __device__ __forceinline__ int32_t find_col(const int32_t* ind, int32_t l, int32
 // (rocSPARSE 7.2.4 reads them while they may still be factored). `bins` selects the binary-search kernel
 // (rows of more than 1024 entries on gfx950), which also reports a zero L_cc as zero pivot c and checks L_cc against
 // tol; the hash kernels do neither.
-#define CSRIC0_P(T)                                                                                                \
-    int32_t m, const int32_t* ptr, const int32_t* ind, T* val, const int32_t* diag, int32_t* done, int32_t* piv, \
-        double tol, int32_t base, int32_t bins
-template <class T> __device__ void csric0_amd(CSRIC0_P(T)) {
+#define CSRIC0_P(T, I, J)                                                                                                \
+    int64_t m, const I* ptr, const J* ind, T* val, const I* diag, int32_t* done, J* piv, \
+        double tol, int64_t base, int32_t bins
+template <class T, class I, class J> __device__ void csric0_amd(CSRIC0_P(T, I, J)) {
     typedef typename num<T>::real R;
     int64_t row = tid() >> 5;
     int32_t lane = threadIdx.x & 31;
     if (row >= m) return;
     const double tol_sq = tol * tol;
-    int32_t rd = diag[row];
-    int32_t rb = ptr[row] - base, re = ptr[row + 1] - base;
+    I rd = diag[row];
+    I rb = ptr[row] - base, re = ptr[row + 1] - base;
     T sum = zero<T>();
-    for (int32_t j = rb; j < rd; ++j) {
-        int32_t c = ind[j] - base;
+    for (I j = rb; j < rd; ++j) {
+        int64_t c = ind[j] - base;
         T lv = ld_cg(val + j);
-        int32_t lb = ptr[c] - base;
-        int32_t ldg = diag[c];
+        I lb = ptr[c] - base;
+        I ldg = diag[c];
         if (ldg == -1) {
             ldg = rd - 1;
-            for (int32_t r = c + 1; r < (int32_t)row; ++r) wait_done(done, r);
+            for (int64_t r = c + 1; r < row; ++r) wait_done(done, r);
         }
         wait_done(done, c);
         T dv = ld_cg(val + ldg);
         if (dv == zero<T>()) {
-            if (bins && lane == 0) atomicMin(&piv[0], c + base);
+            if (bins && lane == 0) atomic_min_idx(&piv[0], c + base);
             break;
         }
-        if (bins && imag(dv) == 0 && (double)real(dv) <= tol && lane == 0) atomicMin(&piv[1], c + base);
+        if (bins && imag(dv) == 0 && (double)real(dv) <= tol && lane == 0) atomic_min_idx(&piv[1], c + base);
         dv = amd::div(one<T>(), dv);
         T part[2] = {zero<T>(), zero<T>()};
         for (int h = 0; h < 2; h++)
-            for (int32_t k = lb + lane + 32 * h; k < ldg; k += 64) {
-                int32_t at = find_col(ind, rb, re - 1, ind[k]);
+            for (int64_t k = int64_t(lb) + lane + 32 * h; k < ldg; k += 64) {
+                I at = find_col(ind, rb, re - 1, ind[k]);
                 if (at >= 0) part[h] = amd::fma(ld_cg(val + k), conj(ld_cg(val + at)), part[h]);
             }
         T ls = amd::wf64_sum(part[0], part[1]);
@@ -718,14 +719,14 @@ template <class T> __device__ void csric0_amd(CSRIC0_P(T)) {
     }
     if (lane == 0 && rd >= 0) {
         T d = amd::sub(ld_cg(val + rd), sum);
-        if (imag(d) == 0 && (double)real(d) <= tol_sq) atomicMin(&piv[1], (int32_t)row + base);
+        if (imag(d) == 0 && (double)real(d) <= tol_sq) atomic_min_idx(&piv[1], row + base);
         R r = amd::sqrt(amd::abs(d));
         val[rd] = num<T>::make(r);
-        if (r == R(0)) atomicMin(&piv[0], (int32_t)row + base);
+        if (r == R(0)) atomic_min_idx(&piv[0], row + base);
     }
-    mark_done(done, (int32_t)row);
+    mark_done(done, row);
 }
-INST_T(csric0_amd, CSRIC0_P, (m, ptr, ind, val, diag, done, piv, tol, base, bins))
+INST_TIJ(csric0_amd, CSRIC0_P, (m, ptr, ind, val, diag, done, piv, tol, base, bins))
 
 // csrilu0, one warp per row in row order as csric0: for each entry j of row i left of the diagonal (column c),
 // L_ij = a_ij / U_cc (a zero U_cc ends the row, reporting nothing), then a_il -= L_ij U_cl (one fma) for the
@@ -734,20 +735,20 @@ INST_T(csric0_amd, CSRIC0_P, (m, ptr, ind, val, diag, done, piv, tol, base, bins
 // no pivot is reported; otherwise |d| <= tol is a singular pivot and d == 0 a zero pivot. The boost tolerance
 // and value are read through `btp` (a float when `btf32`) and `bvp` when not null (device pointer mode), else
 // are `bth` and `bvh`.
-#define CSRILU0_P(T)                                                                                                \
-    int32_t m, const int32_t* ptr, const int32_t* ind, T* val, const int32_t* diag, int32_t* done, int32_t* piv, \
-        double tol, int32_t base, int32_t boost, const void* btp, int32_t btf32, double bth, const T* bvp, T bvh
-template <class T> __device__ void csrilu0_amd(CSRILU0_P(T)) {
+#define CSRILU0_P(T, I, J)                                                                                                \
+    int64_t m, const I* ptr, const J* ind, T* val, const I* diag, int32_t* done, J* piv, \
+        double tol, int64_t base, int32_t boost, const void* btp, int32_t btf32, double bth, const T* bvp, T bvh
+template <class T, class I, class J> __device__ void csrilu0_amd(CSRILU0_P(T, I, J)) {
     int64_t row = tid() >> 5;
     int32_t lane = threadIdx.x & 31;
     if (row >= m) return;
-    int32_t rd = diag[row];
-    int32_t rb = ptr[row] - base, re = ptr[row + 1] - base;
-    for (int32_t j = rb; j < rd; ++j) {
-        int32_t c = ind[j] - base;
+    I rd = diag[row];
+    I rb = ptr[row] - base, re = ptr[row + 1] - base;
+    for (I j = rb; j < rd; ++j) {
+        int64_t c = ind[j] - base;
         T lv = ld_cg(val + j);
-        int32_t le = ptr[c + 1] - base;
-        int32_t ldg = diag[c];
+        I le = ptr[c + 1] - base;
+        I ldg = diag[c];
         if (ldg == -1) ldg = le - 1;
         wait_done(done, c);
         T dv = ld_cg(val + ldg);
@@ -755,8 +756,8 @@ template <class T> __device__ void csrilu0_amd(CSRILU0_P(T)) {
         lv = amd::div(lv, dv);
         __syncwarp();
         if (lane == 0) val[j] = lv;
-        for (int32_t k = ldg + 1 + lane; k < le; k += 32) {
-            int32_t at = find_col(ind, j + 1, re - 1, ind[k]);
+        for (int64_t k = int64_t(ldg) + 1 + lane; k < le; k += 32) {
+            I at = find_col(ind, j + 1, re - 1, ind[k]);
             if (at >= 0) val[at] = amd::fma(-lv, ld_cg(val + k), val[at]);
         }
         __syncwarp();
@@ -768,13 +769,13 @@ template <class T> __device__ void csrilu0_amd(CSRILU0_P(T)) {
             double bt = btp ? (btf32 ? (double)*(const float*)btp : *(const double*)btp) : bth;
             if (a <= bt) val[rd] = bvp ? *bvp : bvh;
         } else {
-            if (a <= tol) atomicMin(&piv[1], (int32_t)row + base);
-            if (d == zero<T>()) atomicMin(&piv[0], (int32_t)row + base);
+            if (a <= tol) atomic_min_idx(&piv[1], row + base);
+            if (d == zero<T>()) atomic_min_idx(&piv[0], row + base);
         }
     }
-    mark_done(done, (int32_t)row);
+    mark_done(done, row);
 }
-INST_T(csrilu0_amd, CSRILU0_P, (m, ptr, ind, val, diag, done, piv, tol, base, boost, btp, btf32, bth, bvp, bvh))
+INST_TIJ(csrilu0_amd, CSRILU0_P, (m, ptr, ind, val, diag, done, piv, tol, base, boost, btp, btf32, bth, bvp, bvh))
 
 // --- bsrilu0 and bsric0 as rocSPARSE 7.2.4 computes them ---
 
@@ -784,23 +785,14 @@ __device__ __forceinline__ int64_t bsr_at(int64_t j, int32_t r, int32_t c, int32
     return j * bs * bs + (dir ? r + (int64_t)c * bs : (int64_t)r * bs + c);
 }
 
-// The position of block column `col` (with base) in [l, r) of a sorted block row, -1 when absent.
-__device__ __forceinline__ int32_t find_block(const int32_t* ind, int32_t l, int32_t r, int32_t col) {
-    while (l < r) {
-        int32_t mid = (l + r) >> 1;
-        if (ind[mid] < col) l = mid + 1; else r = mid;
-    }
-    return ind[l] == col ? l : -1;
-}
-
 // Waits until block row `c` is done (thread 0), then lets the block read what it wrote.
-__device__ __forceinline__ void block_wait(const int32_t* done, int32_t c) {
+__device__ __forceinline__ void block_wait(const int32_t* done, int64_t c) {
     if (threadIdx.x == 0) wait_done(done, c);
     __syncthreads();
 }
 
 // Marks block row `row` done once the block's writes are visible.
-__device__ __forceinline__ void block_done(int32_t* done, int32_t row) {
+__device__ __forceinline__ void block_done(int32_t* done, int64_t row) {
     __syncthreads();
     __threadfence();
     if (threadIdx.x == 0) ((volatile int32_t*)done)[row] = 1;
@@ -816,19 +808,20 @@ __device__ __forceinline__ void block_done(int32_t* done, int32_t row) {
 // each block right of the diagonal takes L_D^-1 (a_lk = fma(-d_lb, a_bk, a_lk) for l > b, in order of b). The boost
 // tolerance and value are read through `btp` (a float when `btf32`) and `bvp` when not null (device pointer
 // mode), else are `bth` and `bvh`.
-#define BSRILU0_P(T)                                                                                            \
-    int32_t mb, const int32_t* ptr, const int32_t* ind, T* val, int32_t bs, int32_t dir, const int32_t* diag,   \
-        const int32_t* map, int32_t* done, int32_t* piv, int32_t base, int32_t boost, const void* btp,           \
+#define BSRILU0_P(T, I, J)                                                                                            \
+    int64_t mb, const I* ptr, const J* ind, T* val, int32_t bs, int32_t dir, const I* diag,   \
+        const J* map, int32_t* done, J* piv, int64_t base, int32_t boost, const void* btp,           \
         int32_t btf32, double bth, const T* bvp, T bvh
-template <class T> __device__ void bsrilu0_amd(BSRILU0_P(T)) {
-    int32_t row = map[blockIdx.x];
-    int32_t rd = diag[row], rb = ptr[row] - base, re = ptr[row + 1] - base;
+template <class T, class I, class J> __device__ void bsrilu0_amd(BSRILU0_P(T, I, J)) {
+    int64_t row = map[blockIdx.x];
+    I rd = diag[row], rb = ptr[row] - base, re = ptr[row + 1] - base;
     int32_t t = threadIdx.x, nt = blockDim.x;
     int64_t bb = (int64_t)bs * bs;
     bool pivot = false;
     if (rd != -1) {
-        for (int32_t j = rb; j < rd; ++j) {
-            int32_t c = ind[j] - base, dj = diag[c], rej = ptr[c + 1] - base;
+        for (I j = rb; j < rd; ++j) {
+            int64_t c = ind[j] - base;
+            I dj = diag[c], rej = ptr[c + 1] - base;
             if (dj == -1) {
                 pivot = true;
                 break;
@@ -844,8 +837,8 @@ template <class T> __device__ void bsrilu0_amd(BSRILU0_P(T)) {
                     }
                 }
             __syncthreads();
-            for (int32_t k = dj + 1; k < rej; ++k) {
-                int32_t m = find_block(ind, rb, re - 1, ind[k]);
+            for (I k = dj + 1; k < rej; ++k) {
+                I m = find_col(ind, rb, re - 1, ind[k]);
                 if (m < 0) continue;
                 for (int64_t e = t; e < bb; e += nt) {
                     int32_t bi = (int32_t)(e / bs), bj = (int32_t)(e % bs);
@@ -884,7 +877,7 @@ template <class T> __device__ void bsrilu0_amd(BSRILU0_P(T)) {
                 __syncthreads();
             }
         }
-        for (int32_t j = rd + 1; j < re; ++j)
+        for (I j = rd + 1; j < re; ++j)
             for (int32_t bk = t; bk < bs; bk += nt)
                 for (int32_t bi = 0; bi < bs; ++bi)
                     for (int32_t bj = bi + 1; bj < bs; ++bj) {
@@ -895,10 +888,10 @@ template <class T> __device__ void bsrilu0_amd(BSRILU0_P(T)) {
     } else {
         pivot = true;
     }
-    if (pivot && t == 0) atomicMin(piv, row + base);
+    if (pivot && t == 0) atomic_min_idx(piv, row + base);
     block_done(done, row);
 }
-INST_T(bsrilu0_amd, BSRILU0_P, (mb, ptr, ind, val, bs, dir, diag, map, done, piv, base, boost, btp, btf32, bth, bvp, bvh))
+INST_TIJ(bsrilu0_amd, BSRILU0_P, (mb, ptr, ind, val, bs, dir, diag, map, done, piv, base, boost, btp, btf32, bth, bvp, bvh))
 
 // bsric0 (bsric0_device.h), a block per block row of the row map as bsrilu0, `mode` the kernel gfx950 runs: 0
 // for blocks of up to 8 (bsric0_2_8_unrolled_kernel, bsric0_2_8_kernel), 1 for blocks of 9 to 32
@@ -914,21 +907,22 @@ INST_T(bsrilu0_amd, BSRILU0_P, (mb, ptr, ind, val, bs, dir, diag, map, done, piv
 // L(r, q) conj(L(k, q)) over q < k (modes 0 and 1), or of L_j(k, q) conj(L_j(r, q)) over every block left of the
 // diagonal and of L(k, q) conj(L(r, q)) (mode 2, whose lanes also check the diagonal values past the first 64 as
 // they were before the factorization). A row without diagonal block is a zero pivot.
-#define BSRIC0_P(T)                                                                                           \
-    int32_t mb, const int32_t* ptr, const int32_t* ind, T* val, int32_t bs, int32_t dir, const int32_t* diag, \
-        const int32_t* map, int32_t* done, int32_t* piv, int32_t base, int32_t mode
-template <class T> __device__ void bsric0_amd(BSRIC0_P(T)) {
-    int32_t row = map[blockIdx.x];
-    int32_t rd = diag[row], rb = ptr[row] - base, re = ptr[row + 1] - base;
+#define BSRIC0_P(T, I, J)                                                                                           \
+    int64_t mb, const I* ptr, const J* ind, T* val, int32_t bs, int32_t dir, const I* diag, \
+        const J* map, int32_t* done, J* piv, int64_t base, int32_t mode
+template <class T, class I, class J> __device__ void bsric0_amd(BSRIC0_P(T, I, J)) {
+    int64_t row = map[blockIdx.x];
+    I rd = diag[row], rb = ptr[row] - base, re = ptr[row + 1] - base;
     int32_t t = threadIdx.x, nt = blockDim.x;
     if (rd == -1) {
-        if (t == 0) atomicMin(piv, row + base);
+        if (t == 0) atomic_min_idx(piv, row + base);
         block_done(done, row);
         return;
     }
-    int32_t stop = rd;
-    for (int32_t j = rb; j < rd; ++j) {
-        int32_t c = ind[j] - base, ldc = diag[c], lb = ptr[c] - base;
+    I stop = rd;
+    for (I j = rb; j < rd; ++j) {
+        int64_t c = ind[j] - base;
+        I ldc = diag[c], lb = ptr[c] - base;
         if (ldc == -1) {
             stop = j;
             break;
@@ -938,12 +932,12 @@ template <class T> __device__ void bsric0_amd(BSRIC0_P(T)) {
             for (int32_t k = 0; k < bs; ++k) {
                 T dv = ld_cg(val + bsr_at(ldc, k, k, bs, dir));
                 if (dv == zero<T>()) {
-                    if (r == 0) atomicMin(piv, c + base);
+                    if (r == 0) atomic_min_idx(piv, c + base);
                     dv = one<T>();
                 }
                 T s = zero<T>();
-                for (int32_t p = lb; p < ldc; ++p) {
-                    int32_t m = find_block(ind, rb, re - 1, ind[p]);
+                for (I p = lb; p < ldc; ++p) {
+                    I m = find_col(ind, rb, re - 1, ind[p]);
                     if (m < 0) continue;
                     T ls = mode == 1 ? zero<T>() : s;
                     for (int32_t q = 0; q < bs; ++q)
@@ -959,13 +953,13 @@ template <class T> __device__ void bsric0_amd(BSRIC0_P(T)) {
     }
     if (mode == 2 && t == 0)
         for (int32_t k = 64; k < bs; ++k)
-            if (val[bsr_at(rd, k, k, bs, dir)] == zero<T>()) atomicMin(piv, row + base);
+            if (val[bsr_at(rd, k, k, bs, dir)] == zero<T>()) atomic_min_idx(piv, row + base);
     __syncthreads();
     for (int32_t k = 0; k < bs; ++k) {
         int64_t kk = bsr_at(rd, k, k, bs, dir);
         if (t == 0) {
             T s = zero<T>();
-            for (int32_t j = rb; j < stop; ++j)
+            for (I j = rb; j < stop; ++j)
                 for (int32_t q = 0; q < bs; ++q) {
                     T x = val[bsr_at(j, k, q, bs, dir)];
                     s = amd::fma(x, conj(x), s);
@@ -976,7 +970,7 @@ template <class T> __device__ void bsric0_amd(BSRIC0_P(T)) {
             }
             T d = num<T>::make(amd::sqrt(amd::abs(amd::sub(val[kk], s))));
             val[kk] = d;
-            if (d == zero<T>()) atomicMin(piv, row + base);
+            if (d == zero<T>()) atomic_min_idx(piv, row + base);
         }
         __syncthreads();
         T dv = val[kk];
@@ -984,13 +978,13 @@ template <class T> __device__ void bsric0_amd(BSRIC0_P(T)) {
         for (int32_t r = k + 1 + t; r < bs; r += nt) {
             T s = zero<T>();
             if (mode == 2) {
-                for (int32_t j = rb; j < rd; ++j)
+                for (I j = rb; j < rd; ++j)
                     for (int32_t q = 0; q < bs; ++q)
                         s = amd::fma(val[bsr_at(j, k, q, bs, dir)], conj(val[bsr_at(j, r, q, bs, dir)]), s);
                 for (int32_t q = 0; q < k; ++q)
                     s = amd::fma(val[bsr_at(rd, k, q, bs, dir)], conj(val[bsr_at(rd, r, q, bs, dir)]), s);
             } else {
-                for (int32_t j = rb; j < stop; ++j)
+                for (I j = rb; j < stop; ++j)
                     for (int32_t q = 0; q < bs; ++q)
                         s = amd::fma(val[bsr_at(j, r, q, bs, dir)], conj(val[bsr_at(j, k, q, bs, dir)]), s);
                 for (int32_t q = 0; q < k; ++q)
@@ -1003,7 +997,7 @@ template <class T> __device__ void bsric0_amd(BSRIC0_P(T)) {
     }
     block_done(done, row);
 }
-INST_T(bsric0_amd, BSRIC0_P, (mb, ptr, ind, val, bs, dir, diag, map, done, piv, base, mode))
+INST_TIJ(bsric0_amd, BSRIC0_P, (mb, ptr, ind, val, bs, dir, diag, map, done, piv, base, mode))
 
 // --- gtsv_interleaved_batch and gpsv_interleaved_batch: rocSPARSE's kernels (precond/
 // gtsv_interleaved_batch_device.h, gpsv_interleaved_batch_device.h), one thread per system, element i of system
@@ -1297,33 +1291,35 @@ extern "C" __global__ void gpsv_gqr_z(GPSV_GQR_P(cd)) { gpsv_gqr(m, count, strid
 
 // CSR ILDLT(0) follows rocSPARSE 7.14.1's 64-lane binary-search reduction with the analyzed row order.
 // The strict lower triangle stores L, whose diagonal is implicit. The explicit D is real.
-#define CSRILDLT0_P(T)                                                                                             \
-    int32_t m, const int32_t* ptr, const int32_t* ind, T* val, typename num<T>::real* d,                             \
-        const int32_t* map, const int32_t* positions, int32_t* done, int32_t* piv, double tol, int32_t base
-template <class T> __device__ void csrildlt0_amd(CSRILDLT0_P(T)) {
+#define CSRILDLT0_P(T, I, J)                                                                                             \
+    int64_t m, const I* ptr, const J* ind, T* val, typename num<T>::real* d,                             \
+        const J* map, const I* positions, int32_t* done, J* piv, double tol, int64_t base
+template <class T, class I, class J> __device__ void csrildlt0_amd(CSRILDLT0_P(T, I, J)) {
     using R = typename num<T>::real;
     const int64_t task = tid() >> 5;
     const int32_t lane = threadIdx.x & 31;
     if (task >= m) return;
-    const int32_t row = map[task], rd = positions[row];
-    const int32_t rb = ptr[row] - base;
+    const int64_t row = map[task];
+    const I rd = positions[row];
+    const I rb = ptr[row] - base;
     R diagonal_sum = R(0);
-    for (int32_t j = rb; j < rd; ++j) {
-        const int32_t c = ind[j] - base, cd = positions[c];
+    for (I j = rb; j < rd; ++j) {
+        const int64_t c = ind[j] - base;
+        const I cd = positions[c];
         // Analysis records a missing diagonal. Its D element is not defined.
         if (cd < 0) break;
         wait_done(done, c);
         const R dc = ld_cg(d + c);
         if (dc == R(0)) {
-            if (lane == 0) atomicMin(&piv[0], c + base);
+            if (lane == 0) atomic_min_idx(&piv[0], c + base);
             break;
         }
-        if (amd::abs(dc) <= tol && lane == 0) atomicMin(&piv[1], c + base);
-        const int32_t cb = ptr[c] - base;
+        if (amd::abs(dc) <= tol && lane == 0) atomic_min_idx(&piv[1], c + base);
+        const I cb = ptr[c] - base;
         T parts[2] = {zero<T>(), zero<T>()};
         for (int half = 0; half < 2; ++half) {
             for (int64_t k = (int64_t)cb + lane + 32 * half; k < cd; k += 64) {
-                const int32_t at = find_col(ind, rb, j - 1, ind[k]);
+                const I at = find_col(ind, rb, j - 1, ind[k]);
                 if (at >= 0) {
                     const R dk = ld_cg(d + ind[k] - base);
                     const T weight = amd::mul(num<T>::make(dk), conj(ld_cg(val + k)));
@@ -1342,24 +1338,27 @@ template <class T> __device__ void csrildlt0_amd(CSRILDLT0_P(T)) {
     }
     if (lane == 0 && rd >= 0) {
         const R dj = amd::sub(real(val[rd]), diagonal_sum);
-        if (amd::abs(dj) <= tol) atomicMin(&piv[1], row + base);
-        if (dj == R(0)) atomicMin(&piv[0], row + base);
+        if (amd::abs(dj) <= tol) atomic_min_idx(&piv[1], row + base);
+        if (dj == R(0)) atomic_min_idx(&piv[0], row + base);
         d[row] = dj;
         val[rd] = zero<T>();
     }
     mark_done(done, row);
 }
-INST_T(csrildlt0_amd, CSRILDLT0_P, (m, ptr, ind, val, d, map, positions, done, piv, tol, base))
+INST_TIJ(csrildlt0_amd, CSRILDLT0_P, (m, ptr, ind, val, d, map, positions, done, piv, tol, base))
 
 // The legacy factorization records the exact and near minima. The descriptor keeps the
 // analysis's symbolic minimum beside them, which wins ties with either numeric result.
-extern "C" __global__ void sparse_factor_output(const int32_t* pivots, int32_t by_position, void* output) {
+#define FACTOR_OUTPUT_P(I) const I* pivots, int32_t by_position, void* output
+template <class I> __device__ void sparse_factor_output(FACTOR_OUTPUT_P(I)) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    const int32_t exact = pivots[0], near = pivots[1], symbolic = pivots[2];
-    const int32_t earliest = min(symbolic, min(exact, near));
+    const I exact = pivots[0], near = pivots[1], symbolic = pivots[2];
+    const I earliest = min(symbolic, min(exact, near));
+    constexpr auto none = sizeof(I) == 8 ? INT64_MAX : INT32_MAX;
     if (by_position) {
-        *static_cast<int64_t*>(output) = earliest == INT32_MAX ? -1 : earliest;
+        *static_cast<int64_t*>(output) = earliest == none ? -1 : earliest;
     } else {
-        *static_cast<uint32_t*>(output) = earliest == INT32_MAX ? 0 : earliest == symbolic ? 1 : earliest == exact ? 2 : 3;
+        *static_cast<uint32_t*>(output) = earliest == none ? 0 : earliest == symbolic ? 1 : earliest == exact ? 2 : 3;
     }
 }
+INST_I(sparse_factor_output, FACTOR_OUTPUT_P, (pivots, by_position, output))

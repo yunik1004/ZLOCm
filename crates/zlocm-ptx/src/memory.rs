@@ -446,14 +446,12 @@ pub(crate) fn gfx12(em: &mut Em, i: &Inst) -> Result<bool> {
         "flat_load_monitor_b32" => flat(em, &as_load("flat_load_dword"))?,
         "flat_load_monitor_b64" => flat(em, &as_load("flat_load_dwordx2"))?,
         "flat_load_monitor_b128" => flat(em, &as_load("flat_load_dwordx4"))?,
-        // A cluster is the workgroup (no launch makes clusters), so a cluster load is a load of the workgroup's.
-        "global_load_monitor_b32" | "cluster_load_b32" => flat(em, &as_load("global_load_dword"))?,
-        "global_load_monitor_b64" | "cluster_load_b64" => flat(em, &as_load("global_load_dwordx2"))?,
-        "global_load_monitor_b128" | "cluster_load_b128" => flat(em, &as_load("global_load_dwordx4"))?,
-        "cluster_load_async_to_lds_b8" => async_lds(em, &as_load("global_load_async_to_lds_b8"))?,
-        "cluster_load_async_to_lds_b32" => async_lds(em, &as_load("global_load_async_to_lds_b32"))?,
-        "cluster_load_async_to_lds_b64" => async_lds(em, &as_load("global_load_async_to_lds_b64"))?,
-        "cluster_load_async_to_lds_b128" => async_lds(em, &as_load("global_load_async_to_lds_b128"))?,
+        "global_load_monitor_b32" => flat(em, &as_load("global_load_dword"))?,
+        "global_load_monitor_b64" => flat(em, &as_load("global_load_dwordx2"))?,
+        "global_load_monitor_b128" => flat(em, &as_load("global_load_dwordx4"))?,
+        // Only multicast receivers' VGPRs change.
+        "cluster_load_b32" | "cluster_load_b64" | "cluster_load_b128" => flat(em, i)?,
+        n if n.starts_with("cluster_load_async_to_lds_") => async_lds(em, i)?,
         // The tensor data mover finishes each copy as its instruction runs: no state to save, nothing to stop.
         "tensor_save" | "tensor_stop" => {}
         "global_load_tr4_b64" => transpose(em, i, 4, 64, true)?,

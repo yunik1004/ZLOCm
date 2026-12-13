@@ -597,6 +597,13 @@ unsafe extern "C" {
 #[test]
 fn matmul_is_tuned_answers_as_gfx950s_library() {
     let Some(h) = setup() else { return };
+    let mut properties = Default::default();
+    assert_eq!(unsafe { amdhip64::hipGetDevicePropertiesR0600(&mut properties, 0) }, 0);
+    let cus = properties.multiProcessorCount;
+    assert!(cus > 0);
+    // When the table uses XCCG=-1, WorkgroupMappingXCCCheck requires the reported CU count to be a
+    // multiple of the selected solution's XCC group count.
+    let xcc = |groups| i32::from(cus % groups == 0);
     let is_tuned = |k: u64, lda: i64, epilogue: u32, set: &dyn Fn(hipblasLtMatmulDesc_t)| {
         let d = desc(HIPBLAS_COMPUTE_32F, HIP_R_32F);
         set_desc(d, HIPBLASLT_MATMUL_DESC_TRANSA, &HIPBLAS_OP_T);
@@ -614,22 +621,22 @@ fn matmul_is_tuned_answers_as_gfx950s_library() {
         }
         r
     };
-    // TN f16 4096 x 4096: gfx950's library tunes K 8192 without an activation; not with one, nor K 2048 or 4096
-    // (their best solutions are found elsewhere than an Equality table).
+    // The gfx950 tables have exact TN f16 4096 x 4096 solutions at K 8192 without activation (478703)
+    // and at K 2048 with either default or ReLU epilogue (477819).
     let tuned = |k: u64, epilogue: u32| is_tuned(k, k as i64, epilogue, &|_| {});
-    assert_eq!(tuned(8192, HIPBLASLT_EPILOGUE_DEFAULT), 1);
+    assert_eq!(tuned(8192, HIPBLASLT_EPILOGUE_DEFAULT), xcc(2));
     assert_eq!(tuned(8192, HIPBLASLT_EPILOGUE_RELU), 0);
-    assert_eq!(tuned(2048, HIPBLASLT_EPILOGUE_RELU), 0);
-    assert_eq!(tuned(2048, HIPBLASLT_EPILOGUE_DEFAULT), 0);
+    assert_eq!(tuned(2048, HIPBLASLT_EPILOGUE_RELU), xcc(16));
+    assert_eq!(tuned(2048, HIPBLASLT_EPILOGUE_DEFAULT), xcc(16));
     assert_eq!(tuned(4096, HIPBLASLT_EPILOGUE_DEFAULT), 0);
     // The K 8192 solution loads A at offsets below 2^32 bytes: 256 columns of A's (BufferLoadOffsetLimitCheck).
     let lda = 1 << 23;
-    assert_eq!(is_tuned(8192, lda - 8, HIPBLASLT_EPILOGUE_DEFAULT, &|_| {}), 1);
+    assert_eq!(is_tuned(8192, lda - 8, HIPBLASLT_EPILOGUE_DEFAULT, &|_| {}), xcc(2));
     assert_eq!(is_tuned(8192, lda, HIPBLASLT_EPILOGUE_DEFAULT, &|_| {}), 0);
     // It does not output AmaxD (AmaxDCheck). Pointers are only tested for null.
     let amax = |d| set_desc(d, HIPBLASLT_MATMUL_DESC_AMAX_D_POINTER, &(0x1000usize as *const c_void));
     assert_eq!(is_tuned(8192, 8192, HIPBLASLT_EPILOGUE_DEFAULT, &amax), 0);
-    // NN f16 20 x 4096 x 1 and x 2 are not tuned.
+    // The exact NN f16 20 x 4096 solution is for K 1 (476384).
     let nn = |k: u64| {
         let d = desc(HIPBLAS_COMPUTE_32F, HIP_R_32F);
         let (la, lb, lc) =
@@ -641,7 +648,7 @@ fn matmul_is_tuned_answers_as_gfx950s_library() {
         }
         r
     };
-    assert_eq!((nn(1), nn(2)), (0, 0));
+    assert_eq!((nn(1), nn(2)), (xcc(8), 0));
     assert_eq!(unsafe { matmul_is_tuned(h, null_mut(), null_mut(), null_mut(), null_mut(), null_mut()) }, -1);
     ok!(hipblasLtDestroy(h));
 }

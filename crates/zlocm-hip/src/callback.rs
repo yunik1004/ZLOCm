@@ -46,6 +46,7 @@ pub fn module_kernel_calling(
     module: &std::sync::Arc<Program>,
     name: &str,
     targets: &[u64],
+    cluster: Option<[u32; 3]>,
 ) -> Result<std::sync::Arc<kernel::Loaded>, hipError_t> {
     let code = module.source.get().ok_or(hipErrorInvalidDeviceFunction)?;
     let mut programs: Vec<std::sync::Arc<Program>> = Vec::new();
@@ -62,7 +63,7 @@ pub fn module_kernel_calling(
     let mut targets = targets.to_vec();
     targets.sort_unstable();
     targets.dedup();
-    program.with_code_calling(code, &targets, &programs[1..])?.load(name)
+    program.with_code_calling(code, &targets, &programs[1..])?.load_with_cluster(name, cluster)
 }
 
 /// Notes a function pointer the thread read from a device variable while it names its callbacks (`calling`): the

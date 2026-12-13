@@ -15,6 +15,8 @@ mod kernel;
 mod kineto;
 mod kpack;
 mod managed;
+mod pc_sampling;
+mod prefetch;
 mod profiler_cupti;
 mod profiler_ext;
 mod profiler_file;

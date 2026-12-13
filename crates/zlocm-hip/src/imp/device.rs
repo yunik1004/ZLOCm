@@ -331,6 +331,7 @@ pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t,
         hipDeviceAttributeComputeMode => p.computeMode,
         hipDeviceAttributeComputePreemptionSupported => p.computePreemptionSupported,
         hipDeviceAttributeL2CacheSize => p.l2CacheSize,
+        crate::prefetch::DEVICE_ATTRIBUTE => tri!(crate::prefetch::max_regions(deviceId)) as c_int,
         hipDeviceAttributeLocalL1CacheSupported => p.localL1CacheSupported,
         hipDeviceAttributeLuidDeviceNodeMask => p.luidDeviceNodeMask as c_int,
         // As CLR's: the register's address, written over `pi` and the int after it.

@@ -395,9 +395,29 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
     if gfx9::gfx12_memory(em, i)? {
         return Ok(());
     }
+    if let Some(allocated) = em.split_workgroup {
+        if i.name == "s_barrier_wait" && i.imm as i16 == -1 {
+            crate::cluster_named::workgroup_wait(em);
+            return Ok(());
+        }
+        if i.name == "s_get_barrier_state" && i.src[0] == Operand::Int(-1) {
+            return crate::cluster_named::state(em, i, allocated);
+        }
+        let first = crate::cluster_named::is_workgroup_first(i);
+        if first || (i.name == "s_barrier_signal" && i.src[0] == Operand::Int(-1)) {
+            crate::cluster_named::workgroup_signal(em, first);
+            return Ok(());
+        }
+    }
+    if let Some(allocated) = em.clustered_named
+        && (is_named_barrier(i) || crate::cluster_named::is_wait(i))
+    {
+        return crate::cluster_named::inst(em, i, allocated);
+    }
     match i.name {
         // Waits on counters, ALU dependency hints, clauses: PTX orders what they order.
         n if n.starts_with("s_wait_") => {}
+        "s_barrier_wait" if em.cluster_blocks && i.imm as u16 == (-3i16) as u16 => crate::cluster::wait(em),
         "s_delay_alu" | "s_clause" | "s_barrier_wait" | "s_setprio_inc_wg" | "s_version" => {}
         "s_round_mode" | "s_denorm_mode" => gfx9::scalar::mode_imm(em, i)?,
         // Its bits 15:8 are the MSBs it replaces.
@@ -406,7 +426,13 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         "s_code_end" => em.line("trap"),
         // A cluster occupies the CUDA block. Distinct named PTX barriers synchronize each logical workgroup.
         "s_barrier_signal" if i.src[0] == Operand::Int(-1) => em.workgroup_barrier(),
-        "s_barrier_signal" if i.src[0] == Operand::Int(-3) => em.line("bar.sync 0"),
+        "s_barrier_signal" if i.src[0] == Operand::Int(-3) => {
+            if em.cluster_blocks {
+                crate::cluster::arrive(em);
+            } else if em.cluster.is_some() {
+                em.line("bar.sync 0");
+            }
+        }
         // The named barriers, and isfirst of the workgroup's (`named_barrier`).
         "s_barrier_signal"
         | "s_barrier_signal_isfirst"
@@ -417,9 +443,15 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         "s_getreg_b32" if !matches!(gfx9::hwreg(i.imm).0, 1 | 18) => {
             let Operand::S(n) = i.dst else { return unsupported("s_getreg destination") };
             let (id, offset, _, field) = gfx9::hwreg(i.imm);
-            // LLVM uses the cluster-id field in IB_STS2 as a nonzero indication of an active cluster.
-            let bits = if id == 28 && em.cluster.is_some() { 1 << 6 } else { 0 };
-            em.line(format!("mov.b32 %s{n}, {}", (bits & field) >> offset));
+            if id == 28 && em.cluster.is_some() {
+                // LLVM tests the cluster ID in bits 9:6. The logical workgroup ID is in bits 24:21.
+                let state = em.t();
+                em.line(format!(
+                    "shl.b32 {state}, %cluster_wg, 21; or.b32 {state}, {state}, 64; and.b32 {state}, {state}, {field}; shr.u32 %s{n}, {state}, {offset}"
+                ));
+            } else {
+                em.line(format!("mov.b32 %s{n}, 0"));
+            }
         }
         "tensor_load_to_lds" | "tensor_store_from_lds" => tensor(em, i)?,
         "s_setreg_imm32_b32" | "s_setreg_b32" => setreg(em, i)?,
@@ -485,7 +517,8 @@ fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
 /// to wait for. With iterate_enable (not in gather mode) the copy repeats iterate_count + 1 times (group 2's tile
 /// dim 3 field), the global and LDS addresses moving on by group 2's increments (in elements) each time (CDNA 5
 /// ISA 10.11.3.1); with atomic_barrier_enable an LDS barrier arrive (`DS_ATOMIC_ASYNC_BARRIER_ARRIVE_B64`, 1)
-/// follows at group 1's barrier address (10.11.3). A workgroup mask is ignored (one workgroup per cluster).
+/// follows at group 1's barrier address (10.11.3). In a cluster the descriptor mask selects the
+/// requesting workgroups that receive a load. Stores use their local LDS regardless of the mask.
 fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     let store = i.name == "tensor_store_from_lds";
     let (Operand::S(g0), Operand::S(g1)) = (i.src[0], i.src[1]) else {
@@ -499,9 +532,17 @@ fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     let (g0, g1) = (g0 as usize, g1 as usize);
     let word = |g: Option<usize>, k: usize| g.map_or("0".to_string(), |g| format!("%s{}", g + k));
     let at = i.offset;
-    let (done, top, next) = (format!("TD{at}"), format!("TT{at}"), format!("TN{at}"));
+    let (done, top, next, complete) = (format!("TD{at}"), format!("TT{at}"), format!("TN{at}"), format!("TI{at}"));
     let p = em.p();
     em.line(format!("{{ .reg .b32 %c; and.b32 %c, %s{g0}, 3; setp.eq.u32 {p}, %c, 0; }} @{p} bra.uni {done}"));
+    let space = if !store && em.cluster.is_some() {
+        let receives = crate::cluster::receives_load(em, &format!("%s{g1}"));
+        // A request can complete without delivering data to this workgroup.
+        em.line(format!("@!{receives} bra.uni {complete}"));
+        gfx9::cluster_load_space(i)
+    } else {
+        ".global".into()
+    };
     let t = |em: &mut Em| em.t();
     let (size, lds, tile0, tile1, tile2, tile3, tile4) = (t(em), t(em), t(em), t(em), t(em), t(em), t(em));
     let (ext0, ext1, ext2, ext3, ext4, total, gather, wide) =
@@ -624,18 +665,18 @@ fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
             ));
         } else {
             em.line(format!(
-                "{{ .reg .pred %k, %g; {decl} setp.eq.u32 %k, {size}, {bytes}; {zero}; and.pred %g, %k, {inside}; @%g ld.global.{ty} {w}, [{ga}]; and.pred %k, %k, {in_lds}; @%k st{sp}.{ty} [{la}], {w}; }}"
+                "{{ .reg .pred %k, %g; {decl} setp.eq.u32 %k, {size}, {bytes}; {zero}; and.pred %g, %k, {inside}; @%g ld{space}.{ty} {w}, [{ga}]; and.pred %k, %k, {in_lds}; @%k st{sp}.{ty} [{la}], {w}; }}"
             ));
         }
     }
     em.line(format!("add.u32 {e}, {e}, 32; bra {top}"));
     let _ = writeln!(em.body, "{next}:");
     // The next iteration: the addresses moved on by the increments (in elements).
-    em.line(format!("setp.ne.and.u32 {q}, {left}, 0, {iter}; @!{q} bra.uni TI{at}"));
+    em.line(format!("setp.ne.and.u32 {q}, {left}, 0, {iter}; @!{q} bra.uni {complete}"));
     em.line(format!("sub.u32 {left}, {left}, 1; mov.b32 {e}, %lane; cvt.u64.u32 {step}, {size}"));
     em.line(format!("mul.lo.u64 {step}, {step}, {s2}; add.u64 {base}, {base}, {step}"));
     em.line(format!("mad.lo.u32 {lds}, {ext3}, {size}, {lds}; bar.warp.sync -1; bra.uni {top}"));
-    let _ = writeln!(em.body, "TI{at}:");
+    let _ = writeln!(em.body, "{complete}:");
     em.line("bar.warp.sync -1");
     // The atomic barrier: DS_ATOMIC_ASYNC_BARRIER_ARRIVE_B64 on the LDS barrier at group 1 bits 47:32 (x 8), once
     // the data has moved.
