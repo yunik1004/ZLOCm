@@ -48,11 +48,11 @@ when they complete. It contains the command type, kernel name or byte count, age
 A host function before and after the operation reads `CLOCK_BOOTTIME`, the clock ROCr and ZLOCm's HSA runtime use.
 The runtime enqueues those functions only for traced operations outside stream capture.
 
-Public headers omit 26 symbols, including fat-binary registration, `__hipPush/PopCallConfiguration`, two
-C++ launch functions, legacy `R0000` variants, GL interop, debugger and tracer hooks. `crates/zlocm-hip/src/extra.rs`
-implements 24 from CLR signatures. The symbol section explains the two omissions. Bindgen also writes
-`api-names.txt` for `hipApiName` and `api-tables.txt` for the dispatch table layout. The generated bindings and
-entry points follow ZLUDA's `zluda_bindgen` and `cuda_macros`. [Symbols and versions](#symbols-and-versions)
+`crates/zlocm-hip/src/extra.rs` implements exports outside the public HIP headers using CLR signatures.
+They include fat-binary registration, launch configuration, legacy `R0000` variants, GL interop, debugger
+and tracer hooks. Bindgen writes `api-names.txt` for `hipApiName` and `api-tables.txt` for the dispatch tables.
+The generated bindings and entry points follow ZLUDA's `zluda_bindgen` and `cuda_macros`.
+[Symbols and versions](#symbols-and-versions)
 
 ### Dispatch tables and profilers
 
@@ -94,8 +94,8 @@ The `exports` test checks the linked library against the pinned and supplemental
 checker also accepts a default ELF symbol version for an unversioned import. An explicit version
 on an import requires that same version in the replacement.
 
-Left out: `__gnu_f2h_ieee` and `__gnu_h2f_ieee`. Rust's compiler_builtins defines both with hidden visibility,
-which wins at link time, and no binary in the ROCm 7.2.4 image imports them from libamdhip64.
+The shared library exports `__gnu_f2h_ieee` and `__gnu_h2f_ieee` at `hip_4.2`. The assembly aliases resolve
+references to the versioned exports before the linker pulls in Rust's hidden compiler-builtins symbols.
 
 ### ROCm 7.14 runtime additions
 
@@ -729,8 +729,8 @@ first use during capture.
 RCCL and the sibling core package in split ROCm SDK wheels. The default backend forwards public
 collectives to NCCL. HIP streams and devices use the CUDA handles and ordinals NCCL expects.
 The wrapper maps `ncclTimeout` to `ncclRemoteError` and unknown result codes to `ncclInternalError`.
-It returns RCCL 2.27.7 from `ncclGetVersion`, uses RCCL's error text, and returns a null window from
-`ncclCommWindowRegister`. With `ZLOCM_LOG=trace`, `ncclCommDump` logs the rank, rank count and CUDA device.
+The NCCL path reports RCCL 2.27.7 from `ncclGetVersion` and uses RCCL's error text.
+With `ZLOCM_LOG=trace`, `ncclCommDump` logs the rank, rank count and CUDA device.
 
 Set `ZLOCM_RCCL_BACKEND=rocm` to use the vendor communicator, scheduler and device resources. Set
 `NCCL_CUMEM_ENABLE=1` to enable RCCL's VMM path for symmetric windows. RCCL's private stubs pass their
@@ -744,6 +744,9 @@ With NCCL, ZLOCm defaults `NCCL_CUMEM_ENABLE` to 0, adds LL128 to `NCCL_PROTO` f
 Explicit NCCL settings take precedence. On NCCL versions before 2.23, `ncclCommInitRankScalable`
 uses the first identifier with `ncclCommInitRankConfig`. The all-to-all aliases, all-to-all-v, gather,
 and scatter use grouped sends and receives.
+
+`ncclCommWindowRegister` and `ncclCommWindowDeregister` call NCCL's window APIs when present.
+With older NCCL versions, registration succeeds with a null window and deregistration succeeds.
 
 For `ncclAllReduceWithBias`, NCCL enqueues the reduction and ZLOCm launches a PTX kernel to add the
 bias on the same stream. For grouped calls, the outermost group end enqueues the bias. For nonblocking

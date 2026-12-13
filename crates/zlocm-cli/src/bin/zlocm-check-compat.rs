@@ -7,7 +7,7 @@
 //! usage: zlocm-check-compat [--all] [--replacement-dir DIR] DIR...
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use zlocm_cli::*;
 
@@ -43,11 +43,6 @@ fn run() -> Result<bool, String> {
         Some(dir) => dir,
         None => build()?.dir,
     };
-    // The symbols of a library that zlocm must export too: those of its API, but zlocm leaves libamdhip64's
-    // __gnu_*_ieee out (see zlocm-hip/src/extra.rs).
-    let needed = |p: &Path, kind: Kind| -> BTreeSet<String> {
-        zlocm_libs::symbols(p, kind).into_iter().filter(|s| !s.starts_with("__gnu_")).collect()
-    };
     // The candidate list contains saved ROCm libraries separately from the replacement links.
     let originals: Vec<_> = host_library_files(&dirs, all)
         .into_iter()
@@ -71,7 +66,7 @@ fn run() -> Result<bool, String> {
             failed = true;
             continue;
         }
-        let theirs = needed(&real, lib.kind);
+        let theirs: BTreeSet<_> = zlocm_libs::symbols(&real, lib.kind).into_iter().collect();
         let ours: BTreeSet<String> = zlocm_libs::linkable_symbols(&ours, lib.kind).into_iter().collect();
         let missing: Vec<&String> = theirs.difference(&ours).collect();
         if missing.is_empty() {

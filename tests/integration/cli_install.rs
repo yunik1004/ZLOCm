@@ -33,16 +33,50 @@ fn run(command: &mut Command) -> String {
 }
 
 fn library(root: &Path, target: &Path, version: u32, abi: &str) {
+    let source = format!("int hipRuntimeGetVersion(int *out) {{ *out = {version}; return 0; }}\n");
+    let versions = format!("{abi} {{ global: hipRuntimeGetVersion; local: *; }};\n");
+    compile_hip_library(root, target, &source, (!abi.is_empty()).then_some(versions.as_str()));
+}
+
+fn compile_hip_library(root: &Path, target: &Path, source: &str, versions: Option<&str>) {
     let code = root.join("shim.c");
-    fs::write(&code, format!("int hipRuntimeGetVersion(int *out) {{ *out = {version}; return 0; }}\n")).unwrap();
-    let map = root.join("exports.map");
-    fs::write(&map, format!("{abi} {{ global: hipRuntimeGetVersion; local: *; }};\n")).unwrap();
+    fs::write(&code, source).unwrap();
     let mut compiler = Command::new("cc");
     compiler.args(["-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7"]);
-    if !abi.is_empty() {
+    if let Some(versions) = versions {
+        let map = root.join("exports.map");
+        fs::write(&map, versions).unwrap();
         compiler.arg(format!("-Wl,--version-script={}", map.display()));
     }
     run(compiler.arg(code).arg("-o").arg(target));
+}
+
+#[test]
+fn compatibility_check_requires_versioned_half_conversion_symbols() {
+    let root = Temp::new("half-conversions");
+    let reference = root.0.join("libamdhip64.so.7");
+    let staged = root.0.join("zlocm");
+    fs::create_dir(&staged).unwrap();
+    let replacement = staged.join("libamdhip64.so.7");
+    let source = "unsigned short __gnu_f2h_ieee(float x) { return 0; }
+                  float __gnu_h2f_ieee(unsigned short x) { return 0; }";
+    let versions = "hip_4.2 { global: __gnu_f2h_ieee; __gnu_h2f_ieee; local: *; };";
+    compile_hip_library(&root.0, &reference, source, Some(versions));
+    compile_hip_library(&root.0, &replacement, source, None);
+
+    let check = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zlocm-check-compat"));
+        command.arg("--replacement-dir").arg(&staged).arg(&reference);
+        command
+    };
+    let result = check().output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(report.contains("__gnu_f2h_ieee hip_4.2"));
+    assert!(report.contains("__gnu_h2f_ieee hip_4.2"));
+
+    compile_hip_library(&root.0, &replacement, source, Some(versions));
+    assert!(run(&mut check()).contains("ok, 2 symbols"));
 }
 
 #[test]
