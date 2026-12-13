@@ -503,6 +503,10 @@ target/release/zlocm precompile FILE...       # compile the shared functions of 
 target/release/zlocm extract OUT LIST         # the code objects of the files in LIST, once each, by content hash
 ```
 
+The kernel tools also read static archives. Thin archives can refer to object files or to individual members of
+another archive. Keep the referenced files available. Relative paths resolve from the thin archive's directory.
+[GNU archive formats](https://sourceware.org/binutils/docs/binutils/ar.html)
+
 `zlocm coverage` translates on all cores and writes no files. Set `ZLOCM_THREADS` to cap parallel work. Translating
 an entire library can use about 2 GB per thread. Run against a library copy or mount `target/release/zlocm` over a
 path in the container. Set `ZLOCM_VERBOSE=1` for failed kernel names, the timing histogram and PTX sizes for the

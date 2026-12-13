@@ -11,6 +11,8 @@ name = "zlocm"
 path = "src/main.rs"
 
 [dependencies]
+# Archive members need not start at an ELF header's native alignment.
+object = { workspace = true, features = ["archive", "unaligned"] }
 zlocm-loader.workspace = true
 zlocm-isa.workspace = true
 zlocm-ptx = { path = "../zlocm-ptx" }

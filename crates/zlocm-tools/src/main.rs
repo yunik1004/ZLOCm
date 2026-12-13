@@ -1,7 +1,7 @@
 //! The zlocm command line.
 //!
 //! `zlocm ptx FILE KERNEL [SM]`: the PTX zlocm makes of a kernel in FILE (a code object, an offload bundle or a
-//! host binary with `.hip_fatbin`), for `sm_SM` (86 by default).
+//! host binary with offload sections, or an archive of these inputs), for `sm_SM` (86 by default).
 //!
 //! `zlocm coverage FILE...`: translates every kernel in the files and counts, on standard output only, what
 //! stopped the ones that failed.
@@ -23,6 +23,8 @@
 //! per content to `OUT/<arch>/<hash>.co`, with `OUT/index.tsv` (hash, arch, source) and `OUT/machs.tsv`.
 //! Code objects are written uncompressed and add up quickly (an image's gfx950 objects alone are tens of GB):
 //! check free space before extracting from a whole image.
+
+mod input;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -66,7 +68,7 @@ fn arch() -> Result<&'static zlocm_isa::Profile, Box<dyn std::error::Error>> {
 /// The code objects of the architecture in `path`.
 fn objects(path: &Path) -> Result<Vec<zlocm_loader::CodeObject>, Box<dyn std::error::Error>> {
     let mach = arch()?.elf_mach;
-    Ok(zlocm_loader::extract_for(&fs::read(path)?, mach)?)
+    Ok(input::read_objects(path, Some(mach))?)
 }
 
 fn ptx(path: &Path, name: &str, sm: u32) -> Res {
@@ -442,13 +444,10 @@ fn extract(out: &Path, list: &Path) -> Res {
                         *n - 1
                     };
                     let Some(path) = paths.get(i) else { break };
-                    let r = fs::read(path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| zlocm_loader::extract(&b).map_err(|e| e.to_string()));
-                    let cos = match r {
+                    let cos = match input::read_objects(path, None) {
                         Ok(c) => c,
                         Err(e) => {
-                            found.lock().unwrap().errors.push(format!("{}: {e}", path.display()));
+                            found.lock().unwrap().errors.push(e);
                             continue;
                         }
                     };

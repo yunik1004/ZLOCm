@@ -1,5 +1,69 @@
 use super::*;
 
+#[path = "../common/elf.rs"]
+mod elf;
+#[path = "../common/offload.rs"]
+mod offload;
+
+#[test]
+fn reads_regular_nested_and_thin_archives() {
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = Temp(std::env::temp_dir().join(format!("zlocm-tool-archives-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    fs::create_dir(dir.0.join("members")).unwrap();
+    let gfx950 = include_bytes!("../../data/gfx950/basic.co");
+    let gfx1250 = include_bytes!("../../data/gfx1250/basic.co");
+    let first = "members/device-object-for-gfx950.co";
+    let second = "members/device-object-for-gfx1250.co";
+    fs::write(dir.0.join(first), gfx950).unwrap();
+    fs::write(dir.0.join(second), gfx1250).unwrap();
+
+    let ar = |args: &[&str]| {
+        let result = std::process::Command::new("ar").args(args).current_dir(&dir.0).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    };
+    ar(&["crs", "regular.a", first, second]);
+    ar(&["crs", "nested.a", "regular.a"]);
+    ar(&["crsT", "thin.a", first, second]);
+    ar(&["crsT", "thin-from-regular.a", "regular.a"]);
+    let packaged = offload::pack(3, &[(1, gfx1250)]);
+    let host = elf::host_elf(&[(".llvm.offloading", object::elf::SHT_PROGBITS, &packaged)]);
+    let host_path = dir.0.join("host.o");
+    fs::write(&host_path, host).unwrap();
+    // Without a symbol table, the first member begins at byte 68, off the ELF64 alignment.
+    ar(&["crS", "unaligned.a", "host.o"]);
+    let wrapped = input::read_objects(&dir.0.join("unaligned.a"), None).unwrap();
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(wrapped[0].data, gfx1250);
+    ar(&["crsT", "thin-host.a", host_path.to_str().unwrap(), first]);
+    let wrapped = input::read_objects(&dir.0.join("thin-host.a"), None).unwrap();
+    assert_eq!(wrapped.len(), 2);
+    assert_eq!(wrapped[0].data, gfx1250);
+    assert_eq!(wrapped[1].data, gfx950);
+
+    for name in ["regular.a", "nested.a", "thin.a", "thin-from-regular.a"] {
+        let path = dir.0.join(name);
+        let all = input::read_objects(&path, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].data, gfx950);
+        assert_eq!(all[1].data, gfx1250);
+        let selected = input::read_objects(&path, Some(0x49)).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].data, gfx1250);
+    }
+    fs::remove_file(dir.0.join(first)).unwrap();
+    let error = input::read_objects(&dir.0.join("thin.a"), None).unwrap_err();
+    assert!(error.contains("thin.a") && error.contains(first), "{error}");
+    assert_eq!(input::read_objects(&dir.0.join("regular.a"), None).unwrap().len(), 2);
+    assert_eq!(input::read_objects(&dir.0.join("thin-from-regular.a"), None).unwrap().len(), 2);
+}
+
 #[test]
 fn assembler_error_identifies_its_amd_instruction() {
     let code = include_bytes!("../../data/gfx950/basic.co");
