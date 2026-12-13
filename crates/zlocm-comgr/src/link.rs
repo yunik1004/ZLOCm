@@ -259,13 +259,18 @@ impl LinkProgram {
         } else {
             Ok(Cow::Borrowed(data))
         };
-        let object = match object {
+        let mut object = match object {
             Ok(object) => object,
             Err(error) => {
                 self.build_log.extend_from_slice(format!("{error}\n").as_bytes());
                 return false;
             }
         };
+        if data_kind == kind::SPIRV
+            && let Some(normalized) = crate::spirv::normalize_embedded_marker(&object)
+        {
+            object = Cow::Owned(normalized);
+        }
         if !add_code_obj_data(&self.link_input, &object, name, data_kind) {
             return false;
         }

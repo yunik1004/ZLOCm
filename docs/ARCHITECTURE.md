@@ -2225,6 +2225,10 @@ Clang bundles. With `HIPRTC_USE_RUNTIME_UNBUNDLER=1`, it also selects LLVM bitco
 from `hip` and `hipv4` bundles. File inputs preserve the path bytes.
 [Clang bundle IDs](https://clang.llvm.org/docs/ClangOffloadBundler.html#bundle-entry-id)
 
+Before passing SPIR-V to COMGR, zlocm converts the empty embedded-bitcode marker from older Clang to a
+one-byte array. Other globals keep their original types.
+[LLVM's SPIR-V marker fix](https://github.com/llvm/llvm-project/pull/166950)
+
 Each completion translates the submitted SPIR-V modules to bitcode, links all modules, and compiles the result
 with the requested optimization level and IR-to-ISA options. A failed attempt leaves the submitted inputs intact.
 The linker state owns each successful executable until destruction. ROCm 7.2.4 takes only the first translated

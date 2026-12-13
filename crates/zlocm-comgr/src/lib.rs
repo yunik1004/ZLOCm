@@ -7,6 +7,7 @@
 
 pub mod link;
 pub mod pch;
+mod spirv;
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_uint};
