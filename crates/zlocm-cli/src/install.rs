@@ -1,6 +1,6 @@
 //! Changes host library links and restores the original files on failure.
 
-use crate::{Lib, always_replaced, name, walk};
+use crate::{Lib, host_library_files, lib_of, name, rocm_backup};
 use std::collections::BTreeSet;
 use std::fs::{self, File, FileType};
 use std::io::{self, ErrorKind};
@@ -15,10 +15,8 @@ struct Library {
 }
 
 fn libraries(dirs: &[PathBuf]) -> Result<Vec<Library>, String> {
-    let files =
-        walk(dirs, &|p, m| (m.is_file() || m.is_symlink()) && always_replaced().any(|lib| lib.matches(name(p))));
     let mut originals = BTreeSet::new();
-    for file in files {
+    for file in host_library_files(dirs, false) {
         let original = if name(&file).ends_with(".rocm") { file.with_extension("") } else { file };
         let parent = original.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let parent = parent.canonicalize().map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -27,10 +25,9 @@ fn libraries(dirs: &[PathBuf]) -> Result<Vec<Library>, String> {
     Ok(originals
         .into_iter()
         .map(|original| {
-            let lib = always_replaced().find(|lib| lib.matches(name(&original))).unwrap();
-            let mut backup = original.clone().into_os_string();
-            backup.push(".rocm");
-            Library { original, backup: backup.into(), lib }
+            let lib = lib_of(&original).unwrap();
+            let backup = rocm_backup(&original);
+            Library { original, backup, lib }
         })
         .collect())
 }

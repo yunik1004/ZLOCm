@@ -6,6 +6,14 @@ use std::process::{Command, Stdio};
 
 struct Temp(PathBuf);
 
+impl Temp {
+    fn new(case: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("zlocm-cli-install-{}-{case}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -39,8 +47,7 @@ fn library(root: &Path, target: &Path, version: u32, abi: &str) {
 
 #[test]
 fn installed_library_loads_with_the_original_abi_and_undo_restores_it() {
-    let root = Temp(std::env::temp_dir().join(format!("zlocm-cli-install-{}", std::process::id())));
-    fs::create_dir(&root.0).unwrap();
+    let root = Temp::new("venv");
     let env = root.0.join("env");
     run(Command::new("python3").args(["-m", "venv", "--without-pip"]).arg(&env));
     let original = env.join("lib/libamdhip64.so.7");
@@ -132,4 +139,41 @@ fn installed_library_loads_with_the_original_abi_and_undo_restores_it() {
     assert!(run(&mut check()).contains("ok, 1 symbols"));
     run(&mut install());
     check_process(703, &replacement, "ZLOCm replacement");
+}
+
+#[test]
+fn interrupted_install_can_be_checked_and_recovered_by_library_path() {
+    let root = Temp::new("interrupted");
+    let original = root.0.join("libamdhip64.so.7");
+    let saved = root.0.join("libamdhip64.so.7.rocm");
+    let staged = Temp::new("staged");
+    let replacement = staged.0.join("libamdhip64.so.7");
+    library(&root.0, &original, 702, "hip_7.2");
+    library(&root.0, &replacement, 703, "hip_7.1");
+    let original_contents = fs::read(&original).unwrap();
+    fs::rename(&original, &saved).unwrap();
+
+    let check = |input: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zlocm-check-compat"));
+        command.arg("--replacement-dir").arg(&staged.0).arg(input);
+        command
+    };
+    let empty = check(&root.0.join("missing")).output().unwrap();
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no ROCm library files found"));
+    for input in [&root.0, &original, &saved] {
+        let result = check(input).output().unwrap();
+        assert!(!result.status.success(), "false success for {}", input.display());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("hipRuntimeGetVersion hip_7.2"));
+    }
+    library(&root.0, &replacement, 703, "hip_7.2");
+    assert_eq!(run(&mut check(&original)).matches("ok, 1 symbols").count(), 1);
+    run(Command::new(env!("CARGO_BIN_EXE_zlocm-install")).arg("--replacement-dir").arg(&staged.0).arg(&original));
+    assert_eq!(fs::read_link(&original).unwrap(), replacement);
+    assert_eq!(run(&mut check(&root.0)).matches("ok, 1 symbols").count(), 1);
+
+    fs::remove_file(&original).unwrap();
+    run(Command::new(env!("CARGO_BIN_EXE_zlocm-install")).arg("--undo").arg(&original));
+    assert_eq!(fs::read(&original).unwrap(), original_contents);
+    assert!(!saved.exists());
 }

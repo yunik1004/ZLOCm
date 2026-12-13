@@ -616,6 +616,28 @@ pub fn always_replaced() -> impl Iterator<Item = &'static Lib> {
     LIBS.iter().filter(|l| !l.is_math())
 }
 
+fn rocm_backup(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(".rocm");
+    backup.into()
+}
+
+/// Finds ROCm libraries and their backups, including the sibling backup of an explicit library path.
+pub fn host_library_files(roots: &[PathBuf], all: bool) -> Vec<PathBuf> {
+    let eligible = |path: &Path| lib_of(path).is_some_and(|lib| all || !lib.is_math());
+    let mut search = roots.to_vec();
+    search.extend(
+        roots
+            .iter()
+            .filter(|path| !name(path).ends_with(".rocm") && eligible(path))
+            .map(|path| rocm_backup(path))
+            .filter(|path| path.symlink_metadata().is_ok_and(|meta| !meta.is_dir())),
+    );
+    let mut files = walk(&search, &|path, meta| (meta.is_file() || meta.is_symlink()) && eligible(path));
+    files.dedup();
+    files
+}
+
 /// Every file under each of `dirs` (not following links) for which `keep` holds, links included (`keep` sees their
 /// metadata, not their target's).
 pub fn walk(dirs: &[PathBuf], keep: &dyn Fn(&Path, &std::fs::Metadata) -> bool) -> Vec<PathBuf> {

@@ -1,8 +1,8 @@
 //! zlocm-check-compat: checks that zlocm can stand in for the ROCm libraries under each DIR (a Python environment
 //! with ROCm's torch, /opt/rocm, ...): for every libamdhip64, libhipblas, libhipblaslt and librccl there, zlocm's
 //! build of the same soname (built first) exports every symbol the real one does (libamdhip64: with the same symbol
-//! version; libhipblaslt and librccl: their own functions); where zlocm-install linked zlocm in, the library it moved
-//! aside. Prints what is missing and fails if anything is.
+//! version; libhipblaslt and librccl: their own functions). Checks saved originals even if installation stopped
+//! before linking the replacements. Prints missing symbols and exits with an error when a check fails.
 //!
 //! usage: zlocm-check-compat [--all] [--replacement-dir DIR] DIR...
 
@@ -48,18 +48,16 @@ fn run() -> Result<bool, String> {
     let needed = |p: &Path, kind: Kind| -> BTreeSet<String> {
         zlocm_libs::symbols(p, kind).into_iter().filter(|s| !s.starts_with("__gnu_")).collect()
     };
+    // The candidate list contains saved ROCm libraries separately from the replacement links.
+    let originals: Vec<_> = host_library_files(&dirs, all)
+        .into_iter()
+        .filter(|path| !path.is_symlink() || name(path).ends_with(".rocm") && path.is_file())
+        .collect();
+    if originals.is_empty() {
+        return Err("no ROCm library files found in the supplied paths".into());
+    }
     let mut failed = false;
-    let found = walk(&dirs, &|p, _| !name(p).ends_with(".rocm") && lib_of(p).is_some_and(|lib| all || !lib.is_math()));
-    for mut real in found {
-        // A link zlocm-install made: the real library is beside it, moved aside.
-        if real.is_symlink() {
-            let mut moved = real.clone().into_os_string();
-            moved.push(".rocm");
-            if !Path::new(&moved).is_file() {
-                continue;
-            }
-            real = moved.into();
-        }
+    for real in originals {
         let lib = lib_of(&real).unwrap();
         let ours = replacement_dir.join(lib.soname);
         let soname = zlocm_libs::soname(&real).unwrap_or_default();
