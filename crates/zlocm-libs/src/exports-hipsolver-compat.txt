@@ -1,0 +1,8 @@
+hipsolverDnXgeev
+hipsolverDnXgeev_bufferSize
+hipsolverDnXsyevBatched
+hipsolverDnXsyevBatched_bufferSize
+hipsolverDnXsyevd
+hipsolverDnXsyevd_bufferSize
+hipsolverDnXsytrs
+hipsolverDnXsytrs_bufferSize

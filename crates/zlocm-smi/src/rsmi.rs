@@ -1377,27 +1377,61 @@ pub struct Proc {
 
 /// The processes with a compute or graphics context on `d` (NVML's lists, merged by pid).
 pub fn processes(d: &Dev) -> Vec<Proc> {
+    processes_checked(d).unwrap_or_default()
+}
+
+/// Like `processes`, but reports a failure if neither NVML process query could be read.
+pub(crate) fn processes_checked(d: &Dev) -> Result<Vec<Proc>, S> {
     let mut out: Vec<Proc> = Vec::new();
+    let mut any = false;
+    let mut unavailable = RSMI_STATUS_NOT_SUPPORTED;
     for compute in [true, false] {
-        let mut infos = vec![nvml::ProcessInfo::default(); 256];
+        let infos = match process_records(d, compute) {
+            Ok(records) => {
+                any = true;
+                records
+            }
+            Err(e) => {
+                if e != RSMI_STATUS_NOT_SUPPORTED {
+                    unavailable = e;
+                }
+                continue;
+            }
+        };
+        for p in infos {
+            let mem = if p.used_gpu_memory == u64::MAX { 0 } else { p.used_gpu_memory };
+            match out.iter_mut().find(|q| q.pid == p.pid) {
+                Some(q) => q.vram = q.vram.saturating_add(mem),
+                None => out.push(Proc { pid: p.pid, vram: mem }),
+            }
+        }
+    }
+    if any { Ok(out) } else { Err(unavailable) }
+}
+
+fn process_records(d: &Dev, compute: bool) -> Result<Vec<nvml::ProcessInfo>, S> {
+    let mut infos = vec![nvml::ProcessInfo::default(); 256];
+    // NVML may increase its required length if processes start between queries.
+    for _ in 0..4 {
         let mut n = infos.len() as c_uint;
         let r = if compute {
             nv!(nvmlDeviceGetComputeRunningProcesses_v3(d.handle, &mut n, infos.as_mut_ptr()))
         } else {
             nv!(nvmlDeviceGetGraphicsRunningProcesses_v3(d.handle, &mut n, infos.as_mut_ptr()))
         };
-        if r.is_err() {
-            continue;
-        }
-        for p in &infos[..n as usize] {
-            let mem = if p.used_gpu_memory == u64::MAX { 0 } else { p.used_gpu_memory };
-            match out.iter_mut().find(|q| q.pid == p.pid) {
-                Some(q) => q.vram += mem,
-                None => out.push(Proc { pid: p.pid, vram: mem }),
+        match r {
+            Ok(()) => {
+                infos.truncate(n as usize);
+                return Ok(infos);
             }
+            Err(nvml::ERROR_INSUFFICIENT_SIZE) if n as usize > infos.len() => {
+                infos.try_reserve(n as usize - infos.len()).map_err(|_| RSMI_STATUS_OUT_OF_RESOURCES)?;
+                infos.resize(n as usize, nvml::ProcessInfo::default());
+            }
+            Err(e) => return Err(status(e)),
         }
     }
-    out
+    Err(RSMI_STATUS_INSUFFICIENT_SIZE)
 }
 
 fn process_info(pid: u32, vram: u64) -> rsmi_process_info_t {

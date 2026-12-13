@@ -40,6 +40,24 @@ unsafe extern "C" {
         count: usize,
         ...
     ) -> rocblas_status;
+    fn rocblas_set_batch_alpha_stride(handle: rocblas_handle, stride: i64) -> rocblas_status;
+    fn rocblas_get_batch_alpha_stride(handle: rocblas_handle, stride: *mut i64) -> rocblas_status;
+    fn rocblas_herk_ex(
+        handle: rocblas_handle,
+        uplo: u32,
+        trans: u32,
+        n: i32,
+        k: i32,
+        alpha: *const c_void,
+        a: *const c_void,
+        a_type: u32,
+        lda: i32,
+        beta: *const c_void,
+        c: *mut c_void,
+        c_type: u32,
+        ldc: i32,
+        compute: u32,
+    ) -> rocblas_status;
 }
 
 macro_rules! ok {
@@ -69,6 +87,65 @@ fn setup() -> Option<(std::sync::MutexGuard<'static, ()>, rocblas_handle)> {
 
 fn string(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+#[test]
+fn rocm714_batch_alpha_stride_updates_each_vector() {
+    let Some((_lock, h)) = setup() else { return };
+    let mut stride = -1;
+    ok!(rocblas_get_batch_alpha_stride(h, &mut stride));
+    assert_eq!(stride, 0);
+    ok!(rocblas_set_batch_alpha_stride(h, 2));
+    ok!(rocblas_get_batch_alpha_stride(h, &mut stride));
+    assert_eq!(stride, 2);
+    ok!(rocblas_set_pointer_mode(h, 1));
+    let alpha = upload(&[2.0f32, f32::NAN, -1.0]);
+    let x = upload(&[1.0f32, 2.0, 3.0, 4.0]);
+    let y = upload(&[10.0f32, 20.0, 30.0, 40.0]);
+    ok!(rocblas_saxpy_strided_batched(h, 2, alpha as _, x as _, 1, 2, y as _, 1, 2, 2));
+    assert_eq!(download::<f32>(y, 4), [12.0, 24.0, 27.0, 36.0]);
+    let y = upload(&[10.0f32, 20.0, 30.0, 40.0]);
+    let ty = rocblas_datatype_f32_r;
+    ok!(rocblas_axpy_strided_batched_ex(h, 2, alpha as _, ty, x as _, ty, 1, 2, y as _, ty, 1, 2, 2, ty));
+    assert_eq!(download::<f32>(y, 4), [12.0, 24.0, 27.0, 36.0]);
+    free(x);
+    free(alpha);
+    ok!(rocblas_destroy_handle(h));
+}
+
+#[test]
+fn rocm714_herk_ex_rounds_after_complex_f64_accumulation() {
+    let Some((_lock, h)) = setup() else { return };
+    let a = upload(&[[1.0f32, 1.0], [2.0, 0.0], [0.0, 3.0], [1.0, -1.0]]);
+    let initial = [[2.0, 9.0], [91.0, 92.0], [95.0, 96.0], [4.0, -2.0], [-4.0, 8.0], [97.0, 98.0]];
+    let expected = [[23.0, 0.0], [91.0, 92.0], [95.0, 96.0], [0.0, 9.0], [10.0, 0.0], [97.0, 98.0]];
+    let (alpha, beta) = (2.0f64, 0.5f64);
+    let run = |out: u64, c_type| {
+        ok!(rocblas_herk_ex(
+            h,
+            121,
+            N,
+            2,
+            2,
+            (&raw const alpha).cast(),
+            a as _,
+            rocblas_datatype_f32_c,
+            2,
+            (&raw const beta).cast(),
+            out as _,
+            c_type,
+            3,
+            rocblas_datatype_f64_c,
+        ));
+    };
+    let out = upload(&initial);
+    run(out, rocblas_datatype_f64_c);
+    assert_eq!(download::<[f64; 2]>(out, initial.len()), expected);
+    let out = upload(&initial.map(|p| p.map(|x| x as f32)));
+    run(out, rocblas_datatype_f32_c);
+    assert_eq!(download::<[f32; 2]>(out, initial.len()), expected.map(|p| p.map(|x| x as f32)));
+    free(a);
+    ok!(rocblas_destroy_handle(h));
 }
 
 #[test]

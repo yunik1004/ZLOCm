@@ -43,6 +43,9 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
   beside the implementation and in the roadmap. [Instruction interpretations](docs/ROADMAP.md#instruction-interpretations)
 - Regenerate bindings, ABI lists, forwarders, fixtures and kernel tables with their source generator.
   [Generator index](docs/DEVELOPMENT.md#regenerate)
+- Add newer ROCm symbols through the supplemental manifests in `crates/zlocm-libs/src`. Register each
+  manifest by SONAME in the library registry. Check the signatures against the target SDK and verify
+  the linked symbol versions. [Library registry](crates/zlocm-libs/src/lib.rs)
 
 ## Work with ROCm artifacts
 

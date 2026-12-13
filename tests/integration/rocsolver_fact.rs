@@ -15,6 +15,72 @@ use rocsolver::*;
 
 type H = Handle;
 
+unsafe extern "C" {
+    fn rocsolver_sgetrs_npvt_64(
+        handle: H,
+        trans: u32,
+        n: i64,
+        nrhs: i64,
+        a: *mut f32,
+        lda: i64,
+        b: *mut f32,
+        ldb: i64,
+    ) -> u32;
+    fn rocsolver_ssytrs2_strided_batched_64(
+        handle: H,
+        uplo: u32,
+        n: i64,
+        nrhs: i64,
+        a: *mut f32,
+        lda: i64,
+        stride_a: i64,
+        piv: *mut i64,
+        stride_piv: i64,
+        b: *mut f32,
+        ldb: i64,
+        stride_b: i64,
+        batch: i64,
+    ) -> u32;
+}
+
+#[test]
+fn new_64_bit_solves_use_the_lu_and_symmetric_factors() {
+    let (_guard, h) = setup!();
+    let factors = Dev::new(&[3f32, 2., 5., 7.], 4, 1);
+    let rhs = Dev::new(&[13f32, 40.], 2, 1);
+    // SAFETY: these buffers contain the LU factorization and one right-hand side.
+    let status = unsafe { rocsolver_sgetrs_npvt_64(h, 111, 2, 1, factors.ptr(), 2, rhs.ptr(), 2) };
+    assert_eq!(status, 0);
+    assert_eq!(rhs.get(0), [1., 2.]);
+
+    // Two lower factors with a two-by-two pivot block and an interchange with the third row.
+    let factors = [0f32, 4., 0., 0., 0., 0., 0., 0., 1.];
+    let matrices = Dev::new(&[factors, factors].concat(), 9, 2);
+    let piv = Dev::new(&[-3i64, -3, 3, -3, -3, 3], 3, 2);
+    let rhs = Dev::new(&[20f32, 3., 8., 4., 7., 24.], 3, 2);
+    // SAFETY: there are two complete factorizations, pivot arrays and right-hand sides at the given strides.
+    let status = unsafe {
+        rocsolver_ssytrs2_strided_batched_64(
+            h,
+            122,
+            3,
+            1,
+            matrices.ptr(),
+            3,
+            matrices.stride,
+            piv.ptr(),
+            piv.stride,
+            rhs.ptr(),
+            3,
+            rhs.stride,
+            2,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(rhs.get(0), [2., 3., 5.]);
+    assert_eq!(rhs.get(1), [6., 7., 1.]);
+}
+
 /// The `batch` matrices f makes, from a seeded generator.
 fn mats<T: S>(batch: usize, r: usize, c: usize, seed: u64, f: impl Fn(&mut Rng) -> M) -> Vec<M> {
     let mut rng = Rng(seed * 7919 + r as u64 * 31 + c as u64 + T::P.len() as u64);

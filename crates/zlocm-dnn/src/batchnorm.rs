@@ -123,6 +123,8 @@ pub(crate) struct BnCfg {
     pub(crate) inhw: f32,
     pub(crate) eps: f64,
     pub(crate) factor: f64,
+    pub(crate) previous_mean: u64,
+    pub(crate) previous_var: u64,
 }
 
 impl BnCfg {
@@ -230,19 +232,14 @@ pub(crate) unsafe fn run(h: &Handle, x: &TensorDesc, name: &str, shape: Shape, a
 /// Training: `y` from the batch statistics; the running mean and variance (`rmean`, `rvar`, both or neither)
 /// updated by `factor`, the batch mean and 1 / sqrt(variance + eps) saved (`smean`, `sinv`, both or neither). The
 /// kernels are those MIOpen's solver picks by default (`BnFwdTrainingSpatial`, `BnFwdTrainingPerActivation`).
-pub fn bn_forward_training(
-    h: &mut Handle,
-    b: &BnForward,
-    factor: f64,
-    rmean: u64,
-    rvar: u64,
-    smean: u64,
-    sinv: u64,
-) -> R {
-    let (rmean, rvar) = if rmean != 0 && rvar != 0 { (rmean, rvar) } else { (0, 0) };
+fn bn_forward_training(h: &mut Handle, b: &BnForward, factor: f64, running: [u64; 4], smean: u64, sinv: u64) -> R {
+    let [previous_mean, previous_var, rmean, rvar] = running;
+    let (rmean, rvar) = if running.contains(&0) { (0, 0) } else { (rmean, rvar) };
     let (smean, sinv) = if smean != 0 && sinv != 0 { (smean, sinv) } else { (0, 0) };
     let mut k = BnCfg::of(b.x, &b.act, b.eps);
     k.factor = factor;
+    k.previous_mean = previous_mean;
+    k.previous_var = previous_var;
     let (x, y, scale, bias) = (b.xp, b.yp, b.scale, b.bias);
     if b.mode != miopenBNSpatial {
         let shape = Shape { grid: (k.hw.div_ceil(256), k.c, 1), block: (256, 1, 1), shared: 0 };
@@ -281,7 +278,7 @@ pub fn bn_forward_training(
 }
 
 /// Inference with the estimated mean and variance (`BnFwdInference`): per element, as MIOpenBatchNormFwdInfer*.cl.
-pub fn bn_inference(h: &mut Handle, b: &BnForward, mean: u64, var: u64) -> R {
+fn bn_inference(h: &mut Handle, b: &BnForward, mean: u64, var: u64, inverse_variance: bool) -> R {
     // The kernel's strides follow x's `GetLayout_t` (forward_inference.cpp:204), of the API's 4-D reshape for 5-D x.
     let k = BnCfg {
         nhwc: i32::from(matches!(b.x.layout_enum(), Some(miopenTensorNHWC | miopenTensorNDHWC))),
@@ -289,8 +286,9 @@ pub fn bn_inference(h: &mut Handle, b: &BnForward, mean: u64, var: u64) -> R {
     };
     let (x, y, scale, bias, spatial) = (b.xp, b.yp, b.scale, b.bias, i32::from(b.mode == miopenBNSpatial));
     let shape = linear(u64::from(k.c) * u64::from(k.hw));
+    let inverse = i32::from(inverse_variance);
     // SAFETY: packed x and y of the problem's lengths; the parameters a float per channel or feature.
-    unsafe { run(h, b.x, "bn_infer", shape, &zlocm_kernels::args![k, x, y, mean, var, scale, bias, spatial]) }
+    unsafe { run(h, b.x, "bn_infer", shape, &zlocm_kernels::args![k, x, y, mean, var, scale, bias, spatial, inverse]) }
 }
 
 /// The gradients of x, scale and bias, dy first taken through the activation's derivative (`BnBwdTrainingSpatial`,
@@ -417,12 +415,12 @@ unsafe fn forward_training(
     scale: *mut c_void,
     bias: *mut c_void,
     exp_avg: f64,
-    rmean: *mut c_void,
-    rvar: *mut c_void,
+    running: [u64; 4],
     eps: f64,
     smean: *mut c_void,
     sinv: *mut c_void,
     act: miopenActivationDescriptor_t,
+    require_multiple_samples: bool,
 ) -> Status {
     status((|| {
         let (xd, yd, pd) = (tensor(x_desc)?, tensor(y_desc)?, params(param_descs)?);
@@ -433,8 +431,12 @@ unsafe fn forward_training(
         check(xd.dtype == yd.dtype, "batch norm: x and y types differ")?;
         check(xd.is_packed(), "batch norm: only fully packed tensors")?;
         check(xd.lens.len() >= 3, "batch norm: 3 or more dimensions")?;
-        unit(alpha, beta, miopenStatusUnknownError)?;
         let spatial = mode == miopenBNSpatial;
+        if require_multiple_samples {
+            let multiple = xd.lens[0] > 1 || (spatial && xd.lens[2..].iter().any(|&dim| dim > 1));
+            check(multiple, "batch norm training requires more than one sample per feature")?;
+        }
+        unit(alpha, beta, miopenStatusUnknownError)?;
         check(mode <= miopenBNSpatial, "batch norm mode").map_err(|_| miopenStatusNotImplemented)?;
         solvable(&[xd, yd], &pd, !spatial, spatial.then_some(&act))?;
         let b = BnForward {
@@ -451,9 +453,9 @@ unsafe fn forward_training(
         // `BatchNormForwardTraining`'s numerics checks (`batchnormocl.cpp:111-170`).
         let inputs = [(xd, addr(x)), (pd[0], addr(scale)), (pd[1], addr(bias))];
         let outputs =
-            [(yd, addr(y)), (pd[2], addr(rmean)), (pd[3], addr(rvar)), (pd[2], addr(smean)), (pd[3], addr(sinv))];
+            [(yd, addr(y)), (pd[2], running[2]), (pd[3], running[3]), (pd[2], addr(smean)), (pd[3], addr(sinv))];
         crate::check_numerics::around(h, &inputs, &outputs, |h| {
-            h.timed(|h| bn_forward_training(h, &b, exp_avg, addr(rmean), addr(rvar), addr(smean), addr(sinv)))
+            h.timed(|h| bn_forward_training(h, &b, exp_avg, running, addr(smean), addr(sinv)))
         })
     })())
 }
@@ -473,9 +475,10 @@ unsafe fn forward_inference(
     bias: *mut c_void,
     mean: *mut c_void,
     var: *mut c_void,
-    eps: f64,
+    epsilon: Option<f64>,
     act: miopenActivationDescriptor_t,
 ) -> Status {
+    let eps = epsilon.unwrap_or(1e-5);
     if mean.is_null() || var.is_null() {
         // MIOpen recomputes the statistics with its training kernels.
         // SAFETY: the caller's arguments, passed on.
@@ -493,12 +496,12 @@ unsafe fn forward_inference(
                 scale,
                 bias,
                 0.0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                [0; 4],
                 eps,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 act,
+                epsilon.is_none(),
             )
         };
     }
@@ -529,7 +532,7 @@ unsafe fn forward_inference(
         let inputs =
             [(xd, addr(x)), (pd[0], addr(scale)), (pd[1], addr(bias)), (pd[2], addr(mean)), (pd[3], addr(var))];
         crate::check_numerics::around(h, &inputs, &[(yd, addr(y))], |h| {
-            h.timed(|h| bn_inference(h, &b, addr(mean), addr(var)))
+            h.timed(|h| bn_inference(h, &b, addr(mean), addr(var), epsilon.is_none()))
         })
     })())
 }
@@ -643,12 +646,12 @@ pub unsafe fn miopenBatchNormalizationForwardTraining(
             scale,
             bias,
             exp_avg,
-            rmean,
-            rvar,
+            [addr(rmean), addr(rvar), addr(rmean), addr(rvar)],
             eps,
             smean,
             sinv,
             std::ptr::null_mut(),
+            false,
         )
     }
 }
@@ -691,12 +694,12 @@ pub unsafe fn miopenBatchNormalizationForwardTraining_V2(
             scale,
             bias,
             exp_avg,
-            rmean,
-            rvar,
+            [addr(rmean), addr(rvar), addr(rmean), addr(rvar)],
             eps,
             smean,
             sinv,
             std::ptr::null_mut(),
+            false,
         )
     }
 }
@@ -740,12 +743,12 @@ pub unsafe fn miopenBatchNormForwardTrainingActivation(
             scale,
             bias,
             exp_avg,
-            rmean,
-            rvar,
+            [addr(rmean), addr(rvar), addr(rmean), addr(rvar)],
             eps,
             smean,
             sinv,
             act,
+            false,
         )
     }
 }
@@ -783,7 +786,7 @@ pub unsafe fn miopenBatchNormalizationForwardInference(
             bias,
             mean,
             var,
-            eps,
+            Some(eps),
             std::ptr::null_mut(),
         )
     }
@@ -825,7 +828,7 @@ pub unsafe fn miopenBatchNormalizationForwardInference_V2(
             bias,
             mean,
             var,
-            eps,
+            Some(eps),
             std::ptr::null_mut(),
         )
     }
@@ -868,7 +871,7 @@ pub unsafe fn miopenBatchNormForwardInferenceActivation(
             bias,
             mean,
             var,
-            eps,
+            Some(eps),
             act,
         )
     }
@@ -1023,3 +1026,93 @@ pub unsafe fn miopenBatchNormBackwardActivation(
         )
     }
 }
+
+// The 7.14 APIs use the existing normalization paths with different statistics inputs.
+macro_rules! inference_inv_variance {
+    ($name:ident $(, $activation:ident)?) => {
+        #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            h: miopenHandle_t,
+            mode: miopenBatchNormMode_t::Type,
+            alpha: *mut c_void,
+            beta: *mut c_void,
+            x_desc: miopenTensorDescriptor_t,
+            x: *const c_void,
+            y_desc: miopenTensorDescriptor_t,
+            y: *mut c_void,
+            scale_desc: miopenTensorDescriptor_t,
+            bias_desc: miopenTensorDescriptor_t,
+            mean_desc: miopenTensorDescriptor_t,
+            var_desc: miopenTensorDescriptor_t,
+            scale: *mut c_void,
+            bias: *mut c_void,
+            mean: *mut c_void,
+            inverse_variance: *mut c_void,
+            $($activation: miopenActivationDescriptor_t,)?
+        ) -> Status {
+            crate::entry::call(stringify!($name), || unsafe {
+                forward_inference(
+                    h, mode, alpha, beta, x_desc, x, y_desc, y,
+                    [scale_desc, bias_desc, mean_desc, var_desc], scale, bias,
+                    mean, inverse_variance, None, bn_activation!($($activation)?),
+                )
+            })
+        }
+    };
+}
+
+macro_rules! bn_activation {
+    () => {
+        std::ptr::null_mut()
+    };
+    ($descriptor:ident) => {
+        $descriptor
+    };
+}
+
+macro_rules! training_separate_running_stats {
+    ($name:ident $(, $activation:ident)?) => {
+        #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(
+            h: miopenHandle_t,
+            mode: miopenBatchNormMode_t::Type,
+            alpha: *mut c_void,
+            beta: *mut c_void,
+            x_desc: miopenTensorDescriptor_t,
+            x: *const c_void,
+            y_desc: miopenTensorDescriptor_t,
+            y: *mut c_void,
+            scale_desc: miopenTensorDescriptor_t,
+            bias_desc: miopenTensorDescriptor_t,
+            mean_desc: miopenTensorDescriptor_t,
+            var_desc: miopenTensorDescriptor_t,
+            scale: *mut c_void,
+            bias: *mut c_void,
+            exp_avg: f64,
+            previous_mean: *const c_void,
+            previous_var: *const c_void,
+            next_mean: *mut c_void,
+            next_var: *mut c_void,
+            eps: f64,
+            saved_mean: *mut c_void,
+            saved_inverse_var: *mut c_void,
+            $($activation: miopenActivationDescriptor_t,)?
+        ) -> Status {
+            crate::entry::call(stringify!($name), || unsafe {
+                forward_training(
+                    h, mode, alpha, beta, x_desc, x, y_desc, y,
+                    [scale_desc, bias_desc, mean_desc, var_desc], scale, bias, exp_avg,
+                    [addr(previous_mean), addr(previous_var), addr(next_mean), addr(next_var)],
+                    eps, saved_mean, saved_inverse_var, bn_activation!($($activation)?), true,
+                )
+            })
+        }
+    };
+}
+
+inference_inv_variance!(miopenBatchNormalizationForwardInferenceInvVariance);
+inference_inv_variance!(miopenBatchNormForwardInferenceActivationInvVariance, activation);
+training_separate_running_stats!(miopenBatchNormalizationForwardTraining_V3);
+training_separate_running_stats!(miopenBatchNormForwardTrainingActivation_V2, activation);

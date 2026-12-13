@@ -6,6 +6,7 @@
 
 mod arrays;
 mod capture;
+mod compat;
 mod context;
 mod conv;
 mod copy;
@@ -13,6 +14,7 @@ pub(crate) mod ctx;
 pub(crate) mod cumask;
 pub(crate) mod device;
 mod errors;
+mod execution;
 mod extmem;
 mod graph;
 pub(crate) mod graph_resources;

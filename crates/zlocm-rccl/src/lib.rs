@@ -295,6 +295,17 @@ forward! {
     ncclCommUserRank(comm: ncclComm_t, rank: *mut c_int);
     ncclCommRegister(comm: ncclComm_t, buff: *mut c_void, size: usize, handle: *mut *mut c_void);
     ncclCommDeregister(comm: ncclComm_t, handle: *mut c_void);
+    ncclCommGetUniqueId(comm: ncclComm_t, id: *mut UniqueId);
+    ncclCommGrow(comm: ncclComm_t, nranks: c_int, id: *const UniqueId, rank: c_int, newcomm: *mut ncclComm_t,
+        config: *mut c_void);
+    ncclCommSuspend(comm: ncclComm_t, flags: c_int);
+    ncclCommResume(comm: ncclComm_t);
+    ncclCommMemStats(comm: ncclComm_t, stat: c_int, value: *mut u64);
+    ncclWinGetUserPtr(comm: ncclComm_t, window: *mut c_void, ptr: *mut *mut c_void);
+    ncclPutSignal(local: *const c_void, count: usize, datatype: c_int, peer: c_int, window: *mut c_void,
+        offset: usize, signal: c_int, context: c_int, flags: u32, comm: ncclComm_t, stream: Stream) @ comm;
+    ncclSignal(peer: c_int, signal: c_int, context: c_int, flags: u32, comm: ncclComm_t, stream: Stream) @ comm;
+    ncclWaitSignal(count: c_int, descriptions: *mut c_void, comm: ncclComm_t, stream: Stream) @ comm;
     ncclMemAlloc(ptr: *mut *mut c_void, size: usize);
     ncclMemFree(ptr: *mut c_void);
     ncclBcast(buff: *mut c_void, count: usize, datatype: c_int, root: c_int, comm: ncclComm_t, stream: Stream) @ comm;
@@ -306,6 +317,14 @@ forward! {
         @ comm;
     ncclRecv(recvbuff: *mut c_void, count: usize, datatype: c_int, peer: c_int, comm: ncclComm_t, stream: Stream)
         @ comm;
+}
+
+mod compat;
+
+/// RCCL's C++ communicator dump has no public NCCL equivalent.
+#[unsafe(export_name = "_Z12ncclCommDumpP8ncclCommRSt13unordered_mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_St4hashIS7_ESt8equal_toIS7_ESaISt4pairIKS7_S7_EEE")]
+pub unsafe extern "C" fn comm_dump(_comm: ncclComm_t, _map: *mut c_void) -> ncclResult_t {
+    zlocm_entry::unimplemented::<Rccl, _>("ncclCommDump")
 }
 
 /// The reductions NCCL refuses for fp8 below sm_90 (`fp8::emulated`), run as `fp8` describes.
@@ -1005,6 +1024,37 @@ pub unsafe extern "C" fn ncclAllToAllv(
             })
         }
     })
+}
+
+/// RCCL's current spelling of `ncclAllToAll`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncclAlltoAll(
+    sendbuff: *const c_void,
+    recvbuff: *mut c_void,
+    count: usize,
+    datatype: c_int,
+    comm: ncclComm_t,
+    stream: Stream,
+) -> ncclResult_t {
+    // SAFETY: the two names use the same ABI and buffer contract.
+    unsafe { ncclAllToAll(sendbuff, recvbuff, count, datatype, comm, stream) }
+}
+
+/// RCCL's current spelling of `ncclAllToAllv`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncclAlltoAllv(
+    sendbuff: *const c_void,
+    sendcounts: *const usize,
+    sdispls: *const usize,
+    recvbuff: *mut c_void,
+    recvcounts: *const usize,
+    rdispls: *const usize,
+    datatype: c_int,
+    comm: ncclComm_t,
+    stream: Stream,
+) -> ncclResult_t {
+    // SAFETY: the two names use the same ABI and buffer contract.
+    unsafe { ncclAllToAllv(sendbuff, sendcounts, sdispls, recvbuff, recvcounts, rdispls, datatype, comm, stream) }
 }
 
 /// Each rank's `sendcount` elements to `root`, which receives rank r's at r × sendcount in `recvbuff`.

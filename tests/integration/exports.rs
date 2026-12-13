@@ -8,6 +8,37 @@
 
 use std::process::Command;
 
+fn check_rccl_in_split_rocm_sdk(dir: &std::path::Path) {
+    let script = r#"
+import ctypes
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+stage = Path(sys.argv[1]).resolve()
+with TemporaryDirectory() as root:
+    root = Path(root)
+    libraries = root / '_rocm_sdk_libraries' / 'lib'
+    core = root / '_rocm_sdk_core' / 'lib'
+    libraries.mkdir(parents=True)
+    core.mkdir(parents=True)
+    rccl = libraries / 'librccl.so.1'
+    rccl.symlink_to(stage / rccl.name)
+    smi = core / 'librocm_smi64.so.1'
+    smi.symlink_to(stage / smi.name)
+    assert ctypes.CDLL(str(rccl)).rsmi_init
+    assert str(stage / smi.name) in Path('/proc/self/maps').read_text()
+"#;
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(dir)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .output()
+        .expect("python3 is needed for the RCCL load test");
+    assert!(out.status.success(), "RCCL load from split SDK: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The symbols `path` exports, `name version` where it has a version and `versions` holds, sorted.
 fn exported(path: &std::path::Path, versions: bool) -> Vec<String> {
     let out = Command::new("nm").args(["-D", "--defined-only", "--with-symbol-versions"]).arg(path).output();
@@ -65,4 +96,5 @@ fn exports() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+    check_rccl_in_split_rocm_sdk(&built.dir);
 }

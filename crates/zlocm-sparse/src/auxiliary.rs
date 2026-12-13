@@ -294,6 +294,194 @@ pub unsafe fn hipsparseCreateConstCoo(
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipsparseCreateSlicedEll(
+    descr: *mut hipsparseSpMatDescr_t,
+    rows: i64,
+    cols: i64,
+    nnz: i64,
+    values_size: i64,
+    slice_size: i64,
+    offsets: *mut c_void,
+    indices: *mut c_void,
+    values: *mut c_void,
+    offsets_type: hipsparseIndexType_t::Type,
+    indices_type: hipsparseIndexType_t::Type,
+    index_base: hipsparseIndexBase_t::Type,
+    value_type: hipDataType::Type,
+) -> Status {
+    crate::entry::call("hipsparseCreateSlicedEll", || unsafe {
+        create(descr.cast(), |out| {
+            rocsparse_create_sell_descr(
+                out,
+                rows,
+                cols,
+                nnz,
+                slice_size,
+                values_size,
+                offsets,
+                indices,
+                values,
+                itype(offsets_type),
+                itype(indices_type),
+                base(index_base),
+                dtype(value_type),
+            )
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipsparseCreateConstSlicedEll(
+    descr: *mut hipsparseConstSpMatDescr_t,
+    rows: i64,
+    cols: i64,
+    nnz: i64,
+    values_size: i64,
+    slice_size: i64,
+    offsets: *const c_void,
+    indices: *const c_void,
+    values: *const c_void,
+    offsets_type: hipsparseIndexType_t::Type,
+    indices_type: hipsparseIndexType_t::Type,
+    index_base: hipsparseIndexBase_t::Type,
+    value_type: hipDataType::Type,
+) -> Status {
+    crate::entry::call("hipsparseCreateConstSlicedEll", || unsafe {
+        create(descr.cast(), |out| {
+            rocsparse_create_const_sell_descr(
+                out.cast(),
+                rows,
+                cols,
+                nnz,
+                slice_size,
+                values_size,
+                offsets,
+                indices,
+                values,
+                itype(offsets_type),
+                itype(indices_type),
+                base(index_base),
+                dtype(value_type),
+            )
+        })
+    })
+}
+
+fn block_direction(layout: hipsparseOrder_t::Type) -> rocsparse_direction {
+    if layout == hipsparseOrder_t::HIPSPARSE_ORDER_ROW {
+        rocsparse_direction_::rocsparse_direction_row
+    } else {
+        rocsparse_direction_::rocsparse_direction_column
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipsparseCreateBsr(
+    descr: *mut hipsparseSpMatDescr_t,
+    mb: i64,
+    nb: i64,
+    nnzb: i64,
+    row_block_dim: i64,
+    col_block_dim: i64,
+    offsets: *mut c_void,
+    indices: *mut c_void,
+    values: *mut c_void,
+    offsets_type: hipsparseIndexType_t::Type,
+    indices_type: hipsparseIndexType_t::Type,
+    index_base: hipsparseIndexBase_t::Type,
+    value_type: hipDataType::Type,
+    layout: hipsparseOrder_t::Type,
+) -> Status {
+    crate::entry::call("hipsparseCreateBsr", || {
+        if row_block_dim != col_block_dim {
+            return HIPSPARSE_STATUS_INVALID_VALUE;
+        }
+        unsafe {
+            create(descr.cast(), |out| {
+                rocsparse_create_bsr_descr(
+                    out,
+                    mb,
+                    nb,
+                    nnzb,
+                    block_direction(layout),
+                    row_block_dim,
+                    offsets,
+                    indices,
+                    values,
+                    itype(offsets_type),
+                    itype(indices_type),
+                    base(index_base),
+                    dtype(value_type),
+                )
+            })
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipsparseCreateConstBsr(
+    descr: *mut hipsparseConstSpMatDescr_t,
+    mb: i64,
+    nb: i64,
+    nnzb: i64,
+    row_block_dim: i64,
+    col_block_dim: i64,
+    offsets: *const c_void,
+    indices: *const c_void,
+    values: *const c_void,
+    offsets_type: hipsparseIndexType_t::Type,
+    indices_type: hipsparseIndexType_t::Type,
+    index_base: hipsparseIndexBase_t::Type,
+    value_type: hipDataType::Type,
+    layout: hipsparseOrder_t::Type,
+) -> Status {
+    type Create = unsafe extern "C" fn(
+        *mut rocsparse_const_spmat_descr,
+        i64,
+        i64,
+        i64,
+        rocsparse_direction,
+        i64,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        rocsparse_indextype,
+        rocsparse_indextype,
+        rocsparse_index_base,
+        rocsparse_datatype,
+    ) -> rocsparse_status;
+    static CREATE: std::sync::OnceLock<Option<Create>> = std::sync::OnceLock::new();
+    crate::entry::call("hipsparseCreateConstBsr", || {
+        if descr.is_null() || row_block_dim != col_block_dim {
+            return HIPSPARSE_STATUS_INVALID_VALUE;
+        }
+        let create_bsr = CREATE.get_or_init(|| unsafe {
+            library().as_ref().ok()?.get::<Create>(b"rocsparse_create_const_bsr_descr\0").ok().map(|f| *f)
+        });
+        let Some(create_bsr) = create_bsr else { return HIPSPARSE_STATUS_NOT_SUPPORTED };
+        unsafe {
+            create(descr.cast(), |out| {
+                create_bsr(
+                    out.cast(),
+                    mb,
+                    nb,
+                    nnzb,
+                    block_direction(layout),
+                    row_block_dim,
+                    offsets,
+                    indices,
+                    values,
+                    itype(offsets_type),
+                    itype(indices_type),
+                    base(index_base),
+                    dtype(value_type),
+                )
+            })
+        }
+    })
+}
+
 pub unsafe fn hipsparseCreateBlockedEll(
     spMatDescr: *mut hipsparseSpMatDescr_t,
     rows: i64,

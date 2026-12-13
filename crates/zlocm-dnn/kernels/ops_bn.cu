@@ -32,6 +32,8 @@ struct BnCfg {
     int act;                       // MIOPEN_NRN_OP_ID: 0, 3 (RELU), 7 (CLIPPEDRELU) or 10 (CLAMP)
     float alpha, beta, inhw;
     double eps, factor;
+    const float* previous_mean;
+    const float* previous_var;
 };
 
 // --- element conversions (batchnorm_functions.h:82-94, bfloat16_dev.hpp) -------------------------------------------
@@ -151,25 +153,25 @@ __device__ void lds_reduce2_2d(float* x, float* y, int vx, float scale, float* l
 // --- statistics stashes (batchnorm_functions.h:548-626) --------------------------------------------------------------
 
 // running_stash: the running mean and the unbiased running variance of channel `ch` updated by `factor`.
-__device__ void running_stash(float* rmean, float* rvar, double factor, float mean, float var, unsigned ch,
+__device__ void running_stash(float* rmean, float* rvar, const BnCfg& k, float mean, float var, unsigned ch,
                               unsigned nhw) {
-    const float f = (float)factor;
-    float rm = rmean[ch];
+    const float f = (float)k.factor;
+    float rm = (k.previous_mean ? k.previous_mean : rmean)[ch];
     rmean[ch] = FMA(mean, f, FMA(-f, rm, rm));
     float nf = (float)nhw;
     float adjust = nhw == 1 ? var : MUL(var, __fdiv_rn(nf, SUB(nf, 1.f)));
-    rvar[ch] = FMA(SUB(1.f, f), rvar[ch], MUL(f, adjust));
+    rvar[ch] = FMA(SUB(1.f, f), (k.previous_var ? k.previous_var : rvar)[ch], MUL(f, adjust));
 }
 
 // running_stash_pa: as running_stash with N's correction factor in double.
-__device__ void running_stash_pa(float* rmean, float* rvar, double factor, float mean, float var, unsigned i,
+__device__ void running_stash_pa(float* rmean, float* rvar, const BnCfg& k, float mean, float var, unsigned i,
                                  unsigned n) {
-    const float f = (float)factor;
-    float rm = rmean[i];
+    const float f = (float)k.factor;
+    float rm = (k.previous_mean ? k.previous_mean : rmean)[i];
     rmean[i] = FMA(mean, f, FMA(-f, rm, rm));
     double nd = (double)(float)n;
     float adjust = n == 1 ? var : (float)__dmul_rn((double)var, __ddiv_rn(nd, __dsub_rn(nd, 1.0)));
-    rvar[i] = FMA(SUB(1.f, f), rvar[i], MUL(f, adjust));
+    rvar[i] = FMA(SUB(1.f, f), (k.previous_var ? k.previous_var : rvar)[i], MUL(f, adjust));
 }
 
 // --- variant 2's stash in y or dx (batchnorm_functions.h:452-545) ----------------------------------------------------
@@ -339,7 +341,7 @@ __device__ void bn_fwd0_impl(BnCfg k, const T* in, T* out, const float* scale, c
         }
     }
     if (lid == 0) {
-        if (rmean) running_stash(rmean, rvar, k.factor, mean, var, grpid, k.nhw);
+        if (rmean) running_stash(rmean, rvar, k, mean, var, grpid, k.nhw);
         if (smean) {
             smean[grpid] = mean;
             sinv[grpid] = inv;
@@ -425,7 +427,7 @@ __device__ void bn_fwd1_impl(BnCfg k, const T* in, T* out, const float* scale, c
         }
     }
     if (lid == 0) {
-        if (rmean) running_stash(rmean, rvar, k.factor, mean, var, grpid, k.nhw);
+        if (rmean) running_stash(rmean, rvar, k, mean, var, grpid, k.nhw);
         if (smean) {
             smean[grpid] = mean;
             sinv[grpid] = inv;
@@ -462,7 +464,7 @@ __device__ void bn_fwd3_impl(BnCfg k, const T* in, T* out, const float* scale, c
         }
     }
     if (lid == 0) {
-        if (rmean) running_stash(rmean, rvar, k.factor, mean, var, grpid, k.nhw);
+        if (rmean) running_stash(rmean, rvar, k, mean, var, grpid, k.nhw);
         if (smean) {
             smean[grpid] = mean;
             sinv[grpid] = inv;
@@ -544,7 +546,7 @@ __device__ void bn_final_mv_impl(BnCfg k, T* buf, float* rmean, float* rvar, flo
     if (t.ygid == (k.gcn ? 64u : 0u) && t.zgid == 0) {
         for (int j = 0; j < k.vx; ++j) {
             unsigned ch = t.xgid * k.vx + j;
-            if (rmean) running_stash(rmean, rvar, k.factor, mean[j], var[j], ch, k.nhw);
+            if (rmean) running_stash(rmean, rvar, k, mean[j], var[j], ch, k.nhw);
             if (smean) {
                 smean[ch] = mean[j];
                 sinv[ch] = inv[j];
@@ -968,7 +970,7 @@ __device__ void bn_fwd_pa_impl(BnCfg k, const T* in, T* out, const float* scale,
     var = MUL(var, invn);
     const float inv = __double2float_rn(zlocm_amd::rsqrt(__dadd_rn((double)var, k.eps)));
     const float s = scale[adj], b = bias[adj];
-    if (rmean) running_stash_pa(rmean, rvar, k.factor, mean, var, adj, k.n);
+    if (rmean) running_stash_pa(rmean, rvar, k, mean, var, adj, k.n);
     if (smean) {
         smean[adj] = mean;
         sinv[adj] = inv;
@@ -1040,12 +1042,12 @@ BN3(bn_bwd_pa,
 // the parameters per channel (`spatial`) or per feature; cStride and hwStride address NCHW or NHWC.
 template <class T>
 __device__ void bn_infer_impl(BnCfg k, const T* in, T* out, const float* mean, const float* var, const float* scale,
-                              const float* bias, int spatial) {
+                              const float* bias, int spatial, int inverse) {
     const unsigned cs = k.nhwc ? 1 : k.hw, hs = k.nhwc ? k.c : 1;
     GRID_LOOP(i, (int64_t)k.c * k.hw) {
         unsigned c = (unsigned)(i / k.hw), p = (unsigned)(i % k.hw);
         unsigned adj = c * cs + p * hs, f = spatial ? c : adj;
-        float inv = zlocm_amd::rsqrtf(fabsf(ADD(var[f], (float)k.eps)));
+        float inv = inverse ? var[f] : zlocm_amd::rsqrtf(fabsf(ADD(var[f], (float)k.eps)));
         for (unsigned n = 0; n < k.n; ++n) {
             unsigned index = n * k.chw + adj;
             float v = FMA(scale[f], MUL(SUB(ld(in, index), mean[f]), inv), bias[f]);
@@ -1055,8 +1057,8 @@ __device__ void bn_infer_impl(BnCfg k, const T* in, T* out, const float* mean, c
 }
 BN3(bn_infer,
     (BnCfg k, const T* in, T* out, const float* mean, const float* var, const float* scale, const float* bias,
-     int spatial),
-    (k, in, out, mean, var, scale, bias, spatial))
+     int spatial, int inverse),
+    (k, in, out, mean, var, scale, bias, spatial, inverse))
 
 
 // ===== the fusion plans' kernels =====================================================================================
@@ -1135,7 +1137,7 @@ template <class T> __device__ __forceinline__ float ldz(const BnCfg& k, const T*
 // MIO_RUNNING_RESULT. MIOpen always writes the saved statistics; null pointers are skipped here.
 __device__ void fstash(const BnCfg& k, float* rmean, float* rvar, float* smean, float* sinv, float mean, float var,
                        float inv, unsigned ch) {
-    if (rmean) running_stash(rmean, rvar, k.factor, mean, var, ch, k.nhw);
+    if (rmean) running_stash(rmean, rvar, k, mean, var, ch, k.nhw);
     if (smean) smean[ch] = mean;
     if (sinv) sinv[ch] = inv;
 }
@@ -1286,7 +1288,7 @@ template <class T> __device__ void bnf_fwd_pa_impl BNF_FWD_PARAMS {
     var = FMA(-mean, mean, var);
     const float inv = __double2float_rn(zlocm_amd::rsqrt(__dadd_rn((double)var, k.eps)));
     const float s = scale[adj], b = bias[adj];
-    if (rmean) running_stash_pa(rmean, rvar, k.factor, mean, var, adj, k.n);
+    if (rmean) running_stash_pa(rmean, rvar, k, mean, var, adj, k.n);
     if (smean) smean[adj] = mean;
     if (sinv) sinv[adj] = inv;
     for (unsigned n = 0; n < k.n; ++n) {

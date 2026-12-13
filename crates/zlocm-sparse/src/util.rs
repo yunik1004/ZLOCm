@@ -239,13 +239,20 @@ conv!(spsv_alg: hipsparseSpSVAlg_t => rocsparse_spsv_alg_ {
 conv!(spsm_alg: hipsparseSpSMAlg_t => rocsparse_spsm_alg_ {
     HIPSPARSE_SPSM_ALG_DEFAULT => rocsparse_spsm_alg_default,
 } "Non existent hipsparseSpSMAlg_t");
-conv!(format, format_hip: hipsparseFormat_t <=> rocsparse_format_ {
-    HIPSPARSE_FORMAT_CSR => rocsparse_format_csr,
-    HIPSPARSE_FORMAT_CSC => rocsparse_format_csc,
-    HIPSPARSE_FORMAT_COO => rocsparse_format_coo,
-    HIPSPARSE_FORMAT_COO_AOS => rocsparse_format_coo_aos,
-    HIPSPARSE_FORMAT_BLOCKED_ELL => rocsparse_format_bell,
-} "Non existent hipsparseFormat_t" "Non existent rocsparse_format");
+pub fn format_hip(value: rocsparse_format) -> hipsparseFormat_t::Type {
+    use hipsparseFormat_t::*;
+    use rocsparse_format_::*;
+    match value {
+        rocsparse_format_csr => HIPSPARSE_FORMAT_CSR,
+        rocsparse_format_csc => HIPSPARSE_FORMAT_CSC,
+        rocsparse_format_coo => HIPSPARSE_FORMAT_COO,
+        rocsparse_format_coo_aos => HIPSPARSE_FORMAT_COO_AOS,
+        rocsparse_format_bell => HIPSPARSE_FORMAT_BLOCKED_ELL,
+        rocsparse_format_sell => 6, // HIPSPARSE_FORMAT_SLICED_ELL in ROCm 7.14.
+        rocsparse_format_bsr => 7,  // HIPSPARSE_FORMAT_BSR in ROCm 7.14.
+        _ => panic!("Non existent rocsparse_format"),
+    }
+}
 
 /// A null pointer of whichever pointer type the argument takes (`nullptr`).
 pub fn nul<T: Null>() -> T {

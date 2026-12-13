@@ -50,6 +50,16 @@ template <class T> __device__ void scale_y(SCALE_P(T)) {
 }
 INST_V(scale_y, SCALE_P, (len, beta, y))
 
+#define EXTRA_P(T) int64_t len, const T* gamma, const T* z, T* y
+template <class T> __device__ void spmv_add_extra(EXTRA_P(T)) {
+    const int64_t start = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t step = (int64_t)blockDim.x * gridDim.x;
+    for (int64_t i = start; i < len; i += step) {
+        y[i] = amd::fma(*gamma, z[i], y[i]);
+    }
+}
+INST_V(spmv_add_extra, EXTRA_P, (len, gamma, z, y))
+
 // partial_scale_y_device: beta scales y outside [first_row, last_row).
 #define PSCALE_P(T) int64_t m, int64_t first_row, int64_t last_row, Sc beta, void* y
 template <class T> __device__ void partial_scale_y(PSCALE_P(T)) {

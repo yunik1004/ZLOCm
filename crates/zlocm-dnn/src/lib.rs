@@ -58,6 +58,10 @@ mod solvers;
 mod stdhash;
 mod tensor;
 
+pub use batchnorm::{
+    miopenBatchNormForwardInferenceActivationInvVariance, miopenBatchNormForwardTrainingActivation_V2,
+    miopenBatchNormalizationForwardInferenceInvVariance, miopenBatchNormalizationForwardTraining_V3,
+};
 pub use conv::{
     miopenConvolutionABBackwardWeightsGetWorkSpaceSize, miopenHiddenGetConvolutionFindMode,
     miopenHiddenSetConvolutionFindMode,

@@ -631,6 +631,23 @@ pub fn latrd<T: Elem>(
     ldw: i64,
     batch: i64,
 ) -> Status {
+    latrd_form(handle, uplo, false, n, k, a, lda, e, tau, w, ldw, batch)
+}
+
+pub(crate) fn latrd_form<T: Elem>(
+    handle: rocblas_handle,
+    uplo: u32,
+    full: bool,
+    n: i64,
+    k: i64,
+    a: Buf<T>,
+    lda: i64,
+    e: Buf<Re<T>>,
+    tau: Buf<T>,
+    w: Buf<T>,
+    ldw: i64,
+    batch: i64,
+) -> Status {
     let up = upper(uplo);
     crate::ck!(
         handle,
@@ -639,7 +656,7 @@ pub fn latrd<T: Elem>(
         n == 0 || (has(&a) && (k == 0 || (has(&e) && has(&tau) && has(&w))))
     );
     let u = up.unwrap_or(true);
-    blk::call::<T>(handle, batch, a.arr != 0, 0, 0, |ex, _| blk::latrd(ex, u, false, n, k, a, lda, e, tau, w, ldw))
+    blk::call::<T>(handle, batch, a.arr != 0, 0, 0, |ex, _| blk::latrd(ex, u, full, n, k, a, lda, e, tau, w, ldw))
 }
 
 pub fn larfg<T: Elem>(

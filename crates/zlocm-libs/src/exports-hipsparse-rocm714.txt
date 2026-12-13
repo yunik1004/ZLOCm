@@ -1,0 +1,6 @@
+# Additional hipSPARSE exports from ROCm 7.14.1.
+hipsparseCreateBsr
+hipsparseCreateConstBsr
+hipsparseCreateConstSlicedEll
+hipsparseCreateSlicedEll
+hipsparseSpSM_solve_ex

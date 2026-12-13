@@ -14,6 +14,7 @@ mod debug;
 mod descr;
 mod entry;
 mod extra;
+mod factorization;
 mod gdescr;
 mod gemm;
 mod generic;

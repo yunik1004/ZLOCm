@@ -12,6 +12,13 @@ use std::ptr::null_mut;
 use zlocm_hip_sys::{dim3, hipGraph_t, hipGraphExec_t, hipStream_t, hipStreamCaptureModeGlobal};
 
 unsafe extern "C" {
+    fn hipLibraryGetManaged(
+        address: *mut *mut c_void,
+        size: *mut usize,
+        library: zlocm_hip_sys::hipLibrary_t,
+        name: *const c_char,
+    ) -> zlocm_hip_sys::hipError_t;
+
     fn __hipRegisterFatBinary(data: *const c_void) -> *mut *mut c_void;
     fn __hipRegisterFunction(
         modules: *mut *mut c_void,
@@ -33,6 +40,59 @@ unsafe extern "C" {
         size: usize,
         align: c_uint,
     );
+}
+
+#[test]
+fn standalone_library_managed_globals() {
+    if !have_device() {
+        return;
+    }
+    let mut library = null_mut();
+    ok!(amdhip64::hipLibraryLoadData(
+        &mut library,
+        managed().as_ptr().cast(),
+        null_mut(),
+        null_mut(),
+        0,
+        null_mut(),
+        null_mut(),
+        0,
+    ));
+    let (mut counter, mut count_size) = (null_mut(), 0);
+    let (mut table, mut table_size) = (null_mut(), 0);
+    ok!(hipLibraryGetManaged(&mut counter, &mut count_size, library, c"counter".as_ptr()));
+    ok!(hipLibraryGetManaged(&mut table, &mut table_size, library, c"table".as_ptr()));
+    assert_eq!((count_size, table_size), (size_of::<i32>(), 4 * size_of::<f32>()));
+    assert_eq!(unsafe { counter.cast::<i32>().read() }, 5);
+    assert_eq!(unsafe { std::slice::from_raw_parts(table.cast::<f32>(), 4) }, [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        unsafe { hipLibraryGetManaged(null_mut(), &mut table_size, library, c"not_a_global".as_ptr()) },
+        zlocm_hip_sys::hipErrorNotFound,
+    );
+    let mut global = null_mut();
+    ok!(amdhip64::hipModuleGetGlobal(&mut global, null_mut(), library.cast(), c"counter".as_ptr()));
+    assert_eq!(counter, global.cast());
+    let mut kernel = null_mut();
+    ok!(amdhip64::hipModuleGetFunction(&mut kernel, library.cast(), c"bump".as_ptr()));
+    unsafe { counter.cast::<i32>().write(9) };
+    let mut amount = 4i32;
+    ok!(amdhip64::hipModuleLaunchKernel(
+        kernel,
+        1,
+        1,
+        1,
+        4,
+        1,
+        1,
+        0,
+        null_mut(),
+        [arg(&mut amount)].as_mut_ptr(),
+        null_mut(),
+    ));
+    ok!(amdhip64::hipDeviceSynchronize());
+    assert_eq!(unsafe { counter.cast::<i32>().read() }, 13);
+    assert_eq!(unsafe { std::slice::from_raw_parts(table.cast::<f32>(), 4) }, [2.0, 4.0, 6.0, 8.0]);
+    ok!(amdhip64::hipLibraryUnload(library));
 }
 
 /// hipcc's `__CudaFatBinaryWrapper`.

@@ -14,6 +14,15 @@ use std::sync::Mutex;
 use zlocm_hip_macros::dispatched;
 use zlocm_hip_sys::*;
 
+/// A debugger breakpoint for HIP API failures.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn __hipOnError(info: *const c_void) {
+    call("__hipOnError", || {
+        std::hint::black_box(info);
+    });
+}
+
 /// What hipcc-compiled binaries registered: per kernel, host stub and device name; per variable, its shadow.
 #[derive(Default)]
 pub struct Registry {

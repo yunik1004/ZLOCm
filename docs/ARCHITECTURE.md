@@ -90,10 +90,18 @@ in it without versions, which a second script cannot narrow. Each library is the
 `crates/zlocm-so` (`#![no_main]`, the crate linked in), whose build script links it with `-shared`, the real soname
 (`libamdhip64.so.7`) and a version script made from the export list (`exports.txt`; `zlocm_libs::Lib::version_script`).
 Its file is `target/<profile>/libamdhip64`; zlocm's programs and tests place it as `target/zlocm/libamdhip64.so.7`.
-The `exports` test checks the result against `exports.txt`.
+The `exports` test checks the linked library against the pinned and supplemental manifests. The ABI
+checker also accepts a default ELF symbol version for an unversioned import. An explicit version
+on an import requires that same version in the replacement.
 
 Left out: `__gnu_f2h_ieee` and `__gnu_h2f_ieee`. Rust's compiler_builtins defines both with hidden visibility,
 which wins at link time, and no binary in the ROCm 7.2.4 image imports them from libamdhip64.
+
+### ROCm 7.14 runtime additions
+
+HIP maps green contexts and device resource partitions to CUDA. A standalone HIP library initializes
+its managed globals from the code object's `.managed` symbols, then binds each device image to the
+same allocation. The loader can read the dynamic symbol table when the code object has been stripped.
 
 ### Every entry point
 
@@ -660,6 +668,11 @@ first use during capture.
 
 ### RCCL
 
+`librccl.so.1` links against the versioned `librocm_smi64.so.1`. Its runpath covers the directory containing
+RCCL and the sibling core package used by split ROCm SDK wheels. PyTorch 2.15 also imports lowercase all-to-all
+aliases and newer communicator and signal APIs. The aliases reuse the grouped implementations, and the newer
+APIs forward to NCCL when available. The RCCL-specific C++ communicator dump returns `ncclInvalidUsage`.
+
 RCCL is NCCL ported to HIP, with NCCL's API, values and structures (`ncclConfig_t` of RCCL 2.27 is NCCL 2.27's, which
 later NCCLs read by its `size` and `version`). Under zlocm a HIP stream is a CUDA stream and a HIP device the CUDA
 device of the same number in its primary context, so `crates/zlocm-rccl` passes nearly every call to NCCL as it came
@@ -816,10 +829,10 @@ hipBLAS is AMD's: ROCm 7.2.4's `hipblas.cpp` on zlocm's rocBLAS and rocSOLVER, s
 
 ### rocFFT, hipFFT and hipFFTW
 
-`crates/zlocm-fft` builds `librocfft.so.0`, `libhipfft.so.0` and `libhipfftw.so` (29, 50 and 52 C functions,
-`exports-*.txt` from `cargo xtask bindgen`) from one crate over cuFFT (`libcufft.so.12`). It keeps ROCm's
-layering: hipFFT and hipFFTW are ports of AMD's sources (`hipfft.cpp`, `hipfftw.cpp`) onto rocFFT's model of a
-transform, and only that model (`transform.rs`) talks to cuFFT.
+`crates/zlocm-fft` builds `librocfft.so.0`, `libhipfft.so.0` and both hipFFTW SONAMEs, `libhipfftw.so`
+and `libhipfftw.so.0`. Both hipFFTW builds share planning and execution code. hipFFT and hipFFTW use
+rocFFT's transform model, which calls cuFFT (`libcufft.so.12`). The versioned hipFFTW also exports the
+7.14 planners with explicit batch, embedding and stride arguments.
 
 - **rocFFT's model.** A plan holds a placement, transform type, precision, up to three lengths and a batch, and a
   description: array types, offsets, strides and distances, or fields of bricks, and a scale factor. Defaults,

@@ -1294,3 +1294,72 @@ template <class T> __device__ void gpsv_gqr(GPSV_GQR_P(T)) {
 }
 extern "C" __global__ void gpsv_gqr_c(GPSV_GQR_P(cf)) { gpsv_gqr(m, count, stride, ds, dl, d, du, dw, r3, r4, x); }
 extern "C" __global__ void gpsv_gqr_z(GPSV_GQR_P(cd)) { gpsv_gqr(m, count, stride, ds, dl, d, du, dw, r3, r4, x); }
+
+// CSR ILDLT(0) follows rocSPARSE 7.14.1's 64-lane binary-search reduction with the analyzed row order.
+// The strict lower triangle stores L, whose diagonal is implicit. The explicit D is real.
+#define CSRILDLT0_P(T)                                                                                             \
+    int32_t m, const int32_t* ptr, const int32_t* ind, T* val, typename num<T>::real* d,                             \
+        const int32_t* map, const int32_t* positions, int32_t* done, int32_t* piv, double tol, int32_t base
+template <class T> __device__ void csrildlt0_amd(CSRILDLT0_P(T)) {
+    using R = typename num<T>::real;
+    const int64_t task = tid() >> 5;
+    const int32_t lane = threadIdx.x & 31;
+    if (task >= m) return;
+    const int32_t row = map[task], rd = positions[row];
+    const int32_t rb = ptr[row] - base;
+    R diagonal_sum = R(0);
+    for (int32_t j = rb; j < rd; ++j) {
+        const int32_t c = ind[j] - base, cd = positions[c];
+        // Analysis records a missing diagonal. Its D element is not defined.
+        if (cd < 0) break;
+        wait_done(done, c);
+        const R dc = ld_cg(d + c);
+        if (dc == R(0)) {
+            if (lane == 0) atomicMin(&piv[0], c + base);
+            break;
+        }
+        if (amd::abs(dc) <= tol && lane == 0) atomicMin(&piv[1], c + base);
+        const int32_t cb = ptr[c] - base;
+        T parts[2] = {zero<T>(), zero<T>()};
+        for (int half = 0; half < 2; ++half) {
+            for (int64_t k = (int64_t)cb + lane + 32 * half; k < cd; k += 64) {
+                const int32_t at = find_col(ind, rb, j - 1, ind[k]);
+                if (at >= 0) {
+                    const R dk = ld_cg(d + ind[k] - base);
+                    const T weight = amd::mul(num<T>::make(dk), conj(ld_cg(val + k)));
+                    parts[half] = amd::fma(ld_cg(val + at), weight, parts[half]);
+                }
+            }
+        }
+        const T dot = amd::wf64_sum(parts[0], parts[1]);
+        if (lane == 0) {
+            const T lij = amd::mul(amd::sub(val[j], dot), num<T>::make(amd::div(R(1), dc)));
+            val[j] = lij;
+            const R norm = amd::fma(real(lij), real(lij), amd::mul(imag(lij), imag(lij)));
+            diagonal_sum = amd::fma(norm, dc, diagonal_sum);
+        }
+        __syncwarp();
+    }
+    if (lane == 0 && rd >= 0) {
+        const R dj = amd::sub(real(val[rd]), diagonal_sum);
+        if (amd::abs(dj) <= tol) atomicMin(&piv[1], row + base);
+        if (dj == R(0)) atomicMin(&piv[0], row + base);
+        d[row] = dj;
+        val[rd] = zero<T>();
+    }
+    mark_done(done, row);
+}
+INST_T(csrildlt0_amd, CSRILDLT0_P, (m, ptr, ind, val, d, map, positions, done, piv, tol, base))
+
+// The legacy factorization records the exact and near minima. The descriptor keeps the
+// analysis's symbolic minimum beside them, which wins ties with either numeric result.
+extern "C" __global__ void sparse_factor_output(const int32_t* pivots, int32_t by_position, void* output) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int32_t exact = pivots[0], near = pivots[1], symbolic = pivots[2];
+    const int32_t earliest = min(symbolic, min(exact, near));
+    if (by_position) {
+        *static_cast<int64_t*>(output) = earliest == INT32_MAX ? -1 : earliest;
+    } else {
+        *static_cast<uint32_t*>(output) = earliest == INT32_MAX ? 0 : earliest == symbolic ? 1 : earliest == exact ? 2 : 3;
+    }
+}

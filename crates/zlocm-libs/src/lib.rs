@@ -57,19 +57,28 @@ pub struct Lib {
 impl Kind {
     /// Whether the list of such a library may give symbols versions (`name version`).
     pub fn versioned(self) -> bool {
-        matches!(self, Kind::Hip | Kind::Math | Kind::Rocblas | Kind::Miopen | Kind::Hipsparselt)
+        matches!(self, Kind::Hip | Kind::Math | Kind::Rocblas | Kind::Miopen | Kind::Hipsparselt | Kind::AmdSmi)
     }
 }
 
 impl Lib {
-    /// The soname up to `.so` (`libhipfft`): the name of zlocm-so's binary target that links it, the file a build
-    /// leaves in `target/<profile>/`.
+    /// The soname up to `.so` (`libhipfft`).
     pub fn stem(&self) -> &'static str {
         self.soname.split(".so").next().unwrap()
     }
 
+    /// The zlocm-so binary target that links this SONAME.
+    pub fn build_target(&self) -> &'static str {
+        if self.soname == "libhipfftw.so.0" { "libhipfftw_versioned" } else { self.stem() }
+    }
+
     /// Whether the file name `name` is a copy of this library (`libhipfft.so`, `libhipfft.so.0.1.70204`).
     pub fn matches(&self, name: &str) -> bool {
+        if self.stem() == "libhipfftw" {
+            let Some(suffix) = name.strip_prefix("libhipfftw.so") else { return false };
+            let versioned = suffix == ".0" || suffix.starts_with(".0.");
+            return versioned == (self.soname == "libhipfftw.so.0");
+        }
         name.strip_prefix(self.stem()).is_some_and(|rest| rest.starts_with(".so"))
     }
 
@@ -97,7 +106,34 @@ impl Lib {
     pub fn exports(&self) -> Vec<(String, Option<String>)> {
         let path = root().join(self.exports_path());
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        parse_exports(&text)
+        let mut exports = parse_exports(&text);
+        // The generated export lists follow the pinned ROCm release. Keep newer entry points apart.
+        let compat = match self.soname {
+            "libamdhip64.so.7" => include_str!("exports-hip-compat.txt"),
+            "libamd_smi.so.26" => include_str!("exports-amdsmi-compat.txt"),
+            "libhsa-runtime64.so.1" => include_str!("exports-hsa-compat.txt"),
+            "libMIOpen.so.1" => include_str!("exports-miopen-compat.txt"),
+            "libhipfftw.so.0" => include_str!("exports-hipfftw-compat.txt"),
+            "libhipblas.so.3" => include_str!("exports-hipblas-rocm714.txt"),
+            "libhipblaslt.so.1" => {
+                concat!(include_str!("exports-hipblaslt-compat.txt"), include_str!("exports-hipblaslt-rocm714.txt"))
+            }
+            "libhipsparse.so.4" => include_str!("exports-hipsparse-rocm714.txt"),
+            "libhipsparselt.so.0" => include_str!("exports-hipsparselt-rocm714.txt"),
+            "librocsparse.so.1" => include_str!("exports-rocsparse-rocm714.txt"),
+            "librocblas.so.5" => include_str!("exports-rocblas-rocm714.txt"),
+            "libhipsolver.so.1" => include_str!("exports-hipsolver-compat.txt"),
+            "librocsolver.so.0" => include_str!("exports-rocsolver-compat.txt"),
+            "librccl.so.1" => include_str!("exports-rccl-compat.txt"),
+            _ => "",
+        };
+        exports.extend(parse_exports(compat));
+        if self.kind == Kind::AmdSmi {
+            for (_, version) in &mut exports {
+                version.get_or_insert_with(|| "AMDSMI_1".into());
+            }
+        }
+        exports
     }
 
     /// A linker version script exporting its list's symbols and hiding the rest (`version_script`). libamdhip64's
@@ -124,6 +160,7 @@ pub const LIBS: &[Lib] = &[
     lib("libhiprtc.so.7", "zlocm-rtc", "crates/zlocm-rtc/exports-hiprtc.txt", &[], Kind::Math),
     math("libhipfft.so.0", "zlocm-fft", &["libcufft.so.12"]),
     math("libhipfftw.so", "zlocm-fft", &["libcufft.so.12"]),
+    math("libhipfftw.so.0", "zlocm-fft", &["libcufft.so.12"]),
     math("librocfft.so.0", "zlocm-fft", &["libcufft.so.12"]),
     math("libhiprand.so.1", "zlocm-rand", &[]),
     math("librocrand.so.1", "zlocm-rand", &[]),
@@ -317,13 +354,36 @@ pub fn soname(path: &Path) -> Option<String> {
 
 /// The symbols of the library `path` that make up its API as a library of `kind` (`filter_symbols` of nm's).
 pub fn symbols(path: &Path, kind: Kind) -> Vec<String> {
+    filter_symbols(&dynamic_exports(path), kind)
+}
+
+/// Dynamic symbols a replacement can resolve, including unversioned references to a default-versioned symbol.
+pub fn linkable_symbols(path: &Path, kind: Kind) -> Vec<String> {
+    let exports = dynamic_exports(path);
+    let mut symbols = filter_symbols(&exports, kind);
+    if kind.versioned() {
+        let defaults: String = exports
+            .lines()
+            .filter_map(|line| line.split_once("@@"))
+            .map(|(name, _)| {
+                let mut line = name.to_owned();
+                line.push('\n');
+                line
+            })
+            .collect();
+        symbols.extend(filter_symbols(&defaults, kind));
+    }
+    symbols
+}
+
+fn dynamic_exports(path: &Path) -> String {
     let out = Command::new("nm")
         .args(["-D", "--defined-only", "--with-symbol-versions"])
         .arg(path)
         .output()
         .unwrap_or_else(|e| panic!("nm: {e}"));
     assert!(out.status.success(), "nm {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
-    filter_symbols(&String::from_utf8_lossy(&out.stdout), kind)
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// The symbols that make up a library's API as a library of `kind` (`Kind`), from `nm -D --defined-only

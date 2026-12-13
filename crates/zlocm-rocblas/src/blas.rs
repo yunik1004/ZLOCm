@@ -59,6 +59,29 @@ macro_rules! forward {
     };
 }
 
+fn batch_alpha<T>(h: &Handle, name: &str, args: &[(&str, Value)], alpha: *const T, batch: isize) -> *const T {
+    if h.pointer_mode == 0 || h.batch_alpha_stride == 0 || !(name.contains("axpy") || name.contains("scal")) {
+        return alpha;
+    }
+    let size = args
+        .iter()
+        .find_map(|(name, value)| {
+            (*name == "alpha_type").then(|| match value {
+                Value::Uint(ty) => elem_size(*ty as rocblas_datatype),
+                _ => 0,
+            })
+        })
+        .unwrap_or(size_of::<T>() as isize);
+    alpha.wrapping_byte_offset(batch.wrapping_mul(h.batch_alpha_stride as isize).wrapping_mul(size))
+}
+
+macro_rules! scalar_for_batch {
+    (alpha, $h:expr, $name:expr, $args:expr, $value:ident, $batch:expr) => {
+        let $value = batch_alpha($h, $name, $args, $value, $batch);
+    };
+    ($field:ident, $h:expr, $name:expr, $args:expr, $value:ident, $batch:expr) => {};
+}
+
 /// Batched rocBLAS functions that cuBLAS has only one at a time: `rocblas_x(params) batch_count [operands; converted]
 /// => cublasY(types) |b| (arguments of batch b)` calls `cublasY` once per batch, in order on the handle's stream. Each
 /// operand given as an array of pointers (`x: write vector(n, incx; incx) {element bytes}`, its layout in a batch's
@@ -124,6 +147,7 @@ macro_rules! batched {
                             return p.run(h);
                         }
                         for $b in 0..$bc as isize {
+                            $(scalar_for_batch!($arg, h, stringify!($roc), &raw, $arg, $b);)*
                             // SAFETY: batch b's operands, which cuBLAS takes as the unbatched function's.
                             let s = cublas::status(f(h.cublas, $($e),*));
                             if s != rocblas_status_success {
@@ -187,6 +211,7 @@ macro_rules! batched_own {
                             None => or_return!(pointers(h, $array.0, $bc as usize)),
                         };)*
                         for $b in 0..$bc as isize {
+                            $(scalar_for_batch!($arg, h, stringify!($roc), &raw, $arg, $b);)*
                             // SAFETY: batch b's operands.
                             let s = $base(handle, $($e),*);
                             if s != rocblas_status_success {

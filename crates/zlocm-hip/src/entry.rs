@@ -66,8 +66,27 @@ fn record<R: Ret>(name: &str, r: &R) {
     if let Some(e) = r.failure()
         && !matches!(name, "hipGetLastError" | "hipPeekAtLastError" | "hipExtGetLastError")
     {
-        LAST_ERROR.with(|l| l.set(e as hipError_t));
+        let error = e as hipError_t;
+        LAST_ERROR.with(|l| l.set(error));
+        if error != hipErrorNotReady {
+            notify_debugger(error);
+        }
     }
+}
+
+fn notify_debugger(error: hipError_t) {
+    // Version 1 of CLR's debugger error record (hipamd/src/hip_internal.hpp).
+    #[repr(C)]
+    struct ErrorInfo {
+        version: u32,
+        error: hipError_t,
+        name: *const c_char,
+        message: *const c_char,
+    }
+    // SAFETY: these functions take an error code and return static strings.
+    let (name, message) = unsafe { (crate::imp::hipGetErrorName(error), crate::imp::hipGetErrorString(error)) };
+    let info = ErrorInfo { version: 1, error, name, message };
+    crate::extra::__hipOnError((&raw const info).cast());
 }
 
 /// Runs an implemented entry point.

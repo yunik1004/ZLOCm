@@ -73,7 +73,7 @@ pub fn build() -> Result<Built, String> {
     let dir = hip.parent().and_then(Path::parent).ok_or("no target directory")?.join("zlocm");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for lib in LIBS {
-        place(&exe(lib.stem())?, &dir.join(lib.soname))?;
+        place(&exe(lib.build_target())?, &dir.join(lib.soname))?;
     }
     // zlocm-so's build script links nvPTXCompiler in its output directory.
     let ptxcompiler = match stdout

@@ -424,25 +424,65 @@ unsafe fn deps(
     Ok(d)
 }
 
+fn wait_dependencies(dependencies: &[hsa_signal_t]) {
+    for &s in dependencies {
+        if let Some(b) = signal::of(s) {
+            signal::wait(b, HSA_SIGNAL_CONDITION_EQ, 0, u64::MAX, HSA_WAIT_STATE_BLOCKED);
+        }
+    }
+}
+
+fn complete_copy(completion: hsa_signal_t, start: u64, success: bool) {
+    let end = crate::system::system_clock();
+    if let Some(b) = signal::of(completion) {
+        if COPY_PROFILING.load(Ordering::Acquire) {
+            b.set_times(start, end);
+        }
+        if success {
+            b.value().fetch_sub(1, Ordering::AcqRel);
+        } else {
+            b.value().store(-1, Ordering::Release);
+        }
+        signal::notify();
+    }
+}
+
 /// Runs `work` on a worker once every dependency is 0, then decrements the completion signal with the times.
 fn after(d: Vec<hsa_signal_t>, completion: hsa_signal_t, work: impl FnOnce() + Send + 'static) {
     signal::spawn(move || {
-        for s in &d {
-            if let Some(b) = signal::of(*s) {
-                signal::wait(b, HSA_SIGNAL_CONDITION_EQ, 0, u64::MAX, HSA_WAIT_STATE_BLOCKED);
-            }
-        }
+        wait_dependencies(&d);
         let start = crate::system::system_clock();
         work();
-        let end = crate::system::system_clock();
-        if let Some(b) = signal::of(completion) {
-            if COPY_PROFILING.load(Ordering::Acquire) {
-                b.set_times(start, end);
+        complete_copy(completion, start, true);
+    });
+}
+
+/// Schedules an already validated batch. Each completed operation decrements the shared signal once.
+pub(crate) unsafe fn async_linear_batch(
+    operations: Vec<Vec<(usize, usize, usize)>>,
+    count: u32,
+    dependencies: *const hsa_signal_t,
+    completion: hsa_signal_t,
+) -> hsa_status_t {
+    // SAFETY: the caller supplies the dependency signal array.
+    let dependencies = match unsafe { deps(count, dependencies, completion) } {
+        Ok(dependencies) => dependencies,
+        Err(status) => return status,
+    };
+    signal::spawn(move || {
+        wait_dependencies(&dependencies);
+        for copies in operations {
+            let start = crate::system::system_clock();
+            let success = copies
+                .into_iter()
+                .all(|(dst, src, size)| copy(dst as *mut c_void, src as *const c_void, size) == HSA_STATUS_SUCCESS);
+            complete_copy(completion, start, success);
+            if !success {
+                break;
             }
-            b.value().fetch_sub(1, Ordering::AcqRel);
-            signal::notify();
         }
     });
+    HSA_STATUS_SUCCESS
 }
 
 pub unsafe fn hsa_amd_memory_async_copy(
@@ -1425,6 +1465,10 @@ pub unsafe fn hsa_amd_vmem_get_alloc_properties_from_handle(
         *ty = v.ty;
     }
     HSA_STATUS_SUCCESS
+}
+
+pub(crate) fn vmem_handle_status(handle: hsa_amd_vmem_alloc_handle_t) -> hsa_status_t {
+    if vmem_of(handle).is_some() { HSA_STATUS_SUCCESS } else { HSA_STATUS_ERROR_INVALID_ALLOCATION }
 }
 
 const MEMORY_TYPE_NONE: hsa_amd_memory_type_t = MEMORY_TYPE_NONE_;

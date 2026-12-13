@@ -287,10 +287,11 @@ pub mod pointer_attr {
 }
 
 macro_rules! driver {
-    ($($name:ident($($t:ty),* $(,)?);)*) => {
+    ($($name:ident($($t:ty),* $(,)?);)* @optional $($opt:ident($($ot:ty),* $(,)?);)*) => {
         /// The resolved driver entry points.
         pub struct Driver {
             $(pub $name: unsafe extern "C" fn($($t),*) -> CUresult,)*
+            $(pub $opt: Option<unsafe extern "C" fn($($ot),*) -> CUresult>,)*
             _lib: libloading::Library,
         }
 
@@ -301,6 +302,7 @@ macro_rules! driver {
                 Ok(Self {
                     $($name: *unsafe { lib.get(concat!(stringify!($name), "\0").as_bytes()) }
                         .map_err(|e| format!("{}: {e}", stringify!($name)))?,)*
+                    $($opt: unsafe { lib.get(concat!(stringify!($opt), "\0").as_bytes()) }.ok().map(|f| *f),)*
                     _lib: lib,
                 })
             }
@@ -581,6 +583,25 @@ driver! {
     cuGraphKernelNodeSetAttribute(CUgraphNode, c_int, *const c_void);
     cuGraphKernelNodeCopyAttributes(CUgraphNode, CUgraphNode);
     cuLaunchKernel(CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream, *mut *mut c_void, *mut *mut c_void);
+    @optional
+    cuMemDiscardBatchAsync(*mut CUdeviceptr, *mut usize, usize, u64, CUstream);
+    cuMemPrefetchBatchAsync(*mut CUdeviceptr, *mut usize, usize, *mut MemLocation, *mut usize, usize, u64, CUstream);
+    cuMemDiscardAndPrefetchBatchAsync(*mut CUdeviceptr, *mut usize, usize, *mut MemLocation, *mut usize, usize, u64, CUstream);
+    cuMemGetMemPool(*mut CUmemoryPool, *mut MemLocation, c_int);
+    cuMemSetMemPool(*mut MemLocation, c_int, CUmemoryPool);
+    cuExternalMemoryGetMappedMipmappedArray(*mut *mut c_void, *mut c_void, *const c_void);
+    cuMipmappedArrayGetMemoryRequirements(*mut c_void, *mut c_void, CUdevice);
+    cuDevSmResourceSplit(*mut DevResource, c_uint, *const DevResource, *mut DevResource, c_uint, *mut c_void);
+    cuStreamGetDevResource(CUstream, *mut DevResource, c_int);
+    cuCtxGetDevResource(CUcontext, *mut DevResource, c_int);
+    cuCtxGetId(CUcontext, *mut u64);
+    cuCtxRecordEvent(CUcontext, CUevent);
+    cuCtxWaitEvent(CUcontext, CUevent);
+    cuGreenCtxDestroy(CUgreenCtx);
+    cuGreenCtxGetDevResource(CUgreenCtx, *mut DevResource, c_int);
+    cuGreenCtxGetId(CUgreenCtx, *mut u64);
+    cuGreenCtxRecordEvent(CUgreenCtx, CUevent);
+    cuGreenCtxWaitEvent(CUgreenCtx, CUevent);
 }
 
 /// The driver, loaded once; `Err` says why it could not be (no NVIDIA driver in this process's environment).

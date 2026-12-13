@@ -374,3 +374,234 @@ fn pageable_allocations_child() {
     }
     assert!(fftw_malloc(usize::MAX - 10).is_null());
 }
+
+fn store_layout<T: Copy>(packed: &[T], offsets: &[usize], padding: T) -> Vec<T> {
+    let mut buffer = vec![padding; offsets.iter().copied().max().unwrap() + 1];
+    for (&value, &offset) in packed.iter().zip(offsets) {
+        buffer[offset] = value;
+    }
+    buffer
+}
+
+fn read_layout<T: Copy + PartialEq + std::fmt::Debug>(buffer: &[T], offsets: &[usize], padding: T) -> Vec<T> {
+    for (i, &value) in buffer.iter().enumerate() {
+        if !offsets.contains(&i) {
+            assert_eq!(value, padding, "output padding at {i}");
+        }
+    }
+    offsets.iter().map(|&i| buffer[i]).collect()
+}
+
+fn layout_offsets(rows: usize, columns: usize, row_stride: usize, stride: usize, distance: usize) -> Vec<usize> {
+    (0..2)
+        .flat_map(|batch| {
+            (0..rows)
+                .flat_map(move |row| (0..columns).map(move |col| batch * distance + row * row_stride + col * stride))
+        })
+        .collect()
+}
+
+#[test]
+fn rocm714_advanced_planners_execute_all_precisions_and_transform_kinds() {
+    if !setup() {
+        return;
+    }
+    macro_rules! check_planners {
+        (
+            $ty:ty, $tolerance:expr, $execute:ident, $destroy:ident,
+            $mc:ident, $mr:ident, $mi:ident, $gc:ident, $gr:ident, $gi:ident, $wc:ident, $wr:ident, $wi:ident
+        ) => {{
+            let sentinel: $ty = 41.25;
+            let directions = [FftwDim { n: 2, is: 12, os: 15 }, FftwDim { n: 5, is: 2, os: 3 }];
+            let directions64 =
+                directions.map(|dim| FftwDim { n: dim.n as isize, is: dim.is as isize, os: dim.os as isize });
+            let batch = FftwDim { n: 2, is: 31, os: 37 };
+            let batch64 = FftwDim { n: 2isize, is: 31, os: 37 };
+            let lengths = [2, 5];
+            let input_offsets = layout_offsets(2, 5, 12, 2, 31);
+            let output_offsets = layout_offsets(2, 5, 15, 3, 37);
+            let input = complex(20, 715);
+            let expected = dft(&input, &[2, 5], 2, -1.0);
+            let input: Vec<[$ty; 2]> = input.iter().map(|v| v.map(<$ty as Real>::from_f64)).collect();
+            for planner in 0..3 {
+                let mut input = store_layout(&input, &input_offsets, [sentinel; 2]);
+                let mut output = vec![[sentinel; 2]; output_offsets.last().unwrap() + 1];
+                let ptrs = (input.as_mut_ptr(), output.as_mut_ptr());
+                let p = unsafe {
+                    match planner {
+                        0 => $mc(
+                            2,
+                            lengths.as_ptr(),
+                            2,
+                            ptrs.0,
+                            [2, 6].as_ptr(),
+                            2,
+                            31,
+                            ptrs.1,
+                            std::ptr::null(),
+                            3,
+                            37,
+                            -1,
+                            FFTW_ESTIMATE,
+                        ),
+                        1 => $gc(2, directions.as_ptr(), 1, &batch, ptrs.0, ptrs.1, -1, FFTW_ESTIMATE),
+                        _ => $wc(2, directions64.as_ptr(), 1, &batch64, ptrs.0, ptrs.1, -1, FFTW_ESTIMATE),
+                    }
+                };
+                assert!(!p.is_null(), "complex planner {planner}");
+                unsafe {
+                    $execute(p);
+                    $destroy(p)
+                };
+                let got: Vec<C> =
+                    read_layout(&output, &output_offsets, [sentinel; 2]).iter().map(|c| c.map(Real::to_f64)).collect();
+                check(&got, &expected, $tolerance, "batched complex FFT");
+            }
+
+            let n = 5;
+            let real_offsets = layout_offsets(1, 5, 0, 2, 13);
+            let complex_offsets = layout_offsets(1, 3, 0, 3, 11);
+            let input = values(10, 714);
+            let expected = r2c(&input, &[5], 2);
+            let input: Vec<$ty> = input.iter().map(|&v| <$ty as Real>::from_f64(v)).collect();
+            let dim = FftwDim { n, is: 2, os: 3 };
+            let dim64 = FftwDim { n: n as isize, is: 2, os: 3 };
+            let batch = FftwDim { n: 2, is: 13, os: 11 };
+            let batch64 = FftwDim { n: 2isize, is: 13, os: 11 };
+            let inv_dim = FftwDim { n, is: 3, os: 2 };
+            let inv_dim64 = FftwDim { n: n as isize, is: 3, os: 2 };
+            let inv_batch = FftwDim { n: 2, is: 11, os: 13 };
+            let inv_batch64 = FftwDim { n: 2isize, is: 11, os: 13 };
+            for planner in 0..3 {
+                let mut real = store_layout(&input, &real_offsets, sentinel);
+                let mut frequency = vec![[sentinel; 2]; complex_offsets.last().unwrap() + 1];
+                let ptrs = (real.as_mut_ptr(), frequency.as_mut_ptr());
+                let p = unsafe {
+                    match planner {
+                        0 => $mr(
+                            1,
+                            &n,
+                            2,
+                            ptrs.0,
+                            std::ptr::null(),
+                            2,
+                            13,
+                            ptrs.1,
+                            std::ptr::null(),
+                            3,
+                            11,
+                            FFTW_ESTIMATE,
+                        ),
+                        1 => $gr(1, &dim, 1, &batch, ptrs.0, ptrs.1, FFTW_ESTIMATE),
+                        _ => $wr(1, &dim64, 1, &batch64, ptrs.0, ptrs.1, FFTW_ESTIMATE),
+                    }
+                };
+                assert!(!p.is_null(), "real forward planner {planner}");
+                unsafe {
+                    $execute(p);
+                    $destroy(p)
+                };
+                let got: Vec<C> = read_layout(&frequency, &complex_offsets, [sentinel; 2])
+                    .iter()
+                    .map(|c| c.map(Real::to_f64))
+                    .collect();
+                check(&got, &expected, $tolerance, "batched real forward FFT");
+
+                let mut real = vec![sentinel; real_offsets.last().unwrap() + 1];
+                let ptrs = (frequency.as_mut_ptr(), real.as_mut_ptr());
+                let flags = FFTW_ESTIMATE | FFTW_PRESERVE_INPUT;
+                let p = unsafe {
+                    match planner {
+                        0 => $mi(1, &n, 2, ptrs.0, std::ptr::null(), 3, 11, ptrs.1, std::ptr::null(), 2, 13, flags),
+                        1 => $gi(1, &inv_dim, 1, &inv_batch, ptrs.0, ptrs.1, flags),
+                        _ => $wi(1, &inv_dim64, 1, &inv_batch64, ptrs.0, ptrs.1, flags),
+                    }
+                };
+                assert!(!p.is_null(), "real inverse planner {planner}");
+                unsafe {
+                    $execute(p);
+                    $destroy(p)
+                };
+                let restored = read_layout(&real, &real_offsets, sentinel);
+                let got: Vec<f64> = restored.iter().map(|&v| v.to_f64() / 5.0).collect();
+                assert!(error_real(&got, &f64s(&input)) < $tolerance, "batched real inverse FFT");
+            }
+        }};
+    }
+
+    check_planners!(
+        f64,
+        1e-12,
+        fftw_execute,
+        fftw_destroy_plan,
+        fftw_plan_many_dft,
+        fftw_plan_many_dft_r2c,
+        fftw_plan_many_dft_c2r,
+        fftw_plan_guru_dft,
+        fftw_plan_guru_dft_r2c,
+        fftw_plan_guru_dft_c2r,
+        fftw_plan_guru64_dft,
+        fftw_plan_guru64_dft_r2c,
+        fftw_plan_guru64_dft_c2r
+    );
+    check_planners!(
+        f32,
+        1e-5,
+        fftwf_execute,
+        fftwf_destroy_plan,
+        fftwf_plan_many_dft,
+        fftwf_plan_many_dft_r2c,
+        fftwf_plan_many_dft_c2r,
+        fftwf_plan_guru_dft,
+        fftwf_plan_guru_dft_r2c,
+        fftwf_plan_guru_dft_c2r,
+        fftwf_plan_guru64_dft,
+        fftwf_plan_guru64_dft_r2c,
+        fftwf_plan_guru64_dft_c2r
+    );
+}
+
+#[test]
+fn rocm714_advanced_planners_reject_invalid_or_aliased_layouts() {
+    let mut input = [[0.0; 2]; 8];
+    let mut output = [[0.0; 2]; 8];
+    let (input, output) = (input.as_mut_ptr(), output.as_mut_ptr());
+    let n = [2, 4];
+    let dims = [FftwDim { n: 2isize, is: 4, os: 4 }, FftwDim { n: 4, is: 1, os: 1 }];
+    let batch = FftwDim { n: 2isize, is: 8, os: 4 };
+    let overlapping_3d =
+        [FftwDim { n: 2isize, is: 12, os: 5 }, FftwDim { n: 2, is: 4, os: 3 }, FftwDim { n: 2, is: 1, os: 2 }];
+    let singleton_batch = FftwDim { n: 1isize, is: 0, os: 0 };
+    let enormous = FftwDim { n: 3isize, is: 1, os: isize::MAX };
+    unsafe {
+        assert!(
+            fftw_plan_many_dft(2, n.as_ptr(), 2, input, n.as_ptr(), 1, 8, output, n.as_ptr(), 1, 4, -1, FFTW_ESTIMATE)
+                .is_null()
+        );
+        assert!(
+            fftw_plan_many_dft(
+                2,
+                n.as_ptr(),
+                1,
+                input,
+                [2, 3].as_ptr(),
+                1,
+                0,
+                output,
+                n.as_ptr(),
+                1,
+                0,
+                -1,
+                FFTW_ESTIMATE
+            )
+            .is_null()
+        );
+        assert!(fftw_plan_guru64_dft(2, dims.as_ptr(), 0, &batch, input, output, -1, FFTW_ESTIMATE).is_null());
+        assert!(fftw_plan_guru64_dft(2, dims.as_ptr(), 1, &batch, input, output, -1, FFTW_ESTIMATE).is_null());
+        assert!(
+            fftw_plan_guru64_dft(3, overlapping_3d.as_ptr(), 1, &singleton_batch, input, output, -1, FFTW_ESTIMATE)
+                .is_null()
+        );
+        assert!(fftw_plan_guru64_dft(1, &enormous, 1, &singleton_batch, input, output, -1, FFTW_ESTIMATE).is_null());
+    }
+}

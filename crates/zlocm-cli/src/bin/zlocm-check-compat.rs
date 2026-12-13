@@ -74,7 +74,7 @@ fn run() -> Result<bool, String> {
             continue;
         }
         let theirs = needed(&real, lib.kind);
-        let ours = needed(&ours, lib.kind);
+        let ours: BTreeSet<String> = zlocm_libs::linkable_symbols(&ours, lib.kind).into_iter().collect();
         let missing: Vec<&String> = theirs.difference(&ours).collect();
         if missing.is_empty() {
             println!("{} ({soname}): ok, {} symbols", real.display(), theirs.len());

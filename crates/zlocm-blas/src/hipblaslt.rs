@@ -41,6 +41,50 @@ macro_rules! lt_call {
 const VERSION: c_int =
     (HIPBLASLT_VERSION_MAJOR * 100_000 + HIPBLASLT_VERSION_MINOR * 100 + HIPBLASLT_VERSION_PATCH) as c_int;
 
+#[unsafe(no_mangle)]
+extern "C" fn hipblasLtSetSmCountTarget(handle: hipblasLtHandle_t, target: i32) -> u32 {
+    crate::entry::call("hipblasLtSetSmCountTarget", || {
+        if handle.is_null() {
+            return HIPBLAS_STATUS_NOT_INITIALIZED;
+        }
+        match target {
+            i32::MIN..=-1 => HIPBLAS_STATUS_INVALID_VALUE,
+            0 => HIPBLAS_STATUS_SUCCESS,
+            // cuBLASLt only has a per-operation descriptor target, and some products use ZLOCm's own kernels.
+            _ => HIPBLAS_STATUS_NOT_SUPPORTED,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipblasLtGetSmCountTarget(handle: hipblasLtHandle_t, target: *mut i32) -> u32 {
+    crate::entry::call("hipblasLtGetSmCountTarget", || {
+        if handle.is_null() {
+            return HIPBLAS_STATUS_NOT_INITIALIZED;
+        }
+        let Some(target) = (unsafe { target.as_mut() }) else { return HIPBLAS_STATUS_INVALID_VALUE };
+        *target = 0;
+        HIPBLAS_STATUS_SUCCESS
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipblasLtCheckNumericsDrain(handle: hipblasLtHandle_t, first_nan: *mut u32) -> u32 {
+    crate::entry::call("hipblasLtCheckNumericsDrain", || {
+        if handle.is_null() {
+            return HIPBLAS_STATUS_NOT_INITIALIZED;
+        }
+        // cuBLASLt does not maintain hipBLASLt's persistent post-GEMM NaN flag.
+        if std::env::var_os("HIPBLASLT_CHECK_NUMERICS").is_some_and(|v| !v.is_empty() && v != "0") {
+            return HIPBLAS_STATUS_NOT_SUPPORTED;
+        }
+        if let Some(first_nan) = unsafe { first_nan.as_mut() } {
+            *first_nan = 0;
+        }
+        HIPBLAS_STATUS_SUCCESS
+    })
+}
+
 pub unsafe fn hipblasLtGetVersion(handle: hipblasLtHandle_t, version: Option<&mut c_int>) -> hipblasStatus_t::Type {
     if handle.is_null() {
         return HIPBLAS_STATUS_NOT_INITIALIZED;

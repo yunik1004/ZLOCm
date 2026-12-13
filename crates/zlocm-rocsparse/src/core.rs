@@ -165,14 +165,20 @@ impl DevMem {
         Ok(m)
     }
 
-    /// Zeroed descriptor memory, ready for use on any stream.
-    pub fn zeroed_persistent(bytes: usize) -> Result<Self> {
+    /// Descriptor memory without a stream-specific lifetime.
+    pub fn persistent(bytes: usize) -> Result<Self> {
         let d = d()?;
         let mut ptr = 0;
-        // SAFETY: writes the new allocation, and zeros its bytes on the default stream.
+        // SAFETY: writes the new allocation.
         cu(unsafe { (d.cuMemAlloc_v2)(&mut ptr, bytes.max(1)) })?;
-        let m = Self { ptr, stream: None };
-        cu(unsafe { (d.cuMemsetD8_v2)(ptr, 0, bytes) })?;
+        Ok(Self { ptr, stream: None })
+    }
+
+    /// Zeroed descriptor memory, ready for use on any stream.
+    pub fn zeroed_persistent(bytes: usize) -> Result<Self> {
+        let m = Self::persistent(bytes)?;
+        // SAFETY: the allocation holds `bytes` bytes.
+        cu(unsafe { (d()?.cuMemsetD8_v2)(m.ptr, 0, bytes) })?;
         sync(std::ptr::null_mut())?;
         Ok(m)
     }

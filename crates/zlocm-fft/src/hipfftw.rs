@@ -20,6 +20,12 @@ use zlocm_fft_sys::rocfft_result_placement_e::*;
 use zlocm_fft_sys::rocfft_transform_type_e::*;
 use zlocm_fft_sys::*;
 
+mod advanced;
+mod layout;
+
+pub use advanced::*;
+use layout::Layout;
+
 library_entry!(crate::entry::Fftw);
 
 unsafe extern "C" {
@@ -80,6 +86,7 @@ pub struct FftwPlan {
     placement: u32,
     in_bytes: usize,
     out_bytes: usize,
+    output_gaps: bool,
     device: c_int,
     info: ExecInfo,
     work: u64,
@@ -166,6 +173,11 @@ impl FftwPlan {
         } else {
             output as u64
         };
+        if copy_out && self.output_gaps && self.placement == rocfft_placement_notinplace {
+            // SAFETY: both buffers span the output layout. Only the transform's elements are overwritten.
+            unsafe { device::copy_async(o, output as u64, self.out_bytes, stream) }
+                .map_err(|_| Error::Runtime("the output padding could not be copied into the GPU output buffer."))?;
+        }
         // SAFETY: device buffers of the plan's layouts.
         unsafe { self.plan.execute(&[i], &[o], &self.info) }.map_err(|_| Error::Rocfft("the execution failed."))?;
         if copy_out {
@@ -180,41 +192,17 @@ impl FftwPlan {
     }
 }
 
-/// `hipfftw_plan_internal::init` for one transform of `n` (row-major) with hipFFTW's default layout.
+/// Creates hipFFTW's plan for the two sides of a row-major transform.
 fn create(
     kind: u32,
     precision: u32,
-    n: &[c_int],
+    layout: Layout,
     input: *mut c_void,
     output: *mut c_void,
     flags: c_uint,
 ) -> Result<FftwPlan, Error> {
-    let rank = n.len();
-    let real = kind == rocfft_transform_type_real_forward || kind == rocfft_transform_type_real_inverse;
-    // hipfftw_get_data_layout: packed strides, the real side of an in-place real transform padded.
-    let mut lengths = vec![0usize; rank];
-    let (mut istrides, mut ostrides) = (vec![0usize; rank], vec![0usize; rank]);
-    let (mut ival, mut oval) = (1usize, 1usize);
-    for d in (0..rank).rev() {
-        if n[d] <= 0 {
-            return Err(Error::InvalidArg("length(s) must be strictly positive."));
-        }
-        let len = n[d] as usize;
-        lengths[d] = len;
-        for input_side in [true, false] {
-            let mut embed = len;
-            if real && d == rank - 1 {
-                if input_side == (kind == rocfft_transform_type_real_inverse) {
-                    embed = len / 2 + 1;
-                } else if input == output {
-                    embed = 2 * (len / 2 + 1);
-                }
-            }
-            let (strides, val) = if input_side { (&mut istrides, &mut ival) } else { (&mut ostrides, &mut oval) };
-            strides[d] = *val;
-            *val *= embed;
-        }
-    }
+    let rank = layout.lengths.len();
+    let real = matches!(kind, R2C | C2R);
     const VALID: c_uint = FFTW_WISDOM_ONLY
         | FFTW_MEASURE
         | FFTW_DESTROY_INPUT
@@ -239,29 +227,12 @@ fn create(
     let placement = if input == output { rocfft_placement_inplace } else { rocfft_placement_notinplace };
     let in_complex = !real || kind == rocfft_transform_type_real_inverse;
     let out_complex = !real || kind == rocfft_transform_type_real_forward;
-    let (ie, oe) = (elem_bytes(in_complex, precision), elem_bytes(out_complex, precision));
-    if placement == rocfft_placement_inplace {
-        let compatible = (0..rank - 1).all(|d| lengths[d] == 1 || istrides[d] * ie == ostrides[d] * oe)
-            && (lengths[rank - 1] == 1
-                || if real {
-                    istrides[rank - 1] == 1 && ostrides[rank - 1] == 1
-                } else {
-                    istrides[rank - 1] == ostrides[rank - 1]
-                });
-        if !compatible {
-            return Err(Error::InvalidArg("data layout rejected for in-place configuration."));
-        }
+    let elem = [elem_bytes(in_complex, precision), elem_bytes(out_complex, precision)];
+    if placement == rocfft_placement_inplace && !layout.compatible(elem, real) {
+        return Err(Error::InvalidArg("data layout rejected for in-place configuration."));
     }
-    let (mut last_in, mut last_out) = (0, 0);
-    for d in 0..rank {
-        let li =
-            if kind == rocfft_transform_type_real_inverse && d == rank - 1 { lengths[d] / 2 } else { lengths[d] - 1 };
-        let lo =
-            if kind == rocfft_transform_type_real_forward && d == rank - 1 { lengths[d] / 2 } else { lengths[d] - 1 };
-        last_in += li * istrides[d];
-        last_out += lo * ostrides[d];
-    }
-    let (mut in_bytes, mut out_bytes) = (ie * (last_in + 1), oe * (last_out + 1));
+    let (mut in_bytes, _) = layout.extent(0, kind, elem[0])?;
+    let (mut out_bytes, output_gaps) = layout.extent(1, kind, elem[1])?;
     if placement == rocfft_placement_inplace {
         in_bytes = in_bytes.max(out_bytes);
         out_bytes = in_bytes;
@@ -274,12 +245,14 @@ fn create(
     let desc = Description {
         in_array: array(in_complex, real),
         out_array: array(out_complex, real),
-        in_strides: istrides.iter().rev().copied().collect(),
-        out_strides: ostrides.iter().rev().copied().collect(),
+        in_strides: layout.strides[0].iter().rev().copied().collect(),
+        out_strides: layout.strides[1].iter().rev().copied().collect(),
+        in_dist: layout.distances[0],
+        out_dist: layout.distances[1],
         ..Description::default()
     };
-    let lengths_cm: Vec<usize> = lengths.iter().rev().copied().collect();
-    let plan = Plan::create(placement, kind, precision, &lengths_cm, 1, Some(&desc))
+    let lengths_cm: Vec<usize> = layout.lengths.iter().rev().copied().collect();
+    let plan = Plan::create(placement, kind, precision, &lengths_cm, layout.batch, Some(&desc))
         .map_err(|_| Error::Rocfft("an error was received from rocfft when creating the internal rocfft plan."))?;
     let device = plan.device;
     let _scope = device::Scope::enter(device).map_err(|_| Error::Runtime("the device could not be set."))?;
@@ -292,6 +265,7 @@ fn create(
         placement,
         in_bytes,
         out_bytes,
+        output_gaps,
         device,
         info,
         work,
@@ -332,7 +306,9 @@ unsafe fn plan<T>(
         Err(Error::InvalidArg("lengths argument must not be nullptr."))
     } else {
         // SAFETY: the caller's.
-        create(kind, precision, unsafe { crate::rocfft::slice(n, rank as usize) }, input, output, flags)
+        let lengths = unsafe { crate::rocfft::slice(n, rank as usize) };
+        Layout::many(kind, input == output, lengths, [None; 2], [1; 2], 1, [0; 2])
+            .and_then(|layout| create(kind, precision, layout, input, output, flags))
     };
     match r {
         Ok(p) => Box::into_raw(Box::new(p)).cast(),

@@ -174,6 +174,105 @@ pub(crate) mod cv {
 type H = rb::rocblas_handle;
 type RocStatus = rb::rocblas_status;
 
+/// hipBLAS 3.5.0's property tuple. GetVersion packs each component in two decimal digits.
+const VERSION: [c_int; 3] = [3, 5, 0];
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipblasGetVersion(_handle: hipblasHandle_t, version: *mut c_int) -> u32 {
+    crate::entry::call("hipblasGetVersion", || {
+        let Some(version) = (unsafe { version.as_mut() }) else { return HIPBLAS_STATUS_INVALID_VALUE };
+        let [major, minor, patch] = VERSION;
+        *version = (major * 100 + minor) * 100 + patch;
+        HIPBLAS_STATUS_SUCCESS
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipblasGetProperty(property: u32, value: *mut c_int) -> u32 {
+    crate::entry::call("hipblasGetProperty", || {
+        let (Some(value), Some(&component)) = (unsafe { value.as_mut() }, VERSION.get(property as usize)) else {
+            return HIPBLAS_STATUS_INVALID_VALUE;
+        };
+        *value = component;
+        HIPBLAS_STATUS_SUCCESS
+    })
+}
+
+macro_rules! batch_stride {
+    ($hip:ident, $roc:literal, $ty:ty) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $hip(handle: hipblasHandle_t, stride: $ty) -> u32 {
+            static F: Sym<unsafe extern "C" fn(H, $ty) -> RocStatus> = Sym::new(Lib::Rocblas, $roc);
+            crate::entry::call(stringify!($hip), || {
+                if handle.is_null() {
+                    return HIPBLAS_STATUS_NOT_INITIALIZED;
+                }
+                let Ok(f) = F.get() else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+                cv::status(unsafe { f(handle.cast(), stride) })
+            })
+        }
+    };
+}
+
+batch_stride!(hipblasSetBatchAlphaStride, c"rocblas_set_batch_alpha_stride", hipblasStride);
+batch_stride!(hipblasGetBatchAlphaStride, c"rocblas_get_batch_alpha_stride", *mut hipblasStride);
+batch_stride!(hipblasSetBatchBetaStride, c"rocblas_set_batch_beta_stride", hipblasStride);
+batch_stride!(hipblasGetBatchBetaStride, c"rocblas_get_batch_beta_stride", *mut hipblasStride);
+
+macro_rules! rank_k_ex {
+    ($hip:ident, $roc:literal) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $hip(
+            handle: hipblasHandle_t,
+            uplo: zlocm_blas_sys::hipblasFillMode_t::Type,
+            trans: hipblasOperation_t::Type,
+            n: c_int,
+            k: c_int,
+            alpha: *const c_void,
+            a: *const c_void,
+            a_type: hipDataType::Type,
+            lda: c_int,
+            beta: *const c_void,
+            c: *mut c_void,
+            c_type: hipDataType::Type,
+            ldc: c_int,
+            compute_type: hipDataType::Type,
+        ) -> u32 {
+            type RankK = unsafe extern "C" fn(
+                H,
+                u32,
+                u32,
+                c_int,
+                c_int,
+                *const c_void,
+                *const c_void,
+                u32,
+                c_int,
+                *const c_void,
+                *mut c_void,
+                u32,
+                c_int,
+                u32,
+            ) -> RocStatus;
+            static F: Sym<RankK> = Sym::new(Lib::Rocblas, $roc);
+            crate::entry::call(stringify!($hip), || {
+                let Ok(f) = F.get() else { return HIPBLAS_STATUS_NOT_SUPPORTED };
+                let uplo = or_return!(cv::fill(uplo));
+                let trans = or_return!(cv::operation(trans));
+                let a_type = or_return!(cv::datatype(a_type));
+                let c_type = or_return!(cv::datatype(c_type));
+                let compute_type = or_return!(cv::datatype(compute_type));
+                cv::status(unsafe {
+                    f(handle.cast(), uplo, trans, n, k, alpha, a, a_type, lda, beta, c, c_type, ldc, compute_type)
+                })
+            })
+        }
+    };
+}
+
+rank_k_ex!(hipblasSyrkEx, c"rocblas_syrk_ex");
+rank_k_ex!(hipblasHerkEx, c"rocblas_herk_ex");
+
 /// `hipblasDemandAlloc`: runs `f`; when it fails for lack of device memory, measures what it needs in a device
 /// memory size query, has rocBLAS take that much, and runs it again.
 pub(crate) fn demand_alloc(handle: H, f: impl Fn() -> u32) -> u32 {

@@ -9,6 +9,7 @@
 //! - handles, streams and the gesvdj / syevj parameter objects (`handle`), the refactorization API (`refactor`, on
 //!   rocSOLVER's `csrrf` routines) and the sparse API (`sparse`, on rocSPARSE and CHOLMOD loaded at run time).
 
+mod compat64;
 mod dense64;
 pub(crate) mod dn;
 mod entry;

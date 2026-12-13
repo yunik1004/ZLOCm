@@ -19,7 +19,7 @@ const RTLD_GLOBAL: c_int = 0x100;
 const SONAMES: [&str; 2] = ["librocsparse.so.1", "librocsparse.so"];
 
 /// rocSPARSE, found as the module comment says.
-fn library() -> &'static Result<libloading::os::unix::Library, String> {
+pub(crate) fn library() -> &'static Result<libloading::os::unix::Library, String> {
     use libloading::os::unix::Library;
     static LIB: OnceLock<Result<Library, String>> = OnceLock::new();
     LIB.get_or_init(|| {

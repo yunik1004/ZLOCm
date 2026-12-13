@@ -29,12 +29,12 @@ fn library(root: &Path, target: &Path, version: u32, abi: &str) {
     fs::write(&code, format!("int hipRuntimeGetVersion(int *out) {{ *out = {version}; return 0; }}\n")).unwrap();
     let map = root.join("exports.map");
     fs::write(&map, format!("{abi} {{ global: hipRuntimeGetVersion; local: *; }};\n")).unwrap();
-    run(Command::new("cc")
-        .args(["-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7"])
-        .arg(format!("-Wl,--version-script={}", map.display()))
-        .arg(code)
-        .arg("-o")
-        .arg(target));
+    let mut compiler = Command::new("cc");
+    compiler.args(["-shared", "-fPIC", "-Wl,-soname,libamdhip64.so.7"]);
+    if !abi.is_empty() {
+        compiler.arg(format!("-Wl,--version-script={}", map.display()));
+    }
+    run(compiler.arg(code).arg("-o").arg(target));
 }
 
 #[test]
@@ -108,4 +108,10 @@ fn installed_library_loads_with_the_original_abi_and_undo_restores_it() {
     check_process(703, &replacement, "ZLOCm replacement");
     run(Command::new(env!("CARGO_BIN_EXE_zlocm-install")).arg("--undo").arg(&env));
     check_process(702, &original, "ROCm library");
+
+    // An unversioned consumer can also resolve a default-versioned symbol from the replacement.
+    library(&root.0, &original, 702, "");
+    assert!(run(&mut check()).contains("ok, 1 symbols"));
+    run(&mut install());
+    check_process(703, &replacement, "ZLOCm replacement");
 }

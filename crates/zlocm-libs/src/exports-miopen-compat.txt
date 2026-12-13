@@ -1,0 +1,5 @@
+# MIOpen batch normalization entry points added by ROCm 7.14.
+miopenBatchNormForwardInferenceActivationInvVariance
+miopenBatchNormForwardTrainingActivation_V2
+miopenBatchNormalizationForwardInferenceInvVariance
+miopenBatchNormalizationForwardTraining_V3

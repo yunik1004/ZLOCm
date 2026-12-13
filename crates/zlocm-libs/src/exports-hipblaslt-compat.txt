@@ -1,0 +1,2 @@
+# Entry points used by rocBLAS from ROCm 7.14.
+_ZN13hipblaslt_ext19isSolutionSupportedEP33_hipblasLtMatmulHeuristicResult_tPvP27hipblasLtMatmulDescOpaque_tPKvP29hipblasLtMatrixLayoutOpaque_tS8_S6_S8_S8_PmPi

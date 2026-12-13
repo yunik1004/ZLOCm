@@ -16,6 +16,7 @@ macro_rules! table {
         /// rocBLAS's functions.
         pub struct Rocblas {
             $(pub $name: $t,)*
+            pub get_pointer_mode: Option<unsafe extern "C" fn(rocblas_handle, *mut u32) -> Status>,
             _lib: libloading::os::unix::Library,
         }
 
@@ -26,6 +27,7 @@ macro_rules! table {
                     Ok(Self {
                         $($name: *lib.get::<$t>(concat!(stringify!($name), "\0").as_bytes())
                             .map_err(|e| format!("{}: {e}", stringify!($name)))?,)*
+                        get_pointer_mode: lib.get(b"rocblas_get_pointer_mode\0").ok().map(|symbol| *symbol),
                         _lib: lib,
                     })
                 }

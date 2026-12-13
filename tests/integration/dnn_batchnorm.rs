@@ -1001,3 +1001,149 @@ fn spatial_backward_fallback() {
         }
     }
 }
+
+#[test]
+fn separate_training_statistics_and_inverse_variance_inference() {
+    let Some(h) = setup() else { return };
+    let (one, zero) = (1.0f32, 0.0f32);
+    let (a, b) = ab(&one, &zero);
+    let (a, b) = (a.cast_mut(), b.cast_mut());
+    let (xd, pd) = (f32_tensor(&[2, 1, 1, 1]), f32_tensor(&[1, 1, 1, 1]));
+    let relu = act_desc(Act { mode: 3, alpha: 0.0, beta: 0.0 });
+    let (x, y) = (dev(&[-1.0f32, 3.0]), zeros::<f32>(2));
+    let (scale, bias) = (dev(&[one]), dev(&[zero]));
+    let (previous_mean, previous_var) = (dev(&[5.0f32]), dev(&[10.0f32]));
+    let (next_mean, next_var) = (zeros::<f32>(1), zeros::<f32>(1));
+    let (mean, inverse_var) = (dev(&[1.0f32]), dev(&[0.25f32]));
+    let mode = miopenBNSpatial;
+    unsafe {
+        ok(miopenBatchNormalizationForwardTraining_V3(
+            h,
+            mode,
+            a,
+            b,
+            xd,
+            x,
+            xd,
+            y,
+            pd,
+            pd,
+            pd,
+            pd,
+            scale,
+            bias,
+            0.25,
+            previous_mean,
+            previous_var,
+            next_mean,
+            next_var,
+            0.0,
+            null_mut(),
+            null_mut(),
+        ));
+        assert_eq!(peek::<f32>(y, 2), [-1.0, 1.0]);
+        assert_eq!(peek::<f32>(next_mean, 1), [4.0]);
+        assert_eq!(peek::<f32>(next_var, 1), [9.5]);
+        ok(miopenBatchNormForwardTrainingActivation_V2(
+            h,
+            mode,
+            a,
+            b,
+            xd,
+            x,
+            xd,
+            y,
+            pd,
+            pd,
+            pd,
+            pd,
+            scale,
+            bias,
+            0.25,
+            previous_mean,
+            previous_var,
+            next_mean,
+            next_var,
+            0.0,
+            null_mut(),
+            null_mut(),
+            relu,
+        ));
+        assert_eq!(peek::<f32>(y, 2), [0.0, 1.0]);
+        assert_eq!(peek::<f32>(previous_mean, 1), [5.0]);
+        assert_eq!(peek::<f32>(previous_var, 1), [10.0]);
+        ok(miopenBatchNormalizationForwardInferenceInvVariance(
+            h,
+            mode,
+            a,
+            b,
+            xd,
+            x,
+            xd,
+            y,
+            pd,
+            pd,
+            pd,
+            pd,
+            scale,
+            bias,
+            mean,
+            inverse_var,
+        ));
+        assert_eq!(peek::<f32>(y, 2), [-0.5, 0.5]);
+        ok(miopenBatchNormForwardInferenceActivationInvVariance(
+            h,
+            mode,
+            a,
+            b,
+            xd,
+            x,
+            xd,
+            y,
+            pd,
+            pd,
+            pd,
+            pd,
+            scale,
+            bias,
+            mean,
+            inverse_var,
+            relu,
+        ));
+        assert_eq!(peek::<f32>(y, 2), [0.0, 0.5]);
+        let singleton = f32_tensor(&[1, 1, 1, 1]);
+        let status = miopenBatchNormalizationForwardTraining_V3(
+            h,
+            mode,
+            a,
+            b,
+            singleton,
+            x,
+            singleton,
+            y,
+            pd,
+            pd,
+            pd,
+            pd,
+            scale,
+            bias,
+            0.25,
+            previous_mean,
+            previous_var,
+            next_mean,
+            next_var,
+            0.0,
+            null_mut(),
+            null_mut(),
+        );
+        assert_eq!(status, miopenStatus_t::miopenStatusBadParm);
+        ok(miopenDestroyTensorDescriptor(singleton));
+        ok(miopenDestroyActivationDescriptor(relu));
+        ok(miopenDestroyTensorDescriptor(xd));
+        ok(miopenDestroyTensorDescriptor(pd));
+        ok(miopenDestroy(h));
+    }
+    for p in [x, y, scale, bias, previous_mean, previous_var, next_mean, next_var, mean, inverse_var] {
+        free(p);
+    }
+}

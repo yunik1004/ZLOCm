@@ -1060,6 +1060,24 @@ pub unsafe fn hipsparseSpSM_solve(
     })
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipsparseSpSM_solve_ex(
+    handle: hipsparseHandle_t,
+    op_a: hipsparseOperation_t::Type,
+    op_b: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    mat_a: hipsparseConstSpMatDescr_t,
+    mat_b: hipsparseConstDnMatDescr_t,
+    mat_c: hipsparseDnMatDescr_t,
+    compute_type: hipDataType::Type,
+    alg: hipsparseSpSMAlg_t::Type,
+    descr: hipsparseSpSMDescr_t,
+) -> Status {
+    crate::entry::call_on("hipsparseSpSM_solve_ex", handle.cast(), || unsafe {
+        hipsparseSpSM_solve(handle, op_a, op_b, alpha, mat_a, mat_b, mat_c, compute_type, alg, descr, nul())
+    })
+}
+
 /// The conversion; rocSPARSE's buffer size argument is given only with a buffer.
 pub unsafe fn hipsparseDenseToSparse_convert(
     handle: hipsparseHandle_t,

@@ -48,9 +48,20 @@ Results for all 29 follow-ups on a host with one RTX A6000. [Test commands](DEVE
 |---|---|
 | ROCm ABI across versions | Across 39 sampled libraries from 7.0, 7.1 and 7.2 wheels, SONAMEs and C API exports matched. The full export check passed for 29 libraries. Ten differed in internal C++ symbols. Fifteen wheel libraries resolved their dependencies to ZLOCm with `RTLD_NOW`. [7.0 wheels](https://download.pytorch.org/whl/rocm7.0/torch/) · [7.1 wheels](https://download.pytorch.org/whl/rocm7.1/torch/) · [7.2 wheels](https://download.pytorch.org/whl/rocm7.2/torch/) |
 | Application test cases | Expanded PyTorch, Triton, `torch.compile` and SGLang cases passed, including single-rank asynchronous RCCL on a non-default stream. [Verification](#verification) |
-| New ROCm and PyTorch releases | PyTorch 2.15.0 imported with its original ROCm 7.14.1 libraries. After replacement, import failed while resolving `librocm_smi64.so`. The audit found 41 missing HIP symbols and 129 missing RCCL symbols. [Candidate wheel](https://download.pytorch.org/whl/rocm7.14/torch/) |
+| ROCm 7.14.1 and PyTorch 2.15.0 | After replacement, PyTorch imported and passed GPU copies, tensor arithmetic, matrix multiplication, and single-rank all-reduce and both forms of all-to-all on the A6000. RCCL now requests the versioned ROCm SMI SONAME and finds it in split SDK packages. [PyTorch wheel](https://download.pytorch.org/whl/rocm7.14/torch/) |
 | hipFFTW wisdom-only planning | The pinned hipFFTW release rejected `FFTW_WISDOM_ONLY` before and after creating a matching plan. The regression test checks that result. [Current behavior](ARCHITECTURE.md#rocfft-hipfft-and-hipfftw) |
 | Additional code object forms | The loader accepts Clang's v1 offload package and ELF files with embedded `.llvm.offloading`. Both compiler-generated forms passed translation and load checks. [Package parser](../crates/zlocm-loader/src/offload.rs) |
+
+The ROCm 7.14.1 audit matched all SONAMEs and passed for 18 of 22 library files. HIP, AMD SMI, HSA, MIOpen,
+hipFFTW, hipSOLVER and rocSOLVER passed their export comparisons. The 77 remaining differences comprise 63 RCCL
+device launch stubs and runtime internals, 3 hipBLASLt symbols, 7 hipSPARSELt symbols and 4 rocBLAS symbols
+related to private C++ logging or templates.
+
+GPU checks covered HIP execution contexts, managed globals and batch memory, HSA queues and copies, MIOpen batch
+normalization, hipFFTW's 18 new planners, solver calls and sparse matrix operations. The HIP chunk profiler
+requires per-node GPU timing and metadata that the current tracer does not collect. RCCL's AMD device-side GIN
+and peer-memory APIs report unavailable features. rocSPARSE's descriptor-based incomplete Cholesky, LU and
+LDLT factorizations support sorted, square, in-place CSR with 32-bit indices and one batch.
 
 ## Tools and distribution
 
@@ -63,10 +74,13 @@ Results for all 29 follow-ups on a host with one RTX A6000. [Test commands](DEVE
 
 ## Verification
 
-The workspace run passed 2,845 tests, including the ABI export and Compute Sanitizer suites. Its sole failure
-was `torch_rocblas`, whose assertion depended on the tuner selecting a rocBLAS solution. The corrected test
-passed in isolation, bringing the application total to 35 of 35. Formatting and Clippy checks passed on the
-updated tree. [Reproduce the checks](DEVELOPMENT.md#tests)
+Before the ROCm 7.14.1 changes, the workspace run passed 2,845 tests, including the ABI export and Compute
+Sanitizer suites. The `torch_rocblas` assertion depended on the tuner selecting a rocBLAS solution. The corrected
+test passed in isolation, bringing the application total to 35 of 35. [Reproduce the checks](DEVELOPMENT.md#tests)
+
+The ROCm 7.14.1 changes passed format, Clippy, export, and host install and restore checks. Targeted
+Compute Sanitizer checks reported zero errors for HIP execution contexts and managed globals, HSA
+queues and copies, MIOpen batch normalization, rocSOLVER solves and GEMM, and rocSPARSE factorizations.
 
 PyTorch OpInfo passed 2,276 checks and skipped 289. The updated rocBLAS test checks all six TunableOp outputs
 against CPU results and confirms that PyTorch profiled a rocBLAS candidate. [TunableOp candidate loop](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/cuda/tunable/TunableOp.h#L248)

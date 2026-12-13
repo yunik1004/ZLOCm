@@ -89,7 +89,7 @@ pub fn run(args: &[&str]) {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("{}: {e}", out.display())));
 
     // The libraries whose export lists are generated (all but librccl's), and their files in /opt/rocm/lib.
-    let libs: Vec<_> = LIBS.iter().filter(|l| l.kind != Kind::Rccl).collect();
+    let libs: Vec<_> = LIBS.iter().filter(|l| l.kind != Kind::Rccl && l.build_target() == l.stem()).collect();
     let file = |l: &zlocm_libs::Lib| format!("{}.so", l.stem());
     let apis: String = APIS.iter().map(|(a, h, o)| format!("{a} {h} {o}\n")).collect();
     let mount = |host: &Path, guest: &str| format!("{}:{guest}", host.display());

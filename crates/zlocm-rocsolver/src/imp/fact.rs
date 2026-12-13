@@ -181,6 +181,46 @@ pub fn getrs<T: Elem>(
     st(lu_solve(&mut run, tr.unwrap_or(78), n, nrhs, a, lda, ipiv, b, ldb, batch))
 }
 
+/// Solves with the LU factors from GETRF_NPVT, applying only the two triangular solves.
+pub(crate) fn getrs_npvt<T: Elem>(
+    handle: rocblas_handle,
+    op: u32,
+    n: i64,
+    nrhs: i64,
+    a: Buf<T>,
+    lda: i64,
+    b: Buf<T>,
+    ldb: i64,
+    batch: i64,
+) -> Status {
+    let trans = trans::<T>(op);
+    let empty = n == 0 || nrhs == 0 || batch == 0;
+    crate::ck!(
+        handle,
+        trans.is_some(),
+        n >= 0 && nrhs >= 0 && lda >= n.max(1) && ldb >= n.max(1) && batch >= 0 && batch <= (isize::MAX / 24) as i64,
+        (n == 0 || batch == 0 || has(&a)) && (empty || has(&b))
+    );
+    let mut sz = Sizes::default();
+    if n > SMALL && !empty {
+        super::l3::Ex::size(&mut sz, batch, 0);
+    }
+    let mut run = crate::start!(handle, sz.0);
+    if empty {
+        return rocblas_status_success;
+    }
+    let t = trans.unwrap() as u8;
+    if n <= SMALL {
+        return st(lu_solve(&mut run, i32::from(t), n, nrhs, a, lda, Ints::null(), b, ldb, batch));
+    }
+    let mut ex = super::l3::Ex::new(&mut run, batch, 0);
+    let solve = |ex: &mut super::l3::Ex<'_>, upper: bool| {
+        super::l3::trsm(ex, true, upper, t, !upper, n, nrhs, T::mk(1.0, 0.0), a, lda, b, ldb)
+    };
+    let first_upper = t != b'N';
+    st(solve(&mut ex, first_upper).and_then(|()| solve(&mut ex, !first_upper)))
+}
+
 /// gesv and its out-of-place form (B copied to X first, the solution into X).
 fn gesv_<T: Elem>(
     handle: rocblas_handle,

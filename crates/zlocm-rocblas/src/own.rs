@@ -376,3 +376,65 @@ pub unsafe fn rocblas_syrk_ex(
         })
     }
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocblas_herk_ex(
+    handle: rocblas_handle,
+    uplo: rocblas_fill,
+    trans: rocblas_operation,
+    n: rocblas_int,
+    k: rocblas_int,
+    alpha: *const c_void,
+    a: *const c_void,
+    a_type: rocblas_datatype,
+    lda: rocblas_int,
+    beta: *const c_void,
+    c: *mut c_void,
+    c_type: rocblas_datatype,
+    ldc: rocblas_int,
+    compute_type: rocblas_datatype,
+) -> rocblas_status {
+    crate::entry::call("rocblas_herk_ex", Vec::new, || unsafe {
+        Handle::blas(handle, |h| {
+            if !is_uplo(uplo) || !matches!(trans, rocblas_operation_none | rocblas_operation_conjugate_transpose) {
+                return rocblas_status_invalid_value;
+            }
+            let (n, k, lda, ldc) = (i64::from(n), i64::from(k), i64::from(lda), i64::from(ldc));
+            let trans = trans == rocblas_operation_conjugate_transpose;
+            if n < 0 || k < 0 || lda < if trans { k } else { n } || ldc < n {
+                return rocblas_status_invalid_size;
+            }
+            if n == 0 {
+                return rocblas_status_success;
+            }
+            let kernel = match (a_type, c_type, compute_type) {
+                (rocblas_datatype_f32_c, rocblas_datatype_f32_c, rocblas_datatype_f64_c) => "herk_ex_c",
+                (rocblas_datatype_f32_c, rocblas_datatype_f64_c, rocblas_datatype_f64_c) => "herk_ex_z",
+                _ => return rocblas_status_not_implemented,
+            };
+            if beta.is_null() || (k != 0 && alpha.is_null()) {
+                return rocblas_status_invalid_pointer;
+            }
+            if h.pointer_mode == 0 {
+                let multiply = k != 0 && *alpha.cast::<f64>() != 0.0;
+                if !multiply && *beta.cast::<f64>() == 1.0 {
+                    return rocblas_status_success;
+                }
+                if c.is_null() || (multiply && a.is_null()) {
+                    return rocblas_status_invalid_pointer;
+                }
+            } else if c.is_null() || (k != 0 && a.is_null()) {
+                return rocblas_status_invalid_pointer;
+            }
+            let ((ad, ah), (bd, bh)) = (kernels::scalar(h, alpha, 8), kernels::scalar(h, beta, 8));
+            let upper = i32::from(uplo == rocblas_fill_upper);
+            let trans = i32::from(trans);
+            kernels::launch(
+                h,
+                kernel,
+                kernels::linear(n * n),
+                &args![upper, trans, n, k, ad, ah, a, lda, bd, bh, c, ldc],
+            )
+        })
+    })
+}

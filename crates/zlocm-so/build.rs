@@ -1,12 +1,10 @@
 //! Links each binary target as a shared library: for each library of zlocm_libs::LIBS, `-shared` with the real
 //! library's soname and a version script exporting exactly its export list (with the real library's symbol versions
 //! when the list has them; libamdhip64's in version order), and libstdc++ when its code uses it. libhipsparse has a
-//! RUNPATH of `$ORIGIN`, where it loads librocsparse from when the process has none. librccl also needs
-//! librocm_smi64.so, found beside it ($ORIGIN, the directory of the link or mount it is loaded by) or on the
-//! loader's path, as RCCL does: libtorch_hip calls rsmi_init and has it only through RCCL; a stub of that name,
-//! built here, is linked against for the entry and never shipped. `OUT_DIR/libnvptxcompiler.so` is the CUDA toolkit's
-//! nvPTXCompiler static library made shared (none when the toolkit has none; `zlocm_cli::build` places it in
-//! target/zlocm).
+//! RUNPATH of `$ORIGIN`, where it loads librocsparse from when the process has none. librccl needs
+//! librocm_smi64.so.1 so libtorch_hip can resolve rsmi_init through RCCL. An unshipped stub records the versioned
+//! SONAME. The search path covers a library beside RCCL and the ROCm Python SDK's separate core package.
+//! `OUT_DIR/libnvptxcompiler.so` is the CUDA toolkit's nvPTXCompiler static library made shared, when available.
 
 use std::path::Path;
 use std::process::Command;
@@ -18,16 +16,16 @@ fn main() {
     for lib in zlocm_libs::LIBS {
         let list = root.join(lib.exports_path());
         println!("cargo:rerun-if-changed={}", list.display());
-        let map = out.join(format!("{}.map", lib.stem()));
+        let bin = lib.build_target();
+        let map = out.join(format!("{bin}.map"));
         std::fs::write(&map, lib.version_script()).unwrap();
-        let bin = lib.stem();
         let arg = |a: &str| println!("cargo:rustc-link-arg-bin={bin}={a}");
         arg("-shared");
         arg(&format!("-Wl,-soname,{}", lib.soname));
         arg(&format!("-Wl,--version-script={}", map.display()));
         // Every export asked for, so that the linker takes it from the archive that defines it even when nothing
         // else refers to it (native static libraries' functions, such as zlocm-rocblas's C ones).
-        let externs = out.join(format!("{}.externs.ld", lib.stem()));
+        let externs = out.join(format!("{bin}.externs.ld"));
         let names: Vec<String> = lib.exports().into_iter().map(|(n, _)| n).collect();
         std::fs::write(&externs, format!("EXTERN({})\n", names.join(" "))).unwrap();
         arg(&externs.display().to_string());
@@ -45,20 +43,21 @@ fn main() {
             std::fs::create_dir_all(&stub).unwrap();
             let src = stub.join("stub.c");
             std::fs::write(&src, "void zlocm_rocm_smi_stub(void) {}\n").unwrap();
+            let library = stub.join("librocm_smi64.so.1");
             let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
             let status = Command::new(&cc)
                 .args(["-shared", "-o"])
-                .arg(stub.join("librocm_smi64.so"))
-                .arg("-Wl,-soname,librocm_smi64.so")
+                .arg(&library)
+                .arg("-Wl,-soname,librocm_smi64.so.1")
                 .arg(&src)
                 .status()
                 .unwrap_or_else(|e| panic!("{cc}: {e}"));
-            assert!(status.success(), "building the librocm_smi64.so stub failed");
-            arg("-Wl,-rpath,$ORIGIN");
-            arg("-Wl,--no-as-needed");
-            arg(&format!("-L{}", stub.display()));
-            arg("-lrocm_smi64");
-            arg("-Wl,--as-needed");
+            assert!(status.success(), "building the librocm_smi64.so.1 stub failed");
+            // The split ROCm SDK wheels put RCCL in the libraries package and ROCm SMI in the core package.
+            arg("-Wl,-rpath,$ORIGIN:$ORIGIN/../../_rocm_sdk_core/lib");
+            arg("-Wl,--push-state,--no-as-needed");
+            arg(&library.display().to_string());
+            arg("-Wl,--pop-state");
         }
     }
     println!("cargo:rerun-if-env-changed=CUDA_HOME");

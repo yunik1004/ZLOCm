@@ -1253,3 +1253,323 @@ fn csritilu0_verbose_reports_each_iteration() {
 fn resid_or_val(alg: u32, corr: &[f64], resid: &[f64], i: usize) -> f64 {
     if alg == ITL_INPLACE || alg == ITL_ASYNC || resid[i] >= corr[i] { resid[i] } else { corr[i] }
 }
+
+type FactorizationDesc = *mut c_void;
+type CreateFactor = unsafe extern "C" fn(rocsparse_handle, *mut FactorizationDesc, *mut rocsparse_error) -> u32;
+type DestroyFactor = unsafe extern "C" fn(rocsparse_handle, FactorizationDesc, *mut rocsparse_error) -> u32;
+type SetFactor =
+    unsafe extern "C" fn(rocsparse_handle, FactorizationDesc, u32, *const c_void, usize, *mut rocsparse_error) -> u32;
+type GetFactor =
+    unsafe extern "C" fn(rocsparse_handle, FactorizationDesc, u32, *mut c_void, usize, *mut rocsparse_error) -> u32;
+type SizeFactor = unsafe extern "C" fn(
+    rocsparse_handle,
+    FactorizationDesc,
+    rocsparse_const_spmat_descr,
+    rocsparse_const_spmat_descr,
+    u32,
+    *mut usize,
+    *mut rocsparse_error,
+) -> u32;
+type RunFactor = unsafe extern "C" fn(
+    rocsparse_handle,
+    FactorizationDesc,
+    rocsparse_const_spmat_descr,
+    rocsparse_spmat_descr,
+    u32,
+    usize,
+    *mut c_void,
+    *mut rocsparse_error,
+) -> u32;
+
+struct FactorizationApi {
+    create: CreateFactor,
+    destroy: DestroyFactor,
+    set: SetFactor,
+    get: GetFactor,
+    size: SizeFactor,
+    run: RunFactor,
+}
+
+macro_rules! factorization_api {
+    ($api:ident, $create:ident, $destroy:ident, $set:ident, $get:ident, $size:ident, $run:ident) => {
+        unsafe extern "C" {
+            fn $create(h: rocsparse_handle, descr: *mut FactorizationDesc, error: *mut rocsparse_error) -> u32;
+            fn $destroy(h: rocsparse_handle, descr: FactorizationDesc, error: *mut rocsparse_error) -> u32;
+            fn $set(
+                h: rocsparse_handle,
+                descr: FactorizationDesc,
+                property: u32,
+                input: *const c_void,
+                bytes: usize,
+                error: *mut rocsparse_error,
+            ) -> u32;
+            fn $get(
+                h: rocsparse_handle,
+                descr: FactorizationDesc,
+                property: u32,
+                output: *mut c_void,
+                bytes: usize,
+                error: *mut rocsparse_error,
+            ) -> u32;
+            fn $size(
+                h: rocsparse_handle,
+                descr: FactorizationDesc,
+                a: rocsparse_const_spmat_descr,
+                p: rocsparse_const_spmat_descr,
+                stage: u32,
+                bytes: *mut usize,
+                error: *mut rocsparse_error,
+            ) -> u32;
+            fn $run(
+                h: rocsparse_handle,
+                descr: FactorizationDesc,
+                a: rocsparse_const_spmat_descr,
+                p: rocsparse_spmat_descr,
+                stage: u32,
+                bytes: usize,
+                buffer: *mut c_void,
+                error: *mut rocsparse_error,
+            ) -> u32;
+        }
+
+        const $api: FactorizationApi =
+            FactorizationApi { create: $create, destroy: $destroy, set: $set, get: $get, size: $size, run: $run };
+    };
+}
+
+factorization_api!(
+    SPIC0,
+    rocsparse_spic0_descr_create,
+    rocsparse_spic0_descr_destroy,
+    rocsparse_spic0_set_input,
+    rocsparse_spic0_get_output,
+    rocsparse_spic0_buffer_size,
+    rocsparse_spic0
+);
+factorization_api!(
+    SPILU0,
+    rocsparse_spilu0_descr_create,
+    rocsparse_spilu0_descr_destroy,
+    rocsparse_spilu0_set_input,
+    rocsparse_spilu0_get_output,
+    rocsparse_spilu0_buffer_size,
+    rocsparse_spilu0
+);
+factorization_api!(
+    SPILDLT0,
+    rocsparse_spildlt0_descr_create,
+    rocsparse_spildlt0_descr_destroy,
+    rocsparse_spildlt0_set_input,
+    rocsparse_spildlt0_get_output,
+    rocsparse_spildlt0_buffer_size,
+    rocsparse_spildlt0
+);
+
+fn descriptor_factorization<T: V>() {
+    use rocsparse_datatype_::*;
+    let Some(h) = setup() else { return };
+    let datatype = match T::C {
+        's' => rocsparse_datatype_f32_r,
+        'd' => rocsparse_datatype_f64_r,
+        'c' => rocsparse_datatype_f32_c,
+        _ => rocsparse_datatype_f64_c,
+    };
+    let dense = [4.0, 2.0, 0.0, 2.0, 5.0, 1.0, 0.0, 1.0, 3.0].map(|x| T::new(x, 0.0));
+    let a = csr_of(&dense, 3, |i, j| dense[i * 3 + j] != T::zero());
+    let (row, col) = a.based(1);
+    let (row, col) = (dev(&row), dev(&col));
+    for (api, expected) in [(&SPIC0, ic0_ref(&a)), (&SPILU0, ilu0_ref(&a))] {
+        let values = dev(&a.val);
+        let mut matrix = null_mut();
+        ok!(rocsparse_create_csr_descr(
+            &mut matrix,
+            3,
+            3,
+            a.nnz() as i64,
+            row.cast(),
+            col.cast(),
+            values.cast(),
+            2,
+            2,
+            1,
+            datatype
+        ));
+        let mut descriptor = null_mut();
+        ok!((api.create)(h, &mut descriptor, null_mut()));
+        for (property, value) in [(0, 0), (1, REUSE), (2, datatype)] {
+            ok!((api.set)(h, descriptor, property, (&raw const value).cast(), 4, null_mut()));
+        }
+        let (mut analysis, mut compute) = (0, 0);
+        ok!((api.size)(h, descriptor, matrix, matrix, 0, &mut analysis, null_mut()));
+        ok!((api.size)(h, descriptor, matrix, matrix, 1, &mut compute, null_mut()));
+        let scratch = buffer(analysis.max(compute));
+        let run = |stage, size| unsafe { (api.run)(h, descriptor, matrix, matrix, stage, size, scratch, null_mut()) };
+        assert_eq!(run(1, compute), rocsparse_status_invalid_value);
+        ok!(run(0, analysis));
+        assert_eq!(run(0, analysis), rocsparse_status_invalid_value);
+        ok!(run(1, compute));
+        let mut kind = u32::MAX;
+        ok!((api.get)(h, descriptor, 0, (&raw mut kind).cast(), 4, null_mut()));
+        assert_eq!(kind, 0);
+        ok!(rocsparse_set_pointer_mode(h, DEVICE));
+        let position = dev(&[99i64]);
+        ok!((api.get)(h, descriptor, 1, position.cast(), 8, null_mut()));
+        assert_eq!(get(position, 1), [-1i64]);
+        ok!(rocsparse_set_pointer_mode(h, HOST));
+        ok!((api.destroy)(h, descriptor, null_mut()));
+        ok!(rocsparse_destroy_spmat_descr(matrix));
+        close(&get(values, a.nnz()), &expected, "descriptor factorization");
+        free(&[scratch]);
+    }
+    free(&[row.cast(), col.cast()]);
+    ok!(rocsparse_destroy_handle(h));
+}
+
+#[test]
+fn rocm714_descriptor_factorizations_match_cpu_and_enforce_stage_order() {
+    each_type!(descriptor_factorization);
+}
+
+#[test]
+fn rocm714_descriptor_factorization_reports_symbolic_and_numeric_pivots() {
+    let Some(h) = setup() else { return };
+    let values = dev(&[0.0f64, 4.0]);
+    let row = dev(&[0i32, 1, 1, 2]);
+    let col = dev(&[0i32, 2]);
+    let datatype = rocsparse_datatype_::rocsparse_datatype_f64_r;
+    let make_matrix = || {
+        let mut matrix = null_mut();
+        ok!(rocsparse_create_csr_descr(&mut matrix, 3, 3, 2, row.cast(), col.cast(), values.cast(), 2, 2, 0, datatype));
+        matrix
+    };
+    let (matrix, distinct) = (make_matrix(), make_matrix());
+    let mut descriptor = null_mut();
+    let api = &SPILU0;
+    ok!((api.create)(h, &mut descriptor, null_mut()));
+    for (property, value) in [(0, 0), (1, FORCE), (2, datatype)] {
+        ok!((api.set)(h, descriptor, property, (&raw const value).cast(), 4, null_mut()));
+    }
+    let mut bytes = 0;
+    assert_eq!(
+        unsafe { (api.size)(h, descriptor, matrix, distinct, 0, &mut bytes, null_mut()) },
+        rocsparse_status_not_implemented
+    );
+    ok!((api.size)(h, descriptor, matrix, matrix, 0, &mut bytes, null_mut()));
+    let scratch = buffer(bytes);
+    ok!((api.run)(h, descriptor, matrix, matrix, 0, bytes, scratch, null_mut()));
+    let result = || {
+        let (mut kind, mut index) = (0u32, -1i64);
+        ok!((api.get)(h, descriptor, 0, (&raw mut kind).cast(), 4, null_mut()));
+        ok!((api.get)(h, descriptor, 1, (&raw mut index).cast(), 8, null_mut()));
+        (kind, index)
+    };
+    assert_eq!(result(), (1, 1));
+    ok!((api.run)(h, descriptor, matrix, matrix, 1, bytes, scratch, null_mut()));
+    assert_eq!(result(), (2, 0));
+    let finite = dev(&[2.0f64, 4.0]);
+    ok!(rocsparse_spmat_set_values(matrix, finite.cast()));
+    ok!((api.run)(h, descriptor, matrix, matrix, 1, bytes, scratch, null_mut()));
+    assert_eq!(result(), (1, 1));
+    let (tolerance, boost_value, enable) = (3.0f64, 8.0f64, 1i32);
+    ok!((api.set)(h, descriptor, 6, (&raw const tolerance).cast(), size_of::<*const c_void>(), null_mut()));
+    ok!((api.run)(h, descriptor, matrix, matrix, 1, bytes, scratch, null_mut()));
+    assert_eq!(result(), (3, 0));
+    ok!((api.set)(h, descriptor, 4, (&raw const tolerance).cast(), 8, null_mut()));
+    ok!((api.set)(h, descriptor, 5, (&raw const boost_value).cast(), size_of::<*const c_void>(), null_mut()));
+    ok!((api.set)(h, descriptor, 3, (&raw const enable).cast(), 4, null_mut()));
+    ok!((api.run)(h, descriptor, matrix, matrix, 1, bytes, scratch, null_mut()));
+    assert_eq!(result(), (1, 1));
+    assert_eq!(get(finite, 2), [8.0, 4.0]);
+    ok!((api.destroy)(h, descriptor, null_mut()));
+    ok!(rocsparse_destroy_spmat_descr(matrix));
+    ok!(rocsparse_destroy_spmat_descr(distinct));
+    free(&[values.cast(), row.cast(), col.cast(), scratch]);
+    ok!(rocsparse_destroy_handle(h));
+}
+
+fn descriptor_ldlt<T: V>() {
+    use rocsparse_datatype_::*;
+    let Some(h) = setup() else { return };
+    let datatype = match T::C {
+        's' => rocsparse_datatype_f32_r,
+        'd' => rocsparse_datatype_f64_r,
+        'c' => rocsparse_datatype_f32_c,
+        _ => rocsparse_datatype_f64_c,
+    };
+    let lower = [
+        T::one(),
+        T::zero(),
+        T::zero(),
+        T::new(0.5, 0.25),
+        T::one(),
+        T::zero(),
+        T::new(-0.25, 0.5),
+        T::new(0.75, -0.25),
+        T::one(),
+    ];
+    let diagonal = [4.0, -2.0, 3.0];
+    let a: Vec<_> = (0..3)
+        .flat_map(|i| {
+            (0..3).map(move |j| {
+                (0..3).fold(T::zero(), |v, k| {
+                    v.add(lower[i * 3 + k].mul(T::new(diagonal[k], 0.0)).mul(lower[j * 3 + k].conj()))
+                })
+            })
+        })
+        .collect();
+    let expected: Vec<_> = (0..3)
+        .flat_map(|i| (0..3).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            if i == j {
+                T::zero()
+            } else if i < j {
+                a[i * 3 + j]
+            } else {
+                lower[i * 3 + j]
+            }
+        })
+        .collect();
+    let values = dev(&a);
+    let row = dev(&[1i32, 4, 7, 10]);
+    let col = dev(&[1i32, 2, 3, 1, 2, 3, 1, 2, 3]);
+    let mut matrix = null_mut();
+    ok!(rocsparse_create_csr_descr(&mut matrix, 3, 3, 9, row.cast(), col.cast(), values.cast(), 2, 2, 1, datatype));
+    let mut descriptor = null_mut();
+    let api = &SPILDLT0;
+    ok!((api.create)(h, &mut descriptor, null_mut()));
+    for (property, value) in [(0, 0), (1, FORCE), (2, datatype)] {
+        ok!((api.set)(h, descriptor, property, (&raw const value).cast(), 4, null_mut()));
+    }
+    let (mut analysis, mut compute) = (0usize, 0usize);
+    ok!((api.size)(h, descriptor, matrix, matrix, 0, &mut analysis, null_mut()));
+    ok!((api.size)(h, descriptor, matrix, matrix, 1, &mut compute, null_mut()));
+    let scratch = buffer(analysis.max(compute));
+    ok!((api.run)(h, descriptor, matrix, matrix, 0, analysis, scratch, null_mut()));
+    assert_eq!(
+        unsafe { (api.run)(h, descriptor, matrix, matrix, 1, compute, scratch, null_mut()) },
+        rocsparse_status_invalid_pointer
+    );
+    let double = matches!(T::C, 'd' | 'z');
+    let output = if double { dev(&[0.0f64; 3]).cast::<c_void>() } else { dev(&[0.0f32; 3]).cast::<c_void>() };
+    ok!((api.set)(h, descriptor, 7, (&raw const output).cast(), size_of::<*mut c_void>(), null_mut()));
+    ok!((api.run)(h, descriptor, matrix, matrix, 1, compute, scratch, null_mut()));
+    let got = if double {
+        get(output.cast::<f64>(), 3)
+    } else {
+        get(output.cast::<f32>(), 3).into_iter().map(f64::from).collect()
+    };
+    assert_eq!(got, diagonal);
+    let mut kind = u32::MAX;
+    ok!((api.get)(h, descriptor, 0, (&raw mut kind).cast(), 4, null_mut()));
+    assert_eq!(kind, 0);
+    ok!((api.destroy)(h, descriptor, null_mut()));
+    ok!(rocsparse_destroy_spmat_descr(matrix));
+    close(&get(values, 9), &expected, "descriptor ILDLT0");
+    free(&[row.cast(), col.cast(), scratch]);
+    ok!(rocsparse_destroy_handle(h));
+}
+
+#[test]
+fn rocm714_descriptor_ildlt0_writes_real_diagonal_and_hermitian_lower_factor() {
+    each_type!(descriptor_ldlt);
+}

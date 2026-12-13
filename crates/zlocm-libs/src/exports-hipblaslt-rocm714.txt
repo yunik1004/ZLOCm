@@ -1,0 +1,6 @@
+# Additional hipBLASLt exports from ROCm 7.14.1.
+_ZN13hipblaslt_ext14GemmPreference28setStreamKTileSchedulingModeE36hipblasLtStreamKTileSchedulingMode_t
+_ZNK13hipblaslt_ext14GemmPreference28getStreamKTileSchedulingModeEv
+hipblasLtCheckNumericsDrain
+hipblasLtGetSmCountTarget
+hipblasLtSetSmCountTarget

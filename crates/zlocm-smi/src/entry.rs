@@ -27,6 +27,12 @@ impl zlocm_entry::Ret<AmdSmi> for () {
     fn unimplemented() -> Self {}
 }
 
+impl zlocm_entry::Ret<AmdSmi> for *const std::ffi::c_char {
+    fn unimplemented() -> Self {
+        c"UNKNOWN".as_ptr()
+    }
+}
+
 impl zlocm_entry::Ret<Rsmi> for rsmi_status_t::Type {
     fn unimplemented() -> Self {
         rsmi_status_t::RSMI_STATUS_NOT_YET_IMPLEMENTED

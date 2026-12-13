@@ -7,8 +7,9 @@ The reference stack uses ROCm 7.2.4 and PyTorch 2.11. [Reproduce the checks](DEV
 
 | Milestone | Verified result |
 |---|---|
-| HIP ABI | `libamdhip64.so.7` exposes 523 HIP symbols with ROCm 7.2.4's versions. [Symbol policy](ARCHITECTURE.md#symbols-and-versions) |
+| HIP ABI | `libamdhip64.so.7` covers the 523 pinned HIP exports and the 41 additions in the ROCm 7.14.1 audit. [Symbol policy](ARCHITECTURE.md#symbols-and-versions) |
 | PyTorch import | Importing PyTorch registers 1,718 fat binaries and 135,573 kernels. `torch.cuda.is_available()` finds the CUDA device, and tensors copy to and from it. |
+| ROCm 7.14.1 | PyTorch 2.15.0 passed import, GPU tensor operations and single-rank collectives on the A6000. [Compatibility results](WORK_ITEMS.md#compatibility) |
 | `gfx950` translation | ZLOCm translates all 57,627 gfx950 kernels in libtorch_hip. PyTorch tests exercise elementwise operations, reductions, sort, scan, softmax, layer norm and indexing through `hipLaunchKernel`. |
 | Dense linear algebra | cuBLASLt runs fp32, fp16 and bf16 `mm`, `addmm`, `linear` and `bmm`. cuBLAS handles float64 and complex products, `mv`, `dot`, and triangular and LU solves. |
 | `torch.distributed` | RCCL uses NCCL for all-reduce, broadcast, all-gather, reduce-scatter, all-to-all and its variable-count form, and send and receive. The reference test uses one rank on one GPU. |
@@ -97,8 +98,8 @@ kernels or both.
   captured on another host, pass its bytes to `amdsmi_get_afids_from_cper`.
 - HIP reports 256 WGPs for the MI455X profile. It uses fallback values of 1 for the XCC count and 0 for the PCI
   device ID.
-- The ROCm 7.14.1 and PyTorch 2.15.0 trial failed at import after library replacement while resolving
-  `librocm_smi64.so`. The ABI audit also found missing HIP and RCCL exports. [Version results](WORK_ITEMS.md#compatibility)
+- Some RCCL device-side APIs require the AMD runtime. The HIP chunk profiler returns `hipErrorNotSupported`.
+  [Version results](WORK_ITEMS.md#compatibility)
 - Hardware comparisons are pending for gfx1250 WMMA, transposing reads (4, 6, 8 and 16 bits in LDS and global
   memory), and MI355X FP8 conversions and sparse-MFMA index bits. The gfx1250 dense WMMA layout assigns blocks of
   128 bits from K to alternating lane halves, with 32 elements per block for 6-bit types. Scale blocks follow K.

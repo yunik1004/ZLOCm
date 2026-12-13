@@ -45,11 +45,12 @@ backend dependencies or pass a running process's PID to see which ROCm and NVIDI
 
 - HIP reports the NVIDIA device with `gfx950` kernel properties by default. Set `ZLOCM_ARCH=gfx950` for the
   AMD wave64 profile or `ZLOCM_ARCH=gfx1250` for the AMD wave32 profile. [Architecture profiles](docs/ARCHITECTURE.md#architecture-profiles)
-- The reference run on an RTX A6000 passed 35 application tests, including PyTorch, Triton, `torch.compile`,
+- The ROCm 7.2.4 reference run on an RTX A6000 passed 35 application tests, including PyTorch, Triton, `torch.compile`,
   single-rank `torch.distributed`, aiter and SGLang. The instruction tests cover every encoded form on both
   supported source architectures. [Test inventory](tests/README.md) · [Verification results](docs/WORK_ITEMS.md#verification)
-- Host tests cover PyTorch wheels for ROCm 7.0, 7.1 and 7.2. In the ROCm 7.14.1 trial with PyTorch 2.15.0, import
-  failed after library replacement. [Compatibility results](docs/WORK_ITEMS.md#compatibility)
+- Host tests cover PyTorch wheels for ROCm 7.0, 7.1 and 7.2. PyTorch 2.15.0 with ROCm 7.14.1 passed import, basic
+  GPU tensor and matrix operations, and single-rank RCCL collectives after library replacement.
+  [Compatibility results](docs/WORK_ITEMS.md#compatibility)
 
 ## Contributing
 

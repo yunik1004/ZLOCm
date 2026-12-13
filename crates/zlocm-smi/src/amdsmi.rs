@@ -24,6 +24,9 @@ type H = amdsmi_processor_handle;
 
 library_entry!(crate::entry::AmdSmi);
 
+mod compat;
+pub use compat::*;
+
 /// A processor: its type and index (the GPU's ROCm SMI index, a CPU's socket or core).
 struct Proc {
     kind: processor_type_t,

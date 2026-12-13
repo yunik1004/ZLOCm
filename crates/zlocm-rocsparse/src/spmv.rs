@@ -6,10 +6,12 @@
 
 use crate::core::*;
 use crate::descr::*;
-use crate::generic::{Sc, valid_dt, valid_op};
+use crate::entry::Out;
+use crate::generic::{Sc, dsize, valid_dt, valid_op};
 use std::any::Any;
 use std::ffi::c_void;
 use std::rc::Rc;
+use zlocm_kernels::args;
 use zlocm_rocsparse_sys::rocsparse_format_::*;
 use zlocm_rocsparse_sys::rocsparse_spmv_alg_::*;
 use zlocm_rocsparse_sys::*;
@@ -138,6 +140,7 @@ unsafe fn spmv(
     ptr!(beta);
     // SAFETY: as above.
     let y = unsafe { DnVec::get(y) }?;
+    ensure!(x.batch_count == 1 && y.batch_count == 1, NOT_IMPLEMENTED);
     ensure!(valid_dt(compute_type), INVALID_VALUE);
     ensure!(valid_alg(alg), INVALID_VALUE);
     ensure!((rocsparse_spmv_stage_buffer_size..=rocsparse_spmv_stage_compute).contains(&stage), INVALID_VALUE);
@@ -186,11 +189,27 @@ pub struct SpmvDescr {
     scalar: u32,
     compute: u32,
     kept: Kept,
+    extras: Option<Extra>,
+}
+
+struct Extra {
+    gamma: DevMem,
+    vectors: Vec<*const c_void>,
+    size: i64,
+    data_type: rocsparse_datatype,
 }
 
 unsafe fn create_spmv_descr(descr: *mut rocsparse_spmv_descr) -> Result {
     ptr!(descr);
-    let d = SpmvDescr { stage: u32::MAX, alg: u32::MAX, op: u32::MAX, scalar: u32::MAX, compute: u32::MAX, kept: None };
+    let d = SpmvDescr {
+        stage: u32::MAX,
+        alg: u32::MAX,
+        op: u32::MAX,
+        scalar: u32::MAX,
+        compute: u32::MAX,
+        kept: None,
+        extras: None,
+    };
     // SAFETY: checked above.
     unsafe { descr.write(boxed(d)) };
     Ok(())
@@ -200,6 +219,79 @@ unsafe fn destroy_spmv_descr(descr: rocsparse_spmv_descr) -> Result {
     // SAFETY: made by `create_spmv_descr`, the API's contract.
     unsafe { unbox::<SpmvDescr, _>(descr) };
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_spmv_set_extra(
+    handle: rocsparse_handle,
+    descr: rocsparse_spmv_descr,
+    count: i64,
+    gamma: rocsparse_const_dnvec_descr,
+    vectors: *const rocsparse_const_dnvec_descr,
+    _error: *mut rocsparse_error,
+) -> rocsparse_status {
+    crate::entry::call("rocsparse_spmv_set_extra", || {
+        let set = || -> Result {
+            use rocsparse_datatype_::*;
+            let h = unsafe { Handle::get(handle) }?;
+            let d = unsafe { obj::<SpmvDescr, _>(descr, INVALID_POINTER) }?;
+            ensure!(count > 0, INVALID_VALUE);
+            let gamma = unsafe { DnVec::get(gamma) }?;
+            ptr!(vectors);
+            ensure!(valid_dt(d.scalar) && valid_dt(d.compute) && gamma.data_type == d.scalar, INVALID_VALUE);
+            ensure!(gamma.size == count, INVALID_SIZE);
+            ensure!(gamma.batch_count == 1, NOT_IMPLEMENTED);
+            let count = usize::try_from(count).map_err(|_| INVALID_SIZE)?;
+            ensure!(count <= isize::MAX as usize / size_of::<rocsparse_const_dnvec_descr>(), INVALID_SIZE);
+            let vectors = unsafe { std::slice::from_raw_parts(vectors, count) };
+            let size = unsafe { DnVec::get(vectors[0]) }?.size;
+            let mut values = Vec::new();
+            values.try_reserve_exact(count).map_err(|_| MEMORY_ERROR)?;
+            for &vector in vectors {
+                let vector = unsafe { DnVec::get(vector) }?;
+                ensure!(vector.data_type == d.compute, INVALID_VALUE);
+                ensure!(vector.size == size, INVALID_SIZE);
+                ensure!(vector.batch_count == 1, NOT_IMPLEMENTED);
+                values.push(vector.values.cast_const());
+            }
+            ensure!(d.scalar == d.compute, NOT_IMPLEMENTED);
+            ensure!(
+                matches!(
+                    d.compute,
+                    rocsparse_datatype_f32_r
+                        | rocsparse_datatype_f64_r
+                        | rocsparse_datatype_f32_c
+                        | rocsparse_datatype_f64_c
+                        | rocsparse_datatype_i32_r
+                ),
+                NOT_IMPLEMENTED
+            );
+            let bytes = count.checked_mul(dsize(d.compute)?).ok_or(INVALID_SIZE)?;
+            let scalar_copy = DevMem::persistent(bytes)?;
+            copy(h.stream, scalar_copy.as_ptr(), gamma.values, bytes)?;
+            sync(h.stream)?;
+            d.extras = Some(Extra { gamma: scalar_copy, vectors: values, size, data_type: d.compute });
+            Ok(())
+        };
+        set().out()
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_spmv_clear_extra(
+    handle: rocsparse_handle,
+    descr: rocsparse_spmv_descr,
+    _error: *mut rocsparse_error,
+) -> rocsparse_status {
+    crate::entry::call("rocsparse_spmv_clear_extra", || {
+        let clear = || -> Result {
+            unsafe { Handle::get(handle) }?;
+            let d = unsafe { obj::<SpmvDescr, _>(descr, INVALID_POINTER) }?;
+            d.extras = None;
+            Ok(())
+        };
+        clear().out()
+    })
 }
 
 /// `rocsparse_spmv_set_input`. `rocsparse_spmv_input_nnz_use_starting_block_ids` is checked and dropped: rocSPARSE
@@ -269,9 +361,10 @@ unsafe fn v2_spmv_buffer_size(
     // SAFETY: as above.
     unsafe { SpMat::get(mat) }?;
     // SAFETY: as above.
-    unsafe { DnVec::get(x) }?;
+    let x = unsafe { DnVec::get(x) }?;
     // SAFETY: as above.
-    unsafe { DnVec::get(y) }?;
+    let y = unsafe { DnVec::get(y) }?;
+    ensure!(x.batch_count == 1 && y.batch_count == 1, NOT_IMPLEMENTED);
     ensure!(stage <= rocsparse_v2_spmv_stage_::rocsparse_v2_spmv_stage_compute, INVALID_VALUE);
     ptr!(buffer_size);
     v2_inputs(d)?;
@@ -308,6 +401,7 @@ unsafe fn v2_spmv(
     ptr!(beta);
     // SAFETY: as above.
     let y = unsafe { DnVec::get(y) }?;
+    ensure!(x.batch_count == 1 && y.batch_count == 1, NOT_IMPLEMENTED);
     ensure!(stage <= rocsparse_v2_spmv_stage_compute, INVALID_VALUE);
     ensure!(!(buffer_size == 0 && !buffer.is_null()), INVALID_SIZE);
     ensure!(!(buffer.is_null() && buffer_size > 0), INVALID_POINTER);
@@ -318,6 +412,16 @@ unsafe fn v2_spmv(
         _ => ensure!(d.stage != u32::MAX, INVALID_VALUE),
     }
     check_spmv_alg(a.format, d.alg)?;
+    if let Some(extra) = &d.extras
+        && stage == rocsparse_v2_spmv_stage_compute
+    {
+        ensure!(a.format == rocsparse_format_csr, NOT_IMPLEMENTED);
+        ensure!(extra.data_type == d.compute && extra.data_type == y.data_type, INVALID_VALUE);
+        ensure!(extra.size == y.size, INVALID_SIZE);
+        let bytes = (extra.size as usize).checked_mul(dsize(d.compute)?).ok_or(INVALID_SIZE)?;
+        // The extra terms run after SpMV. Preserve the input vector's values by refusing overlap with y.
+        ensure!(extra.vectors.iter().all(|z| z.addr().abs_diff(y.values.addr()) >= bytes), NOT_IMPLEMENTED);
+    }
     let (al, be) = if stage == rocsparse_v2_spmv_stage_compute {
         // Scalars of the scalar data type, converted to the compute type (convert_host_scalars and
         // convert_device_scalars): `Sc` reads them in their own type and the kernels convert.
@@ -346,6 +450,23 @@ unsafe fn v2_spmv(
         }
     } else if csr {
         crate::csrmv::compute(&mv, &d.kept)?;
+        if let Some(extra) = &d.extras
+            && extra.size > 0
+        {
+            let kernel = crate::rsp::kernel("spmv_add_extra", d.compute)?;
+            let bytes = dsize(d.compute)?;
+            for (index, vector) in extra.vectors.iter().copied().enumerate() {
+                let gamma = extra.gamma.as_ptr::<c_void>().wrapping_byte_add(index * bytes);
+                unsafe {
+                    h.launch(
+                        &crate::kernels::spmv,
+                        &kernel,
+                        extra.size as u64,
+                        &args![extra.size, gamma, vector, y.values],
+                    )
+                }?;
+            }
+        }
     } else {
         crate::spmvf::compute(&mv, &d.kept)?;
     }

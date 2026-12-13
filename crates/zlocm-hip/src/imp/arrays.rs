@@ -160,7 +160,7 @@ pub fn hipCreateChannelDesc(x: c_int, y: c_int, z: c_int, w: c_int, f: hipChanne
     hipChannelFormatDesc { x, y, z, w, f }
 }
 
-fn array_3d(
+pub(super) fn array_3d(
     desc: &hipChannelFormatDesc,
     extent: hipExtent,
     flags: c_uint,

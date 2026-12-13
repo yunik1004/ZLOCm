@@ -15,6 +15,83 @@ use std::ptr::null_mut;
 
 type H = Handle;
 
+unsafe extern "C" {
+    fn rocsolver_sgemm_strided_batched(
+        h: H,
+        op_a: u32,
+        op_b: u32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: *const f32,
+        a: *mut f32,
+        inc_a: i32,
+        ld_a: i32,
+        stride_a: i64,
+        b: *mut f32,
+        inc_b: i32,
+        ld_b: i32,
+        stride_b: i64,
+        beta: *const f32,
+        c: *mut f32,
+        inc_c: i32,
+        ld_c: i32,
+        stride_c: i64,
+        batch: i32,
+    ) -> u32;
+}
+
+#[test]
+fn gemm_row_and_batch_strides_use_device_scalars() {
+    let (_g, h) = setup!();
+    let n = 300;
+    let a = Dev::packed(&[1.0, -9.0, 2.0, -9.0, 3.0, -9.0, 4.0, -9.0], 4, 2);
+    let right: Vec<f32> = (1..=2 * n).map(|v| v as f32).collect();
+    let b = Dev::packed(&right, n, 2);
+    let c = Dev::packed(&[1.0, -9.0, 1.0, -9.0].repeat(2 * n), 4 * n, 2);
+    let scalars = Dev::packed(&[2.0, 1.0], 2, 1);
+    use zlocm_rocblas_sys::rocblas_pointer_mode_::rocblas_pointer_mode_device;
+    unsafe {
+        assert_eq!(zlocm_rocblas::rocblas_set_pointer_mode(h.cast(), rocblas_pointer_mode_device), 0);
+        assert_eq!(
+            rocsolver_sgemm_strided_batched(
+                h,
+                111,
+                111,
+                2,
+                n as i32,
+                1,
+                scalars.ptr(),
+                a.ptr(),
+                2,
+                4,
+                4,
+                b.ptr(),
+                1,
+                1,
+                n as i64,
+                scalars.ptr().add(1),
+                c.ptr(),
+                2,
+                4,
+                (4 * n) as i64,
+                2,
+            ),
+            0,
+        );
+    }
+    for batch in 0..2 {
+        let want: Vec<f32> = right[batch * n..][..n]
+            .iter()
+            .flat_map(|&v| {
+                let first = (2 * batch + 1) as f32;
+                [2.0 * first * v + 1.0, -9.0, 2.0 * (first + 1.0) * v + 1.0, -9.0]
+            })
+            .collect();
+        assert_eq!(c.get(batch), want);
+    }
+}
+
 #[test]
 fn handles_streams_and_copies_are_zlocm_rocblas() {
     let (_g, h) = setup!();

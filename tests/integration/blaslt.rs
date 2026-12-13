@@ -499,6 +499,20 @@ unsafe extern "C" {
         algo: *mut hipblasLtMatmulAlgo_t,
         workspace: *mut usize,
     ) -> u32;
+    #[link_name = "_ZN13hipblaslt_ext19isSolutionSupportedEP33_hipblasLtMatmulHeuristicResult_tPvP27hipblasLtMatmulDescOpaque_tPKvP29hipblasLtMatrixLayoutOpaque_tS8_S6_S8_S8_PmPi"]
+    fn is_solution_supported(
+        result: *mut hipblasLtMatmulHeuristicResult_t,
+        h: hipblasLtHandle_t,
+        desc: hipblasLtMatmulDesc_t,
+        alpha: *const c_void,
+        a: hipblasLtMatrixLayout_t,
+        b: hipblasLtMatrixLayout_t,
+        beta: *const c_void,
+        c: hipblasLtMatrixLayout_t,
+        d: hipblasLtMatrixLayout_t,
+        workspace: *mut usize,
+        count: *mut i32,
+    ) -> u32;
 }
 
 /// hipblaslt_ext's `GemmType::HIPBLASLT_GEMM`.
@@ -595,6 +609,7 @@ fn algorithm_indices_round_trip_as_tunable_op_saves_them() {
         .collect();
     assert!(heuristic.iter().all(|i| indices.contains(i)), "{heuristic:?}");
     let mut ran = 0;
+    let mut checked_solution = false;
     for &i in heuristic.iter().take(4).chain(indices.iter().step_by(indices.len() / 16 + 1)) {
         let mut both = [i, -3];
         let begin = both.as_mut_ptr();
@@ -623,6 +638,27 @@ fn algorithm_indices_round_trip_as_tunable_op_saves_them() {
         };
         if s != HIPBLAS_STATUS_SUCCESS || need > ws_size {
             continue;
+        }
+        if !checked_solution && i != 0 {
+            let mut result = out[0];
+            let mut workspace = usize::MAX;
+            let mut supported = 2;
+            ok!(is_solution_supported(
+                &mut result,
+                h,
+                desc,
+                (&raw const alpha).cast(),
+                la,
+                lb,
+                (&raw const beta).cast(),
+                lc,
+                lc,
+                &mut workspace,
+                &mut supported,
+            ));
+            assert_eq!(supported, 3);
+            assert_eq!((workspace, result.workspaceSize), (need, need));
+            checked_solution = true;
         }
         let dc = upload(&vec![0f32; m * n]);
         ok!(hipblasLtMatmul(
@@ -653,6 +689,7 @@ fn algorithm_indices_round_trip_as_tunable_op_saves_them() {
     }
     eprintln!("{} algorithms, {ran} of those tried run the problem", all.len());
     assert!(ran >= heuristic.len().min(4), "the heuristic's algorithms run the problem");
+    assert!(checked_solution, "a nonzero solution index was checked");
     for l in [la, lb, lc] {
         ok!(hipblasLtMatrixLayoutDestroy(l));
     }

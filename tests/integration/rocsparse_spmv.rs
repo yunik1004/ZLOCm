@@ -34,6 +34,105 @@ fn handle() -> Option<(rocsparse_handle, std::sync::RwLockReadGuard<'static, ()>
     Some((setup()?, g))
 }
 
+unsafe extern "C" {
+    fn rocsparse_spmv_set_extra(
+        handle: rocsparse_handle,
+        descr: rocsparse_spmv_descr,
+        count: i64,
+        gamma: rocsparse_const_dnvec_descr,
+        vectors: *const rocsparse_const_dnvec_descr,
+        error: *mut rocsparse_error,
+    ) -> rocsparse_status;
+    fn rocsparse_spmv_clear_extra(
+        handle: rocsparse_handle,
+        descr: rocsparse_spmv_descr,
+        error: *mut rocsparse_error,
+    ) -> rocsparse_status;
+    fn rocsparse_dnvec_set_strided_batch(vector: rocsparse_dnvec_descr, count: i32, stride: i64) -> rocsparse_status;
+    fn rocsparse_dnvec_get_strided_batch(
+        vector: rocsparse_const_dnvec_descr,
+        count: *mut i32,
+        stride: *mut i64,
+    ) -> rocsparse_status;
+}
+
+#[test]
+fn rocm714_spmv_applies_and_clears_extra_vectors() {
+    use rocsparse_spmv_input_::*;
+    use rocsparse_v2_spmv_stage_::*;
+    let Some((h, _gpu)) = handle() else { return };
+    let offsets = cuda::upload(&[0i32, 1, 2]);
+    let indices = cuda::upload(&[0i32, 1]);
+    let values = cuda::upload(&[2.0f32, 3.0]);
+    let x = cuda::upload(&[4.0f32, 5.0]);
+    let y = cuda::upload(&[6.0f32, 8.0]);
+    let y_clear = cuda::upload(&[6.0f32, 8.0]);
+    let gamma = cuda::upload(&[2.0f32, -0.5]);
+    let first = cuda::upload(&[1.0f32, 2.0]);
+    let second = cuda::upload(&[4.0f32, 6.0]);
+    let vector = |data| {
+        let mut vector = null_mut();
+        ok!(rocsparse_create_dnvec_descr(&mut vector, 2, data as _, dt::F32));
+        vector
+    };
+    let (vx, vy, vg, v1, v2) = (vector(x), vector(y), vector(gamma), vector(first), vector(second));
+    let mut mat = null_mut();
+    ok!(rocsparse_create_csr_descr(&mut mat, 2, 2, 2, offsets as _, indices as _, values as _, I32, I32, 0, dt::F32));
+    let mut operation = null_mut();
+    ok!(rocsparse_create_spmv_descr(&mut operation));
+    for (key, value) in [
+        (rocsparse_spmv_input_alg, ROWSPLIT),
+        (rocsparse_spmv_input_operation, NONE),
+        (rocsparse_spmv_input_scalar_datatype, dt::F32),
+        (rocsparse_spmv_input_compute_datatype, dt::F32),
+    ] {
+        ok!(rocsparse_spmv_set_input(h, operation, key, (&raw const value).cast(), 4, null_mut()));
+    }
+    let (mut batch, mut stride) = (0, -1);
+    ok!(rocsparse_dnvec_get_strided_batch(vx, &mut batch, &mut stride));
+    assert_eq!((batch, stride), (1, 0));
+    ok!(rocsparse_dnvec_set_strided_batch(vx, 2, 2));
+    ok!(rocsparse_dnvec_get_strided_batch(vx, &mut batch, &mut stride));
+    assert_eq!((batch, stride), (2, 2));
+    let (alpha, beta) = (1.0f32, 0.5f32);
+    let run = |stage| unsafe {
+        rocsparse_v2_spmv(
+            h,
+            operation,
+            (&raw const alpha).cast(),
+            mat,
+            vx,
+            (&raw const beta).cast(),
+            vy,
+            stage,
+            0,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    assert_eq!(run(rocsparse_v2_spmv_stage_analysis), rocsparse_status_not_implemented);
+    ok!(rocsparse_dnvec_set_strided_batch(vx, 1, 0));
+    ok!(rocsparse_spmv_set_extra(h, operation, 2, vg, [v1.cast_const(), v2.cast_const()].as_ptr(), null_mut()));
+    let d = driver().unwrap();
+    assert_eq!(unsafe { (d.cuMemsetD8_v2)(gamma, 0, 2 * size_of::<f32>()) }, CUDA_SUCCESS);
+    ok!(run(rocsparse_v2_spmv_stage_analysis));
+    ok!(run(rocsparse_v2_spmv_stage_compute));
+    assert_eq!(cuda::download::<f32>(y, 2), [11.0, 20.0]);
+    ok!(rocsparse_spmv_clear_extra(h, operation, null_mut()));
+    ok!(rocsparse_dnvec_set_values(vy, y_clear as _));
+    ok!(run(rocsparse_v2_spmv_stage_compute));
+    assert_eq!(cuda::download::<f32>(y_clear, 2), [11.0, 19.0]);
+    for view in [vx, vy, vg, v1, v2] {
+        ok!(rocsparse_destroy_dnvec_descr(view));
+    }
+    ok!(rocsparse_destroy_spmv_descr(operation));
+    ok!(rocsparse_destroy_spmat_descr(mat));
+    ok!(rocsparse_destroy_handle(h));
+    for data in [offsets, indices, values, x, gamma, first, second] {
+        cuda::free(data);
+    }
+}
+
 /// gfx950's compute units, which rocSPARSE's launch heuristics read.
 const CUS: i64 = 256;
 

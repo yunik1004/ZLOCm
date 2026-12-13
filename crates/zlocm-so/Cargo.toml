@@ -71,6 +71,10 @@ bench = false
 [[bin]]
 name = "libhipfftw"
 path = "src/bin/libhipfftw.rs"
+
+[[bin]]
+name = "libhipfftw_versioned"
+path = "src/bin/libhipfftw_versioned.rs"
 test = false
 bench = false
 

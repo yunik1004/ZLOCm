@@ -1,6 +1,80 @@
 // Small kernels the routines compose with NVIDIA's: integer array conversion, identity and copies of matrices.
 #include "lapack.cuh"
 
+// Matrix norms. Each lane sums complete rows or columns for the operator norms.
+template <class R> __device__ R max_with_nan(R x, R y) {
+    return x >= y || isnan(x) ? x : y;
+}
+
+template <class T> __device__ void lange(unsigned norm, i64 m, i64 n, Buf A, i64 lda, Buf out) {
+    using R = typename tr<T>::R;
+    const T *a = ptr<T>(A, 0);
+    R value = 0;
+    if (norm == 301) {
+        for (i64 col = TID; col < n; col += NT) {
+            R sum = 0;
+            for (i64 row = 0; row < m; ++row) sum += aabs(a[row + col * lda]);
+            value = max_with_nan(value, sum);
+        }
+    } else if (norm == 303) {
+        for (i64 row = TID; row < m; row += NT) {
+            R sum = 0;
+            for (i64 col = 0; col < n; ++col) sum += aabs(a[row + col * lda]);
+            value = max_with_nan(value, sum);
+        }
+    } else if (norm == 302) {
+        for (i64 i = TID; i < m * n; i += NT) value += norm2(a[i % m + (i / m) * lda]);
+        const R sum = b_sum(value);
+        if (TID == 0) *ptr<R>(out, 0) = sqrt(sum);
+        return;
+    } else {
+        for (i64 i = TID; i < m * n; i += NT) value = max_with_nan(value, aabs(a[i % m + (i / m) * lda]));
+    }
+    __shared__ R maxima[NT];
+    maxima[TID] = value;
+    __syncthreads();
+    for (int stride = NT / 2; stride > 0; stride /= 2) {
+        if (TID < stride) maxima[TID] = max_with_nan(maxima[TID], maxima[TID + stride]);
+        __syncthreads();
+    }
+    if (TID == 0) *ptr<R>(out, 0) = maxima[0];
+}
+
+INST(lange, (unsigned norm, i64 m, i64 n, Buf A, i64 lda, Buf out), (norm, m, n, A, lda, out))
+
+// rocSOLVER's GEMM test entry points allow independent row and column strides.
+template <class T> __device__ void gemm_strided_rows(i64 m, i64 n, i64 k, Buf A, i64 ar, i64 ac, int ta,
+                                                     Buf B, i64 br, i64 bc, int tb, Buf C, i64 cr, i64 cc,
+                                                     const T* ap, const T* bp, T alpha, T beta, i64 batch) {
+    if (ap) {
+        alpha = *ap;
+        beta = *bp;
+    }
+    for (i64 bj = blockIdx.z; bj < batch; bj += gridDim.z) {
+        const T* a = ptr<T>(A, bj);
+        const T* b = ptr<T>(B, bj);
+        T* c = ptr<T>(C, bj);
+        for (i64 e = (i64)blockIdx.x * NT + TID; e < m * n; e += (i64)gridDim.x * NT) {
+            i64 i = e % m, j = e / m;
+            T value = zero<T>();
+            if (alpha != zero<T>()) {
+                for (i64 l = 0; l < k; ++l) value += op(ta, a[i * ar + l * ac]) * op(tb, b[l * br + j * bc]);
+            }
+            T& out = c[i * cr + j * cc];
+            out = beta == zero<T>() ? alpha * value : alpha * value + beta * out;
+        }
+    }
+}
+#define INST_GEMM(P, T)                                                                                             \
+    INST1(gemm_strided_rows, P, T, (i64 m, i64 n, i64 k, Buf A, i64 ar, i64 ac, int ta, Buf B, i64 br, i64 bc, int tb, \
+                                    Buf C, i64 cr, i64 cc, const T* ap, const T* bp, T alpha, T beta, i64 batch),     \
+          (m, n, k, A, ar, ac, ta, B, br, bc, tb, C, cr, cc, ap, bp, alpha, beta, batch))
+INST_GEMM(s, float)
+INST_GEMM(d, double)
+INST_GEMM(c, cf)
+INST_GEMM(z, cd)
+#undef INST_GEMM
+
 // dst[i] = src[i] + add for i < n, each a 32- or 64-bit integer array (n = 1: one value per problem).
 extern "C" __global__ void __launch_bounds__(NT) ints_copy(i64 n, Buf src, Buf dst, i64 add, i64 batch) {
     BATCH {

@@ -385,6 +385,41 @@ fn create_bsr_descr(
     idx_base: rocsparse_index_base,
     dt: rocsparse_datatype,
 ) -> Result {
+    bsr(
+        descr,
+        mb,
+        nb,
+        nnzb,
+        block_dir,
+        block_dim,
+        row_ptr,
+        col_ind,
+        val,
+        row_ptr_type,
+        col_ind_type,
+        idx_base,
+        dt,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bsr(
+    descr: Option<&mut rocsparse_spmat_descr>,
+    mb: i64,
+    nb: i64,
+    nnzb: i64,
+    block_dir: rocsparse_direction,
+    block_dim: i64,
+    row_ptr: *mut c_void,
+    col_ind: *mut c_void,
+    val: *mut c_void,
+    row_ptr_type: rocsparse_indextype,
+    col_ind_type: rocsparse_indextype,
+    idx_base: rocsparse_index_base,
+    dt: rocsparse_datatype,
+    constant: bool,
+) -> Result {
     ensure!(descr.is_some(), INVALID_POINTER);
     sizes(mb, nb, nnzb)?;
     ensure!(block_dir <= 1, INVALID_VALUE);
@@ -401,7 +436,47 @@ fn create_bsr_descr(
     (m.rows, m.cols, m.nnz, m.row, m.col, m.val) = (mb, nb, nnzb, row_ptr, col_ind, val);
     (m.row_type, m.col_type, m.base, m.data_type) = (row_ptr_type, col_ind_type, idx_base, dt);
     (m.block_dir, m.block_dim) = (block_dir, block_dim);
+    m.constant = constant;
     spmat_out(descr, m)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_create_const_bsr_descr(
+    descr: *mut rocsparse_const_spmat_descr,
+    mb: i64,
+    nb: i64,
+    nnzb: i64,
+    block_dir: rocsparse_direction,
+    block_dim: i64,
+    row_ptr: *const c_void,
+    col_ind: *const c_void,
+    val: *const c_void,
+    row_ptr_type: rocsparse_indextype,
+    col_ind_type: rocsparse_indextype,
+    idx_base: rocsparse_index_base,
+    dt: rocsparse_datatype,
+) -> rocsparse_status {
+    use crate::entry::Out;
+    crate::entry::call("rocsparse_create_const_bsr_descr", || {
+        let descr = as_mut_descr(unsafe { descr.as_mut() });
+        bsr(
+            descr,
+            mb,
+            nb,
+            nnzb,
+            block_dir,
+            block_dim,
+            row_ptr.cast_mut(),
+            col_ind.cast_mut(),
+            val.cast_mut(),
+            row_ptr_type,
+            col_ind_type,
+            idx_base,
+            dt,
+            true,
+        )
+        .out()
+    })
 }
 
 /// A CSR (`csc` false) or CSC matrix: `offsets` its row (column) offsets, `indices` its column (row) indices;
@@ -1508,7 +1583,7 @@ fn dnvec(descr: Option<&mut rocsparse_dnvec_descr>, size: i64, values: *mut c_vo
     size!(size);
     array(size, values)?;
     data_type(dt)?;
-    *descr = boxed(DnVec { size, values, data_type: dt });
+    *descr = boxed(DnVec { size, values, data_type: dt, batch_count: 1, batch_stride: 0 });
     Ok(())
 }
 
@@ -1581,6 +1656,43 @@ unsafe fn dnvec_set_values(descr: rocsparse_dnvec_descr, values: *mut c_void) ->
     ptr!(values);
     d.values = values;
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_dnvec_get_strided_batch(
+    descr: rocsparse_const_dnvec_descr,
+    batch_count: *mut c_int,
+    batch_stride: *mut i64,
+) -> rocsparse_status {
+    use crate::entry::Out;
+    crate::entry::call("rocsparse_dnvec_get_strided_batch", || {
+        let get = || -> Result {
+            let d = unsafe { DnVec::get(descr) }?;
+            let (batch_count, batch_stride) = unsafe { (batch_count.as_mut(), batch_stride.as_mut()) };
+            outs!(batch_count, batch_stride);
+            out(batch_count, d.batch_count)?;
+            out(batch_stride, d.batch_stride)
+        };
+        get().out()
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_dnvec_set_strided_batch(
+    descr: rocsparse_dnvec_descr,
+    batch_count: c_int,
+    batch_stride: i64,
+) -> rocsparse_status {
+    use crate::entry::Out;
+    crate::entry::call("rocsparse_dnvec_set_strided_batch", || {
+        let set = || -> Result {
+            let d = unsafe { DnVec::get(descr) }?;
+            ensure!(batch_count > 0, INVALID_VALUE);
+            (d.batch_count, d.batch_stride) = (batch_count, batch_stride);
+            Ok(())
+        };
+        set().out()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

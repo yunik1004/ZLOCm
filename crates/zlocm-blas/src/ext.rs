@@ -180,6 +180,7 @@ unsafe fn string(out: *mut CxxString, s: &str) -> *mut CxxString {
 #[derive(Clone, Copy, Default)]
 pub struct Preference {
     max_workspace: usize,
+    streamk_tile_scheduling: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +415,16 @@ accessors!(Preference,
         "_ZNK13hipblaslt_ext14GemmPreference20getMaxWorkspaceBytesEv"
     ) => max_workspace: usize,
 );
+
+#[unsafe(export_name = "_ZN13hipblaslt_ext14GemmPreference28setStreamKTileSchedulingModeE36hipblasLtStreamKTileSchedulingMode_t")]
+unsafe extern "C" fn set_streamk_tile_scheduling(this: Pimpl<Preference>, mode: u32) {
+    unsafe { imp(this).streamk_tile_scheduling = if mode <= 2 { mode } else { 0 } };
+}
+
+#[unsafe(export_name = "_ZNK13hipblaslt_ext14GemmPreference28getStreamKTileSchedulingModeEv")]
+unsafe extern "C" fn get_streamk_tile_scheduling(this: Pimpl<Preference>) -> u32 {
+    unsafe { imp(this).streamk_tile_scheduling }
+}
 
 accessors!(Tuning,
     ("_ZN13hipblaslt_ext10GemmTuning9setSplitKEt", "_ZNK13hipblaslt_ext10GemmTuning9getSplitKEv") => split_k: u16,
@@ -1465,6 +1476,9 @@ fn instance_heuristic(
 ) -> Status {
     let s = state(this);
     let Some(p) = s.described.first() else { return HIPBLAS_STATUS_INVALID_VALUE };
+    if imp(pref).streamk_tile_scheduling != 0 {
+        return HIPBLAS_STATUS_NOT_SUPPORTED;
+    }
     // AMD's instance's heuristic, on gfx950.
     match crate::real::amd() {
         Err(e) => return e,
@@ -1964,6 +1978,18 @@ fn algos_of(
     if found.len() < items.len() { HIPBLAS_STATUS_INVALID_VALUE } else { HIPBLAS_STATUS_SUCCESS }
 }}
 
+unsafe fn matmul_workspace(
+    h: hipblasLtHandle_t,
+    desc: hipblasLtMatmulDesc_t,
+    layouts: [hipblasLtMatrixLayout_t; 4],
+    algo: &hipblasLtMatmulAlgo_t,
+) -> Result<usize, Status> {
+    match crate::real::amd()? {
+        Some(l) => unsafe { l.supported(h, desc.cast(), layouts.map(|x| x.cast()), algo) },
+        None => unsafe { algo_check(h, desc, layouts, algo) },
+    }
+}
+
 export! { "_ZN13hipblaslt_ext21matmulIsAlgoSupportedEPvP27hipblasLtMatmulDescOpaque_tPKvP29hipblasLtMatrixLayoutOpaque_tS6_S4_S6_S6_R22_hipblasLtMatmulAlgo_tRm"
 fn matmul_supported(
     h: hipblasLtHandle_t,
@@ -1977,18 +2003,63 @@ fn matmul_supported(
     algo: *mut hipblasLtMatmulAlgo_t,
     size: *mut usize,
 ) -> Status {
-    let need = match crate::real::amd() {
-        Err(e) => return e,
-        Ok(Some(l)) => l.supported(h, desc.cast(), [la, lb, lc, ld].map(|x| x.cast()), &*algo),
-        Ok(None) => algo_check(h, desc, [la, lb, lc, ld], &*algo),
-    };
-    match need {
+    match matmul_workspace(h, desc, [la, lb, lc, ld], &*algo) {
         Ok(n) => {
             size.write(n);
             HIPBLAS_STATUS_SUCCESS
         }
         Err(s) => s,
     }
+}}
+
+export! { "_ZN13hipblaslt_ext19isSolutionSupportedEP33_hipblasLtMatmulHeuristicResult_tPvP27hipblasLtMatmulDescOpaque_tPKvP29hipblasLtMatrixLayoutOpaque_tS8_S6_S8_S8_PmPi"
+fn is_solution_supported(
+    result: *mut hipblasLtMatmulHeuristicResult_t,
+    h: hipblasLtHandle_t,
+    desc: hipblasLtMatmulDesc_t,
+    _alpha: *const c_void,
+    la: hipblasLtMatrixLayout_t,
+    lb: hipblasLtMatrixLayout_t,
+    _beta: *const c_void,
+    lc: hipblasLtMatrixLayout_t,
+    ld: hipblasLtMatrixLayout_t,
+    size: *mut usize,
+    count: *mut c_int,
+) -> Status {
+    let layouts = [la, lb, lc, ld];
+    if h.is_null() || desc.is_null() || layouts.iter().any(|l| l.is_null()) {
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    let Some(result) = result.as_mut() else { return HIPBLAS_STATUS_INVALID_VALUE };
+    for layout in layouts {
+        let mut order = 0u32;
+        let status = hipblasLtMatrixLayoutGetAttribute(
+            layout, HIPBLASLT_MATRIX_LAYOUT_ORDER, (&raw mut order).cast(), size_of::<u32>(), null_mut(),
+        );
+        if status != HIPBLAS_STATUS_SUCCESS {
+            return status;
+        }
+        if order == zlocm_blas_sys::hipblasLtOrder_t::HIPBLASLT_ORDER_ROW {
+            return HIPBLAS_STATUS_NOT_SUPPORTED;
+        }
+    }
+    // rocBLAS uses a zero index to request no explicit solution.
+    if algo_index(&result.algo) == 0 {
+        return HIPBLAS_STATUS_SUCCESS;
+    }
+    let Some(count) = count.as_mut() else { return HIPBLAS_STATUS_INVALID_VALUE };
+    let status = match matmul_workspace(h, desc, layouts, &result.algo) {
+        Ok(workspace) => {
+            result.workspaceSize = workspace;
+            *count = count.saturating_add(1);
+            HIPBLAS_STATUS_SUCCESS
+        }
+        Err(status) => status,
+    };
+    if let Some(size) = size.as_mut() {
+        *size = result.workspaceSize;
+    }
+    status
 }}
 
 // Whether the problem has a solution tuned for exactly its sizes: -1 for a null argument, else AMD's gfx950 library's

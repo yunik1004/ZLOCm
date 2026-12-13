@@ -12,6 +12,7 @@ use zlocm_rocsolver_sys::rocblas_handle;
 use zlocm_rocsolver_sys::rocblas_status_::*;
 
 pub static FACT: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/fact.fatbin")));
+pub static GECON: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/gecon.fatbin")));
 pub static HOUSE: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/house.fatbin")));
 pub static EIG: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/eig.fatbin")));
 pub static RF: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/rf.fatbin")));

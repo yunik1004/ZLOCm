@@ -5,7 +5,7 @@
 use crate::core::*;
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::rc::Rc;
 use zlocm_cuda::CUstream;
 use zlocm_rocsparse_sys::*;
@@ -365,6 +365,8 @@ pub struct DnVec {
     pub size: i64,
     pub values: *mut c_void,
     pub data_type: rocsparse_datatype,
+    pub batch_count: c_int,
+    pub batch_stride: i64,
 }
 
 impl DnVec {

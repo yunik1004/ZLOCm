@@ -14,7 +14,7 @@
 
 use crate::core::*;
 use crate::descr::*;
-use crate::entry::{routine, traced, untraced};
+use crate::entry::{Out, routine, traced, untraced};
 use crate::generic::{dsize, valid_dt, valid_op};
 use crate::kernels;
 use crate::pivot::*;
@@ -1273,6 +1273,28 @@ unsafe fn destroy_sptrsv_descr(descr: rocsparse_sptrsv_descr) -> Result {
     // SAFETY: null or a descriptor `create_sptrsv_descr` made.
     unsafe { unbox::<TrDescr, _>(descr) };
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_sptrsv_descr_create(
+    handle: rocsparse_handle,
+    descr: *mut rocsparse_sptrsv_descr,
+    _error: *mut rocsparse_error,
+) -> rocsparse_status {
+    crate::entry::call("rocsparse_sptrsv_descr_create", || {
+        if handle.is_null() { INVALID_HANDLE } else { unsafe { create_sptrsv_descr(descr) }.out() }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rocsparse_sptrsv_descr_destroy(
+    handle: rocsparse_handle,
+    descr: rocsparse_sptrsv_descr,
+    _error: *mut rocsparse_error,
+) -> rocsparse_status {
+    crate::entry::call("rocsparse_sptrsv_descr_destroy", || {
+        if handle.is_null() { INVALID_HANDLE } else { unsafe { destroy_sptrsv_descr(descr) }.out() }
+    })
 }
 
 unsafe fn create_sptrsm_descr(descr: *mut rocsparse_sptrsm_descr) -> Result {

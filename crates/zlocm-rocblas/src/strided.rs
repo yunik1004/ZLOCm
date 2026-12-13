@@ -362,7 +362,10 @@ pub unsafe fn plan(h: &mut Handle, name: &str, args: &[(&str, Value)]) -> Option
     let is64 = name.ends_with("_64");
     let device = h.pointer_mode != 0;
     // SAFETY: the caller's scalars, of their types.
-    let scalar = |p: &str, t: i32| -> Option<Sc> { Some(unsafe { Sc::of(h, a.ptr(p)?, 0, t) }) };
+    let scalar = |p: &str, t: i32| -> Option<Sc> {
+        let stride = if p == "alpha" && matches!(fam, "axpy" | "scal") { h.batch_alpha_stride } else { 0 };
+        Some(unsafe { Sc::of(h, a.ptr(p)?, stride, t) })
+    };
     let positive =
         |names: &[&str]| -> Option<()> { names.iter().all(|n| a.int(n).is_some_and(|v| v > 0)).then_some(()) };
     let mut work = 0usize;

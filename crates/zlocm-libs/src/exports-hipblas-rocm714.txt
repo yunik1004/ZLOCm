@@ -1,0 +1,9 @@
+# Additional hipBLAS exports from ROCm 7.14.1.
+hipblasGetBatchAlphaStride
+hipblasGetBatchBetaStride
+hipblasGetProperty
+hipblasGetVersion
+hipblasHerkEx
+hipblasSetBatchAlphaStride
+hipblasSetBatchBetaStride
+hipblasSyrkEx

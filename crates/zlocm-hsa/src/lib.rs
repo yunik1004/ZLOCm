@@ -7,6 +7,7 @@
 // The C functions' arguments, as HSA's headers declare them.
 #![allow(clippy::too_many_arguments)]
 
+mod compat;
 mod entry;
 mod exec;
 mod ext;

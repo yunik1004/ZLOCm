@@ -6,6 +6,8 @@
 #![allow(clippy::macro_metavars_in_unsafe)]
 
 mod arg;
+mod compat;
+mod compat_gemm;
 mod entry;
 pub mod imp;
 mod log;

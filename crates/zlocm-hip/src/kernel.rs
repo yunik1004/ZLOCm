@@ -40,6 +40,8 @@ pub struct Program {
     image: zlocm_loader::kernel::Image,
     /// The image on each device it was needed on.
     copies: Mutex<HashMap<c_int, DeviceImage>>,
+    /// Managed globals of a standalone module, shared by the device images.
+    managed: Mutex<HashMap<String, (DeviceImage, usize)>>,
     /// Kernels translated and loaded, by name and device.
     loaded: Mutex<HashMap<(String, c_int), Arc<Loaded>>>,
     /// The modules handle of the fat binary it is the program of, whose managed variables it points at.
@@ -182,6 +184,7 @@ impl Program {
             hash,
             image,
             copies: Mutex::default(),
+            managed: Mutex::default(),
             loaded: Mutex::default(),
             fat_binary: Default::default(),
             parent: None,
@@ -281,6 +284,7 @@ impl Program {
             hash: h.finish(),
             image,
             copies: Mutex::default(),
+            managed: Mutex::default(),
             loaded: Mutex::default(),
             fat_binary: Default::default(),
             parent: Some(Arc::downgrade(self)),
@@ -361,12 +365,16 @@ impl Program {
             }
         }
         // The device pointers of managed variables, to their memory.
-        for (name, at) in self.fat_binary.get().map_or(Ok(Vec::new()), |&m| crate::managed::bind(d, m))? {
-            if let Some(&(_, off, 8)) = self.image.symbols.iter().find(|(n, _, _)| *n == name)
-                && let Some(w) = bytes.get_mut(off as usize..off as usize + 8)
-            {
-                w.copy_from_slice(&at.to_le_bytes());
+        if let Some(&modules) = self.fat_binary.get() {
+            for (name, at) in crate::managed::bind(d, modules)? {
+                if let Some(&(_, off, 8)) = self.image.symbols.iter().find(|(n, _, _)| *n == name)
+                    && let Some(w) = bytes.get_mut(off as usize..off as usize + 8)
+                {
+                    w.copy_from_slice(&at.to_le_bytes());
+                }
             }
+        } else {
+            self.bind_managed(d, device, &mut bytes)?;
         }
         copy_apart(d, base, &bytes)?;
         copies.insert(device, copy);
@@ -376,7 +384,52 @@ impl Program {
     /// Device address and size of the global variable `name` on the current device.
     pub fn global(&self, name: &str) -> Result<(u64, usize), hipError_t> {
         let &(_, addr, size) = self.image.symbols.iter().find(|(n, _, _)| n == name).ok_or(hipErrorNotFound)?;
-        Ok((self.device_image()? + addr, size as usize))
+        let base = self.device_image()?;
+        Ok(self.managed_address(name).unwrap_or((base + addr, size as usize)))
+    }
+
+    /// A standalone module's managed allocation, independent of the current device.
+    pub fn managed_global(&self, name: &str) -> Result<(u64, usize), hipError_t> {
+        let _ = self.device_image()?;
+        self.managed_address(name).ok_or(hipErrorNotFound)
+    }
+
+    fn managed_address(&self, name: &str) -> Option<(u64, usize)> {
+        self.managed.lock().unwrap().get(name).map(|(allocation, size)| (allocation.base, *size))
+    }
+
+    fn bind_managed(&self, d: &Driver, device: c_int, image: &mut [u8]) -> Result<(), hipError_t> {
+        let mut managed = self.managed.lock().unwrap();
+        let mut new = HashMap::new();
+        for (initializer, offset, size) in &self.image.symbols {
+            let Some(name) = initializer.strip_suffix(".managed") else { continue };
+            // HIP uses an eight-byte device symbol as the pointer slot for each initializer.
+            let Some(&(_, slot, 8)) = self.image.symbols.iter().find(|(symbol, _, _)| symbol == name) else {
+                continue;
+            };
+            let start = *offset as usize;
+            let size = *size as usize;
+            let end = start.checked_add(size).ok_or(hipErrorInvalidImage)?;
+            let data = image.get(start..end).ok_or(hipErrorInvalidImage)?;
+            let base = if let Some((allocation, _)) = managed.get(name) {
+                allocation.base
+            } else {
+                let mut base = 0;
+                // SAFETY: the allocation is globally attached, and DeviceImage owns it on success.
+                ctx::check(unsafe { (d.cuMemAllocManaged)(&mut base, size.max(1), 1) })?;
+                let allocation = DeviceImage { device, base };
+                if !data.is_empty() {
+                    copy_apart(d, base, data)?;
+                }
+                new.insert(name.to_owned(), (allocation, size));
+                base
+            };
+            let slot = slot as usize;
+            let end = slot.checked_add(8).ok_or(hipErrorInvalidImage)?;
+            image.get_mut(slot..end).ok_or(hipErrorInvalidImage)?.copy_from_slice(&base.to_le_bytes());
+        }
+        managed.extend(new);
+        Ok(())
     }
 
     /// The program of the fat binary registered as `modules` (the handle `__hipRegisterFatBinary` returned).

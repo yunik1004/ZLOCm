@@ -29,6 +29,10 @@ release builds under their SONAMEs in `target/zlocm`, including `libamdhip64.so.
 from that directory. The build also stages `libnvptxcompiler.so` if the toolkit provides the archive.
 [Symbols and versions](ARCHITECTURE.md#symbols-and-versions)
 
+Add symbols from newer ROCm releases to the supplemental manifests in `crates/zlocm-libs/src`.
+Regenerate the pinned manifests with `cargo xtask bindgen` against the reference release. Link
+and stage each supported SONAME separately, as with `libhipfftw.so` and `libhipfftw.so.0`.
+
 The CLI fetches and caches checksum-pinned AMD rocFFT, rocBLAS, hipBLASLt and roctracer packages. Use
 `ZLOCM_ROCFFT_DEB`, `ZLOCM_ROCBLAS_DEB`, `ZLOCM_HIPBLASLT_DEB` and `ZLOCM_ROCTRACER_DEB` to supply local copies.
 Run the aliases from the repository root. Each builds the replacement libraries it needs.
@@ -188,7 +192,8 @@ Implement the remaining entries in `crates/zlocm-blas/src/hipblas.rs` using AMD'
 
 Implement hipBLASLt functions in `hipblaslt.rs` with their generated signatures. Add them to `blas_entry_points!`
 in `crates/zlocm-blas/src/lib.rs`. Put `hipblaslt_ext` functions in `ext.rs` under their mangled C++ names and add
-them to the macro's last list. Use `tests/integration/blas.rs` or `blaslt.rs` for tests.
+them to the macro's last list when they belong to the pinned ABI. Add newer exports to the supplemental
+manifests registered under `libhipblaslt.so.1`. Use `tests/integration/blas.rs` or `blaslt.rs` for tests.
 
 ### hipSPARSE and hipSPARSELt
 
@@ -277,8 +282,9 @@ VENV/bin/python tests/image/torch_ops.py
 
 Both commands select libraries with no additional NVIDIA dependency in the library registry. These include HIP,
 hipBLAS, hipBLASLt, RCCL and hipRTC. The symlinks preserve the lookup path PyTorch uses for its bundled libraries.
-`cargo zlocm-install --undo VENV` restores the original files. PyTorch wheels for ROCm 7.0, 7.1 and 7.2 have been
-tested. ROCm 6 predates the supported source ISAs. [Library registry](../crates/zlocm-libs/src/lib.rs)
+`cargo zlocm-install --undo VENV` restores the original files. The compatibility results list the tested
+PyTorch wheels, including PyTorch 2.15.0 with the split ROCm 7.14.1 SDK packages.
+[Wheel compatibility](WORK_ITEMS.md#compatibility)
 
 Use `--replacement-dir DIR` with `zlocm-install` or `zlocm-check-compat` to reuse staged libraries without a
 rebuild. Pass `--all` to compare every recognized replacement ABI, including libraries the host installer skips
@@ -477,7 +483,9 @@ python3 tests/run.py compare REFERENCE CANDIDATE --case consumers --case torch_s
 
 `compare` runs each case against both references and keeps their output and exit codes. Use
 `zlocm-check-compat --all DIR` on the corresponding library files to separate ABI differences from execution
-failures.
+failures. For an unversioned symbol, the check accepts a replacement's default ELF version. For a versioned
+symbol, it checks the exact version. Use the export and application tests to check the linked libraries and
+the behavior of their entry points.
 
 ### Runtime measurements
 

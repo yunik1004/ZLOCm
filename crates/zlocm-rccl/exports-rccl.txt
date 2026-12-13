@@ -1,4 +1,4 @@
-# librccl.so.1's exports (RCCL 2.27.7 of ROCm 7.2): every one is defined in src/lib.rs.
+# RCCL 2.27.7 exports and later entry points used by PyTorch. Implementations are in src/lib.rs.
 mscclLoadAlgo
 mscclRunAlgo
 mscclUnloadAlgo
@@ -7,6 +7,8 @@ ncclAllReduce
 ncclAllReduceWithBias
 ncclAllToAll
 ncclAllToAllv
+ncclAlltoAll
+ncclAlltoAllv
 ncclBcast
 ncclBroadcast
 ncclCommAbort
@@ -16,13 +18,18 @@ ncclCommDeregister
 ncclCommDestroy
 ncclCommFinalize
 ncclCommGetAsyncError
+ncclCommGetUniqueId
+ncclCommGrow
 ncclCommInitAll
 ncclCommInitRank
 ncclCommInitRankConfig
 ncclCommInitRankScalable
+ncclCommMemStats
 ncclCommRegister
+ncclCommResume
 ncclCommShrink
 ncclCommSplit
+ncclCommSuspend
 ncclCommUserRank
 ncclCommWindowDeregister
 ncclCommWindowRegister
@@ -36,6 +43,7 @@ ncclGroupSimulateEnd
 ncclGroupStart
 ncclMemAlloc
 ncclMemFree
+ncclPutSignal
 ncclRecv
 ncclRedOpCreatePreMulSum
 ncclRedOpDestroy
@@ -44,9 +52,13 @@ ncclReduceScatter
 ncclResetDebugInit
 ncclScatter
 ncclSend
+ncclSignal
+ncclWaitSignal
+ncclWinGetUserPtr
 rcclGetAlgoInfo
 rcclGetAlgoName
 rcclGetProtocolName
 rocprofiler_register_import_rccl
+_Z12ncclCommDumpP8ncclCommRSt13unordered_mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_St4hashIS7_ESt8equal_toIS7_ESaISt4pairIKS7_S7_EEE
 _ZN16latency_profiler9CollTraceD1Ev
 _ZN16latency_profiler9CollTraceD2Ev

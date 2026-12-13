@@ -26,10 +26,22 @@ pub fn parse_level(value: Option<&str>) -> Log {
     }
 }
 
-/// The level `ZLOCM_LOG` set, read once.
+/// The active log level. Reads `ZLOCM_LOG` once when no runtime override is present.
 pub fn log_level() -> Log {
     static LEVEL: OnceLock<Log> = OnceLock::new();
-    *LEVEL.get_or_init(|| parse_level(std::env::var("ZLOCM_LOG").ok().as_deref()))
+    match OVERRIDE_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Log::Off,
+        2 => Log::Unimplemented,
+        3 => Log::Trace,
+        _ => *LEVEL.get_or_init(|| parse_level(std::env::var("ZLOCM_LOG").ok().as_deref())),
+    }
+}
+
+static OVERRIDE_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Changes the log level for the calling library.
+pub fn set_log_level(level: Log) {
+    OVERRIDE_LEVEL.store(level as u8 + 1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether every call is traced (`ZLOCM_LOG=trace`).

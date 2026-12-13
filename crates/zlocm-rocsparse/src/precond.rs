@@ -63,14 +63,14 @@ zlocm_hip_macros::rocsparse_entry_points!(
 
 /// The factorizations.
 #[derive(Clone, Copy, PartialEq)]
-enum Fact {
+pub(crate) enum Fact {
     Ilu,
     Ic,
 }
 
 impl Fact {
     /// The family name of keys and pivots (`csrilu0`, `bsric0`, ...).
-    fn fam(self, bsr: bool) -> &'static str {
+    pub(crate) fn fam(self, bsr: bool) -> &'static str {
         match (self, bsr) {
             (Fact::Ilu, false) => "csrilu0",
             (Fact::Ic, false) => "csric0",
@@ -96,15 +96,15 @@ struct Mat<T> {
 /// A numeric boost as `*_numeric_boost` defined it: pointers read in the pointer mode of the factorization, the
 /// tolerance an `f64` or the real type of the values.
 #[derive(Clone, Copy)]
-struct Boost {
-    tol: *const c_void,
-    tol_f64: bool,
-    val: *const c_void,
+pub(crate) struct Boost {
+    pub tol: *const c_void,
+    pub tol_f64: bool,
+    pub val: *const c_void,
 }
 
 /// The key of the boost csrilu0 and bsrilu0 share (rocSPARSE's `info->boost_*`): outside the families' prefixes,
 /// so their clears keep it, as rocSPARSE's do.
-const BOOST: &str = "boost";
+pub(crate) const BOOST: &str = "boost";
 
 /// `ROCSPARSE_CHECKARG_HANDLE(0, handle)`, then the handle.
 macro_rules! handle {
@@ -325,6 +325,66 @@ fn factor<T: Scalar>(
             thrown.set(r.is_err());
             r
         }
+    }
+}
+
+/// Runs a descriptor-based IC0 or ILU0 through the same typed CSR kernels as the legacy interfaces.
+///
+/// # Safety
+/// The sparse descriptor and `temp` must hold the validated CSR arrays and stage workspace.
+pub(crate) unsafe fn factor_csr<T: Scalar>(
+    h: &Handle,
+    info: &mut MatInfo,
+    fact: Fact,
+    matrix: &SpMat,
+    analysis: Option<rocsparse_analysis_policy>,
+    temp: *mut c_void,
+) -> Result {
+    let a = Mat {
+        bsr: false,
+        dir: ROW,
+        mb: matrix.rows as i32,
+        nnzb: matrix.nnz as i32,
+        descr: matrix.descr,
+        val: matrix.val.cast::<T>(),
+        ptr: matrix.row.cast(),
+        ind: matrix.col.cast(),
+        bs: 1,
+    };
+    if let Some(policy) = analysis {
+        analyse(h, info, fact, &a, policy, temp)
+    } else {
+        factor(h, info, fact, &a, temp, &std::cell::Cell::new(false))
+    }
+}
+
+/// Computes the distinct numerical LDLT stage using the CSR IC0 analysis's row map and diagonal indices.
+///
+/// # Safety
+/// The matrix, output diagonal and stage workspace must hold the validated device arrays.
+pub(crate) unsafe fn ldlt_csr<T: Scalar>(
+    h: &Handle,
+    info: &mut MatInfo,
+    matrix: &SpMat,
+    diagonal: *mut c_void,
+    tol: f64,
+    temp: *mut c_void,
+) -> Result {
+    let fam = Fact::Ic.fam(false);
+    let t = trm::get(info, fam, NONE, LOWER).ok_or(INVALID_POINTER)?;
+    let piv = trm::pivot(h, info, fam, false)?.ptr();
+    let done = unsafe { temp.cast::<u8>().add(256) }.cast::<i32>();
+    let m = matrix.rows as i32;
+    memset(h.stream, done.cast(), 0, 4 * m as usize)?;
+    let base = matrix.base as i32;
+    let (map, positions) = (t.row_map.as_ptr::<i32>(), t.diag_ind.as_ptr::<i32>());
+    unsafe {
+        h.launch(
+            &kernels::prec,
+            &format!("csrildlt0_amd_{}", T::T),
+            32 * m as u64,
+            &args![m, matrix.row, matrix.col, matrix.val, diagonal, map, positions, done, piv, tol, base],
+        )
     }
 }
 

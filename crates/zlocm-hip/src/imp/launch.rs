@@ -242,14 +242,10 @@ pub unsafe fn hipHccModuleLaunchKernel(
 /// What HIP reports of a kernel before (or without) running it, as CLR's `DeviceFunc::getAttributes`: the
 /// architecture's version, its VGPRs, its LDS and the most dynamic LDS it may take (the device's LDS less its own,
 /// unless `hipFuncSetAttribute` set it), `constSizeBytes` CLR's 0 - 1.
-fn attributes(program: &Arc<Program>, name: &str) -> Result<hipFuncAttributes, hipError_t> {
+fn attributes(program: &Arc<Program>, name: &str, device: c_int) -> Result<hipFuncAttributes, hipError_t> {
     let k = program.kernels.get(name).ok_or(hipErrorInvalidDeviceFunction)?;
     let max_dynamic = (ctx::profile().lds_per_workgroup - k.group_segment_fixed_size) as c_int;
-    let set = MAX_DYNAMIC_LDS
-        .lock()
-        .unwrap()
-        .get(&(Arc::as_ptr(program) as usize, name.to_string(), ctx::current()))
-        .copied();
+    let set = MAX_DYNAMIC_LDS.lock().unwrap().get(&(Arc::as_ptr(program) as usize, name.to_string(), device)).copied();
     Ok(hipFuncAttributes {
         binaryVersion: 95,
         ptxVersion: 95,
@@ -271,7 +267,7 @@ static MAX_DYNAMIC_LDS: Mutex<std::collections::BTreeMap<(usize, String, c_int),
 pub unsafe fn hipFuncGetAttributes(attr: Option<&mut hipFuncAttributes>, func: *const c_void) -> hipError_t {
     let Some(attr) = attr else { return hipErrorInvalidValue };
     let (program, name) = tri!(kernel::kernel_of(func));
-    *attr = tri!(attributes(&program, &name));
+    *attr = tri!(attributes(&program, &name, ctx::current()));
     hipSuccess
 }
 
@@ -285,13 +281,26 @@ pub unsafe fn hipFuncSetAttribute(func: *const c_void, attr: hipFuncAttribute, v
         return hipErrorInvalidValue;
     }
     let (program, name) = tri!(kernel::kernel_of(func));
-    let k = tri!(program.kernels.get(&name).ok_or(hipErrorInvalidDeviceFunction));
+    set_kernel_attribute(&program, &name, attr, value, ctx::current())
+}
+
+pub(super) fn set_kernel_attribute(
+    program: &Arc<Program>,
+    name: &str,
+    attr: hipFuncAttribute,
+    value: c_int,
+    device: c_int,
+) -> hipError_t {
+    if attr > hipFuncAttributeMax {
+        return hipErrorInvalidValue;
+    }
+    let k = tri!(program.kernels.get(name).ok_or(hipErrorInvalidDeviceFunction));
     if attr == hipFuncAttributeMaxDynamicSharedMemorySize {
         let available = (ctx::profile().lds_per_workgroup - k.group_segment_fixed_size) as c_int;
         if !(0..=available).contains(&value) {
             return hipErrorInvalidValue;
         }
-        MAX_DYNAMIC_LDS.lock().unwrap().insert((Arc::as_ptr(&program) as usize, name, ctx::current()), value);
+        MAX_DYNAMIC_LDS.lock().unwrap().insert((Arc::as_ptr(program) as usize, name.to_string(), device), value);
     }
     if attr == hipFuncAttributePreferredSharedMemoryCarveout && !(-1..=100).contains(&value) {
         return hipErrorInvalidValue;
@@ -915,10 +924,19 @@ pub unsafe fn hipFuncGetAttribute(
     attrib: hipFunction_attribute,
     hfunc: hipFunction_t,
 ) -> hipError_t {
+    kernel_attribute(value, attrib, hfunc, ctx::current())
+}
+
+pub(super) fn kernel_attribute(
+    value: Option<&mut c_int>,
+    attrib: hipFunction_attribute,
+    hfunc: hipFunction_t,
+    device: c_int,
+) -> hipError_t {
     let Some(value) = value else { return hipErrorInvalidValue };
     let func = tri!(function(hfunc));
     let program = tri!(func.program());
-    let a = tri!(attributes(&program, &func.name));
+    let a = tri!(attributes(&program, &func.name, device));
     let v = match attrib {
         HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK => a.maxThreadsPerBlock,
         HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => a.sharedSizeBytes as c_int,

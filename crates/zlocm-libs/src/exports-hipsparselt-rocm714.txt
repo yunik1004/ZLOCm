@@ -1,0 +1,2 @@
+# Additional hipSPARSELt exports from ROCm 7.14.1.
+hipsparseLtMatmulAlgSelectionDestroy

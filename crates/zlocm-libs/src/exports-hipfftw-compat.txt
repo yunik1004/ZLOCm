@@ -1,0 +1,19 @@
+# Additional planners exported by ROCm 7.14.1's libhipfftw.so.0.
+fftw_plan_guru64_dft
+fftw_plan_guru64_dft_c2r
+fftw_plan_guru64_dft_r2c
+fftw_plan_guru_dft
+fftw_plan_guru_dft_c2r
+fftw_plan_guru_dft_r2c
+fftw_plan_many_dft
+fftw_plan_many_dft_c2r
+fftw_plan_many_dft_r2c
+fftwf_plan_guru64_dft
+fftwf_plan_guru64_dft_c2r
+fftwf_plan_guru64_dft_r2c
+fftwf_plan_guru_dft
+fftwf_plan_guru_dft_c2r
+fftwf_plan_guru_dft_r2c
+fftwf_plan_many_dft
+fftwf_plan_many_dft_c2r
+fftwf_plan_many_dft_r2c

@@ -10,6 +10,34 @@ use zlocm_cuda::{CUstream, Memcpy2D};
 use zlocm_rocblas_sys::rocblas_status_::*;
 use zlocm_rocblas_sys::*;
 
+macro_rules! batch_stride {
+    ($set:ident, $get:ident, $field:ident) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $set(handle: rocblas_handle, stride: rocblas_stride) -> rocblas_status {
+            crate::entry::call(stringify!($set), Vec::new, || {
+                let h = or_return!(unsafe { Handle::peek(handle) });
+                h.$field = stride;
+                rocblas_status_success
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $get(handle: rocblas_handle, stride: *mut rocblas_stride) -> rocblas_status {
+            crate::entry::call(stringify!($get), Vec::new, || {
+                let h = or_return!(unsafe { Handle::peek(handle) });
+                let Some(stride) = (unsafe { stride.as_mut() }) else {
+                    return rocblas_status_invalid_pointer;
+                };
+                *stride = h.$field;
+                rocblas_status_success
+            })
+        }
+    };
+}
+
+batch_stride!(rocblas_set_batch_alpha_stride, rocblas_get_batch_alpha_stride, batch_alpha_stride);
+batch_stride!(rocblas_set_batch_beta_stride, rocblas_get_batch_beta_stride, batch_beta_stride);
+
 /// The version `rocblas_get_version_string` gives: rocBLAS 7.2.4's.
 const VERSION: &std::ffi::CStr = c"5.2.0.dabb6df2b9";
 /// The Tensile commit `rocblas_get_commit_hash_string` gives: rocBLAS 7.2.4's.

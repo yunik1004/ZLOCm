@@ -15,6 +15,60 @@ use std::ptr::{null, null_mut};
 
 type H = Handle;
 
+unsafe extern "C" {
+    fn rocsolver_dgecon_64(
+        handle: H,
+        norm: u32,
+        n: i64,
+        a: *mut f64,
+        lda: i64,
+        anorm: *const f64,
+        rcond: *mut f64,
+    ) -> u32;
+    fn rocsolver_zgecon(handle: H, norm: u32, n: i32, a: *mut C64, lda: i32, anorm: *const f64, rcond: *mut f64)
+    -> u32;
+}
+
+#[test]
+fn gecon_scales_triangular_solves_without_losing_the_condition_estimate() {
+    let (_guard, h) = setup!();
+    let rcond = Dev::<f64>::zeros(1, 1);
+    size_query(h, true);
+    // SAFETY: rocSOLVER permits null data pointers during a workspace size query.
+    let queried = unsafe { rocsolver_dgecon_64(h, 301, 2, null_mut(), 2, null(), null_mut()) };
+    assert!(matches!(queried, 9 | 10));
+    assert!(size_query(h, false) > 0);
+
+    for scale in [1e-310, 1e-300, 1., 1e300] {
+        for (norm, anorm) in [(301, 7. * scale), (303, 6. * scale)] {
+            let anorm = Dev::new(&[anorm], 1, 1);
+            let real = Dev::new(&[2. * scale, 0., 4. * scale, 3. * scale], 4, 1);
+            let complex = Dev::new(
+                &[
+                    C64 { re: 0., im: 2. * scale },
+                    C64::default(),
+                    C64 { re: 4. * scale, im: 0. },
+                    C64 { re: 0., im: 3. * scale },
+                ],
+                4,
+                1,
+            );
+            // SAFETY: the matrices hold complete LU factors and the two scalar buffers are on the device.
+            assert_eq!(unsafe { rocsolver_dgecon_64(h, norm, 2, real.ptr(), 2, anorm.ptr(), rcond.ptr()) }, 0);
+            assert!((rcond.get(0)[0] - 1. / 7.).abs() < 2e-12, "real, scale={scale}, norm={norm}");
+            assert_eq!(unsafe { rocsolver_zgecon(h, norm, 2, complex.ptr(), 2, anorm.ptr(), rcond.ptr()) }, 0);
+            assert!((rcond.get(0)[0] - 1. / 7.).abs() < 2e-12, "complex, scale={scale}, norm={norm}");
+
+            let singular = Dev::new(&[scale, 0., 4. * scale, 0.], 4, 1);
+            assert_eq!(unsafe { rocsolver_dgecon_64(h, norm, 2, singular.ptr(), 2, anorm.ptr(), rcond.ptr()) }, 0);
+            assert_eq!(rcond.get(0), [0.]);
+        }
+    }
+    // SAFETY: for an empty matrix only the output pointer is used.
+    assert_eq!(unsafe { rocsolver_dgecon_64(h, 301, 0, null_mut(), 0, null(), rcond.ptr()) }, 0);
+    assert_eq!(rcond.get(0), [1.]);
+}
+
 #[test]
 fn every_exported_function_has_an_entry_point() {
     let names: Vec<&str> = include_str!("../../crates/zlocm-rocsolver/exports-rocsolver.txt")

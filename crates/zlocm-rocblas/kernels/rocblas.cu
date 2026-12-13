@@ -61,6 +61,8 @@ template <> __device__ inline float cvt<float>(double v) { return (float)v; }
 template <> __device__ inline double cvt<double>(double v) { return v; }
 template <> __device__ inline z cvt<z>(double v) { return {v, 0.}; }
 template <> __device__ inline c cvt<c>(c v) { return v; }
+template <> __device__ inline z cvt<z>(c v) { return {v.x, v.y}; }
+template <> __device__ inline c cvt<c>(z v) { return {(float)v.x, (float)v.y}; }
 template <> __device__ inline z cvt<z>(z v) { return v; }
 
 template <typename T> __device__ inline T load_scalar(const T* dev, Scalar host) {
@@ -259,6 +261,46 @@ SYRK_EX(h, h, s)
 SYRK_EX(h, s, s)
 SYRK_EX(s, s, d)
 SYRK_EX(s, d, d)
+
+// HERK_EX accumulates f32 complex inputs in f64 complex with real f64 scalars.
+template <typename Tc>
+__device__ void herk_ex(int upper, int trans, int64_t n, int64_t k, const d* alpha_d, Scalar alpha_h, const c* A,
+                        int64_t lda, const d* beta_d, Scalar beta_h, Tc* C, int64_t ldc) {
+    const d alpha = k != 0 ? load_scalar(alpha_d, alpha_h) : 0;
+    const d beta = load_scalar(beta_d, beta_h);
+    if (alpha == 0 && beta == 1) return;
+    GRID_LOOP(idx, n * n) {
+        const int64_t i = idx % n, j = idx / n;
+        if (upper ? i > j : i < j) continue;
+        z result = {0, 0};
+        if (alpha != 0) {
+            z sum = {0, 0};
+            for (int64_t p = 0; p < k; ++p) {
+                if (trans) {
+                    sum = sum + conj(cvt<z>(A[p + i * lda])) * cvt<z>(A[p + j * lda]);
+                } else {
+                    sum = sum + cvt<z>(A[i + p * lda]) * conj(cvt<z>(A[j + p * lda]));
+                }
+            }
+            result = {alpha * sum.x, alpha * sum.y};
+        }
+        if (beta != 0) {
+            const z prior = cvt<z>(C[i + j * ldc]);
+            result.x += beta * prior.x;
+            if (i != j) result.y += beta * prior.y;
+        }
+        if (i == j) result.y = 0;
+        C[i + j * ldc] = cvt<Tc>(result);
+    }
+}
+
+#define HERK_EX(Tc)                                                                                                 \
+    extern "C" __global__ void herk_ex_##Tc(int upper, int trans, int64_t n, int64_t k, const d* ad, Scalar ah,        \
+                                            const c* A, int64_t lda, const d* bd, Scalar bh, Tc* C, int64_t ldc) {    \
+        herk_ex<Tc>(upper, trans, n, k, ad, ah, A, lda, bd, bh, C, ldc);                                              \
+    }
+HERK_EX(c)
+HERK_EX(z)
 
 // ---- triangles and identities of n x n matrices of `bytes`-byte elements ----
 template <typename E>

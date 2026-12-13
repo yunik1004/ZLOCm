@@ -1020,6 +1020,19 @@ pub unsafe fn hipsparseLtMatmulAlgSelectionInit(
     }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn hipsparseLtMatmulAlgSelectionDestroy(selection: *const hipsparseLtMatmulAlgSelection_t) -> Status {
+    crate::entry::call("hipsparseLtMatmulAlgSelectionDestroy", || unsafe {
+        let state = or_return!(read::<Selection, _>(selection));
+        if state.dense == 0 {
+            let destroy = lt!(cusparseLtMatmulAlgSelectionDestroy);
+            or_return!(check(destroy(selection.cast())));
+        }
+        record::<u64, _>(selection).write_unaligned(0);
+        HIPSPARSE_STATUS_SUCCESS
+    })
+}
+
 /// rocSPARSELt's answer for an algorithm attribute it has no case for: the split-K attributes and any past them
 /// are `rocsparselt_status_not_implemented` (`HIPSPARSE_STATUS_NOT_SUPPORTED`) once the handle, selection and data
 /// pointers pass (projects/hipsparselt/library/src/hcc_detail/rocsparselt/src/rocsparselt_auxiliary.cpp:1252-1347

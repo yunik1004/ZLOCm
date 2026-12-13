@@ -167,7 +167,8 @@ pub fn kernels(elf: &[u8]) -> Result<Vec<Kernel>> {
     let mut addresses = std::collections::HashMap::new();
     let mut sizes = std::collections::HashMap::new();
     let mut starts = Vec::new();
-    for y in file.symbols() {
+    let dynamic_only = file.symbols().next().is_none();
+    for y in file.symbols().chain(file.dynamic_symbols().filter(|_| dynamic_only)) {
         if let Ok(name) = y.name() {
             addresses.entry(name).or_insert(y.address());
         }
@@ -378,7 +379,9 @@ pub fn image(elf: &[u8]) -> Result<Image> {
             }
         }
     }
-    for y in file.symbols() {
+    // Stripped code objects can still expose globals through their dynamic symbol table.
+    let dynamic_only = file.symbols().next().is_none();
+    for y in file.symbols().chain(file.dynamic_symbols().filter(|_| dynamic_only)) {
         if y.is_definition()
             && let Ok(n) = y.name()
         {

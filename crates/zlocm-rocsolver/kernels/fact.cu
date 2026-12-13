@@ -58,3 +58,59 @@ __device__ void lasyf(int upper, i64 n, i64 nb, Buf kbb, Buf Ab, i64 lda, Buf ip
 }
 INST(lasyf, (int upper, i64 n, i64 nb, Buf kb, Buf A, i64 lda, Buf ipiv, Buf info, Buf W, i64 batch),
      (upper, n, nb, kb, A, lda, ipiv, info, W, batch))
+
+// Interpret an upper factor in reverse row and column order so both forms use the lower-factor algorithm.
+__device__ i64 factor_index(bool upper, i64 n, i64 i) { return upper ? n - 1 - i : i; }
+
+template <class T> __device__ void sytrs_rhs(bool upper, i64 n, const T *A, i64 lda, Ints piv, T *b) {
+    auto row = [=](i64 i) -> T & { return b[factor_index(upper, n, i)]; };
+    auto elt = [=](i64 i, i64 j) {
+        return A[factor_index(upper, n, i) + factor_index(upper, n, j) * lda];
+    };
+    for (i64 i = 0; i < n;) {
+        const i64 p = piv.get(factor_index(upper, n, i));
+        if (p == 0 || p > n || p < -n) return;
+        if (p > 0) {
+            swapv(row(i), row(factor_index(upper, n, p - 1)));
+            for (i64 j = i + 1; j < n; ++j) row(j) -= elt(j, i) * row(i);
+            row(i) /= elt(i, i);
+            ++i;
+        } else {
+            if (i + 1 == n) return;
+            swapv(row(i + 1), row(factor_index(upper, n, -p - 1)));
+            for (i64 j = i + 2; j < n; ++j) row(j) -= elt(j, i) * row(i) + elt(j, i + 1) * row(i + 1);
+            const T d12 = elt(i + 1, i);
+            const T d11 = elt(i, i) / d12, d22 = elt(i + 1, i + 1) / d12;
+            const T det = d11 * d22 - one<T>();
+            const T b0 = row(i) / d12, b1 = row(i + 1) / d12;
+            row(i) = (d22 * b0 - b1) / det;
+            row(i + 1) = (d11 * b1 - b0) / det;
+            i += 2;
+        }
+    }
+    for (i64 end = n; end > 0;) {
+        const i64 last = end - 1;
+        const i64 p = piv.get(factor_index(upper, n, last));
+        if (p == 0 || p > n || p < -n) return;
+        const i64 count = p > 0 ? 1 : 2;
+        if (end < count) return;
+        for (i64 i = end - count; i < end; ++i)
+            for (i64 j = end; j < n; ++j) row(i) -= elt(j, i) * row(j);
+        swapv(row(last), row(factor_index(upper, n, (p > 0 ? p : -p) - 1)));
+        end -= count;
+    }
+}
+
+template <class T> __device__ void sytrs(int upper, i64 n, i64 nrhs, Buf A, i64 lda, Buf piv, Buf B, i64 ldb,
+                                        i64 batch) {
+    for (i64 problem = blockIdx.z; problem < batch; problem += gridDim.z) {
+        const T *a = ptr<T>(A, problem);
+        const Ints p = iptr(piv, problem);
+        T *b = ptr<T>(B, problem);
+        for (i64 rhs = (i64)blockIdx.x * NT + TID; rhs < nrhs; rhs += (i64)gridDim.x * NT)
+            sytrs_rhs(upper != 0, n, a, lda, p, b + rhs * ldb);
+    }
+}
+
+INST(sytrs, (int upper, i64 n, i64 nrhs, Buf A, i64 lda, Buf piv, Buf B, i64 ldb, i64 batch),
+     (upper, n, nrhs, A, lda, piv, B, ldb, batch))
