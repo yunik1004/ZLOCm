@@ -5,7 +5,7 @@ use crate::bundle::tests::{ccob_v3, plain};
 
 #[path = "../common/offload.rs"]
 mod fixtures;
-use fixtures::pack_v2;
+use fixtures::pack;
 
 #[test]
 fn extracts_clang_packager_objects() {
@@ -32,7 +32,7 @@ fn extracts_clang_packager_objects() {
 fn extracts_linked_amd_objects_from_a_shared_v2_entry_table() {
     let gfx950 = include_bytes!("../../data/gfx950/basic.co");
     let gfx1250 = include_bytes!("../../data/gfx1250/basic.co");
-    let packed = pack_v2(&[(0, gfx950), (2, b"BC\xc0\xde"), (1, gfx1250)]);
+    let packed = pack(2, &[(0, gfx950), (2, b"BC\xc0\xde"), (1, gfx1250)]);
     let objects = extract(&packed).unwrap();
     assert_eq!(objects.iter().map(|object| object.mach).collect::<Vec<_>>(), [0x4f, 0x49]);
     assert_eq!(objects[0].data, gfx950);
@@ -46,6 +46,38 @@ fn extracts_linked_amd_objects_from_a_shared_v2_entry_table() {
     let both_versions = [packed.as_slice(), v1.as_slice()].concat();
     assert_eq!(offload_record_size(&both_versions[..32]).unwrap(), Some(packed.len()));
     assert_eq!(extract_for(&both_versions, 0x49).unwrap().len(), 2);
+}
+
+#[test]
+fn extracts_uncompressed_zlib_and_zstd_v3_offload_records() {
+    use std::io::Write;
+
+    let gfx950 = include_bytes!("../../data/gfx950/basic.co");
+    let gfx1250 = include_bytes!("../../data/gfx1250/basic.co");
+    let plain = pack(3, &[(0, gfx950), (1, gfx1250)]);
+    let body = &plain[40..];
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    zlib.write_all(body).unwrap();
+    let compressed = [zlib.finish().unwrap(), zstd::stream::encode_all(body, 1).unwrap()];
+
+    let mut combined = plain.clone();
+    for payload in compressed {
+        let mut record = plain[..40].to_vec();
+        let size = record.len() + payload.len();
+        record[8..16].copy_from_slice(&(size as u64).to_le_bytes());
+        record[32..40].copy_from_slice(&(plain.len() as u64).to_le_bytes());
+        record.extend(payload);
+        assert_eq!(offload_record_size(&record[..40]).unwrap(), Some(size));
+        let objects = extract_for(&record, 0x49).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].data, gfx1250);
+        record.resize(size.next_multiple_of(8), 0);
+        combined.extend(record);
+    }
+
+    let objects = extract_for(&combined, 0x4f).unwrap();
+    assert_eq!(objects.len(), 3);
+    assert!(objects.iter().all(|object| object.data == gfx950));
 }
 
 /// The 64-byte header of an AMD GPU ELF for `mach`.

@@ -1,13 +1,14 @@
-/// A v2 record with a shared table followed by one payload per entry and no string metadata.
-pub fn pack_v2(images: &[(u16, &[u8])]) -> Vec<u8> {
-    let mut packed = vec![0; 32 + images.len() * 40];
+/// An uncompressed v2 or v3 record with one payload per entry and no string metadata.
+pub fn pack(version: u32, images: &[(u16, &[u8])]) -> Vec<u8> {
+    let header_size = if version == 3 { 40 } else { 32 };
+    let mut packed = vec![0; header_size + images.len() * 40];
     packed[..4].copy_from_slice(&[0x10, 0xff, 0x10, 0xad]);
-    packed[4..8].copy_from_slice(&2u32.to_le_bytes());
-    packed[16..24].copy_from_slice(&32u64.to_le_bytes());
+    packed[4..8].copy_from_slice(&version.to_le_bytes());
+    packed[16..24].copy_from_slice(&(header_size as u64).to_le_bytes());
     packed[24..32].copy_from_slice(&(images.len() as u64).to_le_bytes());
     for (index, (kind, image)) in images.iter().enumerate() {
         let offset = packed.len() as u64;
-        let start = 32 + index * 40;
+        let start = header_size + index * 40;
         let entry = &mut packed[start..start + 40];
         entry[..2].copy_from_slice(&kind.to_le_bytes());
         entry[24..32].copy_from_slice(&offset.to_le_bytes());

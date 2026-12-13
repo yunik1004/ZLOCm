@@ -774,8 +774,9 @@ pub fn symbol_range(symbol: *const c_void, offset: usize, bytes: usize) -> Resul
 /// `p` must point to such an image, valid for the program's lifetime.
 pub unsafe fn image_at(p: *const u8) -> Result<&'static [u8], hipError_t> {
     let peek = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(p.add(at), len) }.to_vec();
-    let head = peek(0, 64);
-    let len = if head.starts_with(b"\x7fELF") {
+    let magic = peek(0, 4);
+    let len = if magic == b"\x7fELF" {
+        let head = peek(0, 64);
         // Section headers end the file; program-header segments may reach further.
         let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
         let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
@@ -788,8 +789,11 @@ pub unsafe fn image_at(p: *const u8) -> Result<&'static [u8], hipError_t> {
             end = end.max(u64_at(&ph, 8) + u64_at(&ph, 32));
         }
         end
-    } else if let Some(size) = zlocm_loader::offload_record_size(&head).map_err(|_| hipErrorInvalidImage)? {
-        size
+    } else if magic == zlocm_loader::OFFLOAD_MAGIC {
+        // A compressed record can be shorter than an ELF header.
+        zlocm_loader::offload_record_size(&peek(0, 40))
+            .map_err(|_| hipErrorInvalidImage)?
+            .ok_or(hipErrorInvalidImage)?
     } else {
         zlocm_loader::bundle::length(peek).map_err(|_| hipErrorInvalidImage)?
     };

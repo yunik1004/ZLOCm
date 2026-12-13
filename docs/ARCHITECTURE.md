@@ -321,12 +321,13 @@ code object, a bundle or a fat binary. `zlocm-loader` selects the object for the
 reads kernels' code, 64-byte descriptors and `NT_AMDGPU_METADATA` records, including arguments, hidden arguments
 and sizes.
 
-File inputs to `hipModuleLoad` and `zlocm` accept linked AMD GPU ELFs in Clang v1 and v2 offload packages,
-including packages embedded in host ELF `.llvm.offloading` sections. Version 2 stores an entry table, so one
-record can carry images for several architectures. The package loader skips bitcode and relocatable objects
-that still need offload linking.
+File inputs to `hipModuleLoad` and `zlocm` accept linked AMD GPU ELFs in LLVM offload packages, including packages
+in host ELF `.llvm.offloading` sections. Versions 2 and 3 can hold images for several architectures in one record.
+Version 3 can use zlib or Zstandard. ZLOCm decompresses one record at a time and copies only matching linked
+objects into the returned list.
 [Clang v1 format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html) ·
-[ROCm v2 format](https://github.com/ROCm/llvm-project/blob/f30ae3e6b680ad23dcf522e668c6d4c5c90838d0/llvm/include/llvm/Object/OffloadBinary.h#L67-L107)
+[ROCm v2 format](https://github.com/ROCm/llvm-project/blob/f30ae3e6b680ad23dcf522e668c6d4c5c90838d0/llvm/include/llvm/Object/OffloadBinary.h#L67-L107) ·
+[LLVM v3 format](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Object/OffloadBinary.cpp#L165-L195)
 
 `hipModuleLoadData`, `hipModuleLoadDataEx` and `hipLibraryLoadData` use the size in the first record's header.
 Use the file-loading APIs for a raw package made of concatenated records.

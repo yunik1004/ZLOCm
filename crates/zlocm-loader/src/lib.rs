@@ -7,7 +7,7 @@ pub mod msgpack;
 mod offload;
 
 use object::{Object, ObjectSection};
-pub use offload::offload_record_size;
+pub use offload::{MAGIC as OFFLOAD_MAGIC, offload_record_size};
 use zlocm_isa::Profile;
 
 #[derive(Debug)]
@@ -58,8 +58,8 @@ pub fn extract(b: &[u8]) -> Result<Vec<CodeObject>> {
     extract_where(b, &|mach| mach.is_some())
 }
 
-/// The code objects in `b` (as `extract` finds them) for the architecture `EF_AMDGPU_MACH` `mach`. Only these are
-/// decompressed and copied out, so a library's fat binary costs the memory of one architecture's objects.
+/// The code objects in `b` (as `extract` finds them) for the architecture `EF_AMDGPU_MACH` `mach`.
+/// Copies only matching objects. Streams compressed bundles and inflates one compressed offload record at a time.
 pub fn extract_for(b: &[u8], mach: u8) -> Result<Vec<CodeObject>> {
     extract_where(b, &|m| m == Some(mach))
 }
@@ -90,14 +90,16 @@ fn extract_where(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<Code
 }
 
 fn extract_packed(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<CodeObject>> {
-    Ok(offload::images(b)?
-        .into_iter()
-        .filter_map(|data| {
-            let mach = amdgpu_mach(data)?;
-            let is_linked = data[16..18] == object::elf::ET_DYN.to_le_bytes();
-            (is_linked && keep(Some(mach))).then(|| CodeObject { mach, data: data.to_vec() })
-        })
-        .collect())
+    let mut objects = Vec::new();
+    offload::visit_images(b, |data| {
+        if let Some(mach) = amdgpu_mach(data)
+            && data[16..18] == object::elf::ET_DYN.to_le_bytes()
+            && keep(Some(mach))
+        {
+            objects.push(CodeObject { mach, data: data.to_vec() });
+        }
+    })?;
+    Ok(objects)
 }
 
 #[cfg(test)]

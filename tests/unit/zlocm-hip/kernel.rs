@@ -8,7 +8,7 @@ mod fixtures;
 fn loads_a_single_offload_record_through_module_and_library_apis() {
     let gfx950 = include_bytes!("../../data/gfx950/basic.co");
     let gfx1250 = include_bytes!("../../data/gfx1250/basic.co");
-    let image = fixtures::pack_v2(&[(1, gfx950), (1, gfx1250)]);
+    let image = fixtures::pack(2, &[(1, gfx950), (1, gfx1250)]);
     let code = image.as_ptr().cast();
     let (mut module, mut function, mut library) = (null_mut(), null_mut(), null_mut());
     // SAFETY: the record is complete and remains live while the HIP calls read it. The handles are valid on success.
