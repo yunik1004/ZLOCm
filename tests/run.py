@@ -51,7 +51,11 @@ def run(job, log):
     if job["job"] == "apps":
         env["ZLOCM_IMAGE"] = job["image"]
     with log.open("w") as output:
-        result = subprocess.run(command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, check=False)
+        try:
+            result = subprocess.run(command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, check=False)
+        except OSError as error:
+            print(f"Cannot start {command[0]}: {error}", file=output)
+            return 127 if isinstance(error, FileNotFoundError) else 126
     if job.get("case") and result.returncode == 0:
         with log.open(errors="replace") as output:
             if any(line.strip() == "running 0 tests" for line in output):
@@ -59,22 +63,33 @@ def run(job, log):
     return result.returncode
 
 
-def save(report, rows):
-    tmp = report.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rows, indent=2) + "\n")
-    tmp.replace(report)
+def save(report, rows, *, create=False):
+    with tempfile.NamedTemporaryFile(mode="w", dir=report.parent, prefix=".report-", delete=False) as file:
+        temp = Path(file.name)
+        try:
+            json.dump(rows, file, indent=2)
+            file.write("\n")
+            file.flush()
+            if create:
+                os.link(temp, report)
+            else:
+                temp.replace(report)
+        except FileExistsError as error:
+            raise ValueError(f"{report} already exists, choose a new output directory") from error
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def execute(selected, directory):
     directory.mkdir(parents=True, exist_ok=True)
     report = directory / "report.json"
-    if report.exists():
-        raise ValueError(f"{report} already exists, choose a new output directory")
     rows = []
     for index, job in enumerate(selected):
         log = directory / f"{index + 1:02d}-{job['job']}.log"
-        rows.append(dict(job, log=log.name, status=None))
-    save(report, rows)
+        row = dict(job, log=log.name, status=None)
+        row.pop("seconds", None)
+        rows.append(row)
+    save(report, rows, create=True)
     for row in rows:
         label = " ".join(filter(None, [row.get("label"), row["job"], row.get("case")]))
         log = directory / row["log"]

@@ -16,8 +16,8 @@ Set `ZLOCM_IMAGE` to a ROCm 7.2.4 reference with PyTorch 2.11 for the full suite
 Sanitizer and application tests. Report any checks you could not run. Tests use `tests/integration/common/require.rs`
 to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELOPMENT.md#tests)
 
-- Use `python3 tests/run.py run cpu` for CPU-only checks and `python3 tests/run.py run app --case NAME` for an exact
-  application test. The runner saves each job's output and exit status for `retry`. [Targeted test commands](docs/DEVELOPMENT.md#tests)
+- Run CPU checks with `python3 tests/run.py run cpu`. Use `python3 tests/run.py run app --case NAME` for one
+  application test. To rerun failed and unfinished jobs, pass the saved report to `retry`. [Test commands](docs/DEVELOPMENT.md#tests)
 - For translation changes involving calls, split PTX, state or addressing, start with `cargo test -p zlocm-ptx`
   and `target/release/zlocm check FILE`. Then run the affected GPU tests under `compute-sanitizer --tool memcheck`.
 - The trap test deliberately faults the GPU. Run it only with `ZLOCM_FAULT_TESTS=1` on a GPU reserved for the test.

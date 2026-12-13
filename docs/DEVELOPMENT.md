@@ -751,9 +751,12 @@ Pass the case name and `-- --exact` to run a single application test. PyTorch Op
 ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image torch_rocblas -- --exact --nocapture
 ```
 
-`tests/run.py` keeps a log and exit status for each job. It can replay failed or incomplete jobs without running
-the earlier successful jobs again. The CPU group runs without a GPU and needs `ptxas` for the ISA census. The GPU
-group runs native tests and Compute Sanitizer. The application group accepts repeatable exact test names.
+`tests/run.py` saves each job's log and exit status under `target/checks` by default. Use `--out DIR` before the
+subcommand to choose a directory. If Cargo fails to start, the runner logs the error for that job and continues.
+Pass the saved `report.json` to `retry` to rerun failed and unfinished jobs in a separate directory.
+
+The CPU group needs `ptxas` for the ISA census. The GPU group runs native tests and Compute Sanitizer. Pass
+`--case` once per exact application test name.
 
 ```sh
 python3 tests/run.py run cpu

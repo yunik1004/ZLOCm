@@ -3,6 +3,9 @@
 `tests/run.py` runs CPU, GPU or application checks and saves reports for replay.
 [Test commands and dependencies](../docs/DEVELOPMENT.md#tests) · [Reference results](../docs/WORK_ITEMS.md#verification)
 
+Run `python3 -B -m unittest discover -s tests/unit -p test_run.py` to check test report creation and retry
+without running the suites.
+
 ## `unit/<crate>/<module>.rs`
 
 Unit tests of one module, private items included (profiles, bundle parsing, instruction decoding, translation, entry

@@ -67,6 +67,9 @@ backend dependencies or pass a running process's PID to see which ROCm and NVIDI
 
 ## Contributing
 
+Run `python3 tests/run.py run cpu` for CPU checks. The runner saves the logs and a report you can pass to `retry`.
+[Test commands and prerequisites](docs/DEVELOPMENT.md#tests)
+
 - Build commands, tests and generators. [Development guide](docs/DEVELOPMENT.md)
 - HIP dispatch, kernel translation and library internals. [Architecture](docs/ARCHITECTURE.md)
 - ABI rules, test placement and GPU checks. [Repository rules](AGENTS.md)
