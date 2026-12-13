@@ -3,10 +3,16 @@
 use super::*;
 use crate::bundle::tests::{ccob_v3, plain};
 
+#[path = "../common/offload.rs"]
+mod fixtures;
+use fixtures::pack_v2;
+
 #[test]
 fn extracts_clang_packager_objects() {
     let packed = include_bytes!("../../data/offload-gfx1250.bin");
     let basic = include_bytes!("../../data/gfx1250/basic.co");
+    assert_eq!(offload_record_size(&packed[..32]).unwrap(), Some(packed.len()));
+    assert_eq!(offload_record_size(&basic[..32]).unwrap(), None);
     let objects = extract_for(packed, 0x49).unwrap();
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0].data, basic);
@@ -20,28 +26,6 @@ fn extracts_clang_packager_objects() {
     let objects = extract(&records).unwrap();
     assert_eq!(objects.len(), 1);
     assert_eq!(objects[0].data, basic);
-}
-
-/// A v2 record with a shared table followed by one payload per entry and no string metadata.
-fn pack_v2(images: &[(u16, &[u8])]) -> Vec<u8> {
-    let mut packed = vec![0; 32 + images.len() * 40];
-    packed[..4].copy_from_slice(offload::MAGIC);
-    packed[4..8].copy_from_slice(&2u32.to_le_bytes());
-    packed[16..24].copy_from_slice(&32u64.to_le_bytes());
-    packed[24..32].copy_from_slice(&(images.len() as u64).to_le_bytes());
-    for (index, (kind, image)) in images.iter().enumerate() {
-        let offset = packed.len() as u64;
-        let start = 32 + index * 40;
-        let entry = &mut packed[start..start + 40];
-        entry[..2].copy_from_slice(&kind.to_le_bytes());
-        entry[24..32].copy_from_slice(&offset.to_le_bytes());
-        entry[32..40].copy_from_slice(&(image.len() as u64).to_le_bytes());
-        packed.extend_from_slice(image);
-    }
-    packed.resize(packed.len().next_multiple_of(8), 0);
-    let size = packed.len() as u64;
-    packed[8..16].copy_from_slice(&size.to_le_bytes());
-    packed
 }
 
 #[test]
@@ -60,6 +44,7 @@ fn extracts_linked_amd_objects_from_a_shared_v2_entry_table() {
 
     let v1 = include_bytes!("../../data/offload-gfx1250.bin");
     let both_versions = [packed.as_slice(), v1.as_slice()].concat();
+    assert_eq!(offload_record_size(&both_versions[..32]).unwrap(), Some(packed.len()));
     assert_eq!(extract_for(&both_versions, 0x49).unwrap().len(), 2);
 }
 

@@ -768,7 +768,7 @@ pub fn symbol_range(symbol: *const c_void, offset: usize, bytes: usize) -> Resul
     Ok((addr + offset as u64) as usize as *mut c_void)
 }
 
-/// The bytes of the code object, offload bundle or compressed bundle at `p`, whose size is in its own headers.
+/// The bytes of the ELF, Clang bundle or single LLVM offload record at `p`, using the size in its own headers.
 ///
 /// # Safety
 /// `p` must point to such an image, valid for the program's lifetime.
@@ -788,6 +788,8 @@ pub unsafe fn image_at(p: *const u8) -> Result<&'static [u8], hipError_t> {
             end = end.max(u64_at(&ph, 8) + u64_at(&ph, 32));
         }
         end
+    } else if let Some(size) = zlocm_loader::offload_record_size(&head).map_err(|_| hipErrorInvalidImage)? {
+        size
     } else {
         zlocm_loader::bundle::length(peek).map_err(|_| hipErrorInvalidImage)?
     };
@@ -1899,3 +1901,7 @@ pub fn c_name(p: *const c_char) -> Result<String, hipError_t> {
     // SAFETY: a NUL-terminated string, by the HIP API's contract.
     Ok(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-hip/kernel.rs"]
+mod tests;

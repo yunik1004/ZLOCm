@@ -7,6 +7,7 @@ pub mod msgpack;
 mod offload;
 
 use object::{Object, ObjectSection};
+pub use offload::offload_record_size;
 use zlocm_isa::Profile;
 
 #[derive(Debug)]

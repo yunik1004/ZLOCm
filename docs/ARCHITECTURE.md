@@ -328,6 +328,9 @@ that still need offload linking.
 [Clang v1 format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html) ·
 [ROCm v2 format](https://github.com/ROCm/llvm-project/blob/f30ae3e6b680ad23dcf522e668c6d4c5c90838d0/llvm/include/llvm/Object/OffloadBinary.h#L67-L107)
 
+`hipModuleLoadData`, `hipModuleLoadDataEx` and `hipLibraryLoadData` use the size in the first record's header.
+Use the file-loading APIs for a raw package made of concatenated records.
+
 At fat-binary registration, a HIPK entry uses ROCm's kernel archive library to read the registered code
 object for the current architecture. The matching device archive must be installed alongside its host package.
 
