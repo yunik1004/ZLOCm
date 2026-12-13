@@ -4,7 +4,9 @@
 //! LLVM bitcode are refused with `hipErrorInvalidValue`, and so are the CUDA-only options; the IR-to-ISA options
 //! pass on to the compiler. Every SPIR-V module added is linked in (a deliberate deviation: AMD's keeps the first).
 
-use std::ffi::{CStr, c_char, c_uint, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_uint, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use zlocm_comgr::link::LinkProgram;
 use zlocm_hip_sys::*;
 
@@ -108,8 +110,8 @@ pub unsafe fn hipLinkAddFile(
     // SAFETY: a handle hipLinkCreate made, used by one call at a time.
     let Some(link) = (unsafe { LinkProgram::valid(state.cast()) }) else { return hipErrorInvalidValue };
     // SAFETY: `path` is a C string.
-    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
-    if !link.add_file(&path, t) {
+    let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()));
+    if !link.add_file(path, t) {
         return hipErrorInvalidConfiguration;
     }
     hipSuccess

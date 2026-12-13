@@ -2216,14 +2216,15 @@ same comgr actions, options and logs). So programs get the code objects AMD's hi
 - name expressions are appended to the source as AMD's are and mapped to their symbols by comgr;
   `hiprtcVersion` is 9.0, the error strings and every refusal are AMD's.
 
-`hiprtcLink*` and libamdhip64's `hipLink*` share clr's `LinkProgram` (`zlocm_comgr::link`): inputs are added as
-comgr data (a SPIR-V bundle unbundled by comgr, bundled bitcode by the runtime with `HIPRTC_USE_RUNTIME_UNBUNDLER`),
-SPIR-V translated to bitcode, all bitcode linked, compiled with `-O<level>` and the IR-to-ISA options and linked to
-an executable. As in AMD's runtime, `hipLinkAddData` / `hipLinkAddFile` take SPIR-V only (LLVM bitcode and CUDA's
-input types are `hipErrorInvalidValue`) and `hipLinkCreate` refuses CUDA's options; hipRTC's links take bitcode and
-refuse SPIR-V. The info and error log buffers are recorded and never written, as AMD's are (`hiprtc.h` documents
-them as CUDA only). Deliberate deviation: a SPIR-V link translates every module and links them all; AMD's keeps only
-the first module comgr translates (`extractByteCodeBinary` takes index 0), so the code of the others is lost.
+`hiprtcLink*` and `hipLink*` share the COMGR linker. HIP accepts SPIR-V and rejects CUDA input types, LLVM bitcode,
+and CUDA JIT options. hipRTC accepts LLVM bitcode and rejects SPIR-V. COMGR unbundles SPIR-V. Set
+`HIPRTC_USE_RUNTIME_UNBUNDLER` to select the runtime's bitcode unbundler. File inputs preserve the path bytes.
+
+Each completion translates the submitted SPIR-V modules to bitcode, links all modules, and compiles the result
+with the requested optimization level and IR-to-ISA options. A failed attempt leaves the submitted inputs intact.
+The linker state owns each successful executable until destruction. ROCm 7.2.4 takes only the first translated
+SPIR-V module through `extractByteCodeBinary`. In hipRTC, the CUDA-only info and error buffer options are stored
+in the state. COMGR keeps diagnostics in the internal build log.
 
 `__hipGetPCH` gives the precompiled HIP headers AMD's libamdhip64 embeds, built on first use as clr's
 `hip_embed_pch.sh` builds them (the image's clang, `hip/hip_runtime.h` and `hip/hip_fp16.h`, for wave64 or, compiled

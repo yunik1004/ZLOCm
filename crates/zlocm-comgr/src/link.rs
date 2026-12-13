@@ -11,6 +11,7 @@ use crate::{
 };
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_uint, c_void};
+use std::path::Path;
 use std::sync::Mutex;
 use zlocm_hip_sys::*;
 
@@ -103,12 +104,9 @@ pub struct LinkProgram {
     isa: String,
     /// The log of comgr's actions, as `build_log_`.
     pub build_log: Vec<u8>,
-    executable: Vec<u8>,
-    exec_input: DataSet,
+    executables: Vec<Box<[u8]>>,
     link_input: DataSet,
-    link_options: Vec<String>,
-    data_kind: c_uint,
-    is_bundled: bool,
+    spirv: bool,
     pub args: LinkArguments,
 }
 
@@ -124,12 +122,9 @@ impl LinkProgram {
             find_isa,
             isa: String::new(),
             build_log: Vec::new(),
-            executable: Vec::new(),
-            exec_input: DataSet::new(c)?,
+            executables: Vec::new(),
             link_input: DataSet::new(c)?,
-            link_options: Vec::new(),
-            data_kind: kind::UNDEF,
-            is_bundled: false,
+            spirv: false,
             args: LinkArguments::default(),
         }));
         LINKERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(p as usize);
@@ -249,37 +244,37 @@ impl LinkProgram {
 
     /// `AddLinkerDataImpl`.
     fn add_impl(&mut self, data: &[u8], t: hipJitInputType, name: &str) -> bool {
-        self.is_bundled = check_if_bundled(data);
-        let object: Vec<u8> = if runtime_unbundler() && t == hipJitInputLLVMBundledBitcode {
+        let data_kind = Self::data_kind_of(t);
+        if data_kind == kind::UNDEF {
+            return false;
+        }
+        let unbundled;
+        let object = if t == hipJitInputLLVMBundledBitcode && data_kind == kind::BC {
             if !self.find_isa() {
                 return false;
             }
             let (offset, size) = unbundle_bitcode(data, &self.isa);
-            data[offset..offset + size].to_vec()
-        } else if self.is_bundled && t == hipJitInputSpirv {
-            match unbundle_using_comgr(
-                self.c,
-                data,
-                &self.isa,
-                &self.link_options,
-                &mut self.build_log,
-                SPIRV_BUNDLE_ENTRY_ID,
-            ) {
-                Some(o) => o,
-                None => return false,
-            }
+            &data[offset..offset + size]
+        } else if t == hipJitInputSpirv && check_if_bundled(data) {
+            let Some(image) =
+                unbundle_using_comgr(self.c, data, &self.isa, &[], &mut self.build_log, SPIRV_BUNDLE_ENTRY_ID)
+            else {
+                return false;
+            };
+            unbundled = image;
+            unbundled.as_slice()
         } else {
-            data.to_vec()
+            data
         };
-        self.data_kind = Self::data_kind_of(t);
-        if self.data_kind == kind::UNDEF {
+        if !add_code_obj_data(&self.link_input, object, name, data_kind) {
             return false;
         }
-        add_code_obj_data(&self.link_input, &object, name, self.data_kind)
+        self.spirv |= data_kind == kind::SPIRV;
+        true
     }
 
     /// `AddLinkerFile`: the file's contents, named `LinkerProgram`; false when it cannot be read.
-    pub fn add_file(&mut self, path: &str, t: hipJitInputType) -> bool {
+    pub fn add_file(&mut self, path: &Path, t: hipJitInputType) -> bool {
         match std::fs::read(path) {
             Ok(data) => self.add_impl(&data, t, "LinkerProgram"),
             Err(_) => false,
@@ -308,30 +303,38 @@ impl LinkProgram {
         res
     }
 
-    /// `LinkComplete`: the executable, which stays in the link until it is destroyed; `None` on failure, its reason
-    /// in `build_log`.
+    /// Links the submitted inputs without modifying them. Successful results stay live until the state is destroyed.
     pub fn complete(&mut self) -> Option<&[u8]> {
+        self.build_log.clear();
         if !self.find_isa() {
             return None;
         }
-        let spirv = self.data_kind == kind::SPIRV;
-        if spirv {
+        let translated;
+        let link_input = if self.spirv {
             // Every module translated and linked: AMD's runtime keeps only the first one comgr translates, losing
             // the code of the others (a deliberate deviation).
-            let modules = convert_spirv_to_bc(&self.link_input, &self.isa, &self.link_options, &mut self.build_log)?;
+            let modules = convert_spirv_to_bc(&self.link_input, &self.isa, &[], &mut self.build_log)?;
+            translated = DataSet::new(self.c)?;
             for bc in modules {
-                if !add_code_obj_data(&self.link_input, &bc, "LLVMBitcodeFromSPIRV.bc", kind::BC) {
+                if !add_code_obj_data(&translated, &bc, "LLVMBitcodeFromSPIRV.bc", kind::BC) {
                     return None;
                 }
             }
-        }
-        let bc = link_llvm_bitcode(&self.link_input, &self.isa, &self.link_options, &mut self.build_log)?;
-        if !add_code_obj_data(&self.exec_input, &bc, "LLVMBitcode.bc", kind::BC) {
+            &translated
+        } else {
+            &self.link_input
+        };
+        let bc = link_llvm_bitcode(link_input, &self.isa, &[], &mut self.build_log)?;
+        let exec_input = DataSet::new(self.c)?;
+        if !add_code_obj_data(&exec_input, &bc, "LLVMBitcode.bc", kind::BC) {
             return None;
         }
-        let options = self.link_options();
-        self.executable = create_executable(&self.exec_input, &self.isa, &options, &mut self.build_log, spirv)?;
-        Some(&self.executable)
+        let executable =
+            create_executable(&exec_input, &self.isa, &self.link_options(), &mut self.build_log, self.spirv)?;
+        if self.executables.last().is_none_or(|previous| previous.as_ref() != executable.as_slice()) {
+            self.executables.push(executable.into_boxed_slice());
+        }
+        self.executables.last().map(Box::as_ref)
     }
 }
 

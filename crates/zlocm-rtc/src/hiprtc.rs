@@ -6,7 +6,9 @@
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_uint, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use zlocm_comgr::link::LinkProgram;
 use zlocm_comgr::{Comgr, DataSet, kind};
@@ -592,14 +594,14 @@ pub unsafe fn hiprtcLinkAddFile(
     _options: *mut hipJitOption,
     _values: *mut *mut c_void,
 ) -> hiprtcResult {
-    if state.is_null() || refused(t) {
+    if state.is_null() || path.is_null() || refused(t) {
         return HIPRTC_ERROR_INVALID_INPUT;
     }
     // SAFETY: a handle hiprtcLinkCreate made, used by one call at a time.
     let Some(link) = (unsafe { LinkProgram::valid(state.cast()) }) else { return HIPRTC_ERROR_INVALID_INPUT };
-    // SAFETY: a C string when not null.
-    let Some(path) = (unsafe { string(path) }) else { return HIPRTC_ERROR_INVALID_INPUT };
-    if !link.add_file(&path, t) {
+    // SAFETY: `path` is a non-null C string.
+    let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes()));
+    if !link.add_file(path, t) {
         return HIPRTC_ERROR_PROGRAM_CREATION_FAILURE;
     }
     HIPRTC_SUCCESS
