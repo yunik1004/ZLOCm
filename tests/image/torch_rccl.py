@@ -28,6 +28,13 @@ for dtype in (torch.float32, torch.bfloat16, torch.int32):
     part = torch.empty(n // 2, device="cuda", dtype=dtype)
     dist.all_to_all_single(part, x[: n // 2], output_split_sizes=[n // 2], input_split_sizes=[n // 2])
     assert torch.equal(part, want[: n // 2]), ("all_to_all_v", dtype)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        small = want[:257].clone()
+        work = dist.all_reduce(small, op=dist.ReduceOp.MAX, async_op=True)
+        work.wait()
+    stream.synchronize()
+    assert torch.equal(small, want[:257]), ("async all_reduce", dtype)
     print(dtype, "ok", flush=True)
 dist.barrier()
 dist.destroy_process_group()

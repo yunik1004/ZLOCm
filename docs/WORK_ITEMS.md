@@ -1,69 +1,84 @@
-# Follow-up work
+# Follow-up results
 
-Proposed changes and tests for the single-GPU NVIDIA development host. [Test commands](DEVELOPMENT.md#tests)
+Results for all 29 follow-ups on a host with one RTX A6000. [Test commands](DEVELOPMENT.md#tests)
 
 ## Implementation
 
-| Work item | Change and test |
+| Work item | Result |
 |---|---|
-| CPER field ID extraction | Decode AMD field IDs in `amdsmi_get_afids_from_cper`. Check IDs, counts and status codes for valid, truncated and malformed records and undersized output arrays. Compare available fixtures with the pinned AMD SMI release. [Current implementation](../crates/zlocm-smi/src/amdsmi.rs#L1947) |
-| GPU modules held by graphs | Release a captured module after the last graph or executable that uses it is gone and its queued work completes. Test replay after module unload and after cloning the graph. Track GPU memory across creation and destruction cycles. [Current lifetime rules](ARCHITECTURE.md#lifetime) |
-| Installer rollback | Restore originals if the installer moves them aside and fails to create their links. Force a failure partway through an install, then check that a retry succeeds. [Current installer](../crates/zlocm-cli/src/bin/zlocm-install.rs#L63) |
+| CPER field ID extraction | `amdsmi_get_afids_from_cper` matched the pinned AMD decoder's field IDs, counts and short-output behavior. Tests check statuses for malformed and truncated records. [Section parser](../crates/zlocm-smi/src/cper.rs) |
+| GPU modules held by graphs | Replay passed after unloading the original module, cloning the graph and editing executable nodes. Tests checked that module allocations survive queued work and are released after it completes. Older CUDA drivers without graph-node lookup retain modules attached by source-node edits until process exit. [Graph lifetime](ARCHITECTURE.md#lifetime) |
+| Installer rollback | A forced failure partway through an install restored the originals. A retry succeeded, and tests preserved existing backups. [Installer transaction](../crates/zlocm-cli/src/install.rs) |
 
 ## Instructions and device profiles
 
-| Work item | Change and test |
+| Work item | Result |
 |---|---|
-| Low-precision conversions | Compare FP4, FP6, FP8 and BF16 conversions with the ISA or CPU reference. Use values at rounding and saturation boundaries, plus signed zero, subnormals, NaN and infinity where the format defines them. |
-| `gfx1250` WMMA operand layout | Vary one input position to see which lanes, registers and scales feed the result. Compare dense, sparse and block-scaled forms with the documented layout and compiler operands. |
-| `gfx1250` transposing loads | Fill LDS and global memory with position-dependent data. Check the lane and register layout of packed 4-, 6-, 8- and 16-bit loads. |
-| Arithmetic corner cases | Compare division overflow and underflow, floating-point exception flags, reciprocals and transcendental results with the specification and CPU results. |
-| MI455X profile fields | Compare reported values with public specifications or compiler output. Record the source and test each field you change. [Architecture profiles](ARCHITECTURE.md#architecture-profiles) |
-| AMD reference comparison | Write a runner that records the architecture, kernel, inputs and output bits. Test its comparison rules on NVIDIA and use the same format for AMD captures. |
+| Low-precision conversions | FP4, FP6, FP8 and BF16 boundary tests passed under memcheck on the applicable ISA paths. Cases cover rounding, saturation and special values where the format defines them. |
+| `gfx1250` WMMA operand layout | One-position inputs checked lane, register and scale placement in dense, sparse and block-scaled forms. The tests passed on the A6000 under memcheck. |
+| `gfx1250` transposing loads | Position-dependent data verified the lane and register layout of packed 4-, 6-, 8- and 16-bit loads from LDS and global memory under memcheck. |
+| Arithmetic corner cases | Tests passed for division overflow and underflow, floating-point exception flags, reciprocals and transcendental results against the implemented ISA rules and CPU references. |
+| MI455X profile fields | Public specifications and aiter's device query support 256 WGPs. The XCC count and PCI device ID still need authoritative values. [Architecture profiles](ARCHITECTURE.md#architecture-profiles) |
+| AMD reference comparison | The capture runner compared `gfx1250` output bytes on the A6000 across PTX split settings and cache states. Comparing with AMD hardware requires an AMD capture. [Capture commands](DEVELOPMENT.md#compare-amd-and-nvidia-output-bytes) |
 
 ## Performance and resource use
 
-| Work item | Change and test |
+| Work item | Result |
 |---|---|
-| Large-kernel compilation | Measure translation time, `ptxas` time and peak memory. Measure cached runs on their own. Compare split sizes on large kernels and check that the selected inputs produce identical results. [PTX compilation](ARCHITECTURE.md#6-compiling) |
-| Concurrent kernel cache | Run two processes compiling the same kernel, interrupt a cache write and repeat after a driver change. Check that ZLOCm reuses valid entries and rebuilds invalid ones. |
-| Runtime overhead | Compare ZLOCm and native CUDA on the same GPU with the same inputs. Time API calls, kernel submission, synchronization and library calls. |
-| Long-running workloads | Repeat PyTorch or SGLang workloads. After warm-up, track GPU and process memory, open files and thread counts across iterations. |
+| Large-kernel compilation | Measured translation, assembly and peak memory at multiple split sizes, plus cold and warm cache runs. At 256 and 1,024 lines per piece, `many_vgprs` produced the same 128 output bytes as the CPU reference and passed memcheck. Two larger attention kernels reached their time limits. [Measurements](DEVELOPMENT.md#measure-kernel-compilation) |
+| Concurrent kernel cache | Two processes published a complete entry for the same kernel. An interrupted writer left no published entry. The tests checked reuse, checksum failures and misses when the driver version changes. |
+| Runtime overhead | Measured CUDA and ZLOCm on the same A6000 with matching inputs. The benchmark checks its outputs before timing device queries, kernel and SAXPY submission, and idle-stream synchronization. [Benchmarks](DEVELOPMENT.md#runtime-measurements) |
+| Long-running workloads | Completed 192,088 PyTorch iterations in 30 seconds after warm-up, with sampled CPU output checks. Live GPU allocations, open files and thread count stayed constant. [Benchmarks](DEVELOPMENT.md#runtime-measurements) |
 
 ## Runtime and library tests
 
-| Work item | Change and test |
+| Work item | Result |
 |---|---|
-| SMI CLI results | Compare `amd-smi` and `rocm-smi` device lists, memory and sensors with NVML. Check how the tools report unavailable sensors. |
-| Graph replay and workspace ordering | Run rocBLAS, rocSOLVER and rocSPARSE graph replays under memcheck. Exercise stream changes, workspace reuse and handle destruction at the documented points. |
-| HIP context and device transitions | Repeat calls across context switches, non-default streams, resets and CU mask changes. Check context restoration and which device properties the caller sees. |
-| Math library precision and layouts | Add MIOpen, FFT, sparse and solver cases with odd extents, strided operands, supported mixed types and workspaces of the queried size. |
-| Loader errors and cleanup | Pass truncated code objects and malformed metadata to the loader and check the errors. Verify that repeated module loads and unloads release resources. |
-| Profiler trace correlation | Join HIP calls with asynchronous kernel and copy activity using correlation IDs, streams and timestamps. Check which events each graph replay emits. |
-| Cross-process HIP IPC | Open and close imported memory and events from two processes on one GPU. Check the statuses after the owning process exits. |
+| SMI CLI results | `amd-smi` and `rocm-smi` device lists, memory and sensor output passed comparison with NVML. The tests also checked unavailable sensors. |
+| Graph replay and workspace ordering | rocBLAS, rocSOLVER and rocSPARSE passed memcheck with stream changes, workspace reuse and handle destruction around graph replay. |
+| HIP context and device transitions | Tests passed for context restoration, non-default streams, device reset, CU mask changes and the queried device properties. |
+| Math library precision and layouts | MIOpen, FFT, sparse and solver regression cases passed with odd extents, padded or strided operands, supported mixed types and queried workspace sizes. |
+| Loader errors and cleanup | Checked error returns for truncated code objects and malformed metadata. Repeated module loads and unloads released resources for both source ISAs under memcheck. |
+| Profiler trace correlation | Asynchronous kernel and copy activity matched HIP calls by correlation ID, stream and timestamp. The trace tests checked activity on each graph replay. |
+| Cross-process HIP IPC | Two processes shared memory and an event on the A6000. Stale-handle status after the owner exited matched the CUDA driver. |
 
 ## Compatibility
 
-| Work item | Change and test |
+| Work item | Result |
 |---|---|
-| ROCm ABI across versions | Compare SONAMEs and symbol versions for the available ROCm 7.0, 7.1 and 7.2 libraries. Run programs that import those symbols. |
-| Application test cases | Add input sizes, dtypes and execution modes to the PyTorch, Triton, `torch.compile` and SGLang tests. Record how single-rank RCCL behaves on the host. |
-| New ROCm and PyTorch releases | Run the current reference stack and a newer release. Record ABI changes, translation failures and differences in application results. |
-| hipFFTW wisdom-only planning | Check how the pinned hipFFTW release handles `FFTW_WISDOM_ONLY`. If it warrants a change, test saved-plan reuse and the response to a missing plan. [Current behavior](ARCHITECTURE.md#rocfft-hipfft-and-hipfftw) |
-| Additional code object forms | Find an application that uses a rejected compressed bundle or ELF relocation. Add support with a fixture that reproduces each confirmed case. [Bundle parser](../crates/zlocm-loader/src/bundle.rs) · [ELF loader](../crates/zlocm-loader/src/kernel.rs) |
+| ROCm ABI across versions | Across 39 sampled libraries from 7.0, 7.1 and 7.2 wheels, SONAMEs and C API exports matched. The full export check passed for 29 libraries. Ten differed in internal C++ symbols. Fifteen wheel libraries resolved their dependencies to ZLOCm with `RTLD_NOW`. [7.0 wheels](https://download.pytorch.org/whl/rocm7.0/torch/) · [7.1 wheels](https://download.pytorch.org/whl/rocm7.1/torch/) · [7.2 wheels](https://download.pytorch.org/whl/rocm7.2/torch/) |
+| Application test cases | Expanded PyTorch, Triton, `torch.compile` and SGLang cases passed, including single-rank asynchronous RCCL on a non-default stream. [Verification](#verification) |
+| New ROCm and PyTorch releases | PyTorch 2.15.0 imported with its original ROCm 7.14.1 libraries. After replacement, import failed while resolving `librocm_smi64.so`. The audit found 41 missing HIP symbols and 129 missing RCCL symbols. [Candidate wheel](https://download.pytorch.org/whl/rocm7.14/torch/) |
+| hipFFTW wisdom-only planning | The pinned hipFFTW release rejected `FFTW_WISDOM_ONLY` before and after creating a matching plan. The regression test checks that result. [Current behavior](ARCHITECTURE.md#rocfft-hipfft-and-hipfftw) |
+| Additional code object forms | The loader accepts Clang's v1 offload package and ELF files with embedded `.llvm.offloading`. Both compiler-generated forms passed translation and load checks. [Package parser](../crates/zlocm-loader/src/offload.rs) |
 
 ## Tools and distribution
 
-| Work item | Change and test |
+| Work item | Result |
 |---|---|
-| Library selection diagnostics | Report the loaded library paths, active replacements and missing NVIDIA dependencies. Compare the report with a running program's loaded libraries. |
-| Translation error locations | Link a failed compiler diagnostic to the PTX location, AMD instruction address and kernel name. Check the output with a known failure. |
-| Test scheduling and replay | Give CPU-only, single-GPU and long application tests separate entry points. Record the arguments needed to rerun a failing case. |
-| Distribution smoke test | Install into a fresh Python environment and check dependencies and ABI versions. Run an application, undo the install and verify the original files. |
+| Library selection diagnostics | `zlocm-diagnose` reports backend dependencies and mapped library paths. The host-install test checked a running program's mappings before install, after install and after undo. [Host setup](DEVELOPMENT.md#without-docker) |
+| Translation error locations | An injected compiler failure showed the PTX location, AMD instruction address and kernel name. |
+| Test scheduling and replay | The runner has separate CPU, GPU and application entry points. It replayed an injected failure from its saved report and preserved the first run's results. [Test runner](DEVELOPMENT.md#tests) |
+| Distribution smoke test | A fresh Python environment loaded the production HIP replacement, passed the versioned ABI check and called `hipRuntimeGetVersion`. Undo restored the original file's SHA-256 digest. |
+
+## Verification
+
+The workspace run passed 2,845 tests, including the ABI export and Compute Sanitizer suites. Its sole failure
+was `torch_rocblas`, whose assertion depended on the tuner selecting a rocBLAS solution. The corrected test
+passed in isolation, bringing the application total to 35 of 35. Formatting and Clippy checks passed on the
+updated tree. [Reproduce the checks](DEVELOPMENT.md#tests)
+
+PyTorch OpInfo passed 2,276 checks and skipped 289. The updated rocBLAS test checks all six TunableOp outputs
+against CPU results and confirms that PyTorch profiled a rocBLAS candidate. [TunableOp candidate loop](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/cuda/tunable/TunableOp.h#L248)
+
+Across five rounds of 4,000 calls, median kernel submission took 2.919 µs on CUDA and 3.411 µs through HIP.
+SAXPY submission took 2.851 µs through cuBLAS and 3.276 µs through hipBLAS. In the 30-second PyTorch run, live
+GPU allocations stayed at 79,889,920 bytes, open file descriptors at 38 and threads at 99. Resident host memory
+rose by 360,448 bytes after warm-up. [Benchmark commands](DEVELOPMENT.md#runtime-measurements)
 
 ## Checks that need other hardware or software
 
-Use real `gfx950` and `gfx1250` results to check AMD arithmetic bits, undocumented layouts and performance.
-Confirm MI455X property values with authoritative specifications or device queries. Use multiple GPUs for RCCL
-and topology tests across devices. Testing `gfx1250` clusters across workgroups requires a ROCm runtime and
-compiler that can launch them.
+- AMD arithmetic bits, undocumented layouts and performance need `gfx950` and `gfx1250` hardware captures.
+- The MI455X XCC count and PCI device ID need authoritative specifications or device queries.
+- Multi-rank RCCL and inter-device topology checks need multiple GPUs.
+- Cluster operations spanning `gfx1250` workgroups need a ROCm runtime and compiler that can launch them.

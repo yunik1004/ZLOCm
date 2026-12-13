@@ -221,6 +221,8 @@ fn allocation_flags_and_the_no_op_functions_answer_as_hipfftw_does() {
         let mut b = [0f64; 16];
         let p = fftw_plan_dft_1d(8, ap, b.as_mut_ptr().cast(), -1, FFTW_ESTIMATE);
         assert!(!p.is_null());
+        // ROCm 7.2.4's hipfftw.cpp rejects WISDOM_ONLY even after planning the same transform.
+        assert!(fftw_plan_dft_1d(8, ap, b.as_mut_ptr().cast(), -1, FFTW_WISDOM_ONLY).is_null());
         let before = b;
         fftw_execute_dft_r2c(p, a.as_mut_ptr(), b.as_mut_ptr().cast());
         fftw_execute_dft(p, ap, ap);
@@ -231,6 +233,8 @@ fn allocation_flags_and_the_no_op_functions_answer_as_hipfftw_does() {
         assert_eq!(fftw_cost(p), 0.0);
         fftw_destroy_plan(p);
         let pf = fftwf_plan_dft_1d(8, null_mut(), null_mut(), 1, FFTW_ESTIMATE);
+        assert!(!pf.is_null());
+        assert!(fftwf_plan_dft_1d(8, null_mut(), null_mut(), 1, FFTW_WISDOM_ONLY).is_null());
         fftwf_print_plan(pf);
         fftwf_flops(pf.cast(), null_mut(), null_mut(), null_mut());
         assert_eq!(fftwf_cost(pf.cast()), 0.0);

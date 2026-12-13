@@ -367,6 +367,7 @@ version = "0.1.0"
 name = "zlocm-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "zlocm-libs",
 ]
 
@@ -448,6 +449,7 @@ name = "zlocm-hip"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "object",
  "zlocm-cli",
  "zlocm-comgr",
  "zlocm-cuda",
@@ -655,6 +657,7 @@ version = "0.1.0"
 name = "zlocm-smi"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libloading",
  "zlocm-entry",
  "zlocm-hip-macros",

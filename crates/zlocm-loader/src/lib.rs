@@ -1,9 +1,10 @@
-//! AMD GPU code objects: finding them in host binaries (`.hip_fatbin`), offload bundles and standalone files, and
+//! AMD GPU code objects: finding them in host binaries, offload bundles and standalone files, and
 //! identifying their architecture; their kernels' descriptors, code and kernarg layout.
 
 pub mod bundle;
 pub mod kernel;
 pub mod msgpack;
+mod offload;
 
 use object::{Object, ObjectSection};
 use zlocm_isa::Profile;
@@ -50,8 +51,8 @@ pub fn amdgpu_mach(b: &[u8]) -> Option<u8> {
     (is_elf64_le && u16::from_le_bytes([b[18], b[19]]) == EM_AMDGPU).then(|| b[48])
 }
 
-/// Every AMD GPU code object in `b`: the file itself, the entries of a bundle, or the bundles in a host ELF's
-/// `.hip_fatbin` section. Bundle entries that are not AMD GPU ELFs (the host entry) are skipped.
+/// Every AMD GPU code object in `b`, which can be a standalone ELF, a Clang bundle or offload package, or a host
+/// ELF with a `.hip_fatbin` or `.llvm.offloading` section.
 pub fn extract(b: &[u8]) -> Result<Vec<CodeObject>> {
     extract_where(b, &|mach| mach.is_some())
 }
@@ -66,19 +67,36 @@ fn extract_where(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<Code
     if let Some(mach) = amdgpu_mach(b) {
         return Ok(if keep(Some(mach)) { vec![CodeObject { mach, data: b.to_vec() }] } else { Vec::new() });
     }
+    if b.starts_with(offload::MAGIC) {
+        return extract_packed(b, keep);
+    }
     let keep_entry = |head: &[u8]| keep(amdgpu_mach(head));
     let entries = if b.starts_with(bundle::MAGIC) || b.starts_with(bundle::CCOB_MAGIC) {
         bundle::parse(b, &keep_entry)?.0
     } else if b.starts_with(b"\x7fELF") {
         let file = object::File::parse(b).map_err(|e| Error::Format(format!("host ELF: {e}")))?;
-        match file.section_by_name(".hip_fatbin") {
-            Some(s) => bundle::parse_fatbin(s.data().map_err(|e| Error::Format(e.to_string()))?, &keep_entry)?,
-            None => Vec::new(),
+        if let Some(s) = file.section_by_name(".hip_fatbin") {
+            bundle::parse_fatbin(s.data().map_err(|e| Error::Format(e.to_string()))?, &keep_entry)?
+        } else if let Some(s) = file.section_by_name(".llvm.offloading") {
+            return extract_packed(s.data().map_err(|e| Error::Format(e.to_string()))?, keep);
+        } else {
+            Vec::new()
         }
     } else {
         Vec::new()
     };
     Ok(entries.into_iter().filter_map(|e| amdgpu_mach(&e.data).map(|mach| CodeObject { mach, data: e.data })).collect())
+}
+
+fn extract_packed(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<CodeObject>> {
+    Ok(offload::images(b)?
+        .into_iter()
+        .filter_map(|data| {
+            let mach = amdgpu_mach(data)?;
+            let is_linked = data[16..18] == object::elf::ET_DYN.to_le_bytes();
+            (is_linked && keep(Some(mach))).then(|| CodeObject { mach, data: data.to_vec() })
+        })
+        .collect())
 }
 
 #[cfg(test)]

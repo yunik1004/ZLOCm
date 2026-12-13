@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 pub use zlocm_libs::{Kind, LIBS, Lib, lib_of, root};
 
+pub mod install;
+
 /// zlocm's build: each library of `LIBS` and nvPTXCompiler (when the CUDA toolkit has it) under its soname in
 /// `target/zlocm`, and the release builds of `rocminfo` and `offload-arch` (static, `STATIC_TARGET`).
 pub struct Built {

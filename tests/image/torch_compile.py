@@ -37,6 +37,11 @@ a = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
 b = torch.randn(96, 64, device="cuda", dtype=torch.bfloat16)
 check("compiled function bf16", torch.compile(f)(a, b), f(a, b), 3e-2)
 
+dynamic = torch.compile(f, dynamic=True)
+for rows in (17, 65):
+    view = a[:rows]
+    check(f"dynamic bf16 rows={rows}", dynamic(view, b), f(view, b), 3e-2)
+
 autotuned = torch.compile(m, mode="max-autotune-no-cudagraphs")
 check("max-autotune", autotuned(x), want, 1e-4)
 

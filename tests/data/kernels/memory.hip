@@ -176,6 +176,26 @@ KERNEL ds_tr6(ARGS) {
     out[3 * l] = r.x, out[3 * l + 1] = r.y, out[3 * l + 2] = r.z;
 }
 
+#if defined(__gfx1250__)
+// Use different, permuted LDS addresses for each format so address and lane selection are observable.
+KERNEL ds_tr_formats(ARGS) {
+    __shared__ unsigned s[768];
+    int l = threadIdx.x;
+    for (int k = l; k < 768; k += blockDim.x) s[k] = a[k];
+    __syncthreads();
+    u2 tr4, tr8;
+    u4 tr16;
+    asm volatile("ds_load_tr4_b64 %0, %3\n ds_load_tr8_b64 %1, %4\n ds_load_tr16_b128 %2, %5" WAIT_DS
+                 : "=&v"(tr4), "=&v"(tr8), "=&v"(tr16)
+                 : "v"(LDS(&s[2 * ((5 * l) % 32)])), "v"(LDS(&s[64 + 2 * ((7 * l) % 32)])),
+                   "v"(LDS(&s[128 + 4 * ((11 * l) % 32)]))
+                 : "memory");
+    reinterpret_cast<u2*>(out)[l] = tr4;
+    reinterpret_cast<u2*>(out)[32 + l] = tr8;
+    reinterpret_cast<u4*>(out + 128)[l] = tr16;
+}
+#endif
+
 // A raw buffer resource of `bytes` bytes at p, in either architecture's layout.
 __device__ i4 raw_resource(const void* p, unsigned bytes) {
     size_t q = (size_t)p;

@@ -166,6 +166,11 @@ fn torch_ops() {
 }
 
 #[test]
+fn torch_soak() {
+    python("torch_soak");
+}
+
+#[test]
 fn torch_fft() {
     python("torch_fft");
 }
@@ -285,12 +290,19 @@ fn torch_miopen() {
 #[test]
 fn torch_rocblas() {
     let _gpu = gpu();
+    let code = r#"python /zlocm/tests/image/torch_rocblas.py 2>&1 |
+        grep -v '^├──unsupported id='; exit ${PIPESTATUS[0]}"#;
     let cmd = zlocm_run(
         &[("ZLOCM_LOG", "off")],
-        &["-e", "TORCH_BLAS_PREFER_HIPBLASLT=0"],
-        &["python", "/zlocm/tests/image/torch_rocblas.py"],
+        &["-e", "TORCH_BLAS_PREFER_HIPBLASLT=0", "-e", "PYTORCH_TUNABLEOP_VERBOSE=3"],
+        &["bash", "-c", code],
     );
-    run("torch_rocblas", cmd);
+    let out = run("torch_rocblas", cmd);
+    // TunableOp describes an instance after successfully profiling a candidate, even when the default wins.
+    assert!(
+        out.lines().any(|line| line.contains("Gemm_Rocblas_") && line.contains("instance id=")),
+        "TunableOp did not profile a rocBLAS candidate"
+    );
 }
 
 /// Every OpInfo operator, each result a line of target/opinfo.jsonl.

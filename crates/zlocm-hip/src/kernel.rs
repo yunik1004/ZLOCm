@@ -679,15 +679,22 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// Keeps the kernel loaded for the rest of the process: a CUDA graph holds its function (a node, a launch
-    /// captured), and graphs copy nodes into clones and instances whose lifetimes zlocm does not follow.
-    pub fn pin(&self) {
-        /// A kernel pinned, with its program, which holds the image it runs on.
-        type Pinned = (Arc<Loaded>, Arc<Program>);
-        static PINNED: Mutex<Vec<Pinned>> = Mutex::new(Vec::new());
-        let mut pinned = PINNED.lock().unwrap();
-        if !pinned.iter().any(|(l, _)| Arc::ptr_eq(l, &self.loaded)) {
-            pinned.push((self.loaded.clone(), self.program.clone()));
+    /// Owns the translation and its device image. The root program owns its derived programs and their modules.
+    pub(crate) fn owner(&self) -> Arc<Program> {
+        let mut owner = self.program.clone();
+        while let Some(parent) = owner.parent.as_ref().and_then(Weak::upgrade) {
+            owner = parent;
+        }
+        owner
+    }
+
+    /// Keeps a program for a node edit when the edit cannot attach ownership to the graph.
+    pub(crate) fn keep_legacy_graph(&self) {
+        static PINNED: Mutex<Vec<Arc<Program>>> = Mutex::new(Vec::new());
+        let owner = self.owner();
+        let mut pinned = PINNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pinned.iter().any(|p| Arc::ptr_eq(p, &owner)) {
+            pinned.push(owner);
         }
     }
 
@@ -704,15 +711,28 @@ impl Prepared {
 
     /// Launches it on `stream`, as a cooperative launch when `cooperative`.
     pub fn launch(&mut self, stream: CUstream, cooperative: bool) -> hipError_t {
+        use crate::imp::graph_resources;
         let d = match ctx::bind() {
             Ok(d) => d,
             Err(e) => return e,
         };
         let mut capturing = 0;
         // SAFETY: a stream of the current context, or a null or special one, which CUDA answers for.
-        if unsafe { (d.cuStreamIsCapturing)(stream, &mut capturing) } == 0 && capturing != 0 {
-            self.pin();
-        }
+        let captured = unsafe { (d.cuStreamIsCapturing)(stream, &mut capturing) } == 0
+            && capturing == hipStreamCaptureStatusActive;
+        let hold = if captured {
+            let graph = match graph_resources::capturing(d, stream) {
+                Ok(Some(graph)) => graph,
+                Ok(None) => return hipErrorStreamCaptureInvalidated,
+                Err(e) => return e,
+            };
+            match graph_resources::retain(d, graph, self.owner()) {
+                Ok(hold) => Some(hold),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
         // A CU-masked stream's kernels run on its SM partition (`imp::cumask`), unless captured.
         let partition = if capturing == 0 { crate::imp::cumask::partition_of(d, stream, cooperative) } else { None };
         let (func, g, threads, lds) = (self.func, self.grid, self.threads, self.lds);
@@ -728,10 +748,16 @@ impl Prepared {
                     (d.cuLaunchKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, on, p, std::ptr::null_mut())
                 }
             };
-            ctx::hip(match &partition {
+            let status = ctx::hip(match &partition {
                 Some(part) => part.run(d, stream, launch),
                 None => launch(stream),
-            })
+            });
+            if status == hipSuccess
+                && let Some(hold) = hold
+            {
+                hold.commit();
+            }
+            status
         })
     }
 }
@@ -1297,7 +1323,12 @@ impl Function {
 
     /// The program; `hipErrorInvalidResourceHandle` once its module is unloaded.
     pub fn program(&self) -> Result<Arc<Program>, hipError_t> {
-        self.program.upgrade().ok_or(hipErrorInvalidResourceHandle)
+        let program = self.program.upgrade().ok_or(hipErrorInvalidResourceHandle)?;
+        if program.fat_binary.get().is_some() {
+            return Ok(program);
+        }
+        // Graph references may keep the allocations alive after the module's handle has been unregistered.
+        Program::of_module(Arc::as_ptr(&program).cast())
     }
 
     /// The program's address: its module handle.

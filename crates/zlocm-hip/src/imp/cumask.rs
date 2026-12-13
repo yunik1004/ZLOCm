@@ -507,9 +507,14 @@ fn inline(d: &Driver, graph: zlocm_cuda::CUgraph, node: Node) -> bool {
         if (d.cuGraphChildGraphNodeGetGraph)(node, &mut child) != 0 || (d.cuGraphClone)(&mut copy, child) != 0 {
             return false;
         }
-        let ok = rebind(d, copy) && inline_copy(d, graph, copy, node, &before, &after);
-        (d.cuGraphDestroy)(copy);
-        ok
+        let owner = super::graph_resources::GraphClone { device: ctx::current(), graph: copy as usize };
+        let Ok(hold) = super::graph_resources::retain(d, graph, owner) else { return false };
+        if rebind(d, copy) && inline_copy(d, graph, copy, node, &before, &after) {
+            hold.commit();
+            true
+        } else {
+            false
+        }
     }
 }
 

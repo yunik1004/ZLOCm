@@ -35,6 +35,43 @@ fn msgpack_values() {
 }
 
 #[test]
+fn truncated_objects_and_bad_metadata_fail_to_load() {
+    assert!(kernels(&BASIC[..16]).is_err());
+    assert!(image(&BASIC[..16]).is_err());
+
+    let mut bad_offset = BASIC.to_vec();
+    let key = b".offset";
+    let value = bad_offset.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    assert_eq!(bad_offset[value], 0);
+    bad_offset[value] = 0xff;
+    assert!(matches!(kernels(&bad_offset), Err(Error::Format(s)) if s.contains(".offset")));
+
+    let mut outside_segment = BASIC.to_vec();
+    outside_segment[value] = 0x7f;
+    let size_key = b".kernarg_segment_size";
+    let size = outside_segment.windows(size_key.len()).position(|w| w == size_key).unwrap() + size_key.len();
+    // Replace the first kernel's MessagePack uint16 segment size with 1.
+    assert_eq!(outside_segment[size], 0xcd);
+    outside_segment[size + 1..size + 3].copy_from_slice(&1u16.to_be_bytes());
+    // The descriptor still sets the minimum size, so shrink it as well.
+    let mut copy = Vec::new();
+    let file = object::File::parse(aligned(BASIC, &mut copy)).unwrap();
+    let kd = file.symbols().find(|s| s.name() == Ok("add_one.kd")).unwrap().address();
+    let section = file.sections().find(|s| (s.address()..s.address() + s.size()).contains(&kd)).unwrap();
+    let (section_offset, _) = section.file_range().unwrap();
+    let descriptor_size = (section_offset + (kd - section.address()) + 8) as usize;
+    outside_segment[descriptor_size..descriptor_size + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(kernels(&outside_segment), Err(Error::Format(s)) if s.contains("exceeds its segment")));
+}
+
+#[test]
+fn rejects_excessive_messagepack_nesting() {
+    let mut input = vec![0x91; 128];
+    input.push(0xc0);
+    assert!(matches!(msgpack::parse(&input), Err(Error::Format(s)) if s.contains("nesting")));
+}
+
+#[test]
 fn image_of_a_code_object() {
     let img = image(BASIC).unwrap();
     assert!(!img.segments.is_empty());

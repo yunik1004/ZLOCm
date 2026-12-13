@@ -218,16 +218,28 @@ fn spmv_and_spmm_capture() {
     let e = capture(s, "spmm", || {
         ok!(rocsparse_spmm(h, none, none, pa, ma, mb, pb, mc, F64, 0, rocsparse_spmm_stage_compute, &mut size, buf));
     });
-    put(dc, &c0);
-    replay(e, s);
-    let mut want = vec![0.0; m * n];
-    for j in 0..n {
-        let col = matvec(&dense, m, k, false, &b[j * k..(j + 1) * k]);
-        for i in 0..m {
-            want[j * m + i] = alpha * col[i] + beta * c0[j * m + i];
+    let other = stream(h);
+    let d = driver().unwrap();
+    for (scale, active) in [(1.0, s), (-2.0, other), (0.5, s)] {
+        ok!(rocsparse_set_stream(h, active.cast()));
+        let seed: Vec<f64> = c0.iter().map(|v| scale * v).collect();
+        assert_eq!(
+            unsafe {
+                (d.cuMemcpyHtoDAsync_v2)(dc as u64, seed.as_ptr().cast(), size_of_val(seed.as_slice()), active.cast())
+            },
+            CUDA_SUCCESS
+        );
+        replay(e, active);
+        let mut want = vec![0.0; m * n];
+        for j in 0..n {
+            let col = matvec(&dense, m, k, false, &b[j * k..(j + 1) * k]);
+            for i in 0..m {
+                want[j * m + i] = alpha * col[i] + beta * seed[j * m + i];
+            }
         }
+        close(&peek(dc, m * n), &want, "spmm");
     }
-    close(&peek(dc, m * n), &want, "spmm");
+    assert_eq!(unsafe { (d.cuStreamDestroy_v2)(other.cast()) }, CUDA_SUCCESS);
     d_exec_destroy(e);
     // SpMV on the first column.
     let (mut vx, mut vy) = (null_mut(), null_mut());

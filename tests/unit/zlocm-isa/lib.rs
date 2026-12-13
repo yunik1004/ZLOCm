@@ -16,6 +16,13 @@ fn names_are_unique() {
     }
 }
 
+#[test]
+fn mi455x_profile_reports_the_rocm_compute_count() {
+    let d = &profile("gfx1250").unwrap().device;
+    assert_eq!(d.compute_units, Some(256));
+    assert_eq!((d.xccs, d.pci_chip_id), (None, None));
+}
+
 /// The instructions of an llvm-objdump listing (`mnemonic operands // offset: words`): each line, its text before
 /// the comment, and its encoding as bytes.
 pub(crate) fn objdump(listing: &str) -> impl Iterator<Item = (&str, &str, Vec<u8>)> {

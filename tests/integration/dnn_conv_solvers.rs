@@ -320,7 +320,14 @@ fn check_gemm_int8(h: miopenHandle_t, s: &Shape, ty: miopenDataType_t::Type, id:
     ok(unsafe { miopenConvolutionForwardGetSolutionWorkspaceSize(h, wd, xd, c, yd, id, &mut ws) });
     assert_eq!(ws, want_ws, "workspace of solver {id}");
     let (xp, wp, yp) = (dev(&x), dev(&w), zeros::<u32>(numel(&yl)));
-    let wsp = if ws > 0 { zeros::<u8>(ws) } else { null_mut() };
+    let guard = [0xa7u8; 256];
+    let wsp = if ws > 0 {
+        let mut storage = vec![0; ws];
+        storage.extend_from_slice(&guard);
+        dev(&storage)
+    } else {
+        null_mut()
+    };
     ok(unsafe { miopenConvolutionForwardImmediate(h, wd, wp, xd, xp, c, yd, yp, wsp, ws, id) });
     let got = peek::<u32>(yp, numel(&yl));
     let xf: Vec<f32> = x.iter().map(|&v| f32::from(v)).collect();
@@ -345,6 +352,7 @@ fn check_gemm_int8(h: miopenHandle_t, s: &Shape, ty: miopenDataType_t::Type, id:
         free(p);
     }
     if !wsp.is_null() {
+        assert_eq!(peek::<u8>(rocblas_ref::at(wsp, ws, 1), guard.len()), guard, "solver {id} workspace guard");
         free(wsp);
     }
     for d in [xd, wd, yd] {

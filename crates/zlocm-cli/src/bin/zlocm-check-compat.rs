@@ -4,7 +4,7 @@
 //! version; libhipblaslt and librccl: their own functions); where zlocm-install linked zlocm in, the library it moved
 //! aside. Prints what is missing and fails if anything is.
 //!
-//! usage: zlocm-check-compat DIR...
+//! usage: zlocm-check-compat [--all] [--replacement-dir DIR] DIR...
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,17 +12,36 @@ use std::process::ExitCode;
 use zlocm_cli::*;
 
 fn main() -> ExitCode {
-    let dirs: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
-    if dirs.is_empty() {
-        eprintln!("usage: zlocm-check-compat DIR...");
-        return ExitCode::from(2);
-    }
-    let built = match build() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("zlocm-check-compat: {e}");
-            return ExitCode::FAILURE;
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("zlocm-check-compat: {error}");
+            ExitCode::from(2)
         }
+    }
+}
+
+fn run() -> Result<bool, String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut dirs = Vec::new();
+    let mut replacement_dir = None;
+    let mut all = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--all") => all = true,
+            Some("--replacement-dir") => {
+                replacement_dir = Some(PathBuf::from(args.next().ok_or("--replacement-dir needs a directory")?));
+            }
+            _ => dirs.push(PathBuf::from(arg)),
+        }
+    }
+    if dirs.is_empty() {
+        return Err("usage: zlocm-check-compat [--all] [--replacement-dir DIR] DIR...".into());
+    }
+    let replacement_dir = match replacement_dir {
+        Some(dir) => dir,
+        None => build()?.dir,
     };
     // The symbols of a library that zlocm must export too: those of its API, but zlocm leaves libamdhip64's
     // __gnu_*_ieee out (see zlocm-hip/src/extra.rs).
@@ -30,7 +49,7 @@ fn main() -> ExitCode {
         zlocm_libs::symbols(p, kind).into_iter().filter(|s| !s.starts_with("__gnu_")).collect()
     };
     let mut failed = false;
-    let found = walk(&dirs, &|p, _| !name(p).ends_with(".rocm") && always_replaced().any(|l| l.matches(name(p))));
+    let found = walk(&dirs, &|p, _| !name(p).ends_with(".rocm") && lib_of(p).is_some_and(|lib| all || !lib.is_math()));
     for mut real in found {
         // A link zlocm-install made: the real library is beside it, moved aside.
         if real.is_symlink() {
@@ -42,10 +61,15 @@ fn main() -> ExitCode {
             real = moved.into();
         }
         let lib = lib_of(&real).unwrap();
-        let ours = built.lib(lib);
+        let ours = replacement_dir.join(lib.soname);
         let soname = zlocm_libs::soname(&real).unwrap_or_default();
         if soname != lib.soname {
             println!("{}: soname {soname}, zlocm builds {}", real.display(), lib.soname);
+            failed = true;
+            continue;
+        }
+        if zlocm_libs::soname(&ours).as_deref() != Some(lib.soname) {
+            eprintln!("{}: expected replacement SONAME {}", ours.display(), lib.soname);
             failed = true;
             continue;
         }
@@ -62,5 +86,5 @@ fn main() -> ExitCode {
             failed = true;
         }
     }
-    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    Ok(!failed)
 }

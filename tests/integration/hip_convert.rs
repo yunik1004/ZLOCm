@@ -277,6 +277,18 @@ fn inputs() -> (Vec<u32>, Vec<u32>) {
     .iter()
     .map(|v| v.to_bits())
     .collect();
+    let first_boundary = a.len();
+    for (format, last_finite) in [(Fp4, 7), (Fp6, 31), (Bf6, 31), (Fp8, 126), (Bf8, 123)] {
+        let normal = 1 << params(format).1;
+        for lower in [0, 1, normal - 1, normal, last_finite - 1] {
+            let midpoint = ((decode(lower, format, 127) + decode(lower + 1, format, 127)) / 2.0) as f32;
+            let bits = midpoint.to_bits();
+            for edge in [bits - 1, bits, bits + 1] {
+                a.extend([edge, edge | 0x8000_0000]);
+            }
+        }
+    }
+    let end_boundary = a.len();
     a.extend((a.len()..N).map(|k| {
         let x = r[k];
         (x & 0x807f_ffff) | (97 + (x >> 8) % 61) << 23
@@ -285,7 +297,14 @@ fn inputs() -> (Vec<u32>, Vec<u32>) {
     let b = (0..N)
         .map(|k| {
             let x = r[N + k];
-            let f = if k % 5 == 0 { fields[(x % 7) as usize] } else { 117 + r[2 * N + k] % 21 };
+            let f = if (first_boundary + 1..=end_boundary).contains(&k) {
+                // Lane k - 1 reads this field. Keep its rounding boundary at unit scale.
+                127
+            } else if k % 5 == 0 {
+                fields[(x % 7) as usize]
+            } else {
+                117 + r[2 * N + k] % 21
+            };
             (x & 0x807f_ffff) | f << 23
         })
         .collect();

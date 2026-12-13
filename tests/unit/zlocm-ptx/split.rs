@@ -127,9 +127,9 @@ fn pieces_put_back_give_the_code() {
         let profile = zlocm_isa::profile(arch).unwrap();
         let image = zlocm_loader::kernel::image(co).unwrap();
         for k in zlocm_loader::kernel::kernels(co).unwrap() {
-            let whole = translate_cut(&k, &image, profile, 86, Some(usize::MAX), false).unwrap().ptx;
+            let whole = translate_cut(&k, &image, profile, 86, Some(usize::MAX), false, false).unwrap().ptx;
             for lines in [7, 40] {
-                let ptx = translate_cut(&k, &image, profile, 86, Some(lines), false).unwrap().ptx;
+                let ptx = translate_cut(&k, &image, profile, 86, Some(lines), false, false).unwrap().ptx;
                 cut += ptx.matches(".func (.param .align 16 .b8 zo[").count();
                 entered += ptx.matches("\nZE_").count();
                 // The whole code with its out-of-line blocks placed as cutting places them.

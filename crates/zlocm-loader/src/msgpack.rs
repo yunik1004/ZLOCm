@@ -45,12 +45,14 @@ impl Value {
 /// Parses one value from the start of `b`.
 pub fn parse(b: &[u8]) -> Result<Value> {
     let mut at = 0;
-    value(b, &mut at)
+    value(b, &mut at, 0)
 }
 
 fn take<'a>(b: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
-    let s = b.get(*at..*at + n).ok_or_else(|| Error::Format("truncated MessagePack".into()))?;
-    *at += n;
+    let end =
+        at.checked_add(n).filter(|&end| end <= b.len()).ok_or_else(|| Error::Format("truncated MessagePack".into()))?;
+    let s = &b[*at..end];
+    *at = end;
     Ok(s)
 }
 
@@ -58,16 +60,26 @@ fn uint(b: &[u8], at: &mut usize, n: usize) -> Result<u64> {
     Ok(take(b, at, n)?.iter().fold(0u64, |v, &x| v << 8 | x as u64))
 }
 
-fn value(b: &[u8], at: &mut usize) -> Result<Value> {
+fn value(b: &[u8], at: &mut usize, depth: usize) -> Result<Value> {
+    // AMDGPU metadata nests maps and arrays a few levels deep.
+    if depth >= 64 {
+        return Err(Error::Format("MessagePack nesting exceeds 64 levels".into()));
+    }
     let t = take(b, at, 1)?[0];
     let str = |b: &[u8], at: &mut usize, n: usize| -> Result<Value> {
         Ok(Value::Str(String::from_utf8_lossy(take(b, at, n)?).into_owned()))
     };
     let array = |b: &[u8], at: &mut usize, n: usize| -> Result<Value> {
-        (0..n).map(|_| value(b, at)).collect::<Result<_>>().map(Value::Array)
+        if n > b.len() - *at {
+            return Err(Error::Format("truncated MessagePack array".into()));
+        }
+        (0..n).map(|_| value(b, at, depth + 1)).collect::<Result<_>>().map(Value::Array)
     };
     let map = |b: &[u8], at: &mut usize, n: usize| -> Result<Value> {
-        (0..n).map(|_| Ok((value(b, at)?, value(b, at)?))).collect::<Result<_>>().map(Value::Map)
+        if n > (b.len() - *at) / 2 {
+            return Err(Error::Format("truncated MessagePack map".into()));
+        }
+        (0..n).map(|_| Ok((value(b, at, depth + 1)?, value(b, at, depth + 1)?))).collect::<Result<_>>().map(Value::Map)
     };
     Ok(match t {
         0x00..=0x7f => Value::Int(t as i64),

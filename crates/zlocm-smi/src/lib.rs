@@ -8,6 +8,7 @@ mod entry;
 #[macro_use]
 pub mod nvml;
 pub mod amdsmi;
+mod cper;
 pub mod dev;
 pub mod metrics;
 pub mod rsmi;

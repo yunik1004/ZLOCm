@@ -275,6 +275,11 @@ fn dense_at(i: usize, k: usize, bits: usize, depth: usize) -> (usize, usize) {
     }
 }
 
+/// Places a nonzero element in an otherwise zero row or column.
+fn place_element(regs: &mut [u32], words: usize, (lane, bit): (usize, usize), value: u32) {
+    regs[lane * words + bit / 32] |= value << (bit % 32);
+}
+
 /// For a sparse GFX12 WMMA: (lane, bit) of the two kept values of group k / 4 of A's row i (the first at the bit,
 /// the second `bits` above), the bit of that group's index field in the lane's index register, and (lane, bit) of
 /// B[k][j]: the calculator's layouts for RDNA 4 in wave32.
@@ -634,6 +639,52 @@ fn block_scaled_wmmas() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn gfx1250_wmma_one_position_at_a_time() {
+    if !have_device() || !gfx1250() {
+        return;
+    }
+    let (row, col) = (11, 5);
+    let result = 8 * (16 * (row / 8) + col) + row % 8;
+    for name in ["wmma_i32_16x16x16_iu4_uu", "swmmac_f32_16x16x32_f16_k0"] {
+        let s = Wmma::of(name);
+        let (na, nb) = s.words();
+        for k in if s.sparse { [1, 9, 17, 25] } else { [0, 7, 8, 15] } {
+            let (mut a, mut b) = (vec![0; 32 * (na + 8)], vec![0; 32 * nb]);
+            let value = if s.sparse {
+                let ((lane, at), _, _) = sparse_at(&s, row, k);
+                place_element(&mut a, na, (lane, at + 16 * (k % 4)), 0x3e00);
+                place_element(&mut b, nb, sparse_at(&s, col, k).2, 0x4000);
+                // Select elements 0 and 1 of each 2:4 group, using INDEX_KEY 0.
+                b.extend([0x4444; 32]);
+                3.0f32.to_bits()
+            } else {
+                place_element(&mut a, na, dense_at(row, k, 4, s.k), 3);
+                place_element(&mut b, nb, dense_at(col, k, 4, s.k), 2);
+                6
+            };
+            let mut want = vec![0; 256];
+            want[result] = value;
+            assert_eq!(run_wave(name, &a, &b, 8), want, "{name} k={k}");
+        }
+    }
+
+    // A nonzero element and its block scale must both reach the same output. Use the edges of
+    // different scale blocks and both lane halves of the FP4 fragment.
+    for k in [15, 16, 31, 32, 95, 127] {
+        let (mut a, mut b) = (vec![0; 512 + 256 + 64], vec![0; 512 + 64]);
+        let bit = 4 * (32 * (k / 64) + k % 32);
+        let lane_half = 16 * (k / 32 % 2);
+        place_element(&mut a, 16, (row + lane_half, bit), 2);
+        place_element(&mut b, 16, (col + lane_half, bit), 3);
+        place_element(&mut a[768..], 2, (row, 8 * (k / 16)), 0x40);
+        place_element(&mut b[512..], 2, (col, 8 * (k / 16)), 0x48);
+        let mut want = vec![0; 256];
+        want[result] = 12.0f32.to_bits();
+        assert_eq!(run_wave("wmma_scale16_fp4_fp4_e4m3", &a, &b, 8), want, "block scale at k={k}");
     }
 }
 

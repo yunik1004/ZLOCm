@@ -4,4 +4,5 @@
 zlocm-run = "run -q --release -p zlocm-cli --bin zlocm-run --"
 zlocm-install = "run -q --release -p zlocm-cli --bin zlocm-install --"
 zlocm-check-compat = "run -q --release -p zlocm-cli --bin zlocm-check-compat --"
+zlocm-diagnose = "run -q --release -p zlocm-cli --bin zlocm-diagnose --"
 xtask = "run --package xtask --"

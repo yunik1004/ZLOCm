@@ -589,6 +589,8 @@ fn potrs_case<T: S, N: I>(h: H, form: Form, n: usize, nrhs: usize, upper: bool, 
     for bb in 0..batch {
         let x = get_mat::<T>(&b, bb, n, nrhs, ldb);
         close(&ms[bb].mul(&x), &bs[bb], tol::<T>(n) * 20.0, &format!("{name} n {n}"));
+        kept_junk(&a, bb, n, n, lda);
+        kept_junk(&b, bb, n, nrhs, ldb);
         if posv {
             assert_eq!(get_ints(&info, bb, 1)[0], 0);
         }
@@ -600,7 +602,7 @@ fn potrs_and_posv_solve() {
     let (_g, h) = setup!();
     fn all<T: S>(h: H) {
         for form in FORMS {
-            for n in [1, 6, 40] {
+            for n in [1, 6, 41] {
                 for upper in [true, false] {
                     potrs_case::<T, i32>(h, form, n, 3, upper, false);
                     potrs_case::<T, i32>(h, form, n, 2, upper, true);

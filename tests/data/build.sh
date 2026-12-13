@@ -4,6 +4,7 @@
 # compiled only for those; a line `// hipcc: FLAGS` among the first two adds FLAGS to its compilation. Also compiles
 # tests/data/spirv/*.hip into AMD SPIR-V modules spirv/<name>.spv (relocatable device code, as hipcc's amdgcnspirv
 # device step makes it: clang's bitcode translated by amd-llvm-spirv), which hipLink links.
+# Packages gfx1250/basic.co with clang-offload-packager for the loader tests.
 # Usage: tests/data/build.sh [IMAGE]
 set -euo pipefail
 image=${1:-${ZLOCM_IMAGE:?give a ROCm image as the argument or in ZLOCM_IMAGE}}
@@ -21,6 +22,9 @@ for arch in gfx950 gfx1250; do
     /opt/rocm/llvm/bin/llvm-objdump -d /data/$arch/$n.co > /data/$arch/$n.s
   done
 done
+/opt/rocm/llvm/bin/clang-offload-packager \
+  --image=file=/data/gfx1250/basic.co,triple=amdgcn-amd-amdhsa,arch=gfx1250,kind=hip \
+  -o /data/offload-gfx1250.bin
 for src in /data/spirv/*.hip; do
   n=/data/spirv/$(basename "$src" .hip)
   /opt/rocm/bin/hipcc -O3 -nogpuinc -nogpulib -fgpu-rdc -cuid=$(basename $n) --offload-arch=amdgcnspirv \

@@ -149,14 +149,15 @@ torch.manual_seed(0)
 dev = "cuda"
 
 for dt in (torch.float32, torch.float16, torch.bfloat16):
-    x = torch.randn(10007, device=dev).to(dt)
-    o = torch.empty_like(x)
-    unary[(triton.cdiv(x.numel(), 512),)](x, o, x.numel(), B=512)
-    v = x.float()
-    want = torch.exp(v) * torch.sin(v) + v.abs().sqrt() - torch.log(v.abs() + 1) + torch.sigmoid(v)
-    want = torch.where(v > 0, want, torch.tanh(v) + torch.erf(v))
-    tol = 1e-4 if dt == torch.float32 else 5e-2
-    check(f"unary {dt}", o, want, tol, tol)
+    for n in (1, 513, 10007):
+        x = torch.randn(n, device=dev).to(dt)
+        o = torch.empty_like(x)
+        unary[(triton.cdiv(n, 512),)](x, o, n, B=512)
+        v = x.float()
+        want = torch.exp(v) * torch.sin(v) + v.abs().sqrt() - torch.log(v.abs() + 1) + torch.sigmoid(v)
+        want = torch.where(v > 0, want, torch.tanh(v) + torch.erf(v))
+        tol = 1e-4 if dt == torch.float32 else 5e-2
+        check(f"unary {dt} n={n}", o, want, tol, tol)
 
 x = torch.randn(300, 1000, device=dev)
 o = torch.empty(600, device=dev)

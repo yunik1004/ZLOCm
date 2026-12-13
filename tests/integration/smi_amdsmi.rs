@@ -373,6 +373,41 @@ fn absent_features_and_setters() {
 }
 
 #[test]
+fn cper_counts_ids_even_when_the_output_array_is_short() {
+    let Some(_t) = turn() else { return };
+    let registers: [u64; 4] = [0xbaa000000004081b, 0, 0x209600090f00, 0x5d000000];
+    let guid = [0x78, 0x0c, 0xac, 0x32, 0x23, 0x26, 0xf6, 0x48, 0xb0, 0xd0, 0x73, 0x65, 0x72, 0x5f, 0xd6, 0xae];
+    let mut record = [0u8; 128 + 2 * 72 + 176];
+    record[..4].copy_from_slice(b"CPER");
+    record[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    record[10..12].copy_from_slice(&2u16.to_le_bytes());
+    let size = record.len() as u32;
+    record[20..24].copy_from_slice(&size.to_le_bytes());
+    let offset = 128 + 2 * 72;
+    // Both descriptors refer to the same AMD crash dump. The API counts IDs per section.
+    for descriptor in record[128..offset].as_chunks_mut::<72>().0 {
+        descriptor[..4].copy_from_slice(&(offset as u32).to_le_bytes());
+        descriptor[4..8].copy_from_slice(&176u32.to_le_bytes());
+        descriptor[9] = 1;
+        descriptor[16..32].copy_from_slice(&guid);
+    }
+    let context = &mut record[offset + 128..];
+    context[..2].copy_from_slice(&1u16.to_le_bytes());
+    context[2..4].copy_from_slice(&32u16.to_le_bytes());
+    for (register, bytes) in registers.iter().zip(context[16..].as_chunks_mut::<8>().0) {
+        bytes.copy_from_slice(&register.to_le_bytes());
+    }
+    let mut ids = [u64::MAX; 3];
+    let mut count = 1;
+    ok!(amdsmi_get_afids_from_cper(record.as_mut_ptr().cast(), size, ids.as_mut_ptr(), &mut count));
+    assert_eq!(count, 2);
+    assert_eq!(ids, [25, u64::MAX, u64::MAX]);
+    ok!(amdsmi_get_afids_from_cper(record.as_mut_ptr().cast(), size, ids.as_mut_ptr(), &mut count));
+    assert_eq!(count, 2);
+    assert_eq!(ids, [25, 25, u64::MAX]);
+}
+
+#[test]
 fn status_strings() {
     let mut s: *const c_char = null();
     ok!(amdsmi_status_code_to_string(AMDSMI_STATUS_NOT_SUPPORTED, &mut s));

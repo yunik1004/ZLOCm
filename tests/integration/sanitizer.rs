@@ -88,6 +88,11 @@ fn gpu_tests_under_compute_sanitizer() {
         // These tests verify the CUDA errors produced by invalidating or ending a capture.
         match (dir.ends_with("zlocm-hip"), name) {
             (true, "capture") => check(false, &[]),
+            (true, "ipc") => {
+                const STALE: &str = "ipc_open_after_owner_exit_matches_cuda";
+                check(true, &["--exact", "--skip", STALE]);
+                check(false, &["--exact", STALE]);
+            }
             (true, "runtime") => {
                 const INVALIDATED: &str = "an_invalidated_capture_ends_too";
                 check(true, &["--exact", "--skip", INVALIDATED]);

@@ -187,47 +187,66 @@ pub fn kernels(elf: &[u8]) -> Result<Vec<Kernel>> {
             return Some(size);
         }
         starts.binary_search(&entry).ok()?;
-        let section = file.sections().find(|c| (c.address()..c.address() + c.size()).contains(&entry))?;
+        let section_end = file.sections().find_map(|s| {
+            let end = s.address().checked_add(s.size())?;
+            (s.address()..end).contains(&entry).then_some(end)
+        })?;
         let next = starts.iter().copied().find(|&a| a > entry).unwrap_or(u64::MAX);
-        Some(next.min(section.address() + section.size()) - entry)
+        Some(next.min(section_end) - entry)
     };
     let mut out = Vec::new();
     for k in meta.get("amdhsa.kernels").map(Value::as_array).unwrap_or_default() {
         let s = |key| k.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-        let n = |key| k.get(key).and_then(Value::as_int).unwrap_or_default() as u32;
         let (name, symbol) = (s(".name"), s(".symbol"));
         let kd = *addresses.get(symbol.as_str()).ok_or_else(|| Error::Format(format!("no symbol {symbol}")))?;
         let descriptor = Descriptor::parse(&read(kd, 64)?)?;
-        let entry = (kd as i64 + descriptor.kernel_code_entry_byte_offset) as u64;
+        let entry = kd
+            .checked_add_signed(descriptor.kernel_code_entry_byte_offset)
+            .ok_or_else(|| Error::Format(format!("{name}: invalid kernel entry offset")))?;
         let size = extent(entry)
             .ok_or_else(|| Error::Format(format!("{name}: no function symbol at its entry {entry:#x}")))?;
+        let n = |key| metadata_unsigned(k, key, &name);
+        let kernarg_size = n(".kernarg_segment_size")?;
+        let arg_limit = kernarg_size.max(descriptor.kernarg_size);
         let args = k
             .get(".args")
             .map(Value::as_array)
             .unwrap_or_default()
             .iter()
-            .map(|a| Arg {
-                offset: a.get(".offset").and_then(Value::as_int).unwrap_or_default() as u32,
-                size: a.get(".size").and_then(Value::as_int).unwrap_or_default() as u32,
-                kind: a.get(".value_kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+            .map(|a| {
+                let offset = metadata_unsigned(a, ".offset", &name)?;
+                let size = metadata_unsigned(a, ".size", &name)?;
+                if offset.checked_add(size).is_none_or(|end| end > arg_limit) {
+                    return Err(Error::Format(format!("{name}: kernel argument exceeds its segment")));
+                }
+                let kind = a.get(".value_kind").and_then(Value::as_str).unwrap_or_default().to_string();
+                Ok(Arg { offset, size, kind })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         out.push(Kernel {
             code: read(entry, size)?,
             entry,
             descriptor,
             args,
-            kernarg_size: n(".kernarg_segment_size"),
-            wavefront_size: n(".wavefront_size"),
-            group_segment_fixed_size: n(".group_segment_fixed_size"),
-            private_segment_fixed_size: n(".private_segment_fixed_size"),
-            max_flat_workgroup_size: n(".max_flat_workgroup_size"),
-            vgpr_count: n(".vgpr_count"),
-            uniform_work_group_size: n(".uniform_work_group_size") != 0,
+            kernarg_size,
+            wavefront_size: n(".wavefront_size")?,
+            group_segment_fixed_size: n(".group_segment_fixed_size")?,
+            private_segment_fixed_size: n(".private_segment_fixed_size")?,
+            max_flat_workgroup_size: n(".max_flat_workgroup_size")?,
+            vgpr_count: n(".vgpr_count")?,
+            uniform_work_group_size: n(".uniform_work_group_size")? != 0,
             name,
         });
     }
     Ok(out)
+}
+
+/// An unsigned metadata field. Absent fields retain the code object's default of zero.
+fn metadata_unsigned(value: &Value, key: &str, name: &str) -> Result<u32> {
+    let Some(x) = value.get(key) else { return Ok(0) };
+    x.as_int()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| Error::Format(format!("{name}: {key} is not an unsigned 32-bit integer")))
 }
 
 /// A code object laid out for loading: its `PT_LOAD` segments at their virtual addresses, and the relocations to
@@ -303,7 +322,13 @@ pub fn image(elf: &[u8]) -> Result<Image> {
         }
         let data = ph.data(endian, elf).map_err(|_| Error::Format("segment data".into()))?;
         let vaddr = ph.p_vaddr(endian);
-        img.size = img.size.max(vaddr + ph.p_memsz(endian));
+        let end = vaddr
+            .checked_add(ph.p_memsz(endian))
+            .ok_or_else(|| Error::Format("load segment address range overflows".into()))?;
+        if data.len() as u64 > ph.p_memsz(endian) {
+            return Err(Error::Format("load segment data exceeds its memory size".into()));
+        }
+        img.size = img.size.max(end);
         if ph.p_flags(endian) & object::elf::PF_X != 0 {
             img.executable.push((vaddr, vaddr + data.len() as u64));
         }

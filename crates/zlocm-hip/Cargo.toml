@@ -20,6 +20,7 @@ zlocm-isa.workspace = true
 zlocm-loader.workspace = true
 zlocm-ptx = { path = "../zlocm-ptx" }
 libloading = "0.8"
+object.workspace = true
 
 [lints]
 workspace = true
@@ -72,6 +73,10 @@ path = "../../tests/integration/hip_hostcall.rs"
 [[test]]
 name = "tracer"
 path = "../../tests/integration/hip_tracer.rs"
+
+[[test]]
+name = "ipc"
+path = "../../tests/integration/hip_ipc.rs"
 
 [[test]]
 name = "dispatch"

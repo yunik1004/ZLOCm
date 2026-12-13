@@ -54,6 +54,7 @@ tests = {
  'cat': lambda: (torch.cat([g, g], 1), torch.cat([a, a], 1)),
  'mm': lambda: (g @ gm, a @ m),
  'mm t': lambda: (gm.t() @ g.t(), m.t() @ a.t()),
+ 'mm strides': lambda: (g[::17, ::2] @ gm[::2, ::3], a[::17, ::2] @ m[::2, ::3]),
  'addmm': lambda: (torch.addmm(gbias, g, gm), torch.addmm(bias, a, m)),
  'linear': lambda: (torch.nn.functional.linear(g, gm.t(), gbias), torch.nn.functional.linear(a, m.t(), bias)),
  'bmm': lambda: (torch.bmm(gb3, gm.expand(4, 37, 21)), torch.bmm(b3, m.expand(4, 37, 21))),

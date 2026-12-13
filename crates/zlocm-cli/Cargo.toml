@@ -10,6 +10,7 @@ rust-version.workspace = true
 name = "zlocm_cli"
 
 [dependencies]
+libc = "0.2"
 zlocm-libs = { path = "../zlocm-libs" }
 
 [lints]
@@ -23,6 +24,10 @@ path = "../../tests/integration/exports.rs"
 [[test]]
 name = "image"
 path = "../../tests/integration/image.rs"
+
+[[test]]
+name = "install"
+path = "../../tests/integration/cli_install.rs"
 
 [[test]]
 name = "sanitizer"

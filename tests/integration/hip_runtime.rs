@@ -11,29 +11,29 @@ use amdhip64::{
     hipDeviceGetLimit, hipDeviceGetPCIBusId, hipDeviceSetLimit, hipDeviceSynchronize, hipDrvGetErrorName,
     hipDrvGraphMemcpyNodeGetParams, hipDrvGraphMemcpyNodeSetParams, hipDrvLaunchKernelEx, hipFree, hipFreeArray,
     hipFreeAsync, hipFuncGetAttribute, hipGetDriverEntryPoint, hipGetLastError, hipGetProcAddress,
-    hipGetStreamDeviceId, hipGraphAddHostNode, hipGraphAddKernelNode, hipGraphAddMemcpyNode1D, hipGraphAddMemsetNode,
-    hipGraphClone, hipGraphCreate, hipGraphDestroy, hipGraphExecDestroy, hipGraphGetNodes, hipGraphGetRootNodes,
-    hipGraphInstantiate, hipGraphInstantiateWithFlags, hipGraphKernelNodeGetParams, hipGraphLaunch,
-    hipGraphMemcpyNodeGetParams, hipGraphNodeFindInClone, hipGraphNodeGetDependencies, hipGraphNodeGetType,
-    hipHostFree, hipHostMalloc, hipKernelNameRef, hipLaunchHostFunc, hipMalloc3D, hipMallocArray,
-    hipMallocFromPoolAsync, hipMallocManaged, hipMallocPitch, hipMemAddressFree, hipMemAddressReserve, hipMemAdvise,
-    hipMemCreate, hipMemGetAccess, hipMemGetAddressRange, hipMemGetAllocationGranularity,
-    hipMemGetAllocationPropertiesFromHandle, hipMemMap, hipMemPoolCreate, hipMemPoolDestroy, hipMemPoolGetAttribute,
-    hipMemPoolSetAttribute, hipMemPoolTrimTo, hipMemPrefetchAsync, hipMemRangeGetAttribute, hipMemRelease,
-    hipMemSetAccess, hipMemUnmap, hipMemcpy, hipMemcpy2D, hipMemcpy2DAsync, hipMemcpy2DFromArray, hipMemcpy2DToArray,
-    hipMemcpy3D, hipMemcpyAsync, hipMemcpyFromArray, hipMemset2D, hipMemset3D, hipMemsetAsync, hipMemsetD32,
-    hipMemsetD32Async, hipModuleGetFunction, hipModuleGetFunctionCount, hipModuleGetGlobal,
-    hipModuleLaunchCooperativeKernel, hipModuleLaunchCooperativeKernelMultiDevice, hipModuleLaunchKernel,
-    hipModuleLoadData, hipModuleUnload, hipPointerGetAttribute, hipPointerGetAttributes, hipStreamBeginCapture,
-    hipStreamCreate, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture, hipStreamGetId,
-    hipStreamIsCapturing, hipStreamSynchronize, hipStreamWaitValue32, hipStreamWaitValue64, hipStreamWriteValue32,
-    hipStreamWriteValue64,
+    hipGetStreamDeviceId, hipGraphAddChildGraphNode, hipGraphAddHostNode, hipGraphAddKernelNode,
+    hipGraphAddMemcpyNode1D, hipGraphAddMemsetNode, hipGraphClone, hipGraphCreate, hipGraphDestroy,
+    hipGraphExecDestroy, hipGraphExecKernelNodeSetParams, hipGraphGetNodes, hipGraphGetRootNodes, hipGraphInstantiate,
+    hipGraphInstantiateWithFlags, hipGraphKernelNodeGetParams, hipGraphLaunch, hipGraphMemcpyNodeGetParams,
+    hipGraphNodeFindInClone, hipGraphNodeGetDependencies, hipGraphNodeGetType, hipHostFree, hipHostMalloc,
+    hipKernelNameRef, hipLaunchHostFunc, hipMalloc3D, hipMallocArray, hipMallocFromPoolAsync, hipMallocManaged,
+    hipMallocPitch, hipMemAddressFree, hipMemAddressReserve, hipMemAdvise, hipMemCreate, hipMemGetAccess,
+    hipMemGetAddressRange, hipMemGetAllocationGranularity, hipMemGetAllocationPropertiesFromHandle, hipMemMap,
+    hipMemPoolCreate, hipMemPoolDestroy, hipMemPoolGetAttribute, hipMemPoolSetAttribute, hipMemPoolTrimTo,
+    hipMemPrefetchAsync, hipMemRangeGetAttribute, hipMemRelease, hipMemSetAccess, hipMemUnmap, hipMemcpy, hipMemcpy2D,
+    hipMemcpy2DAsync, hipMemcpy2DFromArray, hipMemcpy2DToArray, hipMemcpy3D, hipMemcpyAsync, hipMemcpyFromArray,
+    hipMemset2D, hipMemset3D, hipMemsetAsync, hipMemsetD32, hipMemsetD32Async, hipModuleGetFunction,
+    hipModuleGetFunctionCount, hipModuleGetGlobal, hipModuleLaunchCooperativeKernel,
+    hipModuleLaunchCooperativeKernelMultiDevice, hipModuleLaunchKernel, hipModuleLoadData, hipModuleUnload,
+    hipPointerGetAttribute, hipPointerGetAttributes, hipStreamBeginCapture, hipStreamCreate, hipStreamCreateWithFlags,
+    hipStreamDestroy, hipStreamEndCapture, hipStreamGetId, hipStreamIsCapturing, hipStreamSynchronize,
+    hipStreamWaitValue32, hipStreamWaitValue64, hipStreamWriteValue32, hipStreamWriteValue64,
 };
 use common::*;
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zlocm_hip_sys::*;
 
 /// Held shared by every test, and exclusively by the ones other work must not overlap: the one that captures a
@@ -430,6 +430,19 @@ fn explicit_graph_of_kernel_copy_fill_and_host_nodes() {
 }
 
 #[test]
+fn empty_graph_can_be_cloned_and_destroyed() {
+    let Some(_guard) = shared() else { return };
+    let (mut graph, mut clone) = (null_mut(), null_mut());
+    ok!(hipGraphCreate(&mut graph, 0));
+    ok!(hipGraphClone(&mut clone, graph));
+    ok!(hipGraphDestroy(graph));
+    let mut nodes = 1;
+    ok!(hipGraphGetNodes(clone, null_mut(), &mut nodes));
+    assert_eq!(nodes, 0);
+    ok!(hipGraphDestroy(clone));
+}
+
+#[test]
 fn cooperative_launch_synchronizes_the_grid() {
     let Some(_guard) = shared() else { return };
     let f = function_in(cooperative(), "grid_total");
@@ -715,44 +728,277 @@ fn unloading_a_module_frees_it() {
     ok!(hipFree(inp));
 }
 
-/// A graph's kernel node keeps its kernel loaded after the module is unloaded.
+#[test]
+fn rejected_module_files_do_not_prevent_repeated_loads() {
+    let Some(_guard) = exclusive() else { return };
+    let temp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(temp).unwrap();
+    let path = temp.join(format!("loader-{}.co", std::process::id()));
+    let filename = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let mut bad_metadata = basic().to_vec();
+    let offset = b".offset";
+    let value = bad_metadata.windows(offset.len()).position(|w| w == offset).unwrap() + offset.len();
+    assert_eq!(bad_metadata[value], 0);
+    bad_metadata[value] = 0xff;
+
+    let mut module = null_mut();
+    for bytes in [&basic()[..64], &bad_metadata] {
+        std::fs::write(&path, bytes).unwrap();
+        let status = unsafe { amdhip64::hipModuleLoad(&mut module, filename.as_ptr()) };
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(status, hipErrorInvalidImage);
+        assert!(module.is_null());
+    }
+    unsafe { hipGetLastError() };
+
+    let valid = if gfx1250() { include_bytes!("../data/offload-gfx1250.bin").as_slice() } else { basic() };
+    for _ in 0..8 {
+        std::fs::write(&path, valid).unwrap();
+        let status = unsafe { amdhip64::hipModuleLoad(&mut module, filename.as_ptr()) };
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(status, hipSuccess);
+        let (mut code, mut size) = (null_mut(), 0);
+        ok!(hipModuleGetGlobal(&mut code, &mut size, module, c"add_one.kd".as_ptr()));
+        assert_eq!(size, 64);
+        let mut attributes = hipPointerAttribute_t::default();
+        ok!(hipPointerGetAttributes(&mut attributes, code));
+        assert_eq!(attributes.type_, hipMemoryTypeDevice);
+        ok!(hipModuleUnload(module));
+        ok!(hipPointerGetAttributes(&mut attributes, code));
+        assert_eq!(attributes.type_, hipMemoryTypeUnregistered);
+    }
+}
+
+fn graph_module() -> (hipModule_t, hipFunction_t, *mut c_void) {
+    let (mut m, mut f): (hipModule_t, hipFunction_t) = (null_mut(), null_mut());
+    ok!(hipModuleLoadData(&mut m, basic().as_ptr().cast()));
+    ok!(hipModuleGetFunction(&mut f, m, c"add_one".as_ptr()));
+    let (mut code, mut size) = (null_mut(), 0);
+    ok!(hipModuleGetGlobal(&mut code, &mut size, m, c"add_one.kd".as_ptr()));
+    (m, f, code)
+}
+
+fn module_memory_type(p: *mut c_void) -> hipMemoryType {
+    let mut a = hipPointerAttribute_t::default();
+    ok!(hipPointerGetAttributes(&mut a, p));
+    a.type_
+}
+
+fn wait_for_module_release(code: *mut c_void) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while module_memory_type(code) == hipMemoryTypeDevice {
+        assert!(std::time::Instant::now() < deadline, "the graph's code object is still allocated");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(module_memory_type(code), hipMemoryTypeUnregistered);
+}
+
+/// Both explicit nodes and captures keep the code alive through clones, executable destruction and queued work.
 #[test]
 fn graph_kernels_outlive_their_module() {
-    let Some(_guard) = shared() else { return };
-    let image: &'static [u8] = Box::leak(basic().to_vec().into_boxed_slice());
-    let (mut m, mut f): (hipModule_t, hipFunction_t) = (null_mut(), null_mut());
-    ok!(hipModuleLoadData(&mut m, image.as_ptr().cast()));
-    ok!(hipModuleGetFunction(&mut f, m, c"add_one".as_ptr()));
+    let Some(_guard) = exclusive() else { return };
+    for capture in [false, true] {
+        for nested in [false, true] {
+            check_graph_module_lifetime(capture, nested);
+        }
+    }
+}
+
+fn check_graph_module_lifetime(capture: bool, nested: bool) {
+    let (m, f, code) = graph_module();
     let n = 4096;
     let (mut out, mut inp, mut n_) = (upload(&vec![0f32; n]), upload(&vec![2f32; n]), n as i32);
     let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n_)];
-    let (mut graph, mut node, mut exec): (hipGraph_t, hipGraphNode_t, hipGraphExec_t) =
-        (null_mut(), null_mut(), null_mut());
-    ok!(hipGraphCreate(&mut graph, 0));
-    let params = hipKernelNodeParams {
+    let groups = n as u32 / 256;
+    let (mut graph, mut stream) = (null_mut(), null_mut());
+    ok!(hipStreamCreateWithFlags(&mut stream, hipStreamNonBlocking));
+    if capture {
+        ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        ok!(hipModuleLaunchKernel(f, groups, 1, 1, 256, 1, 1, 0, stream, args.as_mut_ptr(), null_mut()));
+        ok!(hipStreamEndCapture(stream, &mut graph));
+    } else {
+        let mut node = null_mut();
+        ok!(hipGraphCreate(&mut graph, 0));
+        let params = hipKernelNodeParams {
+            blockDim: dim3 { x: 256, y: 1, z: 1 },
+            extra: null_mut(),
+            func: f.cast(),
+            gridDim: dim3 { x: groups, y: 1, z: 1 },
+            kernelParams: args.as_mut_ptr(),
+            sharedMemBytes: 0,
+        };
+        ok!(hipGraphAddKernelNode(&mut node, graph, null(), 0, &params));
+    }
+    if nested {
+        let mut parent = null_mut();
+        let mut child = null_mut();
+        ok!(hipGraphCreate(&mut parent, 0));
+        ok!(hipGraphAddChildGraphNode(&mut child, parent, null(), 0, graph));
+        ok!(hipGraphDestroy(graph));
+        graph = parent;
+    }
+    let (mut clone, mut exec) = (null_mut(), null_mut());
+    ok!(hipGraphClone(&mut clone, graph));
+    ok!(hipGraphDestroy(graph));
+    ok!(hipModuleUnload(m));
+    assert_eq!(
+        unsafe { hipModuleLaunchKernel(f, groups, 1, 1, 256, 1, 1, 0, stream, args.as_mut_ptr(), null_mut()) },
+        hipErrorInvalidResourceHandle,
+        "retaining code for a graph does not retain the public function handle",
+    );
+    assert_eq!(module_memory_type(code), hipMemoryTypeDevice, "the clone owns the code object");
+    ok!(hipGraphInstantiate(&mut exec, clone, null_mut(), null_mut(), 0));
+    ok!(hipGraphDestroy(clone));
+    assert_eq!(module_memory_type(code), hipMemoryTypeDevice, "the executable owns the code object");
+    for _ in 0..3 {
+        ok!(hipGraphLaunch(exec, stream));
+    }
+    ok!(hipGraphExecDestroy(exec));
+    ok!(hipStreamSynchronize(stream));
+    wait_for_module_release(code);
+    let got: Vec<f32> = download(out, n);
+    assert!(got.iter().all(|&v| v == 3.0), "{:?}", &got[..4]);
+    ok!(hipFree(inp));
+    ok!(hipStreamDestroy(stream));
+}
+
+#[test]
+fn graph_node_edits_keep_the_replacement_module() {
+    let Some(_guard) = exclusive() else { return };
+    for update_exec in [false, true] {
+        check_graph_node_edit(update_exec);
+    }
+}
+
+#[derive(Default)]
+struct GraphGate {
+    open: AtomicBool,
+    timed_out: AtomicBool,
+}
+
+unsafe extern "C" fn hold_graph_stream(data: *mut c_void) {
+    // SAFETY: the test donates one Arc reference to the host callback.
+    let gate = unsafe { Arc::from_raw(data.cast::<GraphGate>()) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !gate.open.load(Ordering::Acquire) {
+        if std::time::Instant::now() >= deadline {
+            gate.timed_out.store(true, Ordering::Release);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn check_graph_node_edit(update_exec: bool) {
+    let (original, old_f, old_code) = graph_module();
+    let (replacement, new_f, new_code) = graph_module();
+    let n = 256;
+    let (mut out, mut inp, mut n_) = (upload(&[0f32; 256]), upload(&[2f32; 256]), n as i32);
+    let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n_)];
+    let mut params = hipKernelNodeParams {
         blockDim: dim3 { x: 256, y: 1, z: 1 },
         extra: null_mut(),
-        func: f.cast(),
-        gridDim: dim3 { x: n as u32 / 256, y: 1, z: 1 },
+        func: old_f.cast(),
+        gridDim: dim3 { x: 1, y: 1, z: 1 },
         kernelParams: args.as_mut_ptr(),
         sharedMemBytes: 0,
     };
+    let (mut graph, mut node, mut exec) = (null_mut(), null_mut(), null_mut());
+    ok!(hipGraphCreate(&mut graph, 0));
     ok!(hipGraphAddKernelNode(&mut node, graph, null(), 0, &params));
-    ok!(hipGraphInstantiate(&mut exec, graph, null_mut(), null_mut(), 0));
-    // The kernel descriptor is a symbol of the code object, in the device copy the kernel runs on.
-    let (mut code, mut size) = (null_mut(), 0);
-    ok!(hipModuleGetGlobal(&mut code, &mut size, m, c"add_one.kd".as_ptr()));
-    ok!(hipModuleUnload(m));
-    let mut a = hipPointerAttribute_t::default();
-    ok!(hipPointerGetAttributes(&mut a, code));
-    assert_eq!(a.type_, hipMemoryTypeDevice, "the device copy is kept with the kernel");
-    ok!(hipGraphLaunch(exec, null_mut()));
-    ok!(hipDeviceSynchronize());
-    let got: Vec<f32> = download(out, n);
-    assert!(got.iter().all(|&v| v == 3.0), "{:?}", &got[..4]);
-    ok!(hipGraphExecDestroy(exec));
+    params.func = new_f.cast();
+    if update_exec {
+        ok!(hipGraphInstantiate(&mut exec, graph, null_mut(), null_mut(), 0));
+        ok!(hipGraphExecKernelNodeSetParams(exec, node, &params));
+    } else {
+        ok!(amdhip64::hipGraphKernelNodeSetParams(node, &params));
+        ok!(hipGraphInstantiate(&mut exec, graph, null_mut(), null_mut(), 0));
+    }
+    ok!(hipModuleUnload(original));
+    ok!(hipModuleUnload(replacement));
     ok!(hipGraphDestroy(graph));
+
+    let mut stream = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut stream, hipStreamNonBlocking));
+    assert_eq!(module_memory_type(new_code), hipMemoryTypeDevice);
+    // Keep the three launches pending until after the executable is destroyed.
+    let gate = Arc::new(GraphGate::default());
+    let callback = Arc::into_raw(gate.clone()).cast_mut().cast();
+    ok!(hipLaunchHostFunc(stream, Some(hold_graph_stream), callback));
+    for _ in 0..3 {
+        ok!(hipGraphLaunch(exec, stream));
+    }
+    ok!(hipGraphExecDestroy(exec));
+    gate.open.store(true, Ordering::Release);
+    ok!(hipStreamSynchronize(stream));
+    assert!(!gate.timed_out.load(Ordering::Acquire), "destroying the executable waited for its pending graph");
+    wait_for_module_release(new_code);
+    wait_for_module_release(old_code);
+    let got: Vec<f32> = download(out, n);
+    assert!(got.iter().all(|&v| v == 3.0));
     ok!(hipFree(inp));
+    ok!(hipStreamDestroy(stream));
+}
+
+#[test]
+fn graph_exec_update_releases_replaced_modules() {
+    use amdhip64::hipGraphExecUpdate;
+
+    let Some(_guard) = exclusive() else { return };
+    let (original, old_f, old_code) = graph_module();
+    let (edited, edited_f, edited_code) = graph_module();
+    let (replacement, new_f, new_code) = graph_module();
+    let n = 256;
+    let (mut out, mut inp, mut n_arg) = (upload(&[0f32; 256]), upload(&[2f32; 256]), n as i32);
+    let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n_arg)];
+    let mut params = |f: hipFunction_t| hipKernelNodeParams {
+        blockDim: dim3 { x: n as u32, y: 1, z: 1 },
+        func: f.cast(),
+        gridDim: dim3 { x: 1, y: 1, z: 1 },
+        kernelParams: args.as_mut_ptr(),
+        ..Default::default()
+    };
+    let mut make_graph = |f| {
+        let (mut graph, mut node) = (null_mut(), null_mut());
+        ok!(hipGraphCreate(&mut graph, 0));
+        ok!(hipGraphAddKernelNode(&mut node, graph, null(), 0, &params(f)));
+        (graph, node)
+    };
+    let (source, node) = make_graph(old_f);
+    let (update, _) = make_graph(new_f);
+    let (mut exec, mut stream) = (null_mut(), null_mut());
+    ok!(hipGraphInstantiate(&mut exec, source, null_mut(), null_mut(), 0));
+    ok!(hipGraphExecKernelNodeSetParams(exec, node, &params(edited_f)));
+    ok!(hipModuleUnload(original));
+    ok!(hipModuleUnload(edited));
+    ok!(hipModuleUnload(replacement));
+    ok!(hipGraphDestroy(source));
+    ok!(hipStreamCreateWithFlags(&mut stream, hipStreamNonBlocking));
+
+    let gate = Arc::new(GraphGate::default());
+    let callback = Arc::into_raw(gate.clone()).cast_mut().cast();
+    ok!(hipLaunchHostFunc(stream, Some(hold_graph_stream), callback));
+    ok!(hipGraphLaunch(exec, stream));
+    let mut result = hipGraphExecUpdateError;
+    ok!(hipGraphExecUpdate(exec, update, null_mut(), &mut result));
+    assert_eq!(result, hipGraphExecUpdateSuccess);
+    ok!(hipGraphDestroy(update));
+    assert_eq!(module_memory_type(edited_code), hipMemoryTypeDevice, "the old replay is pending");
+    gate.open.store(true, Ordering::Release);
+    ok!(hipStreamSynchronize(stream));
+    assert!(!gate.timed_out.load(Ordering::Acquire), "updating the executable waited for its pending replay");
+    wait_for_module_release(edited_code);
+    wait_for_module_release(old_code);
+    assert_eq!(module_memory_type(new_code), hipMemoryTypeDevice);
+    ok!(hipMemsetAsync(out, 0, n * size_of::<f32>(), stream));
+    ok!(hipGraphLaunch(exec, stream));
+    ok!(hipStreamSynchronize(stream));
+    let got: Vec<f32> = download(out, n);
+    assert!(got.iter().all(|&v| v == 3.0));
+    ok!(hipGraphExecDestroy(exec));
+    wait_for_module_release(new_code);
+    ok!(hipFree(inp));
+    ok!(hipStreamDestroy(stream));
 }
 
 /// A cooperative launch on several devices, as AMD's runtime makes it: grid k on device k (here the one device),
@@ -1024,9 +1270,13 @@ fn thread_local_and_relaxed_captures_refuse_on_their_thread_only() {
 fn an_invalidated_capture_ends_too() {
     use amdhip64::{hipDeviceSetCacheConfig, hipMalloc};
     let Some(_guard) = exclusive() else { return };
+    let (module, f, code) = graph_module();
+    let (mut out, mut inp, mut n) = (upload(&[0f32; 256]), upload(&[2f32; 256]), 256i32);
+    let mut args = [arg(&mut out), arg(&mut inp), arg(&mut n)];
     let mut stream: hipStream_t = null_mut();
     ok!(hipStreamCreateWithFlags(&mut stream, 1));
     ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    ok!(hipModuleLaunchKernel(f, 1, 1, 1, 256, 1, 1, 0, stream, args.as_mut_ptr(), null_mut()));
     let mut p = null_mut();
     assert_eq!(unsafe { hipMalloc(&mut p, 256) }, hipErrorStreamCaptureUnsupported);
     let mut status = 0;
@@ -1036,6 +1286,11 @@ fn an_invalidated_capture_ends_too() {
     let mut graph: hipGraph_t = null_mut();
     assert_eq!(unsafe { hipStreamEndCapture(stream, &mut graph) }, hipErrorStreamCaptureInvalidated);
     assert!(graph.is_null());
+    ok!(hipModuleUnload(module));
+    wait_for_module_release(code);
+    let got: Vec<f32> = download(out, n as usize);
+    assert!(got.iter().all(|&v| v == 0.0));
+    ok!(hipFree(inp));
     ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
     ok!(hipStreamDestroy(stream));
 }

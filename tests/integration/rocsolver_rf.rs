@@ -649,19 +649,31 @@ fn refactorization_and_solve_capture_into_a_graph() {
     let mut graph = null_mut();
     assert_eq!(unsafe { (d.cuStreamEndCapture)(s, &mut graph) }, CUDA_SUCCESS, "the capture stays valid");
     assert_eq!(st, [0, 0]);
-    let mut exec = null_mut();
+    let (mut exec, mut other) = (null_mut(), null_mut());
     unsafe {
         assert_eq!((d.cuGraphInstantiateWithFlags)(&mut exec, graph, 0), CUDA_SUCCESS);
-        assert_eq!((d.cuGraphLaunch)(exec, s), CUDA_SUCCESS);
-        assert_eq!((d.cuStreamSynchronize)(s), CUDA_SUCCESS);
+        assert_eq!((d.cuStreamCreate)(&mut other, 1), CUDA_SUCCESS);
     }
-    bits(&vt.get(0), &pr.want_t.val, "captured refactlu");
-    bits(&b.get(0), &rf_solve(&pr.want_t, false, &pr.p, &pr.q, &[col])[0], "captured solve");
+    for (scale, stream) in [(1.0, s), (2.0, other), (-0.5, s)] {
+        let rhs: Vec<f64> = col.iter().map(|v| scale * v).collect();
+        unsafe {
+            assert_eq!(rocblas::rocblas_set_stream(h, stream), 0);
+            assert_eq!(
+                (d.cuMemcpyHtoDAsync_v2)(b.ptr() as u64, rhs.as_ptr().cast(), size_of_val(rhs.as_slice()), stream),
+                CUDA_SUCCESS
+            );
+            assert_eq!((d.cuGraphLaunch)(exec, stream), CUDA_SUCCESS);
+            assert_eq!((d.cuStreamSynchronize)(stream), CUDA_SUCCESS);
+        }
+        bits(&vt.get(0), &pr.want_t.val, "captured refactlu");
+        bits(&b.get(0), &rf_solve(&pr.want_t, false, &pr.p, &pr.q, &[rhs])[0], "captured solve");
+    }
     unsafe {
         assert_eq!((d.cuGraphExecDestroy)(exec), CUDA_SUCCESS);
         assert_eq!((d.cuGraphDestroy)(graph), CUDA_SUCCESS);
         assert_eq!(rocblas::rocblas_set_stream(h, null_mut()), 0);
         assert_eq!((d.cuStreamDestroy_v2)(s), CUDA_SUCCESS);
+        assert_eq!((d.cuStreamDestroy_v2)(other), CUDA_SUCCESS);
     }
     assert_eq!(rs!("rocsolver_destroy_rfinfo", (*mut c_void); r), 0);
 }

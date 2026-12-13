@@ -152,13 +152,18 @@ pub(crate) const TRAP_SGPRS: usize = 24;
 /// functions the kernel calls are. Where that is loaded in device memory (what `s_getpc_b64` returns addresses in)
 /// is the entry's `codebase` parameter, so the PTX is the same in every process and caches.
 pub fn translate(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
-    translate_cut(kernel, image, profile, sm, split::run_lines(), false)
+    translate_cut(kernel, image, profile, sm, split::run_lines(), false, false)
+}
+
+/// Translates a kernel with AMD instruction locations on the generated PTX lines for compiler diagnostics.
+pub fn translate_with_locations(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
+    translate_cut(kernel, image, profile, sm, split::run_lines(), false, true)
 }
 
 /// `translate` with the kernel's LDS in global memory (`Module::global_lds`), for a kernel that needs more than a
 /// block can have on the GPU.
 pub fn translate_global_lds(kernel: &Kernel, image: &Image, profile: &Profile, sm: u32) -> Result<Module> {
-    translate_cut(kernel, image, profile, sm, split::run_lines(), true)
+    translate_cut(kernel, image, profile, sm, split::run_lines(), true, false)
 }
 
 /// `translate`, with regions of `run_lines` lines or more cut into pieces (`split::split`), and LDS in global
@@ -170,6 +175,7 @@ fn translate_cut(
     sm: u32,
     run_lines: Option<usize>,
     global_lds: bool,
+    locations: bool,
 ) -> Result<Module> {
     let family = profile.family;
     let d = &kernel.descriptor;
@@ -295,6 +301,16 @@ fn translate_cut(
             em.commit();
             if writes_exec(&em.body[start..]) {
                 em.refresh_exec();
+            }
+            if locations {
+                let lines = em.body.split_off(start);
+                for line in lines.lines() {
+                    if line.starts_with('\t') && !line.trim_start().starts_with("//") && line.ends_with(';') {
+                        let _ = writeln!(em.body, "{line} // AMD {:#x} {}", i.offset, i.name);
+                    } else {
+                        let _ = writeln!(em.body, "{line}");
+                    }
+                }
             }
             em.cut_point();
         }

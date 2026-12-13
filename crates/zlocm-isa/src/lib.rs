@@ -84,7 +84,9 @@ pub const PROFILES: &[Profile] = &[
         device: DeviceInfo {
             marketing_name: "AMD Instinct MI455X",
             gcn_arch_name: "gfx1250",
-            compute_units: None,
+            // AMD's MI455X specifications list 256 WGPs. ROCm/aiter's chip_info.py records 256 as the count
+            // gfx1250 reports to the tuner (the count returned by rocminfo).
+            compute_units: Some(256),
             xccs: None,
             pci_chip_id: None,
         },

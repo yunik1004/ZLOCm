@@ -11,13 +11,13 @@
 //! them, which the build fetches from ROCm's packages (pinned by checksum, cached) into target/zlocm/rocm; without
 //! them the install fails.
 //!
-//! usage: zlocm-install [--undo] DIR...
+//! usage: zlocm-install [--undo] [--replacement-dir DIR] DIR...
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use zlocm_cli::*;
 
-const USAGE: &str = "usage: zlocm-install [--undo] DIR...";
+const USAGE: &str = "usage: zlocm-install [--undo] [--replacement-dir DIR] DIR...";
 
 fn main() -> ExitCode {
     match run() {
@@ -29,42 +29,45 @@ fn main() -> ExitCode {
     }
 }
 
-/// Whether the file name is a copy of a library zlocm always replaces.
-fn replaced(name: &str) -> bool {
-    always_replaced().any(|l| l.matches(name))
-}
-
 fn run() -> Result<(), String> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let undo = args.first().is_some_and(|a| a == "--undo");
-    if undo {
-        args.remove(0);
+    let mut args = std::env::args_os().skip(1);
+    let mut dirs = Vec::new();
+    let mut undo = false;
+    let mut replacement_dir = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--undo") => undo = true,
+            Some("--replacement-dir") => {
+                replacement_dir = Some(PathBuf::from(args.next().ok_or("--replacement-dir needs a directory")?));
+            }
+            _ => dirs.push(PathBuf::from(arg)),
+        }
     }
-    if args.is_empty() {
+    if dirs.is_empty() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
-    let dirs: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     if undo {
-        let moved = walk(&dirs, &|p, m| m.is_file() && name(p).ends_with(".rocm") && replaced(name(p)));
-        for moved in moved {
-            let real = moved.with_extension("");
-            std::fs::rename(&moved, &real).map_err(|e| format!("{}: {e}", moved.display()))?;
+        for real in install::restore(&dirs)? {
             println!("restored {}", real.display());
         }
         return Ok(());
     }
-    let built = build()?;
-    let reals = walk(&dirs, &|p, m| m.is_file() && !name(p).ends_with(".rocm") && replaced(name(p)));
-    for real in reals {
-        let lib = lib_of(&real).unwrap();
-        let mut moved = real.clone().into_os_string();
-        moved.push(".rocm");
-        std::fs::rename(&real, &moved).map_err(|e| format!("{}: {e}", real.display()))?;
-        std::os::unix::fs::symlink(built.lib(lib), &real).map_err(|e| format!("{}: {e}", real.display()))?;
+    let (dir, ptxcompiler) = match replacement_dir {
+        Some(dir) => {
+            let dir = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+            let ptxcompiler = dir.join("libnvptxcompiler.so");
+            (dir, ptxcompiler.is_file().then_some(ptxcompiler))
+        }
+        None => {
+            let built = build()?;
+            (built.dir, built.ptxcompiler)
+        }
+    };
+    for real in install::replace(&dirs, |lib| dir.join(lib.soname))? {
         println!("linked {}", real.display());
     }
-    if let Some(ptxc) = built.ptxcompiler {
+    if let Some(ptxc) = ptxcompiler {
         println!("{}", ptxc.display());
     }
     Ok(())

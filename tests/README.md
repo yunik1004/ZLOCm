@@ -1,7 +1,7 @@
 # Tests
 
-This is the test file inventory. For workspace commands, dependencies and Compute Sanitizer behavior, see
-[Development tests](../docs/DEVELOPMENT.md#tests).
+`tests/run.py` runs CPU, GPU or application checks and saves reports for replay.
+[Test commands and dependencies](../docs/DEVELOPMENT.md#tests) · [Reference results](../docs/WORK_ITEMS.md#verification)
 
 ## `unit/<crate>/<module>.rs`
 
@@ -28,11 +28,12 @@ loads, the test fails, saying what is missing and how to provide it (`common/req
 |---|---|---|
 | `hip_cuda.rs` | zlocm-hip (`cuda`) | the HIP API: copies, streams, events, pointers |
 | `hip_device.rs` | zlocm-hip (`device`) | what devices report, each case in a child process: with `ZLOCM_ARCH` unset the real GPU (name, multiprocessors, limits against the CUDA driver's) with gfx950's `gcnArchName`, wave size and LDS; with `gfx950` or `gfx1250` the MI355X or MI455X profile |
-| `hip_runtime.rs` | zlocm-hip (`runtime`) | the HIP runtime beyond plain allocation and launches: copies, managed and virtual memory, pools, streams and their waits on a value (masked, unsigned), graphs, modules, cooperative launches, the functions a capture refuses (global, thread-local and relaxed modes), the context API |
+| `hip_runtime.rs` | zlocm-hip (`runtime`) | copies, managed and virtual memory, pools, masked and unsigned value waits on streams, graph module ownership through clones, invalidated captures, node edits, executable updates and pending replay, module and cooperative launches, capture restrictions, and the context API |
 | `hip_capture.rs` | zlocm-hip (`capture`) | every function CLR checks during a stream capture against a model of CLR's checks (`CHECK_STREAM_CAPTURE_SUPPORTED`, `CHECK_SUPPORTED_DURING_CAPTURE`, `CHECK_STREAM_CAPTURING`, `StreamCaptureOngoing`, `checkEventCaptureRestrictions`): each with valid arguments under captures in each mode, of the calling thread or another (a worker thread), on blocking and non-blocking streams, called in each capture mode; the code, the captures invalidated, what ending each returns. Besides: `hipStreamBeginCaptureToGraph`'s checks, `hipMallocManaged`'s order of checks, an invalidated capture refusing work, a captured event refused, argument checks before the capture check |
 | `hip_hostcall.rs` | zlocm-hip (`hostcall`) | the hostcall service and launch shapes (`hostcall.hip`, `partial.hip`, `clock.hip`): device printf (formats, strings, wide arguments, many waves at once), device malloc and free with the heap's limit, partial workgroups of `hipExtModuleLaunchKernel` and the refusal of kernels compiled with uniform workgroups, `s_memtime` and `s_memrealtime` against their reported rates |
 | `hip_semantics.rs` | zlocm-hip (`semantics`) | CLR's answers where CUDA's differ: error strings, event and host allocation flags, coarse-grained advice, stream priorities and device flags, link types and device choice, function attributes and launch attributes, captured nodes read back and set, device reset, relocations to symbols (`relocs.hip`), texture functions' argument checks, library loads, the debugger's build identification, CU-masked streams on disjoint SM partitions and their masks, graphs on the launching stream's partition, `ROC_GLOBAL_CU_MASK` in a child process (`system.hip`), host and device atomics racing on fine-grained and coherent host memory |
-| `hip_tracer.rs` | zlocm-hip (`tracer`) | HIP's tracer interface as roctracer uses it: API callbacks with arguments and correlation ids, the operation records of a copy, a dispatch, a fill and a marker, timed on `CLOCK_BOOTTIME` |
+| `hip_tracer.rs` | zlocm-hip (`tracer`) | API callback arguments and correlation IDs, copy, dispatch, fill and marker activity on `CLOCK_BOOTTIME`, distinct queue IDs for non-default streams, and API records for graph replay |
+| `hip_ipc.rs` | zlocm-hip (`ipc`) | memory and event handles across two processes, refcounted reopens, stream waits on an imported event and CUDA status parity for fresh opens after the owner exits |
 | `hip_kernels.rs`, `hip_features.rs` | zlocm-hip (`kernels`, `features`) | hipcc-compiled kernels (`data/`) translated and run, against the CPU: indexing, divergence, shuffles, DPP, packed math, division, LDS atomics, occupancy |
 | `hip_matrix.rs` | zlocm-hip (`matrix`) | gfx950 kernels (`data/kernels/matrix.hip`) against the CPU: 24 MFMA forms and a chain, buffer loads / stores / atomics, disabled buffers, integer dot products, lane swaps, transposing LDS reads, bf16 packing, LDS bounds, kernel subroutines, large argument blocks |
 | `hip_valu.rs` | zlocm-hip (`valu`) | vector ALU instructions no builtin reaches (`data/kernels/valu.hip`, inline assembly) against the CPU: SAD, cube map, byte packing, normalized conversions, 16-bit ops with their op_sel and high-half rules |
@@ -59,7 +60,7 @@ loads, the test fails, saying what is missing and how to provide it (`common/req
 | `rand_curand.rs` | zlocm-rand (`rand_curand`) | plain Sobol32 and Sobol64 points, from rocRAND's kernel and direction vectors, against cuRAND's own, on several dimensions and offsets |
 | `rand_api.rs` | zlocm-rand (`rand_api`) | rocRAND's and hipRAND's statuses for every bad argument and setting of every type, hipRAND against rocRAND, a CPU Threefry across calls and offsets, the distribution of every output of every type, discrete distributions in device memory, a Poisson table rewritten on a new stream after the old stream's generation reads it, every ordering a type accepts giving the default one's values, `rocrand_create_generator_host` generators (host functions in the stream) giving blocking ones' |
 | `smi_rsmi.rs` | zlocm-smi (`smi_rsmi`) | ROCm SMI's C functions against NVML: enumeration and identity (the architecture profile's), memory, sensors, energy, clocks, PCIe, the metrics table, topology, supported-function iterators, events; argument checks, `NOT_SUPPORTED` for what the GPU lacks, setters refused without root (never called with values that would change the GPU) |
-| `smi_amdsmi.rs` | zlocm-smi (`smi_amdsmi`) | AMD SMI's C functions: initialization (refcount, CPUs without E-SMI's drivers), sockets and handles, the queries torch and amd-smi make against NVML, statuses of absent features and refused setters |
+| `smi_amdsmi.rs` | zlocm-smi (`smi_amdsmi`) | Initialization, sockets and handles, PyTorch and amd-smi queries compared with NVML, unavailable features, setter errors and CPER field counts with short output arrays |
 | `sparse.rs` | zlocm-sparse (`sparse`) | hipSPARSE on zlocm's rocSPARSE (linked into the binary and resolved from it, `common/sparse_links.rs`, as in the other `sparse_*.rs`) against the CPU: handles, descriptors, statuses (rocSPARSE's), sparse level 1, csrmv / csrmm / bsrmv / bsrmm / gemvi / gemmi / hybmv, csrsv2 / csrsm2 / bsrsv2 / bsrsm2 with their zero pivots (structural from the analysis, numerical from the solve); fails without a rocSPARSE handle |
 | `sparse_convert.rs` | zlocm-sparse (`sparse_convert`) | hipSPARSE's format conversions (COO, CSR, CSC, BSR, GEBSR, HYB, dense), sorts, compression and pruning against the CPU |
 | `sparse_solve.rs` | zlocm-sparse (`sparse_solve`) | hipSPARSE's incomplete factorizations (IC0, ILU0, CSR and BSR), tridiagonal and pentadiagonal solvers, coloring and unsorted CSR against the CPU |
@@ -178,6 +179,7 @@ tests of one binary that use the GPU take it one at a time (`common/process.rs`)
 | `sanitizer.rs` | zlocm-cli (`sanitizer`) | the tests of zlocm-hip, zlocm-blas, zlocm-fft, zlocm-rand, zlocm-solver, zlocm-rocblas, zlocm-rocsparse and zlocm-rocsolver (bar `hip_trap.rs` and `hip_variants.rs`; not `rccl.rs`, as NCCL makes CUDA calls that fail by design), built by a nested `cargo test --no-run`, under `compute-sanitizer --tool memcheck`, one test thread per executable. [Instrumentation and exceptions](../docs/DEVELOPMENT.md#gpu-memory-checks) |
 | `hip_variants.rs` | zlocm-hip (`variants`) | zlocm-hip's kernel tests again, each mode a nested `cargo test` with its environment: as gfx1250, with functions compiled apart by nvPTXCompiler (`ZLOCM_SPLIT_BYTES=0`), in pieces of 7 lines and with LDS in global memory; needs a GPU and the CUDA toolkit's `libnvptxcompiler_static.a` |
 | `exports.rs` | zlocm-cli (`exports`) | the built libraries (`target/zlocm/SONAME`, built with `cargo build --release`) export exactly their lists' symbols, with libamdhip64's and MIOpen's versions, and have their sonames; needs binutils |
+| `cli_install.rs` | zlocm-cli (`install`) | versioned HIP ABI comparison, failed install and rollback, loaded-library diagnostics and install/undo in a fresh Python environment. Uses C compiler, binutils and Python. Runs without a GPU. |
 | `image.rs` | zlocm-cli (`image`) | one test per program of `image/` below, run through zlocm-run in the ROCm image `ZLOCM_IMAGE` (and `consumers`: every library and program there that loads a replaced library finds every symbol it takes from it in zlocm's); needs Docker with the NVIDIA container toolkit, the image, and every NVIDIA library the math libraries load (`ZLOCM_NVIDIA_LIBS` naming cuDNN's and cuSPARSELt's directories) |
 
 The sanitizer fails a test on any bad memory access or CUDA API error. So a test of an error checks one zlocm returns itself (`assert_eq!(..., hipErrorInvalidValue)`), and zlocm's own code asks CUDA only
@@ -195,6 +197,7 @@ disassembly `<arch>/<name>.s`, both checked in (a source whose first line is `//
 | `system.hip` | the compute unit each workgroup ran on (`__smid`); system-scope 64-bit atomic adds | `hip_semantics.rs` |
 | `relocs.hip` | a table of pointers to a preemptible global (compiled with default visibility: `R_AMDGPU_ABS64` relocations) | `hip_semantics.rs` |
 | `bundles/basic-v2.ccob`, `bundles/basic-v3.ccob` | `basic.co` in clang-offload-bundler's compressed bundles, versions 2 and 3 | the zlocm-loader unit tests |
+| `offload-gfx1250.bin` | Clang's v1 offload package containing a `gfx1250` code object | `hip_runtime.rs` |
 | `matrix.hip` | gfx950's MFMAs, buffers, dot products, lane swaps, transposing reads, subroutines | `hip_matrix.rs` |
 | `valu.hip`, `valu12.hip`, `convert.hip`, `scalar.hip`, `memory.hip`, `matrix2.hip`, `trans.hip`, `tdm.hip` | one instruction group each, mostly in inline assembly | the instruction tests above |
 | `managed.hip` | `__managed__` variables and a kernel using them | `hip_managed.rs` |
@@ -219,16 +222,16 @@ with `rand/hipstub.c` in place of the HIP runtime), read by `rand.rs`.
 
 ## `image/`
 
-The programs `image.rs` runs in ROCm images (zlocm-run mounts this directory at `/zlocm/tests`), each its test of the
-same name:
+`image.rs` runs the following programs through `zlocm-run`, which mounts `tests/` at `/zlocm/tests`.
 
 | file | what | needs |
 |---|---|---|
 | `torch_smoke.py` | torch: device discovery, host <-> device copies | image |
-| `torch_ops.py` | torch operations on translated kernels, hipBLASLt and hipBLAS, against the CPU | image |
+| `torch_soak.py` | repeated PyTorch inference with changing batch sizes and sampled CPU output checks. Tracks live and reserved GPU allocations, free device memory, host memory, descriptors and threads. [Duration and sampling options](../docs/DEVELOPMENT.md#runtime-measurements) | image |
+| `torch_ops.py` | PyTorch operations on translated kernels, hipBLASLt and hipBLAS compared with the CPU, including strided matrix products | image |
 | `torch_sparse.py` | torch.sparse on hipSPARSE against dense CPU results: CSR / COO / BSR products, addmm, sparse-sparse products and sums, CSR and BSR triangular solves, sampled_addmm and conversions. The fixture also checks the expected refusal for SpMM with float32 compute and half or bfloat16 output. | image |
 | `hipsolver_sparse.cpp` | hipSOLVER's sparse solves (csrlsvchol, csrlsvqr) with a matrix descriptor of zlocm's hipSPARSE, zero- and one-based, where a CHOLMOD loads; without one (the image has none) `hipsolverSpCreate`'s `HIPSOLVER_STATUS_NOT_SUPPORTED`, as AMD's; compiled with the image's clang | image |
-| `torch_rocblas.py` | torch on rocBLAS against the CPU (`TORCH_BLAS_PREFER_HIPBLASLT=0`): mm, addmm and bmm in six types through `rocblas_gemm_ex` and `rocblas_gemm_strided_batched_ex`, TunableOp on rocBLAS's solutions, `torch._int_mm`, versions and statuses | image |
+| `torch_rocblas.py` | PyTorch on rocBLAS compared with the CPU, including `mm`, `addmm` and `bmm` in six dtypes and `torch._int_mm`. Checks six TunableOp results and confirms that tuning profiled a rocBLAS candidate. | image |
 | `torch_rand.py` | torch's random functions with zlocm's hipRAND loaded (torch draws from hipRAND's device-side Philox in its own kernels), and every hipRAND output through the libhiprand torch loads | image |
 | `hipsparselt_configs.cpp` | hipSPARSELt's algorithm configurations against the image's library (`ZLOCM_KEEP`): for each matmul type, structured side, order, transposes and size, `CONFIG_MAX_ID` and the statuses of setting ids must be the image's for all 1008 problems | image |
 | `rocrand_bits.cpp` | zlocm's librocrand against the image's own (its gfx950 kernels translated), bit for bit: every generator type and ordering, after a seed and an offset, every output (integers, uniforms, normals and log-normals of float, double and half, Poisson below and above the normal approximation) to unaligned outputs and continued, the Poisson tables and a discrete distribution's; the program, compiled with the image's clang, runs once on each library (`ZLOCM_KEEP`) and every case's status and hash must match | image |
@@ -236,17 +239,17 @@ same name:
 | `torch_rocsolver.py` | torch.linalg.eigh and eigvalsh on rocSOLVER against the CPU, batched (torch's `rocsolver_{s,d}syevd_strided_batched`, seen in rocSOLVER's trace) and single, four types; torch loads with immediate binding | image |
 | `torch_linalg.py` | torch.linalg on hipSOLVER against the CPU, four types, single and batched: LU, Cholesky, QR, SVD, eigh, LDL | image |
 | `torch_opinfo.py` | every operator of torch's OpInfo database against the CPU, forward and backward, each result a line of `target/opinfo.jsonl`; `stubs/` holds the one module of torch's test tools the image lacks | image |
-| `triton_ops.py` | Triton kernels compiled at run time: math, reductions, `tl.dot`, scaled fp8 / fp4 dots, attention | image |
-| `torch_compile.py` | torch.compile: Inductor's Triton kernels and max-autotune | image |
+| `triton_ops.py` | runtime-compiled Triton math, reductions, `tl.dot`, scaled fp8 and fp4 dots, and attention with multiple dtypes and irregular lengths | image |
+| `torch_compile.py` | `torch.compile` compared with eager execution, including Inductor's Triton kernels, dynamic bfloat16 shapes and max-autotune | image |
 | `rocfft_real.py` | zlocm's librocfft beside ROCm 7.2.4's own (required: the package's file, which the build fetches and zlocm-run mounts): work buffer sizes equal, half precision at lengths 15 to 100000, 2-D and real, planar data and strides cuFFT cannot address equal to ROCm's bit for bit and the CPU's; callbacks fused in ROCm's kernels against the CPU; the plan logging layer's text equal | image |
 | `torch_fft.py` | torch.fft (fft, ifft, rfft, irfft, fft2, rfft2, fftn, hfft, ihfft and the rest) on hipFFT in half, float and double, batched and strided, against the CPU | image |
 | `torch_miopen.py` | torch's MIOpen paths on zlocm-dnn against the CPU: convolutions (1-, 2-, 3-D, groups, dilation, transposed, backward; immediate mode, Find, benchmark), batch normalization (train, eval, backward), LSTM, GRU and RNN (directions, layers, packed, backward), CTC loss | image, `ZLOCM_NVIDIA_LIBS` naming cuDNN |
-| `torch_rccl.py` | torch.distributed on RCCL, one rank | image, `ZLOCM_NCCL` |
+| `torch_rccl.py` | single-rank `torch.distributed` collectives on RCCL, including asynchronous all-reduce on a non-default stream | image, `ZLOCM_NCCL` |
 | `smi_torch.py` | torch.cuda's memory, utilization, temperature, power and clock queries through the amdsmi package on zlocm's libamd_smi, and the ASIC serial torch matches UUIDs with | image |
-| `smi_cli.sh`, `smi_cli.py` | the amd-smi and rocm-smi tools (`list`, `static`, `metric`, `monitor`, `version`; the concise view, memory, product, bus), their check for the amdgpu module answered "live" | image |
+| `smi_cli.sh`, `smi_cli.py`, `smi_cli_compare.py` | amd-smi and rocm-smi command output, with device lists, memory and sensor readings compared with NVML. The CLI harness supplies the expected amdgpu module state. | image |
 | `smi_rccl.py` | ROCm's RCCL on zlocm's librocm_smi64: ROCm SMI topology queries and one-rank communicator initialization on zlocm's RCCL | image, `ZLOCM_NCCL` |
 | `aiter_asm.py` | aiter's assembly kernels and its skinny FP8 GEMM against the CPU (its modules kept in `target/aiter-jit`) | image |
-| `sglang_decode.py` | an LLM's decode in sglang against the model on the CPU | image, `ZLOCM_MODEL` |
+| `sglang_decode.py` | SGLang decode across multiple prompts and lengths, with repeated short decode and comparison against the CPU model | image, `ZLOCM_MODEL` |
 | `hipblaslt_ext.cpp` | hipblaslt_ext's C++ API, compiled with the image's clang against its header: Gemm, GroupedGemm with device arguments, algorithm functions, moves, deletion through the base class | image |
 | `rocalution_solve.cpp` | rocALUTION's HIP backend (ROCm's) on zlocm's rocSPARSE, compiled with the image's clang: products in each matrix format, matrix sums and products, CG, BiCGStab, GMRES, FGMRES and FCG with Jacobi, ILU(0), IC(0), ILUT, iterative ILU(0), multicolored SGS and ILU and AMG preconditioners, against the host | image |
 | `hip_link.cpp`, `hip_link_spirv.hip`, `hip_link_kernel.hip`, `hip_link_device.hip` | AMD's SPIR-V, bundled and plain, linked by `hipLinkComplete` and run; bitcode, CUDA's input types and options refused as AMD's refuses them; for gfx950 and gfx1250 (`hip_link_gfx950`, `hip_link_gfx1250`) | image |

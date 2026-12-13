@@ -52,7 +52,8 @@ enum Event {
 
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 static NEXT: Mutex<u64> = Mutex::new(100);
-static TIMES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Activity samples, paired with their API call correlation and ROCclr queue IDs.
+static TIMES: Mutex<Vec<(u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn enter(id: u32, data: *mut TraceData) {
     let d = unsafe { &*data };
@@ -72,9 +73,11 @@ unsafe extern "C" fn report(domain: u32, op: u32, data: *mut c_void) -> c_int {
     let traced = [
         HIP_API_ID_hipMalloc,
         HIP_API_ID_hipMemcpy,
+        HIP_API_ID_hipMemcpyAsync,
         HIP_API_ID_hipModuleLaunchKernel,
         HIP_API_ID_hipMemsetAsync,
         HIP_API_ID_hipEventRecord,
+        HIP_API_ID_hipGraphLaunch,
     ];
     match domain {
         HIP_API if traced.contains(&op) => {
@@ -98,7 +101,7 @@ unsafe extern "C" fn report(domain: u32, op: u32, data: *mut c_void) -> c_int {
             let name = (op == 0).then(|| unsafe { CStr::from_ptr(r.detail as *const c_char) }.to_string_lossy().into());
             let bytes = if op == 1 { r.detail } else { 0 };
             assert_eq!(r.device_id, 1);
-            TIMES.lock().unwrap().push((r.begin_ns, r.end_ns));
+            TIMES.lock().unwrap().push((r.correlation_id, r.queue_id, r.begin_ns, r.end_ns));
             EVENTS.lock().unwrap().push(Event::Op { op, kind: r.kind, correlation: r.correlation_id, bytes, name });
             0
         }
@@ -179,7 +182,88 @@ fn api_calls_and_operations_reach_the_tracer() {
     ];
     assert_eq!(records.len(), expected.len(), "{records:?}");
     assert!(expected.iter().all(|e| records.contains(e)), "{records:?}");
-    for (b, e) in TIMES.lock().unwrap().iter() {
-        assert!(start <= *b && b <= e && *e <= end, "{start} {b} {e} {end}");
+    for (_, queue, b, e) in std::mem::take(&mut *TIMES.lock().unwrap()) {
+        assert_eq!(queue, 0, "the null stream's ROCclr queue ID");
+        assert!(start <= b && b <= e && e <= end, "{start} {b} {e} {end}");
+    }
+    check_async_graph_trace(f);
+}
+
+fn check_async_graph_trace(f: hipFunction_t) {
+    use amdhip64::{
+        hipGraphDestroy, hipGraphExecDestroy, hipGraphGetNodes, hipGraphInstantiateWithFlags, hipGraphLaunch,
+        hipMemcpyAsync, hipStreamBeginCapture, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamEndCapture,
+        hipStreamSynchronize,
+    };
+    use std::ptr::null;
+
+    let (mut a, mut b) = (null_mut(), null_mut());
+    for stream in [&mut a, &mut b] {
+        ok!(hipStreamCreateWithFlags(stream, hipStreamNonBlocking));
+    }
+    let (mut input, mut out, mut n) = (upload(&[2f32; 64]), upload(&[0f32; 64]), 64i32);
+    let (copy_out, direct) = (upload(&[0f32; 64]), upload(&[0f32; 64]));
+    let mut args = [arg(&mut out), arg(&mut input), arg(&mut n)];
+    let (mut graph, mut exec) = (null_mut(), null_mut());
+    let start = boottime();
+    unsafe { hipRegisterTracerCallback(report as *const c_void) };
+    ok!(hipModuleLaunchKernel(f, 1, 1, 1, 64, 1, 1, 0, a, args.as_mut_ptr(), null_mut()));
+    ok!(hipMemcpyAsync(direct, input, 256, hipMemcpyDeviceToDevice, b));
+    ok!(hipStreamSynchronize(a));
+    ok!(hipStreamBeginCapture(a, hipStreamCaptureModeThreadLocal));
+    ok!(hipModuleLaunchKernel(f, 1, 1, 1, 64, 1, 1, 0, a, args.as_mut_ptr(), null_mut()));
+    ok!(hipMemcpyAsync(copy_out, out, 256, hipMemcpyDeviceToDevice, a));
+    ok!(hipStreamEndCapture(a, &mut graph));
+    let mut count = 0;
+    ok!(hipGraphGetNodes(graph, null_mut(), &mut count));
+    assert_eq!(count, 2, "tracing must leave only the original captured nodes");
+    ok!(hipGraphInstantiateWithFlags(&mut exec, graph, 0));
+    for _ in 0..2 {
+        ok!(hipGraphLaunch(exec, a));
+    }
+    ok!(hipStreamSynchronize(a));
+    ok!(hipStreamSynchronize(b));
+    unsafe { hipRegisterTracerCallback(null()) };
+    let end = boottime();
+
+    let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+    let ids: Vec<(u32, u64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Enter { id, correlation, .. } => Some((*id, *correlation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ids.iter().map(|x| x.0).collect::<Vec<_>>(),
+        [
+            HIP_API_ID_hipModuleLaunchKernel,
+            HIP_API_ID_hipMemcpyAsync,
+            HIP_API_ID_hipModuleLaunchKernel,
+            HIP_API_ID_hipMemcpyAsync,
+            HIP_API_ID_hipGraphLaunch,
+            HIP_API_ID_hipGraphLaunch,
+        ]
+    );
+    for (id, correlation) in &ids {
+        assert!(events.contains(&Event::Exit { id: *id, correlation: *correlation }));
+    }
+    let mut records = std::mem::take(&mut *TIMES.lock().unwrap());
+    records.sort_unstable();
+    assert_eq!(records.len(), 2, "capture and replay emit API records, not stream activity records");
+    assert_eq!((records[0].0, records[1].0), (ids[0].1, ids[1].1));
+    assert!(records[0].1 != 0 && records[1].1 != 0 && records[0].1 != records[1].1);
+    for (_, _, begin, finish) in records {
+        assert!(start <= begin && begin <= finish && finish <= end);
+    }
+    let result: Vec<f32> = download(copy_out, 64);
+    assert_eq!(result, vec![3.0f32; 64]);
+    ok!(hipGraphExecDestroy(exec));
+    ok!(hipGraphDestroy(graph));
+    for p in [input, out, direct] {
+        ok!(hipFree(p));
+    }
+    for stream in [a, b] {
+        ok!(hipStreamDestroy(stream));
     }
 }

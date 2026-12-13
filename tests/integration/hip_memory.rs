@@ -359,6 +359,24 @@ fn lds_transposing_read_of_6_bits() {
 }
 
 #[test]
+fn gfx1250_transposing_lds_formats() {
+    if !have_device() || !gfx1250() {
+        return;
+    }
+    let a = data(768, 43);
+    let got = run_kernel(memory(), "ds_tr_formats", 1, 32, &a, &a, 256);
+    let mem = bytes(&a);
+    for i in 0..32 {
+        for (base, stride, permutation, width, bits) in [(0, 2, 5, 4, 64), (64, 2, 7, 8, 64), (128, 4, 11, 16, 128)] {
+            let at = |lane: usize| 4 * (base + stride * ((permutation * lane) % 32));
+            let words = bits / 32;
+            let first = base + words * i;
+            assert_eq!(got[first..first + words], transposed(&mem, at, width, bits, i), "tr{width}_b{bits} lane {i}");
+        }
+    }
+}
+
+#[test]
 fn increments_and_decrements_of_64_bits() {
     if !have_device() {
         return;

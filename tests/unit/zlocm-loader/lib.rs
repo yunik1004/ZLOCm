@@ -3,6 +3,25 @@
 use super::*;
 use crate::bundle::tests::{ccob_v3, plain};
 
+#[test]
+fn extracts_clang_packager_objects() {
+    let packed = include_bytes!("../../data/offload-gfx1250.bin");
+    let basic = include_bytes!("../../data/gfx1250/basic.co");
+    let objects = extract_for(packed, 0x49).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].data, basic);
+    assert!(extract_for(packed, 0x4f).unwrap().is_empty());
+    assert!(extract(&packed[..packed.len() - 1]).is_err());
+
+    let mut records = [packed.as_slice(), packed.as_slice()].concat();
+    // The linker wrapper packages device bitcode as IMG_Bitcode (2).
+    records[32..34].copy_from_slice(&2u16.to_le_bytes());
+    records[packed.len() + 32..packed.len() + 34].copy_from_slice(&1u16.to_le_bytes());
+    let objects = extract(&records).unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].data, basic);
+}
+
 /// The 64-byte header of an AMD GPU ELF for `mach`.
 fn amdgpu_elf(mach: u8) -> Vec<u8> {
     let mut h = vec![0u8; 64];

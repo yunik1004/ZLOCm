@@ -268,9 +268,9 @@ streams and makes later work wait for all its launches, unless `NoPreSync` / `No
 
 ### Architecture profiles
 
-`crates/zlocm-isa/src/lib.rs` holds one row per supported source architecture. Each value was checked against
-ROCm 7.2.4's compiler in the image: wave size from code object metadata, LDS limit from the compiler's error,
-matrix ISA from which builtins compile, `EF_AMDGPU_MACH` from compiled objects.
+`crates/zlocm-isa/src/lib.rs` holds one profile per supported source architecture. Checks with ROCm 7.2.4's
+compiler used code object metadata for the wave size, compiler diagnostics for the LDS limit, accepted builtins
+for the matrix ISA and compiled objects for `EF_AMDGPU_MACH`.
 
 | | gfx950 (MI355X) | gfx1250 (MI455X) |
 |---|---|---|
@@ -279,10 +279,13 @@ matrix ISA from which builtins compile, `EF_AMDGPU_MACH` from compiled objects.
 | LDS per workgroup | 160 KiB | 320 KiB |
 | matrix instructions | MFMA | WMMA |
 | `EF_AMDGPU_MACH` | 0x4f | 0x49 |
-| compute units (reported with `ZLOCM_ARCH` set) | 256 | unknown (reported as 256) |
+| compute units (reported with `ZLOCM_ARCH` set) | 256 | 256 WGPs |
 | VGPRs a lane addresses (comgr's ISA metadata) | 512 | 1024 |
 | XCCs | 8 | unknown (reported as 1) |
 | PCI device ID (pci.ids) | 0x75a3 | unknown (reported as 0) |
+
+AMD lists 256 WGPs across eight XCDs for the MI455X. aiter records a reported compute count of 256 for gfx1250.
+The HIP XCC attribute and PCI ID need separate device queries or specifications. [AMD CDNA architecture](https://www.amd.com/en/technologies/cdna.html) · [ROCm aiter device queries](https://github.com/ROCm/aiter/blob/main/aiter/jit/utils/chip_info.py)
 
 ## The kernel path
 
@@ -296,6 +299,10 @@ code object, a bundle or a fat binary. `zlocm-loader` selects the object for the
 `extract_for`. It streams zlib- and zstd-compressed LLVM bundles and keeps entries for that architecture. It then
 reads kernels' code, 64-byte descriptors and `NT_AMDGPU_METADATA` records, including arguments, hidden arguments
 and sizes.
+
+File inputs to `hipModuleLoad` and `zlocm` also accept linked AMD GPU ELFs in Clang v1 offload packages and in
+host ELF `.llvm.offloading` sections. The loader skips device bitcode and relocatable objects that still need the
+offload linker. [Clang offload package format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html)
 
 ### 2. Loading the code object
 
@@ -502,7 +509,9 @@ size, since two lanes per thread double register use.
 
 **Whole kernels.** CUDA's JIT turns PTX into a cubin through `cuLink*`. ZLOCm loads the cubin with
 `cuModuleLoadDataEx` and caches it in `crates/zlocm-hip/src/cache.rs` under a hash of the PTX, target and driver
-version. Set the cache location with `ZLOCM_CACHE`. The default is `$XDG_CACHE_HOME/zlocm` or `~/.cache/zlocm`.
+version. Cache writers use unique temporary files and publish complete entries by renaming them. Each new entry
+includes a checksum. The reader validates legacy entries as ELF objects and treats invalid entries as misses.
+Set the cache location with `ZLOCM_CACHE`. The default is `$XDG_CACHE_HOME/zlocm` or `~/.cache/zlocm`.
 Set `off` to disable caching. Most kernels compile in under a second.
 
 **Separate functions.** PyTorch's `LoadWithCast` and `StoreWithCast` functions span 25,000 to 49,000 instructions
@@ -587,9 +596,17 @@ from the registry. A launch that already holds the program can finish. The runti
 pools and device image after the last reference drops and queued work completes. Unloaded function handles return
 `hipErrorInvalidResourceHandle`.
 
-A stream capture or graph node retains its kernel and program until process exit. This lets a graph run after
-module unload. Fat-binary programs also live until process exit because other threads can still launch kernels
-while the host unregisters the binary.
+A stream capture or explicit kernel node gives its program a CUDA user-object reference. Graph clones and
+executions inherit that reference. CUDA keeps it for queued launches after an executable is destroyed or
+updated. Direct kernel node edits add the replacement program to the executable's owner list. A whole-graph
+update gives the executable a fresh list. Ending an invalidated capture discards its graph and releases its
+references. A cleanup thread does the actual CUDA frees and unloads outside the destructor callback. Once the
+thread starts, it keeps the HIP library loaded so the callback and cleanup code remain callable.
+
+Source node edits on drivers without `cuGraphNodeGetContainingGraph` and direct edits to executables built
+outside HIP retain the replacement until process exit. Fat-binary programs also live until process exit because
+other threads can still launch kernels while the host unregisters the binary.
+[CUDA user objects](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#cuda-user-objects)
 
 ### What fails
 
@@ -1037,9 +1054,12 @@ query. Both answer from NVML, loaded at run time, as ROCm 7.2.4's libraries answ
   throttling time as the PPT and socket-thermal residencies).
 - **What NVIDIA has no counterpart for** returns what the real library returns on a GPU without it: `NOT_SUPPORTED`
   for voltages, overdrive, power profiles, GTT memory, firmware versions, XGMI errors and hive, partitions, PTL,
-  SoC P-states, XGMI power-down, process isolation, performance counters, RAS EEPROM and bad-page threshold, CPER
-  records; the setters with no NVML counterpart refuse after the root check. The CPU side (E-SMI) behaves as on a host
-  without its drivers: initialization with CPUs returns E-SMI's `ESMI_NO_DRV` and a CPU query an E-SMI error.
+  SoC P-states, XGMI power-down, process isolation, performance counters, RAS EEPROM, bad-page threshold and CPER
+  collection from the GPU. Setters with no NVML counterpart refuse after the root check. On the CPU side (E-SMI),
+  initialization with CPUs returns `ESMI_NO_DRV` and CPU queries return an E-SMI error.
+- **CPER decoding.** `amdsmi_get_afids_from_cper` parses a supplied record without reading the GPU's error ring.
+  The parser checks the header and section bounds before passing register arrays to AMD SMI 26.2.2's AFID decoder.
+  It writes as many IDs as fit in the caller's array and reports the total count.
 - **Setters** that NVML has (power cap, locked graphics and memory clocks, fan speed) need root, as ROCm SMI's do.
 - libamd_smi exports only the `amdsmi_*` functions; the real one also exports its C++ internals and E-SMI's
   functions, which nothing outside it calls.

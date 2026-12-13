@@ -24,19 +24,22 @@ def main():
     extra = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
     llm = sgl.Engine(model_path=path, mem_fraction_static=0.3, log_level="error", **extra)
     outs = llm.generate(PROMPTS, {"max_new_tokens": TOKENS, "temperature": 0}, return_logprob=True)
+    cases = list(zip(PROMPTS, outs, (TOKENS,) * len(PROMPTS), strict=True))
+    single = llm.generate([PROMPTS[0]], {"max_new_tokens": 13, "temperature": 0}, return_logprob=True)
+    cases.append((PROMPTS[0], single[0], 13))
     tok = llm.tokenizer_manager.tokenizer
     llm.shutdown()
 
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32)
     worst = 0.0
-    for prompt, out in zip(PROMPTS, outs):
+    for prompt, out, length in cases:
         picked = out["meta_info"]["output_token_logprobs"]
         ids = tok(prompt).input_ids
         new = [t for _, t, _ in picked]
         with torch.no_grad():
             logits = model(torch.tensor([ids + new])).logits[0, len(ids) - 1 : -1].log_softmax(-1)
         print(json.dumps([prompt, out["text"]]))
-        assert len(new) == TOKENS, f"{len(new)} tokens"
+        assert len(new) == length, f"expected {length}, got {len(new)} tokens"
         for n, (logprob, t, _) in enumerate(picked):
             gap = (logits[n].max() - logits[n, t]).item()
             off = abs(logits[n, t].item() - logprob)

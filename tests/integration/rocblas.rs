@@ -1367,8 +1367,12 @@ fn device_memory_in_a_captured_stream_is_as_rocblas() {
     // Growth (4 MiB of 1) is refused, as HIP refuses rocBLAS's hipFree and hipMalloc there: a memory error.
     assert_eq!(unsafe { rocblas_device_malloc_alloc(h, &mut m, 1, 4usize << 20) }, rocblas_status_memory_error);
     let e = end_capture(s);
-    replay(e, s);
-    assert_eq!(read::<u8>(out, 256), vec![5u8; 256]);
+    let other = stream();
+    for stream in [s, other, s] {
+        assert_eq!(unsafe { (d.cuMemsetD8Async)(out, 0, 256, stream) }, CUDA_SUCCESS);
+        replay(e, stream);
+        assert_eq!(read::<u8>(out, 256), vec![5u8; 256]);
+    }
     unsafe { (d.cuGraphExecDestroy)(e) };
     // Outside a capture the memory grows (to the size and rocBLAS's default); a capture then borrows it.
     ok!(rocblas_device_malloc_alloc(h, &mut m, 1, 4usize << 20));
@@ -1381,12 +1385,31 @@ fn device_memory_in_a_captured_stream_is_as_rocblas() {
     ok!(rocblas_device_malloc_alloc(h, &mut m, 1, 256usize));
     ok!(rocblas_device_malloc_ptr(m, &mut p));
     assert_eq!(p as u64, mem);
+    unsafe {
+        assert_eq!((d.cuMemsetD8Async)(p as u64, 7, 256, s), CUDA_SUCCESS);
+        assert_eq!((d.cuMemcpyAsync)(out, p as u64, 256, s), CUDA_SUCCESS);
+    }
     ok!(rocblas_device_malloc_free(m));
     let e = end_capture(s);
+    // The workspace allocation occurred on s. Order accesses on the other stream after that allocation.
+    let mut ready = null_mut();
+    assert_eq!(unsafe { (d.cuEventCreate)(&mut ready, 2) }, CUDA_SUCCESS);
+    assert_eq!(unsafe { (d.cuEventRecord)(ready, s) }, CUDA_SUCCESS);
+    assert_eq!(unsafe { (d.cuStreamWaitEvent)(other, ready, 0) }, CUDA_SUCCESS);
+    ok!(rocblas_set_stream(h, other.cast()));
+    ok!(rocblas_device_malloc_alloc(h, &mut m, 1, 256usize));
+    ok!(rocblas_device_malloc_ptr(m, &mut p));
+    assert_eq!(p as u64, mem, "changing streams retains the handle's workspace");
+    ok!(rocblas_device_malloc_free(m));
+    replay(e, other);
+    assert_eq!(read::<u8>(out, 256), vec![7u8; 256]);
+    assert_eq!(unsafe { (d.cuEventDestroy_v2)(ready) }, CUDA_SUCCESS);
     unsafe { (d.cuGraphExecDestroy)(e) };
     free(out);
     ok!(rocblas_destroy_handle(h));
-    unsafe { (d.cuStreamDestroy_v2)(s) };
+    for stream in [s, other] {
+        assert_eq!(unsafe { (d.cuStreamDestroy_v2)(stream) }, CUDA_SUCCESS);
+    }
 }
 
 #[test]

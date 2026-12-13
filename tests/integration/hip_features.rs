@@ -110,6 +110,42 @@ fn ieee_division_and_square_root() {
 }
 
 #[test]
+fn division_at_float_boundaries() {
+    if !have_device() {
+        return;
+    }
+    let cases = [
+        (f32::MAX, 0.5),
+        (-f32::MAX, 0.5),
+        (f32::MIN_POSITIVE, 2.0),
+        (f32::from_bits(1), 2.0),
+        (-f32::from_bits(1), 2.0),
+        (f32::from_bits(3), 2.0),
+        (f32::MIN_POSITIVE, f32::from_bits(1)),
+        (f32::from_bits(1), f32::from_bits(1)),
+        (0.0, -3.0),
+        (-0.0, -3.0),
+        (1.0, -0.0),
+        (0.0, 0.0),
+        (f32::INFINITY, f32::INFINITY),
+        (f32::NAN, 1.0),
+    ];
+    let a: Vec<_> = cases.iter().map(|(x, _)| x.to_bits()).collect();
+    let b: Vec<_> = cases.iter().map(|(_, y)| y.to_bits()).collect();
+    let got = run_kernel(features(), "divide", 1, 32, &a, &b, 2 * cases.len());
+    for (i, &(x, y)) in cases.iter().enumerate() {
+        let check = |bits, want: f32| {
+            assert!(
+                bits == want.to_bits() || (f32::from_bits(bits).is_nan() && want.is_nan()),
+                "{x:?}, {y:?}: {bits:#x}, expected {want:?}"
+            );
+        };
+        check(got[2 * i], x / y);
+        check(got[2 * i + 1], x.abs().sqrt());
+    }
+}
+
+#[test]
 fn leading_zeros() {
     if !have_device() {
         return;

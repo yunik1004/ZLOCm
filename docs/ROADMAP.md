@@ -1,7 +1,7 @@
 # Roadmap
 
 The reference stack uses ROCm 7.2.4 and PyTorch 2.11. [Reproduce the checks](DEVELOPMENT.md#tests) ·
-[Follow-up work](WORK_ITEMS.md)
+[Follow-up results](WORK_ITEMS.md)
 
 ## Milestones
 
@@ -12,8 +12,8 @@ The reference stack uses ROCm 7.2.4 and PyTorch 2.11. [Reproduce the checks](DEV
 | `gfx950` translation | ZLOCm translates all 57,627 gfx950 kernels in libtorch_hip. PyTorch tests exercise elementwise operations, reductions, sort, scan, softmax, layer norm and indexing through `hipLaunchKernel`. |
 | Dense linear algebra | cuBLASLt runs fp32, fp16 and bf16 `mm`, `addmm`, `linear` and `bmm`. cuBLAS handles float64 and complex products, `mv`, `dot`, and triangular and LU solves. |
 | `torch.distributed` | RCCL uses NCCL for all-reduce, broadcast, all-gather, reduce-scatter, all-to-all and its variable-count form, and send and receive. The reference test uses one rank on one GPU. |
-| Host installation | `torch_ops.py` passes with PyTorch 2.10, 2.13 and 2.14.1 on ROCm 7.0, 7.1 and 7.2 wheels. ROCm 6 predates gfx950. |
-| PyTorch operators | The OpInfo run checks 663 operator entries with zero failures and honors PyTorch's skips. It compares forward and float32 backward with CPU results. Separate tests cover MIOpen convolution, AOTriton attention and rocSOLVER factorizations. |
+| Host installation | `torch_ops.py` passed with PyTorch 2.10, 2.13 and 2.14.1 on ROCm 7.0, 7.1 and 7.2 wheels. The installer recovered from a forced failure. A fresh Python environment loaded the replacement HIP library, and `--undo` restored the original SHA-256 digest. |
+| PyTorch operators | The OpInfo run passed 2,276 checks and skipped 289. It compares forward and float32 backward with CPU results. Separate tests cover MIOpen convolution, AOTriton attention and rocSOLVER factorizations. |
 | Triton and Inductor | `triton_ops.py` checks runtime-compiled `tl.dot` in fp32, fp16, bf16 and fp8, `tl.dot_scaled` with fp8 and fp4, reductions, scans, atomics and flash attention. `torch_compile.py` compares Inductor with eager execution, including max-autotune. |
 | aiter assembly | `aiter_asm.py` checks top-k softmax, bf16 and FP4 GEMMs and paged attention with bf16 and FP8 caches. aiter's own tests cover fmha v3 forward and backward, MLA prefill and decode, paged attention, FP8 block-scale and int8 GEMMs, and two-stage MoE (`logits_diff`). A kernel that exceeds device LDS capacity uses global memory. The RTX A6000 provides 99 KiB per block. For `wvSplitKQ`, lanes past K reuse their last chunk when K is not a multiple of 2048, reproducing aiter's incorrect result on MI355X. |
 | SGLang decode | With the `gfx950` defaults, SGLang decodes Qwen2.5-0.5B-Instruct using aiter attention, Composable Kernel prefill and HIP graphs. Each token matches the float32 CPU model's choice or comes within 0.25 of its log probability. Set `ZLOCM_MODEL` for `sglang_decode.py`. |
@@ -79,9 +79,9 @@ The reference stack uses ROCm 7.2.4 and PyTorch 2.11. [Reproduce the checks](DEV
   pools, signals, AQL queues, executables and AMD's extensions. ROCm's rocminfo runs on it. The HSA integration
   test dispatches a `gfx950` kernel through an AQL queue and checks the clock used by roctracer. What ROCr itself refuses without the KFD's
   support (PC sampling, SPM, dma-buf, interop, images on gfx950) is refused the same way.
-- AMD SMI exposes 192 `amdsmi_*` functions, and ROCm SMI exposes 116 functions. Both use NVML and preserve AMD's
-  argument checks and statuses for unavailable features. They serve PyTorch device queries, `amd-smi`, `rocm-smi`
-  and RCCL topology queries. [SMI architecture](ARCHITECTURE.md#amd-smi-and-rocm-smi)
+- AMD SMI exposes 192 `amdsmi_*` functions, and ROCm SMI exposes 116 functions. The CLI tests compare device lists,
+  memory and sensors with NVML, including unavailable sensors. `amdsmi_get_afids_from_cper` decodes supplied records
+  and matches the pinned AMD decoder's field IDs and counts on the tested fixtures. [SMI architecture](ARCHITECTURE.md#amd-smi-and-rocm-smi)
 - The JIT compiles and caches shared dtype-casting functions apart from each PyTorch kernel. In libtorch_hip,
   918 kernels carry over 8 MB of PTX. The recorded bf16 `hypot` run took 144 seconds for the first compile and
   1.6 seconds with its two functions cached. `atan2`, which shares one of those functions, took 41 seconds.
@@ -90,11 +90,15 @@ The reference stack uses ROCm 7.2.4 and PyTorch 2.11. [Reproduce the checks](DEV
 rocALUTION, hipTensor, MAGMA, AOTriton, Composable Kernel and aiter use ZLOCm's replacement libraries, translated
 kernels or both.
 
-## Known gaps
+## Compatibility limits
 
 - `amd-smi` and `rocm-smi` check `/sys/module/amdgpu` before loading their libraries. The CLI test supplies the
-  expected result on NVIDIA hosts. `amdsmi_get_afids_from_cper` checks the CPER header and returns no field IDs.
-- The gfx1250 profile uses 256 CUs, one XCC and PCI device ID 0 as placeholders for MI455X.
+  expected result on NVIDIA hosts. `amdsmi_get_gpu_cper_entries` requires an AMD error ring. To decode a record
+  captured on another host, pass its bytes to `amdsmi_get_afids_from_cper`.
+- HIP reports 256 WGPs for the MI455X profile. It uses fallback values of 1 for the XCC count and 0 for the PCI
+  device ID.
+- The ROCm 7.14.1 and PyTorch 2.15.0 trial failed at import after library replacement while resolving
+  `librocm_smi64.so`. The ABI audit also found missing HIP and RCCL exports. [Version results](WORK_ITEMS.md#compatibility)
 - Hardware comparisons are pending for gfx1250 WMMA, transposing reads (4, 6, 8 and 16 bits in LDS and global
   memory), and MI355X FP8 conversions and sparse-MFMA index bits. The gfx1250 dense WMMA layout assigns blocks of
   128 bits from K to alternating lane halves, with 32 elements per block for 6-bit types. Scale blocks follow K.

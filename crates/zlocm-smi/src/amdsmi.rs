@@ -1941,34 +1941,30 @@ pub fn amdsmi_get_gpu_cper_entries(
     })
 }
 
-/// The AMD field IDs of a CPER record's sections: the record is checked as AMD SMI checks it; its sections are
-/// AMD's crash dump and error formats, whose decoding (`cper_decode`, `decode_afid`) zlocm does not carry, so a
-/// valid record yields no field IDs.
+/// Counts AFIDs in a CPER record and writes as many as the caller's array can hold.
 pub unsafe fn amdsmi_get_afids_from_cper(
-    cper_buffer: Option<&mut c_char>,
+    cper_buffer: *mut c_char,
     buf_size: u32,
-    afids: Option<&mut u64>,
+    afids: *mut u64,
     num_afids: Option<&mut u32>,
 ) -> A {
     run(|| {
         check_init()?;
-        let buf = ptr(cper_buffer);
-        if buf.is_null() || buf_size == 0 || afids.is_none() {
+        if cper_buffer.is_null() || buf_size == 0 || afids.is_null() {
             return Err(AMDSMI_STATUS_INVAL);
         }
         let n = num_afids.ok_or(AMDSMI_STATUS_INVAL)?;
         if *n == 0 {
             return Err(AMDSMI_STATUS_INVAL);
         }
-        // SAFETY: the caller passes a record of `buf_size` bytes (AMD SMI reads its header as is).
-        let hdr = unsafe { &*buf.cast::<amdsmi_cper_hdr_t>() };
-        if hdr.record_length > buf_size {
-            return Err(AMDSMI_STATUS_UNEXPECTED_SIZE);
+        // SAFETY: the caller supplies `buf_size` readable bytes. Finish decoding before writing to the output.
+        let record = unsafe { std::slice::from_raw_parts(cper_buffer.cast::<u8>(), buf_size as usize) };
+        let ids: Vec<_> = crate::cper::afids(record)?.collect();
+        for (index, &id) in ids.iter().take(*n as usize).enumerate() {
+            // SAFETY: `index` is within the caller's output capacity.
+            unsafe { afids.add(index).write(id) };
         }
-        if hdr.signature.map(|c| c as u8) != *b"CPER" {
-            return Err(AMDSMI_STATUS_UNEXPECTED_DATA);
-        }
-        *n = 0;
+        *n = ids.len() as u32;
         Ok(())
     })
 }

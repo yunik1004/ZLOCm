@@ -269,9 +269,9 @@ fn strides_offsets_planar_data_and_scale_match_the_cpu() {
     if !setup() {
         return;
     }
-    // A 2D 6 x 5 (fastest 6) transform, batch 3: input transposed with gaps, output planar with offsets (one per
+    // An odd 2D 7 x 5 (fastest 7) transform, batch 3: input transposed with gaps, output planar with offsets (one per
     // buffer), which zlocm applies (ROCm 7.2.4's rocFFT keeps them only to print and for rocfft-bench).
-    let (n0, n1, batch) = (6usize, 5usize, 3usize);
+    let (n0, n1, batch) = (7usize, 5usize, 3usize);
     let x = complex(n0 * n1 * batch, 11);
     let (is, idist, ioff) = ([n1 + 2, 1], (n1 + 2) * n0 + 3, 4);
     let mut input = vec![[0.0, 0.0]; ioff + idist * batch];
@@ -306,19 +306,25 @@ fn strides_offsets_planar_data_and_scale_match_the_cpu() {
     );
     ok!(rocfft_plan_get_print(p));
     let i = upload(&interleave::<f64>(&input));
-    let (re, im) = (upload(&vec![0f64; ototal]), upload(&vec![0f64; ototal]));
+    const KEEP: f64 = -47.25;
+    let (re, im) = (upload(&vec![KEEP; ototal]), upload(&vec![KEEP; ototal]));
     execute(p, &mut [i], &mut [re, im]);
     let (re, im) = (download::<f64>(re, ototal), download::<f64>(im, ototal));
     let want = dft(&x, &[n1, n0], batch, -1.0);
+    let mut positions = [vec![false; ototal], vec![false; ototal]];
     let got: Vec<C> = (0..batch * n0 * n1)
         .map(|k| {
             let (b, j, i) = (k / (n0 * n1), k / n0 % n1, k % n0);
             let at = b * odist + i * os[0] + j * os[1];
+            for (written, offset) in positions.iter_mut().zip(ooff) {
+                written[offset + at] = true;
+            }
             [re[ooff[0] + at] * 2.0, im[ooff[1] + at] * 2.0]
         })
         .collect();
-    // Nothing before the offsets is written.
-    assert!(re[..ooff[0]].iter().chain(&im[..ooff[1]]).all(|&v| v == 0.0));
+    for (plane, written) in [&re, &im].into_iter().zip(positions) {
+        assert!(plane.iter().zip(written).all(|(&v, written)| written || v == KEEP));
+    }
     assert!(error(&got, &want) < 1e-12, "{}", error(&got, &want));
     ok!(rocfft_plan_destroy(p));
     ok!(rocfft_plan_description_destroy(d));
@@ -548,6 +554,19 @@ fn errors_callbacks_work_buffers_and_the_rest_answer_as_rocfft_does() {
     ok!(rocfft_execute(p, ip.as_mut_ptr().cast(), op.as_mut_ptr().cast(), fresh));
     let got = deinterleave(&download::<f32>(o, 2000));
     assert!(error(&got, &dft(&x, &[1000], 1, -1.0)) < 1e-4);
+    if bytes != 0 {
+        let o = upload(&vec![0f32; 2000]);
+        op[0] = o;
+        let guard = [0xacu8; 256];
+        let mut storage = vec![0; bytes];
+        storage.extend_from_slice(&guard);
+        let workspace = upload(&storage);
+        ok!(rocfft_execution_info_set_work_buffer(info, workspace as *mut c_void, bytes));
+        ok!(rocfft_execute(p, ip.as_mut_ptr().cast(), op.as_mut_ptr().cast(), info));
+        let with_workspace = deinterleave(&download::<f32>(o, 2000));
+        assert!(error(&with_workspace, &got) < 1e-7);
+        assert_eq!(&download::<u8>(workspace, storage.len())[bytes..], &guard);
+    }
     let o = upload(&vec![0f32; 2000]);
     op[0] = o;
     // Shared memory for callbacks is refused; an address where no loaded program has a function (here no HIP

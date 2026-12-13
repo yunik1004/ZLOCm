@@ -6,8 +6,14 @@
 //! named by a hash of the PTX, the target and the driver's (or the compiler's) version, so a changed translation
 //! is a new entry; delete the directory to empty it.
 
-use std::path::PathBuf;
+use object::{Object, ObjectSection, ObjectSegment};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CACHE_MAGIC: &[u8] = b"ZLOCM-CACHE\x01";
 
 fn dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -73,18 +79,59 @@ pub fn store_object(key: &str, object: &[u8]) {
 }
 
 fn load_as(key: &str, ext: &str) -> Option<Vec<u8>> {
-    std::fs::read(dir()?.join(format!("{key}.{ext}"))).ok()
+    read_entry(dir()?, &format!("{key}.{ext}"))
 }
 
-/// Stores `bytes` as `key.ext`, written whole or not at all (a process reading it meanwhile sees no entry).
-/// A cache that cannot be written is no cache: nothing is reported.
+fn read_entry(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut data = std::fs::read(dir.join(name)).ok()?;
+    if let Some(entry) = data.strip_prefix(CACHE_MAGIC) {
+        let (hash, bytes) = entry.split_first_chunk::<16>()?;
+        if fnv128(&[bytes]).to_le_bytes() != *hash {
+            return None;
+        }
+        data.drain(..CACHE_MAGIC.len() + hash.len());
+        return Some(data);
+    }
+    // Older caches store the CUDA ELF object without the cache header.
+    let elf = object::File::parse(data.as_slice()).ok()?;
+    (elf.format() == object::BinaryFormat::Elf
+        && elf.sections().all(|section| section.data().is_ok())
+        && elf.segments().all(|segment| segment.data().is_ok()))
+    .then_some(data)
+}
+
+/// Publishes a complete entry in one rename. Cache failures are treated as misses.
 fn store_as(key: &str, ext: &str, bytes: &[u8]) {
     let Some(dir) = dir() else { return };
-    let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, dir.join(format!("{key}.{ext}"))).is_err() {
+    let _ = write_entry(dir, &format!("{key}.{ext}"), bytes);
+}
+
+fn temp_entry(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    loop {
+        let serial = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{name}.{}.{serial}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn write_entry(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let (tmp, mut file) = temp_entry(dir, name)?;
+    let result = file
+        .write_all(CACHE_MAGIC)
+        .and_then(|()| file.write_all(&fnv128(&[bytes]).to_le_bytes()))
+        .and_then(|()| file.write_all(bytes));
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp, dir.join(name)));
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    result
 }
 
 #[cfg(test)]

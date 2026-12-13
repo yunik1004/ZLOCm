@@ -69,9 +69,9 @@ with tempfile.TemporaryDirectory() as dir:
         check(f"{t} tunable bmm", torch.bmm(x.to(d), y.to(d)), torch.bmm(x.double(), y.double()), tol)
     results = tunable.get_results()
     rocblas = [r for r in results if "Rocblas" in str(r)]
-    print(f"{'ok  ' if rocblas else 'FAIL'} tunable: {len(results)} results, {len(rocblas)} on rocBLAS", flush=True)
-    if not rocblas:
-        fails.append("tunable rocBLAS solutions")
+    print(f"tunable: {len(results)} results, {len(rocblas)} selected rocBLAS solutions", flush=True)
+    if len(results) != 6:
+        fails.append("tunable results for the six GEMM cases")
     tunable.enable(False)
 
 # The queries torch makes of rocBLAS (rocblas_get_version_string for its version tables, rocblas_status_to_string

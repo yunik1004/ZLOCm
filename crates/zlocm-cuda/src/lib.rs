@@ -589,6 +589,22 @@ pub fn driver() -> Result<&'static Driver, &'static str> {
     DRIVER.get_or_init(Driver::load).as_ref().map_err(String::as_str)
 }
 
+/// Queries a node's containing graph when the installed driver exposes the query.
+///
+/// # Safety
+/// `node` must satisfy the CUDA API's handle requirements.
+pub unsafe fn containing_graph(d: &Driver, node: CUgraphNode) -> Option<Result<CUgraph, CUresult>> {
+    type Query = unsafe extern "C" fn(CUgraphNode, *mut CUgraph) -> CUresult;
+    static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+    // SAFETY: this symbol, if present, has the `Query` signature in CUDA. The driver stays loaded.
+    let f =
+        (*QUERY.get_or_init(|| unsafe { d._lib.get::<Query>(b"cuGraphNodeGetContainingGraph\0").ok().map(|f| *f) }))?;
+    let mut graph = std::ptr::null_mut();
+    // SAFETY: `node` is supplied by the caller and `graph` is writable.
+    let r = unsafe { f(node, &mut graph) };
+    Some(if r == CUDA_SUCCESS { Ok(graph) } else { Err(r) })
+}
+
 /// `CUgreenCtx`.
 pub type CUgreenCtx = *mut c_void;
 /// `CUdevResourceDesc`.

@@ -669,6 +669,34 @@ fn global_cu_mask_masks_every_stream() {
     for s in [plain, disjoint, inside] {
         ok!(hipStreamDestroy(s));
     }
+
+    // A reset and an external context switch must neither clear the mask nor leave a new stream in the
+    // external context. Keep this inside the isolated, masked process.
+    use amdhip64::{hipGetDevicePropertiesR0600, hipStreamGetDevice};
+    let mut before = hipDeviceProp_tR0600::default();
+    ok!(hipGetDevicePropertiesR0600(&mut before, 0));
+    let (mut primary, mut external, mut current) = (null_mut(), null_mut(), null_mut());
+    assert_eq!(unsafe { (d.cuCtxGetCurrent)(&mut primary) }, 0);
+    assert_eq!(unsafe { (d.cuCtxCreate_v2)(&mut external, 0, 0) }, 0);
+    ok!(hipDeviceReset());
+    assert_eq!(unsafe { (d.cuCtxGetCurrent)(&mut current) }, 0);
+    assert_eq!(current, primary);
+    let mut after = hipDeviceProp_tR0600::default();
+    ok!(hipGetDevicePropertiesR0600(&mut after, 0));
+    assert_eq!((before.multiProcessorCount, after.multiProcessorCount), (128, 128));
+    assert_eq!(before.gcnArchName, after.gcnArchName);
+    assert_eq!(unsafe { (d.cuCtxSetCurrent)(external) }, 0);
+    let mut stream = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut stream, hipStreamNonBlocking));
+    let mut device = -1;
+    ok!(hipStreamGetDevice(stream, &mut device));
+    assert_eq!(device, 0);
+    assert_eq!(unsafe { (d.cuCtxGetCurrent)(&mut current) }, 0);
+    assert_eq!(current, primary);
+    let on_reset = units_used(f, stream, blocks);
+    assert!(!on_reset.is_empty() && on_reset.len() * 3 <= sms as usize * 2, "{} of {sms} SMs", on_reset.len());
+    ok!(hipStreamDestroy(stream));
+    assert_eq!(unsafe { (d.cuCtxDestroy_v2)(external) }, 0);
 }
 
 /// hipHostMalloc's coherent memory (no flags, the coherent and mapped flags) is host memory the host's atomics and

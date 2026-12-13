@@ -36,23 +36,27 @@ cargo zlocm-install VENV
 
 If the installer prints an nvPTXCompiler path, set `ZLOCM_PTXCOMPILER` to it to compile large kernels in parts.
 For `torch.distributed`, install `nvidia-nccl-cu13` in `VENV` or set `ZLOCM_NCCL` to the path of `libnccl.so.2`.
-Restore the original libraries with `cargo zlocm-install --undo VENV`. [Host setup](docs/DEVELOPMENT.md#without-docker)
+The installer attempts rollback on failure and reports any backups it could not restore. Restore the original
+libraries from a successful install with `cargo zlocm-install --undo VENV`. Run `cargo zlocm-diagnose` to check
+backend dependencies or pass a running process's PID to see which ROCm and NVIDIA libraries it loaded.
+[Host setup](docs/DEVELOPMENT.md#without-docker)
 
 ## Compatibility
 
 - HIP reports the NVIDIA device with `gfx950` kernel properties by default. Set `ZLOCM_ARCH=gfx950` for the
   AMD wave64 profile or `ZLOCM_ARCH=gfx1250` for the AMD wave32 profile. [Architecture profiles](docs/ARCHITECTURE.md#architecture-profiles)
-- The integration suite exercises PyTorch operations, sparse and linear algebra, Triton, `torch.compile`,
-  `torch.distributed`, aiter kernels and SGLang decode. The ISA tests cover encoded instruction forms on both
-  architectures. [Test inventory](tests/README.md)
-- Host installer tests cover PyTorch wheels for ROCm 7.0, 7.1 and 7.2. [Compatibility by library and architecture](docs/ROADMAP.md)
+- The reference run on an RTX A6000 passed 35 application tests, including PyTorch, Triton, `torch.compile`,
+  single-rank `torch.distributed`, aiter and SGLang. The instruction tests cover every encoded form on both
+  supported source architectures. [Test inventory](tests/README.md) · [Verification results](docs/WORK_ITEMS.md#verification)
+- Host tests cover PyTorch wheels for ROCm 7.0, 7.1 and 7.2. In the ROCm 7.14.1 trial with PyTorch 2.15.0, import
+  failed after library replacement. [Compatibility results](docs/WORK_ITEMS.md#compatibility)
 
 ## Contributing
 
 - Build commands, tests and generators. [Development guide](docs/DEVELOPMENT.md)
 - HIP dispatch, kernel translation and library internals. [Architecture](docs/ARCHITECTURE.md)
 - ABI rules, test placement and GPU checks. [Repository rules](AGENTS.md)
-- Proposed changes and their checks. [Follow-up work](docs/WORK_ITEMS.md)
+- Implemented follow-ups, measurements and hardware checks. [Follow-up results](docs/WORK_ITEMS.md)
 
 ## Credits and license
 

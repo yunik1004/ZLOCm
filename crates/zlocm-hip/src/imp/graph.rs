@@ -7,10 +7,11 @@
 use super::conv::{dptr, hip_ptr, per_thread};
 use super::copy::parms_3d;
 use super::ctx::{self, cu, tri};
-use crate::kernel::{self, Args, Prepared};
+use super::graph_resources;
+use crate::kernel::{self, Args, Prepared, Program};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use zlocm_cuda::{CUgraphNode, ExecUpdateResultInfo, InstantiateParams, KernelNodeParams, MemsetNodeParams};
 use zlocm_hip_sys::*;
 
@@ -41,6 +42,10 @@ fn forget(nodes: &[CUgraphNode]) {
             m.remove(&(*node as usize));
         }
     }
+    let mut pointers = ARG_POINTERS.lock().unwrap();
+    for node in nodes {
+        pointers.remove(&(*node as usize));
+    }
 }
 
 /// A kernel node's CUDA parameters, with what they point at.
@@ -56,7 +61,6 @@ impl KernelNode {
         let l = kernel::loaded(p.func)?;
         let args = Args::new(p.kernelParams, p.extra);
         let prepared = kernel::prepare(&l, p.gridDim, p.blockDim, p.sharedMemBytes, args, 0)?;
-        prepared.pin();
         Ok(KernelNode { prepared, params: [std::ptr::null_mut(); 4] })
     }
 
@@ -131,14 +135,17 @@ pub unsafe fn hipGraphDestroy(graph: hipGraph_t) -> hipError_t {
 
 pub unsafe fn hipGraphClone(pGraphClone: *mut hipGraph_t, originalGraph: hipGraph_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphClone)(pGraphClone.cast(), originalGraph.cast()));
-    super::graphmem::graph_cloned(originalGraph, unsafe { *pGraphClone });
-    // Kernel and memcpy nodes of the clone have the originals' HIP parameters.
+    // Read the source nodes before creating a clone. An empty graph needs only the count query.
     let mut n = 0;
     cu!((d.cuGraphGetNodes)(originalGraph.cast(), std::ptr::null_mut(), &mut n));
     let mut nodes = vec![std::ptr::null_mut(); n];
-    cu!((d.cuGraphGetNodes)(originalGraph.cast(), nodes.as_mut_ptr(), &mut n));
-    for node in nodes {
+    if n > 0 {
+        cu!((d.cuGraphGetNodes)(originalGraph.cast(), nodes.as_mut_ptr(), &mut n));
+    }
+    cu!((d.cuGraphClone)(pGraphClone.cast(), originalGraph.cast()));
+    super::graphmem::graph_cloned(originalGraph, unsafe { *pGraphClone });
+    // Kernel and memcpy nodes of the clone have the originals' HIP parameters.
+    for &node in &nodes[..n] {
         if let Some(s) = saved(node.cast()) {
             let mut copy = std::ptr::null_mut();
             if unsafe { (d.cuGraphNodeFindInClone)(&mut copy, node, (*pGraphClone).cast()) } == 0 {
@@ -159,8 +166,10 @@ pub unsafe fn hipGraphAddKernelNode(
     let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let mut k = tri!(KernelNode::new(p));
     let d = tri!(ctx::bind());
+    let hold = tri!(graph_resources::retain(d, graph.cast(), k.prepared.owner()));
     let c = k.cuda();
     cu!((d.cuGraphAddKernelNode)(pGraphNode.cast(), graph.cast(), pDependencies.cast(), numDependencies, &c));
+    hold.commit();
     save(unsafe { *pGraphNode }, Saved::Kernel(*p));
     hipSuccess
 }
@@ -231,10 +240,36 @@ pub unsafe fn hipGraphKernelNodeSetParams(
     let Some(p) = pNodeParams else { return hipErrorInvalidValue };
     let mut k = tri!(KernelNode::new(p));
     let d = tri!(ctx::bind());
+    // SAFETY: `node` is the caller's kernel graph node.
+    let graph = tri!(unsafe { zlocm_cuda::containing_graph(d, node.cast()) }.transpose().map_err(ctx::hip));
+    let hold = tri!(graph.map(|g| graph_resources::retain(d, g, k.prepared.owner())).transpose());
     let c = k.cuda();
     cu!((d.cuGraphKernelNodeSetParams)(node.cast(), &c));
+    if let Some(hold) = hold {
+        hold.commit();
+    } else {
+        k.prepared.keep_legacy_graph();
+    }
     save(node, Saved::Kernel(*p));
     hipSuccess
+}
+
+type ExecOwners = Mutex<Vec<Arc<Program>>>;
+
+/// Each executable owns a separate list of replacement programs for direct node edits. CUDA holds the list as a
+/// user object, so old owners survive edits and the executable's queued work. The index only looks up that list.
+static EXEC_OWNERS: Mutex<Option<HashMap<usize, Weak<ExecOwners>>>> = Mutex::new(None);
+
+fn exec_owners(exec: hipGraphExec_t) -> Option<Arc<ExecOwners>> {
+    EXEC_OWNERS.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.get(&(exec as usize))?.upgrade()
+}
+
+fn register_exec(exec: hipGraphExec_t, owners: &Arc<ExecOwners>) {
+    EXEC_OWNERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(exec as usize, Arc::downgrade(owners));
 }
 
 pub unsafe fn hipGraphExecKernelNodeSetParams(
@@ -247,7 +282,21 @@ pub unsafe fn hipGraphExecKernelNodeSetParams(
     let d = tri!(ctx::bind());
     let c = k.cuda();
     cu!((d.cuGraphExecKernelNodeSetParams)(hGraphExec.cast(), node.cast(), &c));
-    super::cumask::exec_changed(d, hGraphExec, node, |n| unsafe { hipGraphKernelNodeSetParams(n, Some(p)) });
+    if let Some(owners) = exec_owners(hGraphExec) {
+        let owner = k.prepared.owner();
+        let mut list = owners.lock().unwrap_or_else(PoisonError::into_inner);
+        if !list.iter().any(|p| Arc::ptr_eq(p, &owner)) {
+            list.push(owner);
+        }
+    } else {
+        // An executable instantiated directly through CUDA has no user object that can own this program.
+        k.prepared.keep_legacy_graph();
+    }
+    // The private clone inherits the executable's owner list and needs only the CUDA parameters.
+    super::cumask::exec_changed(d, hGraphExec, node, |n| {
+        // SAFETY: `n` is the clone's corresponding kernel node and `c` refers to live parameters.
+        ctx::hip(unsafe { (d.cuGraphKernelNodeSetParams)(n.cast(), &c) })
+    });
     hipSuccess
 }
 
@@ -1199,9 +1248,13 @@ pub unsafe fn hipGraphInstantiateWithFlags(
     let Some(pGraphExec) = pGraphExec else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     tri!(super::graphmem::may_instantiate(graph));
+    let owners = Arc::<ExecOwners>::default();
+    // Only the executable and its internal clones inherit this reference.
+    let _hold = tri!(graph_resources::retain(d, graph.cast(), owners.clone()));
     // CUDA's auto-free flag is for its own memory nodes; zlocm's are host nodes.
     let cuda_flags = flags & !(hipGraphInstantiateFlagAutoFreeOnLaunch as c_ulonglong);
     cu!((d.cuGraphInstantiateWithFlags)(std::ptr::from_mut(pGraphExec).cast(), graph.cast(), cuda_flags));
+    register_exec(*pGraphExec, &owners);
     super::graphmem::instantiated(*pGraphExec, graph, flags);
     super::cumask::exec_instantiated(d, *pGraphExec, graph, cuda_flags);
     hipSuccess
@@ -1215,20 +1268,27 @@ pub unsafe fn hipGraphInstantiateWithParams(
     let Some(p) = (unsafe { instantiateParams.as_mut() }) else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     tri!(super::graphmem::may_instantiate(graph));
+    let owners = Arc::<ExecOwners>::default();
+    let hold = graph_resources::retain(d, graph.cast(), owners.clone());
     let mut c = InstantiateParams {
         flags: p.flags & !(hipGraphInstantiateFlagAutoFreeOnLaunch as u64),
         upload_stream: p.uploadStream.cast(),
         err_node_out: std::ptr::null_mut(),
-        result_out: 0,
+        result_out: hipGraphInstantiateError as c_int,
     };
-    let r = unsafe { (d.cuGraphInstantiateWithParams)(pGraphExec.cast(), graph.cast(), &mut c) };
+    let status = match &hold {
+        // SAFETY: the caller's graph and executable output, and the CUDA parameter block above.
+        Ok(_) => ctx::hip(unsafe { (d.cuGraphInstantiateWithParams)(pGraphExec.cast(), graph.cast(), &mut c) }),
+        Err(e) => *e,
+    };
     p.errNode_out = c.err_node_out.cast();
     p.result_out = c.result_out as hipGraphInstantiateResult;
-    if r == 0 {
+    if status == hipSuccess {
+        register_exec(unsafe { *pGraphExec }, &owners);
         super::graphmem::instantiated(unsafe { *pGraphExec }, graph, p.flags);
         super::cumask::exec_instantiated(d, unsafe { *pGraphExec }, graph, c.flags);
     }
-    ctx::hip(r)
+    status
 }
 
 pub unsafe fn hipGraphExecGetFlags(graphExec: hipGraphExec_t, flags: *mut c_ulonglong) -> hipError_t {
@@ -1245,20 +1305,31 @@ pub unsafe fn hipGraphExecUpdate(
     updateResult_out: *mut hipGraphExecUpdateResult,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    let mut info =
-        ExecUpdateResultInfo { result: 0, error_node: std::ptr::null_mut(), error_from_node: std::ptr::null_mut() };
-    let r = unsafe { (d.cuGraphExecUpdate_v2)(hGraphExec.cast(), hGraph.cast(), &mut info) };
+    // CUDA keeps the old references for pending launches and takes this new list for subsequent edits.
+    let owners = Arc::<ExecOwners>::default();
+    let hold = graph_resources::retain(d, hGraph.cast(), owners.clone());
+    let mut info = ExecUpdateResultInfo {
+        result: hipGraphExecUpdateError as c_int,
+        error_node: std::ptr::null_mut(),
+        error_from_node: std::ptr::null_mut(),
+    };
+    let status = match &hold {
+        // SAFETY: the caller's graph handles and writable result information.
+        Ok(_) => ctx::hip(unsafe { (d.cuGraphExecUpdate_v2)(hGraphExec.cast(), hGraph.cast(), &mut info) }),
+        Err(e) => *e,
+    };
     if !hErrorNode_out.is_null() {
         unsafe { hErrorNode_out.write(info.error_node.cast()) };
     }
     if !updateResult_out.is_null() {
         unsafe { updateResult_out.write(info.result as hipGraphExecUpdateResult) };
     }
-    if r == 0 {
+    if status == hipSuccess {
+        register_exec(hGraphExec, &owners);
         super::graphmem::updated(hGraphExec, hGraph);
         super::cumask::exec_instantiated(d, hGraphExec, hGraph, 0);
     }
-    ctx::hip(r)
+    status
 }
 
 pub unsafe fn hipGraphExecDestroy(graphExec: hipGraphExec_t) -> hipError_t {
@@ -1266,6 +1337,9 @@ pub unsafe fn hipGraphExecDestroy(graphExec: hipGraphExec_t) -> hipError_t {
     super::cumask::exec_destroyed(d, graphExec);
     super::graphmem::exec_destroyed(graphExec);
     cu!((d.cuGraphExecDestroy)(graphExec.cast()));
+    if let Some(execs) = EXEC_OWNERS.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        execs.remove(&(graphExec as usize));
+    }
     hipSuccess
 }
 

@@ -16,6 +16,8 @@ Set `ZLOCM_IMAGE` to a ROCm 7.2.4 reference with PyTorch 2.11 for the full suite
 Sanitizer and application tests. Report any checks you could not run. Tests use `tests/integration/common/require.rs`
 to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELOPMENT.md#tests)
 
+- Use `python3 tests/run.py run cpu` for CPU-only checks and `python3 tests/run.py run app --case NAME` for an exact
+  application test. The runner saves each job's output and exit status for `retry`. [Targeted test commands](docs/DEVELOPMENT.md#tests)
 - For translation changes involving calls, split PTX, state or addressing, start with `cargo test -p zlocm-ptx`
   and `target/release/zlocm check FILE`. Then run the affected GPU tests under `compute-sanitizer --tool memcheck`.
 - The trap test deliberately faults the GPU. Run it only with `ZLOCM_FAULT_TESTS=1` on a GPU reserved for the test.
@@ -38,7 +40,7 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
   profile values as `None`.
 - Support the `gfx950` and `gfx1250` source ISAs. Add another architecture on explicit request. Preserve the opcode
   and encoded-form coverage checked by `every_*_translates`. Follow the ISA pseudocode. Record unresolved cases
-  beside the implementation and in the roadmap. [Roadmap](docs/ROADMAP.md#known-gaps)
+  beside the implementation and in the roadmap. [Instruction interpretations](docs/ROADMAP.md#instruction-interpretations)
 - Regenerate bindings, ABI lists, forwarders, fixtures and kernel tables with their source generator.
   [Generator index](docs/DEVELOPMENT.md#regenerate)
 

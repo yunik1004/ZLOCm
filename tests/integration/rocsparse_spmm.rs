@@ -106,6 +106,8 @@ struct Case {
     seed: u64,
     /// The buffer filled with nonzero bytes past nnz split's row limits and block rows (else zeros).
     junk: bool,
+    /// Check a guard immediately after the queried workspace.
+    guard: bool,
 }
 
 impl Case {
@@ -134,6 +136,7 @@ impl Case {
             pad: 1,
             seed: 1,
             junk: false,
+            guard: false,
         }
     }
 }
@@ -1692,6 +1695,12 @@ fn go<T: Am>(h: rocsparse_handle, cs: &Case, capture: bool) {
         let (j, nb) = (isz(cs.jt), (bl.em.nnz - 1) / 256 + 1);
         bytes[(j * up256(nb + 1) + j * up256(nb)) as usize..].fill(0x40);
     }
+    let guard = [0xa5; 256];
+    let end = bytes.len();
+    if cs.guard {
+        assert_ne!(size, 0, "{what}: no workspace to check");
+        bytes.extend_from_slice(&guard);
+    }
     let buf = dev(&bytes);
     assert_eq!(call(rocsparse_spmm_stage_preprocess, &mut size, buf), 0, "{what}: preprocess");
     if let Some(s) = captured {
@@ -1728,7 +1737,11 @@ fn go<T: Am>(h: rocsparse_handle, cs: &Case, capture: bool) {
         rocsparse_destroy_dnmat_descr(bl.b);
         rocsparse_destroy_dnmat_descr(bl.c);
     }
-    cuda::free(buf as u64);
+    if cs.guard {
+        assert_eq!(&cuda::download::<u8>(buf as u64, bytes.len())[end..], &guard, "{what}: workspace guard");
+    } else {
+        cuda::free(buf as u64);
+    }
     for p in bl.keep {
         cuda::free(p as u64);
     }
@@ -1893,6 +1906,22 @@ fn every_combination_matches_the_emulation() {
                     }
                 }
             }
+        }
+    }
+    ok!(rocsparse_destroy_handle(h));
+}
+
+#[test]
+fn mixed_precision_odd_spmm_keeps_the_queried_workspace_bounds() {
+    let _device = shared();
+    let Some(h) = setup() else { return };
+    for algorithm in [rocsparse_spmm_alg_csr_nnz_split, rocsparse_spmm_alg_csr_merge_path] {
+        for input in [dt::F16, dt::BF16] {
+            let mut cs = Case::new(Fmt::Csr, algorithm, (dt::F32, input), 37, 29, 17);
+            cs.b_col = false;
+            cs.pad = 7;
+            cs.guard = true;
+            run_case(h, &cs, false);
         }
     }
     ok!(rocsparse_destroy_handle(h));

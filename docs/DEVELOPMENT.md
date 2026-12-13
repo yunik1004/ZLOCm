@@ -36,7 +36,8 @@ Run the aliases from the repository root. Each builds the replacement libraries 
 ```
 cargo zlocm-run IMAGE COMMAND...       # COMMAND in a ROCm image on zlocm (below)
 cargo zlocm-check-compat DIR...        # compare the exported ABI of the libraries eligible for host install
-cargo zlocm-install [--undo] DIR...    # zlocm's libraries linked in place of those under DIR ("Without Docker")
+cargo zlocm-install [--undo] DIR...    # install or restore host library links ("Without Docker")
+cargo zlocm-diagnose [PID]            # inspect host dependencies and a process's mapped libraries
 ```
 
 ## Run a ROCm image on zlocm
@@ -138,7 +139,7 @@ and `ZLOCM_ARCH`. [Environment variables](#environment-variables)
 | `ROCSOLVER_LOG_PATH`, `ROCSOLVER_LOG_TRACE_PATH`, `ROCSOLVER_LOG_BENCH_PATH`, `ROCSOLVER_LOG_PROFILE_PATH` | librocsolver | the files the layers write to (the layer's own, else `ROCSOLVER_LOG_PATH`), else standard error |
 | `ZLOCM_ROCSOLVER_TEST_CALLS` | zlocm-rocsolver's tests | a file each test appends the names of the rocSOLVER functions it calls to (to check that the tests call every one) |
 | `ZLOCM_THREADS` | `zlocm coverage`, `check`, `precompile` | threads to work on (one per core by default) |
-| `ZLOCM_VERBOSE` | `zlocm coverage`, `check` | print failing kernels and where translation time goes |
+| `ZLOCM_VERBOSE` | `zlocm coverage`, `check` | print failed kernels and translation timings. On rejection, `check` retries with annotations to tie ptxas's line number to the AMD instruction when possible. |
 | `ZLOCM_PTXAS` | the translation tests (`zlocm-ptx`) | the ptxas that assembles every instruction form's translation (else the path's, else `/usr/local/cuda/bin`'s; the tests fail without one) |
 | `ZLOCM_PTXAS_MIB` | `zlocm check`, `precompile` | memory ptxas runs may use together (three quarters of the available by default) |
 | `ZLOCM_SM`, `ZLOCM_MAX_KIB`, `ZLOCM_LIST_ONLY` | `zlocm precompile` | target (86 by default); leave out larger functions; only list those left to compile, writing their PTX to a directory |
@@ -279,6 +280,15 @@ hipBLAS, hipBLASLt, RCCL and hipRTC. The symlinks preserve the lookup path PyTor
 `cargo zlocm-install --undo VENV` restores the original files. PyTorch wheels for ROCm 7.0, 7.1 and 7.2 have been
 tested. ROCm 6 predates the supported source ISAs. [Library registry](../crates/zlocm-libs/src/lib.rs)
 
+Use `--replacement-dir DIR` with `zlocm-install` or `zlocm-check-compat` to reuse staged libraries without a
+rebuild. Pass `--all` to compare every recognized replacement ABI, including libraries the host installer skips
+because they use NVIDIA dependencies. The installer rolls back changes made during a failed install and reports
+the paths of any backups it could not restore. [Wheel audit and version results](WORK_ITEMS.md#compatibility)
+
+Use `cargo zlocm-diagnose PID` to see the ROCm and NVIDIA libraries a running program mapped. The report reads the
+process's `/proc` entries, including the source path of a ZLOCm library mounted over a packaged copy. Without a
+PID it reports the current host's library dependencies and replacement choices under `ZLOCM_KEEP`.
+
 ## Kernels
 
 ```
@@ -315,6 +325,73 @@ for the compiler.
 - Run `cargo test -p zlocm-ptx every_` to check both ISAs against `tests/data/<arch>/opcodes.txt` and `forms.txt`.
   The census lists the opcode or form and its error when translation fails.
 
+### Compare AMD and NVIDIA output bytes
+
+Use the same linked code object, launch dimensions and argument order on both systems. This example calls
+`add_one` on four float32 values. Each argument describes raw input bytes, an output allocation or a u32 scalar.
+Capture with ROCm's libamdhip64 on AMD. On NVIDIA, set `ZLOCM_ARCH` to the code object's architecture and pass
+ZLOCm's `libamdhip64.so.7` to `--library`.
+
+```sh
+python3 tests/reference/amd.py record --block 32 tests/data/gfx1250/basic.co add_one \
+  out:16 in:000000000000803f000080bf0000a040 u32:4 > amd.json
+python3 tests/reference/amd.py compare amd.json zlocm.json
+```
+
+The capture records the object's SHA-256, architecture, name, launch settings and argument bytes. The comparator
+checks that both runs used the same case, then reports the first different output byte. Device names and HIP
+versions are descriptive and can differ.
+
+### Measure kernel compilation
+
+Measure translation and assembly in separate processes. Set `FILE` and `KERNEL` to the code object and symbol,
+and choose output paths for `PTX` and `CUBIN`. Repeat with each `ZLOCM_RUN_LINES` value and record the wall time
+and peak resident memory. For runtime cache measurements, launch the same kernel from two fresh processes
+using the same initially empty `ZLOCM_CACHE`.
+
+```sh
+for lines in 256 512 1024; do
+  ZLOCM_ARCH=gfx1250 ZLOCM_RUN_LINES="$lines" \
+    /usr/bin/time -f 'translation %es %MK peak RSS' target/release/zlocm ptx "$FILE" "$KERNEL" 86 > "$PTX"
+  /usr/bin/time -f 'assembly %es %MK peak RSS' timeout 180s ptxas -arch=sm_86 -o "$CUBIN" "$PTX"
+done
+```
+
+The pinned aiter `bwd_hd128_odo_bf16.co` on a Threadripper PRO 5975WX produced the following medians from three
+runs with `ptxas` 13.1.115 targeting `sm_86`.
+
+| Run lines | Emitted PTX lines | Translation | Translator peak RSS | Assembly | Assembler peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 12,649 | 0.02 s | 5.7 MiB | 0.52 s | 69.6 MiB |
+| 512 | 11,728 | 0.02 s | 6.2 MiB | 0.40 s | 62.6 MiB |
+| 1,024 | 11,035 | 0.02 s | 5.7 MiB | 0.34 s | 61.7 MiB |
+
+The `gfx1250` `many_vgprs` kernel in `features.co` is 15,336 bytes of AMD code and keeps 384 values per lane.
+Single runs on the same host produced the following results.
+
+| Run lines | Emitted PTX lines | Split functions | Translation | Translator peak RSS | Assembly | Assembler peak RSS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 17,897 | 45 | 0.05 s | 7.7 MiB | 4.43 s | 117.7 MiB |
+| 1,024 | 15,479 | 11 | 0.03 s | 7.2 MiB | 1.65 s | 103.1 MiB |
+
+On an RTX A6000 with caching disabled, both split sizes produced the same 128 output bytes as the CPU
+reference, and memcheck reported zero errors. The integration test uses the same inputs and CPU reference.
+
+```sh
+for lines in 256 1024; do
+  ZLOCM_ARCH=gfx1250 ZLOCM_CACHE=off ZLOCM_RUN_LINES="$lines" \
+    cargo test -p zlocm-hip --test features more_than_256_vgprs -- --exact
+done
+```
+
+At 1,024, 2,048 and 4,096 run lines, `fmha_bf16_pertokenBf16_hd64_128x256.co` translated in 0.21–0.24 s and
+assembly exceeded 45 s with 1.2–1.9 GiB peak RSS. The larger `mla_a8w8_qh8_1tg_8mx3_32nx4_np_3p.co` translated
+in 1.19–1.99 s and assembly exceeded 180 s with 13.4–14.9 GiB peak RSS.
+
+On an RTX A6000, the `add_one` capture above took 0.78 s with an empty cache and 0.42 s with the cache populated,
+including Python and HIP startup. With caching disabled, separate runs at 7 and 40 run lines also produced the same
+output bytes.
+
 ## Regenerate
 
 Regenerate generated files from their inputs. `cargo xtask help` lists the generators built into the workspace.
@@ -333,7 +410,7 @@ Commands that take a ROCm image use its headers, libraries or compiler tools and
 | `cargo xtask gen miopen-asm MIOPEN COMGR` | `crates/zlocm-dnn/asm/gfx950.zst` (MIOpen's Winograd V30 and GTC NHWC assembly kernels, assembled for gfx950 as MIOpen's `comgr::BuildAsm` assembles them; one zstd frame of name, size, code object records) | MIOpen's sources (MIOPEN is a checkout's `projects/miopen` of the rocm-libraries release MIOpen is built from) and ROCm 7.2.4's `libamd_comgr.so.3` (COMGR) |
 | `cargo xtask gen miopen-gtc MIOPEN` | `crates/zlocm-dnn/src/conv/gtc_table.rs` (the GTC NHWC solvers' performance-config lists and `HeuristicInit` macro tiles) | MIOpen's `src/solver/conv/conv_asm_implicit_gemm_gtc_{fwd,bwd,wrw}_nhwc.cpp` |
 | `python3 crates/zlocm-dnn/kernels/conv_fft.py MIOpenConvFFT.cl crates/zlocm-dnn/kernels/conv_fft.cuh` | the CUDA port of MIOpen's FFT kernels | ROCm 7.2.4's `MIOpenConvFFT.cl` |
-| `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s` (a source whose first line is `// arch: A B` only for those) | `tests/data/kernels/*.hip`, with the image's hipcc |
+| `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s`, plus `tests/data/offload-gfx1250.bin` | `tests/data/kernels/*.hip`, with the image's hipcc and clang-offload-packager. A `// arch: A B` first line limits the architectures. |
 
 After a ROCm upgrade, compare the export lists and run the census tests against the new `opcodes.txt` and `forms.txt`.
 
@@ -379,9 +456,45 @@ tests. [Test inventory](../tests/README.md)
 | `cargo test -p zlocm-cli --test sanitizer -- --nocapture` | Compute Sanitizer memcheck on supported GPU test binaries |
 | `ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image` | application compatibility, including library consumers, PyTorch, Triton, SGLang and the HSA and SMI tools |
 
-Append a test name to select a single case, for example
-`ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image torch_smoke`. PyTorch OpInfo writes its per-case results to
-`target/opinfo.jsonl`. JIT compilation makes the first run longer than a run using the kernel cache.
+Pass the case name and `-- --exact` to run a single application test. PyTorch OpInfo writes its per-case results to
+`target/opinfo.jsonl`. The first run compiles kernels that subsequent runs can load from the kernel cache.
+
+```sh
+ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image torch_rocblas -- --exact --nocapture
+```
+
+`tests/run.py` keeps a log and exit status for each job. It can replay failed or incomplete jobs without running
+the earlier successful jobs again. The CPU group runs without a GPU and needs `ptxas` for the ISA census. The GPU
+group runs native tests and Compute Sanitizer. The application group accepts repeatable exact test names.
+
+```sh
+python3 tests/run.py run cpu
+python3 tests/run.py run gpu
+ZLOCM_IMAGE=IMAGE python3 tests/run.py run app --case torch_smoke --case torch_soak
+python3 tests/run.py retry target/checks/RUN/report.json
+python3 tests/run.py compare REFERENCE CANDIDATE --case consumers --case torch_smoke
+```
+
+`compare` runs each case against both references and keeps their output and exit codes. Use
+`zlocm-check-compat --all DIR` on the corresponding library files to separate ABI differences from execution
+failures.
+
+### Runtime measurements
+
+Run `python3 tests/bench_runtime.py --library-dir target/zlocm` to compare CUDA and ZLOCm on one GPU. The script
+checks the kernel and SAXPY results, warms both paths and reports the median host call time across rounds. The
+measurements cover device queries, kernel and SAXPY submission, and synchronization on an idle stream. They
+include Python FFI cost.
+
+Use the `torch_soak` application test to check a repeated PyTorch workload. The test logs GPU live and reserved
+memory, free device memory, resident host memory, open file descriptors and threads after warm-up. It checks
+output values and live GPU allocations at each sample. Run `torch_soak.py --iterations N --sample-every M` to
+change the iteration count and sampling frequency. Add `--seconds S` to keep the workload running for at least
+that many seconds after warm-up. [Measured results](WORK_ITEMS.md#verification)
+
+```sh
+cargo zlocm-run IMAGE python /zlocm/tests/image/torch_soak.py --seconds 30 --sample-every 4096
+```
 
 ### GPU memory checks
 
@@ -389,8 +502,8 @@ The sanitizer runner uses `cargo test --no-run` to build GPU test executables. I
 runs one test thread per executable because concurrent module loads can deadlock under instrumentation. The runner
 excludes the trap test, the variant runner and RCCL. NCCL can return errors when probing driver features.
 
-Memcheck reports CUDA API errors for ordinary tests. The runner suppresses that reporting for HIP capture, reset
-and invalid-capture tests that assert those errors. Memory checking still runs in those cases. It sets
+Memcheck reports CUDA API errors for ordinary tests. The runner suppresses that reporting for HIP capture, reset,
+invalid-capture and stale IPC handle tests that assert those errors. Memory checking still runs in those cases. It sets
 `ZLOCM_TEST_MEMCHECK=1` to omit wall-clock assertions in the two large rocSOLVER benchmarks while preserving their
 numerical checks. Regular runs enforce those timing assertions.
 

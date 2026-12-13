@@ -23,4 +23,5 @@ out=$(python3 $cli rocm-smi --showmeminfo vram --showproductname --showbus)
 check "rocm-smi --showmeminfo" 'VRAM Total Memory \(B\): [1-9][0-9]*' "$out"
 check "rocm-smi --showproductname" 'GFX Version:[[:space:]]+gfx[0-9a-f]+' "$out"
 check "rocm-smi --showbus" 'PCI Bus: [0-9A-Fa-f]{4}:' "$out"
+python3 /zlocm/tests/image/smi_cli_compare.py
 echo ok

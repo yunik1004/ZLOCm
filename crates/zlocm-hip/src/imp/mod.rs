@@ -15,6 +15,7 @@ pub(crate) mod device;
 mod errors;
 mod extmem;
 mod graph;
+pub(crate) mod graph_resources;
 pub(crate) mod graphmem;
 mod launch;
 mod link;

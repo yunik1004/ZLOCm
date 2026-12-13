@@ -154,9 +154,15 @@ fn run_ptxas(args: &[String], ptx: &str) -> Result<Option<String>, Box<dyn std::
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
-    c.stdin.take().unwrap().write_all(ptx.as_bytes())?;
-    let out = c.wait_with_output()?;
+    let mut stdin = c.stdin.take().unwrap();
+    let (out, written) = std::thread::scope(|s| {
+        let send = s.spawn(move || stdin.write_all(ptx.as_bytes()));
+        let out = c.wait_with_output();
+        (out, send.join().unwrap())
+    });
+    let out = out?;
     if out.status.success() {
+        written?;
         return Ok(None);
     }
     let err = String::from_utf8_lossy(&out.stderr);
@@ -190,12 +196,21 @@ fn threads() -> usize {
 
 /// ptxas's first error for `ptx`, if it rejects it.
 fn ptxas(ptx: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let Some(line) = run_ptxas(&["-arch=sm_86".into(), "-o".into(), "/dev/null".into()], ptx)? else {
-        return Ok(None);
-    };
-    // Without the line number, so equal errors count together.
-    let line = line.split_once(", line ").map(|(_, r)| r.split_once(';').map_or(r, |x| x.1)).unwrap_or(&line);
-    Ok(Some(line.trim().to_string()))
+    run_ptxas(&["-arch=sm_86".into(), "-o".into(), "/dev/null".into()], ptx)
+}
+
+/// The PTX line number and the error without it, for counting equal errors together.
+fn ptx_diagnostic(line: &str) -> (Option<usize>, &str) {
+    let Some((_, rest)) = line.split_once(", line ") else { return (None, line.trim()) };
+    let Some((number, error)) = rest.split_once(';') else { return (None, line.trim()) };
+    (number.trim().parse().ok(), error.trim())
+}
+
+fn ptx_location<'a>(error: &str, ptx: &'a str) -> Option<(usize, &'a str)> {
+    let line = ptx_diagnostic(error).0?;
+    let text = ptx.lines().nth(line.checked_sub(1)?)?;
+    let (_, location) = text.rsplit_once(" // AMD ")?;
+    Some((line, location))
 }
 
 fn coverage(files: &[&str], assemble: bool) -> Res {
@@ -225,7 +240,27 @@ fn coverage(files: &[&str], assemble: bool) -> Res {
                         Ok(m) if assemble => {
                             match Slot::take(&budget, total, ptxas_mib(m.ptx.len())).run(|| ptxas(&m.ptx)) {
                                 Ok(None) => (m.ptx.len(), None),
-                                Ok(Some(e)) => (m.ptx.len(), Some(format!("ptxas: {e}"))),
+                                Ok(Some(e)) => {
+                                    if verbose {
+                                        eprintln!("{f}: {}: {e}", k.name);
+                                        // Keep the normal PTX check unmodified. Retry a rejected kernel with locations
+                                        // only for the diagnostic, since generated comments can affect split thresholds.
+                                        if let Ok(located) = zlocm_ptx::translate_with_locations(k, image, profile, 86)
+                                            && !located.ptx.is_empty()
+                                            && let Ok(Some(error)) =
+                                                Slot::take(&budget, total, ptxas_mib(located.ptx.len()))
+                                                    .run(|| ptxas(&located.ptx))
+                                            && ptx_diagnostic(&error).1 == ptx_diagnostic(&e).1
+                                            && let Some((line, source)) = ptx_location(&error, &located.ptx)
+                                        {
+                                            eprintln!(
+                                                "{f}: {}: annotated PTX line {line} comes from AMD {source}",
+                                                k.name
+                                            );
+                                        }
+                                    }
+                                    (m.ptx.len(), Some(format!("ptxas: {}", ptx_diagnostic(&e).1)))
+                                }
                                 Err(e) => (m.ptx.len(), Some(format!("ptxas did not run: {e}"))),
                             }
                         }
@@ -279,6 +314,10 @@ fn coverage(files: &[&str], assemble: bool) -> Res {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/zlocm-tools/main.rs"]
+mod tests;
 
 type Res = Result<(), Box<dyn std::error::Error>>;
 
