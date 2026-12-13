@@ -1,64 +1,62 @@
 # ZLOCm
 
-ZLOCm runs ROCm applications on NVIDIA GPUs. It provides drop-in ROCm libraries and translates `gfx950` and
-`gfx1250` GPU code to PTX at run time. Applications keep their existing host binaries and GPU code objects.
+ZLOCm runs existing ROCm binaries on NVIDIA GPUs. It replaces ROCm libraries and translates `gfx950` and
+`gfx1250` kernels to PTX on first use.
 
-HIP runs on the CUDA driver. The math and collective libraries use cuBLAS, cuBLASLt, cuSPARSE, cuSPARSELt,
-cuSOLVER, cuFFT, cuDNN and NCCL alongside ZLOCm's own kernels and translated ROCm kernels. The HSA runtime runs
-on HIP, and AMD SMI and ROCm SMI use NVML. The project checks ROCm compatibility on NVIDIA hardware. AMD
-performance measurements require AMD hardware.
+ZLOCm implements HIP on the CUDA driver. Its math and collective libraries use cuBLAS, cuBLASLt, cuSPARSE,
+cuSPARSELt, cuSOLVER, cuFFT, cuDNN and NCCL alongside native and translated kernels. The HSA runtime uses HIP.
+AMD SMI and ROCm SMI use NVML.
+
+Use ZLOCm to check ROCm application behavior on NVIDIA hardware. Measure AMD performance on an AMD GPU.
 
 ## Quick start
 
-Build on Linux with Rust 1.88 or newer, a C compiler, binutils, Python 3, an NVIDIA driver and the CUDA 13 toolkit.
-The run command also needs Docker with NVIDIA CDI devices enabled. Use a ROCm 7.2.4 environment with PyTorch 2.11
-for the examples below. [Build requirements](docs/DEVELOPMENT.md#requirements)
+Install Rust 1.88 or newer, a C compiler, binutils, Python 3, an NVIDIA driver and the CUDA 13 toolkit on Linux.
+For `zlocm-run`, enable NVIDIA CDI in Docker and use a ROCm 7.2.4 environment with PyTorch 2.11.
+[Build requirements](docs/DEVELOPMENT.md#requirements)
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo zlocm-run IMAGE python -c 'import torch; print(torch.cuda.get_device_name())'
 ```
 
-`IMAGE` is the Docker reference to run. `cargo zlocm-run` builds the libraries and mounts them over ROCm's at run
-time. It applies the same overrides to copies shipped with applications such as PyTorch. Libraries with optional
-NVIDIA dependencies are replaced when those dependencies are installed. Set `ZLOCM_LOG=trace` to log API calls.
+Pass the Docker reference as `IMAGE`. `cargo zlocm-run` builds and mounts the replacement libraries over the
+copies in ROCm and packages such as PyTorch. The runner checks for optional NVIDIA dependencies before mounting
+the libraries that need them. Set `ZLOCM_LOG=trace` to log API calls.
 [Run options and dependencies](docs/DEVELOPMENT.md#run-a-rocm-image-on-zlocm)
 
 ### Use an existing Python environment
 
+Set `VENV` to the path of an environment with a ROCm PyTorch wheel. Run the ABI check, then install the links.
+
 ```sh
 cargo zlocm-check-compat VENV
 cargo zlocm-install VENV
-# To restore the environment's original libraries:
-cargo zlocm-install --undo VENV
 ```
 
-`VENV` is the path to a Python environment with a ROCm PyTorch wheel. The check compares the ABI of libraries
-eligible for host installation.
-When the installer prints an nvPTXCompiler path, set `ZLOCM_PTXCOMPILER` to that path to enable separate
-compilation of large kernels. For `torch.distributed`, install `nvidia-nccl-cu13` in that environment or point
-`ZLOCM_NCCL` to `libnccl.so.2`.
-[Host setup](docs/DEVELOPMENT.md#without-docker)
+If the installer prints an nvPTXCompiler path, set `ZLOCM_PTXCOMPILER` to it to compile large kernels in parts.
+For `torch.distributed`, install `nvidia-nccl-cu13` in `VENV` or set `ZLOCM_NCCL` to the path of `libnccl.so.2`.
+Restore the original libraries with `cargo zlocm-install --undo VENV`. [Host setup](docs/DEVELOPMENT.md#without-docker)
 
 ## Compatibility
 
-- The default mode reports the NVIDIA device with `gfx950` kernel metadata. Set `ZLOCM_ARCH=gfx950` or
-  `ZLOCM_ARCH=gfx1250` to use the corresponding AMD device profile. `gfx950` uses wave64 and `gfx1250` uses
-  wave32. [Architecture profiles](docs/ARCHITECTURE.md#architecture-profiles)
+- HIP reports the NVIDIA device with `gfx950` kernel properties by default. Set `ZLOCM_ARCH=gfx950` for the
+  AMD wave64 profile or `ZLOCM_ARCH=gfx1250` for the AMD wave32 profile. [Architecture profiles](docs/ARCHITECTURE.md#architecture-profiles)
 - The integration suite exercises PyTorch operations, sparse and linear algebra, Triton, `torch.compile`,
   `torch.distributed`, aiter kernels and SGLang decode. The ISA tests cover encoded instruction forms on both
   architectures. [Test inventory](tests/README.md)
-- ROCm 7.0, 7.1 and 7.2 PyTorch wheels have been tested through the host installer. Coverage varies by library
-  and architecture. [Coverage and known gaps](docs/ROADMAP.md)
+- Host installer tests cover PyTorch wheels for ROCm 7.0, 7.1 and 7.2. [Compatibility by library and architecture](docs/ROADMAP.md)
 
 ## Contributing
 
-- [Development guide](docs/DEVELOPMENT.md) covers building, testing, debugging, environment variables and regeneration.
-- [Architecture](docs/ARCHITECTURE.md) traces the HIP entry points, translation and library implementations.
-- [Repository rules](AGENTS.md) cover ABI, test placement and GPU validation.
+- Build commands, tests and generators. [Development guide](docs/DEVELOPMENT.md)
+- HIP dispatch, kernel translation and library internals. [Architecture](docs/ARCHITECTURE.md)
+- ABI rules, test placement and GPU checks. [Repository rules](AGENTS.md)
+- Proposed changes and their checks. [Follow-up work](docs/WORK_ITEMS.md)
 
 ## Credits and license
 
-ZLOCm follows [ZLUDA](https://github.com/vosen/ZLUDA) for generated bindings and replacement libraries. ZLOCm is
-licensed under the [Apache License 2.0](LICENSE). Imported code retains its notices. The build stages several
-pinned AMD libraries with their notices under `target/zlocm/rocm`.
+ZLOCm follows ZLUDA's approach to generated bindings and replacement libraries. [ZLUDA](https://github.com/vosen/ZLUDA)
+
+The project uses the Apache License 2.0 and keeps the notices on imported code. The build places pinned AMD
+libraries and their notices in `target/zlocm/rocm`. [License](LICENSE)

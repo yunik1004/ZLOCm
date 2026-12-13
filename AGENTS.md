@@ -1,8 +1,8 @@
 # AGENTS.md
 
-ZLOCm runs ROCm programs on NVIDIA GPUs using replacement libraries and a `gfx950` / `gfx1250` to PTX translator.
-Read [Architecture](docs/ARCHITECTURE.md) before changing structure and [Development](docs/DEVELOPMENT.md) for
-commands, prerequisites and environment variables.
+ZLOCm runs ROCm programs on NVIDIA GPUs and translates `gfx950` and `gfx1250` kernels to PTX. Read the architecture
+guide before changing code structure. Use the development guide for commands and prerequisites.
+[Architecture](docs/ARCHITECTURE.md) · [Development](docs/DEVELOPMENT.md)
 
 ## Verify changes
 
@@ -12,10 +12,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The full suite includes ABI export checks, Compute Sanitizer and application tests. Set `ZLOCM_IMAGE` to a ROCm
-7.2.4 reference with PyTorch 2.11 and provide the other [test prerequisites](docs/DEVELOPMENT.md#tests). Report
-any checks that could not run. Tests that require a GPU or an NVIDIA library report missing requirements through
-`tests/integration/common/require.rs`.
+Set `ZLOCM_IMAGE` to a ROCm 7.2.4 reference with PyTorch 2.11 for the full suite, which includes ABI checks, Compute
+Sanitizer and application tests. Report any checks you could not run. Tests use `tests/integration/common/require.rs`
+to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELOPMENT.md#tests)
 
 - For translation changes involving calls, split PTX, state or addressing, start with `cargo test -p zlocm-ptx`
   and `target/release/zlocm check FILE`. Then run the affected GPU tests under `compute-sanitizer --tool memcheck`.
@@ -28,18 +27,18 @@ any checks that could not run. Tests that require a GPU or an NVIDIA library rep
 - Get a HIP signature with `cargo xtask sig hipFoo`. Implement it in `crates/zlocm-hip/src/imp/<area>.rs` and
   register it with `cargo xtask implement hipFoo`. Exports without a public header declaration go in
   `crates/zlocm-hip/src/extra.rs`.
-- Follow the generated HIP signature. Use `Option<&T>` or `Option<&mut T>` through `entry::FromC` for required
-  pointers that access one value. Raw pointers and handles require `pub unsafe fn`. Use `pub fn` for the other
-  entry point implementations.
+- Follow the generated HIP signature. For a required pointer to one value, accept `Option<&T>` or `Option<&mut T>`
+  through `entry::FromC`. Declare functions that take raw pointers or handles as `pub unsafe fn`. Use `pub fn`
+  for the remaining entry points.
 - Route exported calls through the library's `entry::call` or `entry::unimplemented` so Rust panics stay inside
   the library. Call the CUDA driver through the `zlocm-cuda` table. Pass HIP handles and error codes through when
   they match CUDA. Convert differing values at the call site and document the reason.
 - Take architectural properties from the `zlocm-isa` profile and physical properties such as memory, clocks and
   PCI location from the CUDA device. Verify profile values with ROCm's compiler or hardware. Leave unknown
   profile values as `None`.
-- Support the `gfx950` and `gfx1250` source ISAs. Adding an architecture needs an explicit request. Preserve
-  coverage of every opcode and encoded form with the `every_*_translates` tests. Follow the ISA pseudocode and
-  document unresolved interpretations at the code and in [Known gaps](docs/ROADMAP.md#known-gaps).
+- Support the `gfx950` and `gfx1250` source ISAs. Add another architecture on explicit request. Preserve the opcode
+  and encoded-form coverage checked by `every_*_translates`. Follow the ISA pseudocode. Record unresolved cases
+  beside the implementation and in the roadmap. [Roadmap](docs/ROADMAP.md#known-gaps)
 - Regenerate bindings, ABI lists, forwarders, fixtures and kernel tables with their source generator.
   [Generator index](docs/DEVELOPMENT.md#regenerate)
 
@@ -53,9 +52,9 @@ any checks that could not run. Tests that require a GPU or an NVIDIA library rep
 ## Style and commits
 
 - Write code and documentation in English. Use rustfmt (`max_width = 120`) and keep Clippy clean.
-- Give doc comments one or two sentences that state the contract. Use references where the API allows them and
-  keep each `unsafe` block as small as the operation it wraps. Document `# Safety` on public `unsafe fn` except
-  entry point implementations.
+- State the contract in one or two sentences in doc comments. Use references where the API allows them. Limit each
+  `unsafe` block to the operation that needs it. Document `# Safety` on public `unsafe fn` except entry point
+  implementations.
 - Follow ZLUDA's binding, macro and compiler pass patterns where they apply. Keep the upstream notice on imported
   code. [Relation to ZLUDA](docs/ARCHITECTURE.md#relation-to-zluda)
 - Commit only when asked.

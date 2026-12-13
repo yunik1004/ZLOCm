@@ -1,7 +1,7 @@
 # Architecture
 
-ZLOCm runs ROCm host code on Linux and executes its GPU workloads on NVIDIA hardware. It mounts its replacement
-libraries over the installed ROCm libraries at run time. The project targets ROCm compatibility on NVIDIA hardware.
+ZLOCm runs ROCm applications on Linux and sends their GPU workloads to NVIDIA hardware. The runner mounts
+replacement libraries over the installed ROCm libraries.
 
 ## Layers
 
@@ -25,43 +25,34 @@ check them. [Library registry](../crates/zlocm-libs/src/lib.rs) · [Math librari
 
 ### One list of entry points
 
-`crates/zlocm-hip-sys/src/hip.rs` declares the HIP runtime API. `zlocm-bindgen` generates it from ROCm 7.2.4's
-headers, running inside a ROCm image where libclang and the headers are (`cargo xtask bindgen`). The same run writes
-`crates/zlocm-hip-sys/exports.txt`: every symbol the real `libamdhip64.so.7` exports, with its symbol version.
+`cargo xtask bindgen` uses the ROCm 7.2.4 headers and libclang to generate `crates/zlocm-hip-sys/src/hip.rs`.
+It reads the installed `libamdhip64.so.7` to generate the symbol names and versions in
+`crates/zlocm-hip-sys/exports.txt`.
 
-`zlocm-hip-macros::hip_entry_points!` reads both files at compile time. For each declared function the real
-library exports, it emits an `extern "C"` definition with the declared signature:
+`zlocm-hip-macros::hip_entry_points!` reads both files at compile time and emits `extern "C"` definitions with the
+header signatures. Functions registered in the first list in `crates/zlocm-hip/src/lib.rs` call
+`crate::imp::<name>` and report their arguments to `crate::tracer` using the `hip_api_data_t` records from
+`hip_prof_str.h`. The second list selects exports that return `hipErrorNotSupported` without an unimplemented
+log message. The default path returns that status, or its return type's equivalent, and logs the name once. The
+second list is empty and all declared exports use the first list.
 
-- names in its first list (`crates/zlocm-hip/src/lib.rs`) call `crate::imp::<name>`, which has the same
-  signature, and report themselves to HIP's tracer (`crate::tracer`, below) with their arguments as
-  `hip_prof_str.h`'s `hip_api_data_t` records them (`hip.rs` declares it, with the API ids);
-- names in its second list (empty) would return `hipErrorNotSupported` without being logged as unimplemented;
-- every other name would return `hipErrorNotSupported` (or the return type's equivalent) and log itself once; no
-  export is left to it.
+`imp/texture.rs` validates texture and surface arguments in AMD's order, then returns `hipErrorNotSupported`.
+Both device profiles report `hipDeviceAttributeImageSupport = 0`. When binding a reference, the implementation
+looks for a preceding `__hipRegisterTexture` registration, following `getStatGlobalVar` in CLR. An unknown
+reference returns `hipErrorInvalidSymbol`.
 
-Texture and surface objects and references (`imp/texture.rs`) check their arguments in the order AMD's runtime does,
-then return `hipErrorNotSupported`, as it does on these devices: gfx950 and gfx1250 have no image instructions
-(`hipDeviceAttributeImageSupport` is 0). Binding a reference looks it up among those `__hipRegisterTexture`
-registered first (`hipErrorInvalidSymbol` for another), as AMD's `getStatGlobalVar` does.
+roctracer registers a callback through `hipRegisterTracerCallback` (`crates/zlocm-hip/src/tracer.rs`). The runtime
+asks whether to trace each API call, reads the correlation ID from the callback and invokes `phase_enter` and
+`phase_exit` with the arguments. Traced dispatches, copies, fills and event records emit an `activity_record_t`
+when they complete. It contains the command type, kernel name or byte count, agent node, queue ID and timestamps.
+A host function before and after the operation reads `CLOCK_BOOTTIME`, the clock ROCr and ZLOCm's HSA runtime use.
+The runtime enqueues those functions only for traced operations outside stream capture.
 
-HIP's tracing interface (`hipRegisterTracerCallback`, which roctracer hooks; `crates/zlocm-hip/src/tracer.rs`) works
-as CLR's `api_callbacks_spawner_t` and ROCclr's `activity_prof`: around each API call the registered function is asked
-whether that API is traced, and when it is, the call takes the correlation id it wrote, records its arguments and calls
-its `phase_enter` and then `phase_exit`. Each kernel dispatch, copy, fill and marker (event record) asks whether its
-operation kind is traced, commits to a record, and delivers an `activity_record_t` when it completes: its command type,
-the bytes copied or the kernel's name, the device's agent node and the stream's queue id, and its start and end on the
-host's `CLOCK_BOOTTIME` (ROCr's system clock, which roctracer and zlocm's HSA runtime read), timed by a host function
-enqueued before and one after it. Nothing is enqueued while no tracer follows operations, nor for operations
-captured into a graph (they are not commands).
-
-26 exports have no declaration in any public header: the registration calls hipcc puts in every HIP binary's
-constructors (`__hipRegisterFatBinary`, `__hipRegisterFunction`, ...), `__hipPush/PopCallConfiguration`, two
-C++-mangled launch functions, legacy `R0000` variants, GL interop and debugger and tracer hooks. 24 of them are
-written by hand in `crates/zlocm-hip/src/extra.rs`, with signatures from ROCm's CLR sources; the other two are
-left out (below). The same run of `cargo xtask bindgen` writes `api-names.txt`, the names `hipApiName` gives, and
-`api-tables.txt`, the layout of HIP's dispatch tables (below).
-
-This follows ZLUDA's `zluda_bindgen` and `cuda_macros`.
+Public headers omit 26 symbols, including fat-binary registration, `__hipPush/PopCallConfiguration`, two
+C++ launch functions, legacy `R0000` variants, GL interop, debugger and tracer hooks. `crates/zlocm-hip/src/extra.rs`
+implements 24 from CLR signatures. The symbol section explains the two omissions. Bindgen also writes
+`api-names.txt` for `hipApiName` and `api-tables.txt` for the dispatch table layout. The generated bindings and
+entry points follow ZLUDA's `zluda_bindgen` and `cuda_macros`. [Symbols and versions](#symbols-and-versions)
 
 ### Dispatch tables and profilers
 
@@ -106,23 +97,20 @@ which wins at link time, and no binary in the ROCm 7.2.4 image imports them from
 
 ### Every entry point
 
-`crates/zlocm-entry` wraps every call of every zlocm library (libamdhip64, libhipblas, libhipblaslt, librccl); each
-library's `entry.rs` (librccl's `lib.rs`) gives its own return values:
+`crates/zlocm-entry` wraps the exported calls. Each library supplies its return codes in `entry.rs`, or in
+`lib.rs` for RCCL. The wrapper catches Rust panics at the C ABI boundary and returns the library's error, such as
+`hipErrorUnknown`, `HIPBLAS_STATUS_INTERNAL_ERROR` or `ncclInternalError`.
 
-- a panic becomes an error (`hipErrorUnknown`, `HIPBLAS_STATUS_INTERNAL_ERROR`, `ncclInternalError`) instead of
-  unwinding into C;
-- `ZLOCM_LOG` selects logging, alike in every library: `unimplemented` (default; each unimplemented function and
-  each warning once), `trace` (every call and every failure) or `off`;
-- in libamdhip64, an error result becomes the thread's last error, which `hipGetLastError` returns and clears (it
-  and `hipPeekAtLastError` and `hipExtGetLastError` do not set it themselves).
+`ZLOCM_LOG=unimplemented` logs each missing function and warning once. `trace` logs calls and failures. `off`
+disables logging. HIP records an error result on the calling thread. `hipGetLastError` reads and clears it.
+`hipGetLastError`, `hipPeekAtLastError` and `hipExtGetLastError` leave error recording disabled for their own calls.
 
-The libraries they load in turn (cuBLAS, cuBLASLt, NCCL) are opened by one helper (`zlocm_entry::open_first`), each
-from its own list of places. libamdhip64 and the BLAS libraries call the CUDA driver through `zlocm-cuda`'s one
-table.
+The libraries use `zlocm_entry::open_first` to search their respective paths for cuBLAS, cuBLASLt or NCCL. HIP and
+the BLAS libraries call the CUDA driver through the `zlocm-cuda` table.
 
 ### Handles pass through
 
-HIP was modelled on CUDA, so its handles map one to one and are passed through without translation tables:
+ZLOCm passes these HIP values through to CUDA.
 
 | HIP | CUDA |
 |---|---|
@@ -298,27 +286,27 @@ matrix ISA from which builtins compile, `EF_AMDGPU_MACH` from compiled objects.
 
 ## The kernel path
 
-A HIP binary's kernels are AMD GPU machine code. ROCm ships no intermediate form comparable to PTX, so kernels are
-translated from machine code, one kernel at a time, when it is first used on a device: launched, asked about
-(occupancy, block size) or put in a graph.
+HIP binaries contain AMD GPU machine code. ZLOCm translates a kernel on its first use on a device, whether the
+application launches it, queries occupancy or block size, or adds it to a graph.
 
 ### 1. Finding the code
 
-`__hipRegisterFatBinary` / `__hipRegisterFunction` record each binary and its kernels' host stubs;
-`hipModuleLoadData` takes a code object, a bundle or a fat binary. `zlocm-loader` picks the code object of the
-reported architecture (`extract_for`: in a compressed bundle, of any of LLVM's versions and either zlib or zstd, it
-decompresses as a stream and keeps only that architecture's entries) and reads its kernels: the 64-byte kernel descriptor, the msgpack metadata
-(`NT_AMDGPU_METADATA`: arguments, hidden arguments, sizes) and the code.
+`__hipRegisterFatBinary` and `__hipRegisterFunction` record code and host stubs. `hipModuleLoadData` accepts a
+code object, a bundle or a fat binary. `zlocm-loader` selects the object for the reported architecture through
+`extract_for`. It streams zlib- and zstd-compressed LLVM bundles and keeps entries for that architecture. It then
+reads kernels' code, 64-byte descriptors and `NT_AMDGPU_METADATA` records, including arguments, hidden arguments
+and sizes.
 
 ### 2. Loading the code object
 
-On the program's first use on a device, its `PT_LOAD` segments are copied to device memory and its relocations
-applied as ROCr's loader applies them (`Program::device_image`): `R_AMDGPU_RELATIVE64`, and `ABS64`, `ABS32`,
-`ABS32_LO` and `ABS32_HI` to its own symbols; another type, or a symbol it does not define, fails the load with
-`hipErrorNoBinaryForGpu`, as AMD's runtime fails the program's build. Constant data, jump tables and `__device__`
-variables (`__hipRegisterVar`, `hipModuleGetGlobal`, `hipMemcpyToSymbol`) live there, and `s_getpc_b64` returns
-addresses in it. Where it is loaded is a launch parameter (`codebase`), not a constant in the PTX, so the PTX of a
-kernel is the same in every process and its compiled form can be cached.
+On first use on a device, `Program::device_image` copies the program's `PT_LOAD` segments to device memory. It
+applies `R_AMDGPU_RELATIVE64` and supports `ABS64`, `ABS32`, `ABS32_LO` and `ABS32_HI` against symbols defined in
+the object. An unsupported relocation or undefined symbol returns `hipErrorNoBinaryForGpu`, matching ROCr's load
+failure.
+
+The device image holds constant data, jump tables and `__device__` variables. `__hipRegisterVar`,
+`hipModuleGetGlobal`, `hipMemcpyToSymbol` and `s_getpc_b64` use addresses in it. The kernel receives the image's
+base as the `codebase` launch parameter. That keeps the compiled PTX reusable across processes.
 
 ### 3. Decoding
 
@@ -342,7 +330,7 @@ once); the census tests (`every_*_opcode_translates`, `every_*_form_translates` 
 translate each line as a kernel's only instruction. Left out: encodings llvm-mc marks invalid, and jumps and calls
 through a register nothing in the kernel sets.
 
-What is translated is what the kernel's entry reaches:
+The translator follows the control flow reachable from the kernel entry.
 
 - branches, and `s_setpc_b64` jumps to computed addresses (jump tables, and Tensile's long branches through a
   register set to a constant);
@@ -512,46 +500,47 @@ size, since two lanes per thread double register use.
 
 ### 6. Compiling
 
-- **Whole.** CUDA's JIT (`cuLink*`) makes a cubin of the PTX, loaded with `cuModuleLoadDataEx`. It is cached on
-  disk (`crates/zlocm-hip/src/cache.rs`) under a hash of the PTX, the target and the driver version, in
-  `ZLOCM_CACHE` (default `$XDG_CACHE_HOME/zlocm`, else `~/.cache/zlocm`; `off` for none). Most kernels compile
-  in well under a second.
-- **In parts.** Kernels that call torch's dtype-casting functions (`LoadWithCast` / `StoreWithCast`: 25,000 to 49,000
-  instructions, 8 to 19 MB of PTX) take ptxas one to two minutes and up to 9 GB compiled whole. Those functions are the
-  same in every kernel calling them, so a kernel whose functions pass 4 MiB of PTX (`ZLOCM_SPLIT_BYTES` lowers it: the
-  tests compile every kernel with functions so) is also translated in parts (`Module::parts`): each function compiles
-  alone to a relocatable cubin with nvPTXCompiler (`crates/zlocm-hip/src/ptxc.rs`, when `ZLOCM_PTXCOMPILER` names it),
-  cached apart under nvPTXCompiler's version, and the kernel's own PTX is linked with them; the next kernel calling them
-  compiles in about a second. A kernel with `ZLOCM_TRACE` points or named barriers is never made in parts. All of a
-  kernel's parts compile on up to 8 threads (`ZLOCM_COMPILE_THREADS`), and a process compiles PTX over 4 MiB one at a
-  time. Without nvPTXCompiler a kernel compiles whole, unless its functions pass 256 MiB of PTX: such a kernel is made
-  only in parts (`Module::ptx` is empty), and its launch fails. `zlocm precompile` compiles a library's functions into
-  the cache ahead of time.
-- **Cut in pieces.** A function or kernel defaults to 16,000 lines per piece, or 2,048 when its translated body
-  exceeds 4 MiB. `ZLOCM_RUN_LINES` overrides the size. In `crates/zlocm-ptx/src/split.rs`, each region becomes a
-  function called with the state it uses and EXEC. It returns the exit to its caller, which takes the branch. A region
-  may also be entered at an instruction's label from outside it (a case of a switch on the dtype, a loop's head): those
-  are its entries, the caller's label setting the entry's number and branching back to the call, the piece branching
-  there first. A piece makes the values a called function makes for itself, so the kernel's or function's own start (up
-  to `//@begin`) never goes into one, nor its parameters. The compiler's out-of-line blocks (a rare path put far after
-  the code, branching back into its middle) are first moved next to the branch to them, jumped over (`split::place`).
-  ptxas's memory grows faster than a function's size: torch's largest dtype-casting function (22 MB of PTX) takes it
-  over 50 GB uncut, and cut in pieces about 4 minutes and 2 GB; the cast functions of the mixed-dtype `hypot` and `add`
-  kernels, which only entries let be cut, take two to ten minutes of ptxas each uncut, and cut 10 to 40 seconds. The
-  unit tests put every piece back where it is called and compare with the code uncut (out-of-line blocks placed alike).
-- **Translating.** A kernel's functions are translated on every core, twice: once for the registers each names (the
-  state its callers pass), then for its definition, so that no more than the result is held (an RCCL generic kernel is
-  up to 1,800 functions and 3 GB of PTX). A kernel of over a million instructions is translated alone in the process.
+**Whole kernels.** CUDA's JIT turns PTX into a cubin through `cuLink*`. ZLOCm loads the cubin with
+`cuModuleLoadDataEx` and caches it in `crates/zlocm-hip/src/cache.rs` under a hash of the PTX, target and driver
+version. Set the cache location with `ZLOCM_CACHE`. The default is `$XDG_CACHE_HOME/zlocm` or `~/.cache/zlocm`.
+Set `off` to disable caching. Most kernels compile in under a second.
 
-A compilation of 10 seconds or more says so on stderr, with the translation's time. The cache makes all of it once per
-machine.
+**Separate functions.** PyTorch's `LoadWithCast` and `StoreWithCast` functions span 25,000 to 49,000 instructions
+and 8 to 19 MB of PTX. Compiling them as part of a kernel takes one to two minutes and up to 9 GB of memory. If a
+kernel's functions exceed 4 MiB of PTX, `Module::parts` translates them for separate compilation. Adjust the
+threshold with `ZLOCM_SPLIT_BYTES` and set `ZLOCM_PTXCOMPILER` to the nvPTXCompiler library.
 
-ptxas's time grows about linearly with a function's size, its memory faster. What ptxas spends its time on, measured on
-torch's mixed-dtype `pow` (121 s and 8.9 GB whole): a fifth of the time and 40% of the memory are the warp votes
-(`vote.sync`, two per `v_cmp`: wave64 on 32 threads), and predicated writes cost more than selects (so masked VGPR
-writes are selects: 20% less time). Cutting at straight runs alone leaves the cost where it is (the rest, 180,000 lines
-of short blocks, takes ptxas over 25 minutes); cutting regions with branches in them is what removes it. A call per
-vote, `redux.sync` for votes, in-line unaligned accesses and lower `-O` levels make no difference.
+`crates/zlocm-hip/src/ptxc.rs` compiles each function to a relocatable cubin, caches it by the compiler version
+and links it into the kernel. Kernels that share those functions then compile in about a second. The compiler
+uses up to eight threads (`ZLOCM_COMPILE_THREADS`) and serializes PTX compilations over 4 MiB within a process.
+Trace points (`ZLOCM_TRACE`) and named barriers require whole-kernel compilation. Without nvPTXCompiler, the
+runtime compiles the kernel whole. It fails kernels whose functions exceed 256 MiB of PTX, where translation
+produces parts and leaves `Module::ptx` empty. Use `zlocm precompile` to fill the cache before launching a workload.
+
+**PTX splitting.** The translator targets 16,000 lines per piece, or 2,048 if the body exceeds 4 MiB.
+`ZLOCM_RUN_LINES` overrides the target. `crates/zlocm-ptx/src/split.rs` turns each region into a function that
+receives the state it uses and EXEC. The function returns an exit number. The caller branches to that exit.
+
+Branches into a piece can enter at a label inside it, such as a loop head or a dtype case. The caller sets the
+entry number and branches back to the call. The piece jumps to the chosen label before executing its body. The
+piece initializes its own temporary state. The caller retains the parameters and the prologue before `//@begin`.
+`split::place` moves out-of-line paths next to their incoming branch and inserts a jump around them. Unit tests
+reassemble the pieces and compare them with the uncut code after both paths place the out-of-line blocks.
+
+For the largest PyTorch casting function (22 MB of PTX), splitting took ptxas about four minutes and 2 GB of
+memory. The uncut compilation took over 50 GB. On the mixed-dtype `hypot` and `add` kernels, the ability to enter
+pieces at internal labels cut ptxas time from two to ten minutes to 10 to 40 seconds.
+
+**Parallel translation.** The translator uses all cores and visits each function twice. The first pass identifies
+the registers callers pass. The second emits the body. This limits retained data to the result, even for an RCCL
+kernel with 1,800 functions and up to 3 GB of PTX. A process translates one kernel over a million instructions at
+a time. The runtime logs compilations of 10 seconds or more and includes translation time.
+
+On PyTorch's mixed-dtype `pow`, the whole-kernel ptxas run took 121 seconds and 8.9 GB. Warp votes (`vote.sync`,
+two per `v_cmp` for wave64 on a 32-thread warp) took about 20% of the time and 40% of the memory. Using selects for
+masked VGPR writes saved 20% of the time compared with predicated writes. Splitting only straight-line runs left
+180,000 lines of short blocks and over 25 minutes of compilation. Splitting across branches reduced that cost.
+A call per vote, `redux.sync`, inline unaligned accesses and lower `-O` levels had no measurable effect in that check.
 
 ### 7. Launch
 
@@ -593,61 +582,64 @@ kernel tests also run with.
 
 ### Lifetime
 
-A program's translations are kept per kernel and device, as long as the program lives. `hipModuleUnload` drops the
-program once no launch in progress holds it (a launch already prepared still runs): its CUDA modules, LDS pools and
-device image are freed (freeing waits for work still running), and its function handles then fail with
-`hipErrorInvalidResourceHandle`. A kernel launched into a capturing stream, or made a graph node, is kept for the rest
-of the process with its program, since a graph may run after the module is gone. A fat binary's program is never freed:
-it is unregistered at exit, when other threads may still launch its kernels.
+ZLOCm retains translations per kernel and device while the program lives. `hipModuleUnload` removes the module
+from the registry. A launch that already holds the program can finish. The runtime frees the CUDA modules, LDS
+pools and device image after the last reference drops and queued work completes. Unloaded function handles return
+`hipErrorInvalidResourceHandle`.
+
+A stream capture or graph node retains its kernel and program until process exit. This lets a graph run after
+module unload. Fat-binary programs also live until process exit because other threads can still launch kernels
+while the host unregisters the binary.
 
 ### What fails
 
-A kernel that cannot be translated fails its launch with `hipErrorNotSupported` and says why on stderr once
-(`unimplemented kernel NAME: unsupported: ... (at 0x...: mnemonic)`); a translation that ptxas or nvPTXCompiler rejects
-fails with `hipErrorInvalidImage` and their log. Every instruction translates (the census in Decoding); what is
-refused is a kernel of the other wave size (wave32 on gfx950, wave64 on gfx1250), which ROCm's compiler does not
-produce, and a descriptor whose user SGPR count disagrees with the user SGPRs it enables. GPR indexing switched by
-an `s_setreg_b32` from a register, or on while M0's operand mode is not known, and gfx1250's VGPR MSBs written from
-a register are chosen at run time: each operand they affect reads and writes the register its run-time value picks.
+HIP returns `hipErrorNotSupported` and logs the kernel and instruction once when the translator rejects a kernel.
+A ptxas or nvPTXCompiler error returns `hipErrorInvalidImage` with the compiler log. The opcode and encoded-form
+census covers both ISAs. The translator rejects wave32 kernels for gfx950, wave64 kernels for gfx1250 and kernel
+descriptors whose user SGPR count disagrees with the registers they enable.
 
-The other refusals in `crates/zlocm-ptx/src` (`unsupported(...)` on an operand kind or encoding) are sanity checks
-no decoded instruction reaches. An encoding the decoder does not know is translated as `v_illegal` (the hardware's illegal
-instruction exception), so a kernel fails only if it reaches it. At run time a computed jump, a call, an `s_add_pc_i64` by a register, a fork, a join
-or an `s_rfe` to an address outside those the kernel may go to traps (a jump in a kernel that computes no address
-always does), as do `s_trap` (but `s_trap 3`), `v_illegal`, `s_sethalt 1`, `s_sendmsghalt`, `s_code_end` and a
-signal of a named barrier whose expected count is 0 (a hang on the hardware). Neither architecture has image (MIMG) instructions.
+The translator handles runtime GPR indexing when `s_setreg_b32` writes from a register or the M0 operand mode is
+unknown. It also handles gfx1250 VGPR MSBs written from registers. Affected operands select their register at run
+time.
 
-Correctness is checked against hipcc-compiled feature kernels with CPU-computed results, and against torch's CPU
-results. There is no intermediate representation: each instruction becomes PTX directly.
+`unsupported(...)` checks operand kinds and encodings the decoder does not emit. The decoder maps an unknown
+encoding to `v_illegal`. Execution traps if it reaches that instruction. It also traps if a computed jump, call,
+register-based `s_add_pc_i64`, fork, join or `s_rfe` targets an address outside the allowed set. A computed jump
+with no address produced by the kernel traps as well. Trap instructions include `s_trap` except `s_trap 3`,
+`v_illegal`, `s_sethalt 1`, `s_sendmsghalt` and `s_code_end`. Signaling a named barrier with an expected count of 0
+traps in ZLOCm and hangs on AMD hardware. The gfx950 and gfx1250 profiles lack MIMG instructions.
+
+ZLOCm emits PTX directly from decoded instructions. The tests compare hipcc-compiled feature kernels and PyTorch
+operations with CPU results.
 
 ## Math libraries
 
-ZLUDA does not translate cuBLAS's kernels; it replaces cuBLAS with a library forwarding to rocBLAS. zlocm does the same
-in reverse, which removes the hardest kernels to translate (hand-written MFMA assembly) and runs matrix multiplication
-at the native library's speed. Done: `libhipblaslt` to cuBLASLt, `libhipblas` and `librocblas` to cuBLAS, `librccl` to
-NCCL, `librocsolver` to cuSOLVER (with `libhipsolver` AMD's on it), `librocsparse` to cuSPARSE (and `libhipsparse` on
-it), `libhipsparselt` to cuSPARSELt, `libMIOpen` to cuDNN, rocFFT / hipFFT / hipFFTW to cuFFT and AMD SMI / ROCm SMI to NVML;
-`libhiprtc` compiles with the image's comgr as AMD's does. rocRAND / hipRAND are
-zlocm's own libraries running rocRAND's engines compiled for CUDA, and its host code on the CPU for host generators.
-`libhsa-runtime64` (below) runs on zlocm's HIP itself.
+ZLOCm follows ZLUDA's library replacement model. hipBLAS, hipBLASLt and rocBLAS use cuBLAS and cuBLASLt.
+hipSOLVER uses rocBLAS and rocSOLVER, and rocSOLVER runs supported operations on cuSOLVER. hipSPARSE uses
+rocSPARSE over cuSPARSE. hipSPARSELt uses cuSPARSELt. MIOpen uses cuDNN, the FFT libraries use cuFFT and RCCL
+uses NCCL. The replacements also use ZLOCm kernels or translated ROCm kernels for some operations.
+
+hipRTC compiles through ROCm's comgr. rocRAND and hipRAND use rocRAND's engines compiled for CUDA and its CPU
+code for host generators. The HSA runtime uses HIP. AMD SMI and ROCm SMI use NVML.
 
 ### Devices and contexts of the math libraries
 
-zlocm's HIP makes the current device's context current lazily (`hipSetDevice` only records the device), so when a math
-library is called the current CUDA context may be another device's, or none. Every entry point of the libraries above
-but RCCL and hipBLAS runs in `zlocm_kernels::device::entry` (`crates/zlocm-kernels/src/device.rs`): it asks HIP's
-current device of the process's libamdhip64 (`hipGetDevice`; without one, the current context's device, else 0), pushes
-that device's primary context for the call, and pops what it pushed when the call returns. Calls into ROCm libraries
-temporarily restore the caller's context and restore it again if HIP binds a device during the call. A handle keeps
-the context it was made in, as ROCm's handles keep their device,
-and a call on it switches there (`device::bind`, popped with the rest): MIOpen's, rocBLAS's and rocSPARSE's handles hold
-it (and hipSOLVER's, which are rocBLAS's, and hipSPARSE's, which are rocSPARSE's); hipSPARSELt's handles are NVIDIA's,
-so that library records each handle's context by address (`device::Owners`) and its entry points with a first argument
-`handle` switch to it (`entry::call_on`). A rocRAND generator keeps the context its state was made in, a rocFFT / hipFFT
-plan its device. rocSOLVER calls on a rocBLAS handle, which it reaches only through rocBLAS's API, in the context of the
-handle's stream (else of its workspace). The NVIDIA handles libraries keep for themselves (rocSOLVER's cuSOLVER and
-cuBLAS handles) are kept per context. zlocm-kernels loads its modules in relaxed stream capture mode, so a kernel's
-first use while a stream is captured neither fails nor invalidates the capture.
+`hipSetDevice` records the device. HIP binds the matching CUDA context on a call that needs it, so a math library
+can enter with a different CUDA context or none. Math libraries other than RCCL and hipBLAS wrap calls with
+`zlocm_kernels::device::entry` in `crates/zlocm-kernels/src/device.rs`. It reads `hipGetDevice` from the process's
+HIP library. The fallback is the current CUDA context's device or device 0. The wrapper pushes the chosen primary
+context for the call and pops it on return. Calls into ROCm companion libraries run with the caller's context.
+If HIP binds another context during that call, the wrapper restores the caller's context again.
+
+MIOpen, rocBLAS and rocSPARSE handles keep the context where the library created them. hipSOLVER shares rocBLAS
+handles, and hipSPARSE shares rocSPARSE handles. `device::bind` switches to the handle's context for the duration
+of the call. hipSPARSELt tracks the context by address in `device::Owners` and uses `entry::call_on` for functions
+whose first argument is a handle. A rocRAND generator keeps its state context, and a rocFFT or hipFFT plan keeps
+its device.
+
+rocSOLVER uses rocBLAS's public API and chooses the context from the handle's stream or workspace. It keeps its
+cuSOLVER and cuBLAS handles per context. `zlocm-kernels` loads modules in relaxed capture mode to allow a kernel's
+first use during capture.
 
 ### RCCL
 

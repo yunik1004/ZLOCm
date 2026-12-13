@@ -1,23 +1,19 @@
 # Development
 
-Use this guide to build, run and verify ZLOCm. [Requirements](#requirements) · [Tests](#tests) ·
-[Environment variables](#environment-variables) · [Regenerate](#regenerate)
-
-See [Architecture](ARCHITECTURE.md) for implementation details and [AGENTS.md](../AGENTS.md) for repository rules.
+[Requirements](#requirements) · [Tests](#tests) · [Environment variables](#environment-variables) ·
+[Regenerate](#regenerate) · [Architecture](ARCHITECTURE.md) · [Repository rules](../AGENTS.md)
 
 ## Requirements
 
-- Rust 1.88 or newer with the `x86_64-unknown-linux-musl` target (`rustup target add x86_64-unknown-linux-musl`:
-  zlocm's `rocminfo` and `offload-arch` are linked statically, to run in any image), a C compiler (`cc`), binutils
-  (`nm`, `readelf`) and Python 3.
-- For the tests: an NVIDIA GPU and driver (`libcuda.so.1`). Without one, or without anything else a test needs, the
-  test fails, saying what is missing.
-- The CUDA 13 toolkit (`/usr/local/cuda`), for cuBLAS and cuBLASLt, `ptxas` (`zlocm check`, `zlocm precompile`, the
-  translation tests), `compute-sanitizer` (the sanitizer test) and `libnvptxcompiler_static.a` (zlocm-so's
-  `libnvptxcompiler.so`).
-- For running ROCm images: Docker with the NVIDIA container toolkit's CDI devices (`--device nvidia.com/gpu=all`)
-  and a ROCm image. The examples call it `IMAGE` (one with ROCm 7.2.4 and torch 2.11); programs take it as an
-  argument, the tests and the generators from `ZLOCM_IMAGE`.
+- Install Rust 1.88 or newer, a C compiler (`cc`), binutils (`nm`, `readelf`) and Python 3. Add the
+  `x86_64-unknown-linux-musl` Rust target to build static `rocminfo` and `offload-arch` binaries.
+- Install the NVIDIA driver (`libcuda.so.1`) and CUDA 13 toolkit (`/usr/local/cuda`). The toolkit supplies cuBLAS,
+  cuBLASLt, `ptxas`, `compute-sanitizer` and `libnvptxcompiler_static.a`. `zlocm-so` builds its shared
+  `libnvptxcompiler.so` from the archive.
+- Run GPU tests on an NVIDIA GPU. Tests report which dependency they need if it is missing.
+- For ROCm workloads under Docker, enable NVIDIA CDI devices (`--device nvidia.com/gpu=all`). Use a ROCm 7.2.4
+  environment with PyTorch 2.11. Pass its Docker reference as `IMAGE` in the commands below, or as `ZLOCM_IMAGE`
+  for the tests and generators.
 
 ## Build
 
@@ -27,18 +23,15 @@ cargo build --release                  # the same in target/release
 cargo build --release -p zlocm-tools   # target/release/zlocm, the command line tool
 ```
 
-`crates/zlocm-so` links each library (`LIBS` of `crates/zlocm-libs`) as a shared library with the real one's soname
-and exports (see "Symbols and versions" in [ARCHITECTURE.md](ARCHITECTURE.md)): `target/<profile>/libamdhip64`,
-`libhipblas`, `libhipblaslt`, `librccl`, `libhipfft`, ..., `libMIOpen`; its build script makes CUDA's static
-nvPTXCompiler a shared `libnvptxcompiler.so` in its output directory (none when the toolkit has none). Cargo names a
-binary target's file after the target, so these files lack the soname's `.so.N`: zlocm's programs and tests build
-the release ones and place each under its soname in `target/zlocm` (`target/zlocm/libamdhip64.so.7`,
-`libhipblas.so.3`, ..., `libnvptxcompiler.so`), which is where to take them from (`zlocm_cli::build`). The CLI build also stages checksum-pinned AMD rocFFT,
-rocBLAS, hipBLASLt and roctracer packages. It fetches them on first use and accepts local package paths through
-`ZLOCM_ROCFFT_DEB`, `ZLOCM_ROCBLAS_DEB`, `ZLOCM_HIPBLASLT_DEB` and `ZLOCM_ROCTRACER_DEB`.
+`crates/zlocm-so` uses `zlocm-libs::LIBS` to link each replacement with the original library's SONAME and exports.
+Cargo writes binaries such as `target/<profile>/libamdhip64` without the `.so.N` suffix. The CLI and tests stage the
+release builds under their SONAMEs in `target/zlocm`, including `libamdhip64.so.7` and `libhipblas.so.3`. Use files
+from that directory. The build also stages `libnvptxcompiler.so` if the toolkit provides the archive.
+[Symbols and versions](ARCHITECTURE.md#symbols-and-versions)
 
-`.cargo/config.toml` defines the CLI commands. Run them from the repository. The run, install and compatibility
-commands build the replacement libraries as needed.
+The CLI fetches and caches checksum-pinned AMD rocFFT, rocBLAS, hipBLASLt and roctracer packages. Use
+`ZLOCM_ROCFFT_DEB`, `ZLOCM_ROCBLAS_DEB`, `ZLOCM_HIPBLASLT_DEB` and `ZLOCM_ROCTRACER_DEB` to supply local copies.
+Run the aliases from the repository root. Each builds the replacement libraries it needs.
 
 ```
 cargo zlocm-run IMAGE COMMAND...       # COMMAND in a ROCm image on zlocm (below)
@@ -53,14 +46,13 @@ cargo zlocm-run [-v VOLUME | -e VAR[=VALUE]]... IMAGE COMMAND...
 cargo zlocm-run IMAGE python -c "import torch; print(torch.cuda.get_device_name())"
 ```
 
-`zlocm-run` builds the replacement libraries and bind-mounts them over matching files under ROCm, PyTorch, Triton
-and other installed packages. The library list and NVIDIA dependencies are defined in
-[`zlocm-libs::LIBS`](../crates/zlocm-libs/src/lib.rs). A library with NVIDIA dependencies is replaced when all of them
-are available. `ZLOCM_KEEP` retains selected installed libraries. The runner also mounts `rocminfo`, `offload-arch`,
-the pinned AMD companion libraries, the CUDA dependencies, the kernel cache and `tests/` at `/zlocm/tests`.
+`zlocm-run` builds the replacements and mounts them over matching libraries in ROCm, PyTorch, Triton and other
+installed packages. The runner checks the NVIDIA dependencies for each replacement. Set `ZLOCM_KEEP` to retain
+selected ROCm libraries. The runner also mounts `rocminfo`, `offload-arch`, the pinned AMD companion libraries,
+CUDA dependencies, the kernel cache and `tests/` at `/zlocm/tests`. [Library registry](../crates/zlocm-libs/src/lib.rs)
 
-Use `-v` for additional mounts and `-e` for environment variables. The runner passes selected variables through
-itself, including `ZLOCM_LOG` and `ZLOCM_ARCH`. See the [environment variable reference](#environment-variables).
+Pass extra mounts with `-v` and variables with `-e`. The runner forwards selected variables such as `ZLOCM_LOG`
+and `ZLOCM_ARCH`. [Environment variables](#environment-variables)
 
 ## Environment variables
 
@@ -160,8 +152,8 @@ entries of old translations are not removed by themselves.
 
 ## Find what to implement next
 
-Run the workload and read the log: the first `zlocm: unimplemented <name>` before a failure is the next function.
-To see everything a workload calls:
+Run the workload with `ZLOCM_LOG=trace`. Look for the first `zlocm: unimplemented <name>` before the failure.
+This command counts the trace lines and sorts them by frequency.
 
 ```
 ZLOCM_LOG=trace cargo zlocm-run IMAGE python script.py 2>&1 | grep '^zlocm:' | sort | uniq -c | sort -rn
@@ -171,59 +163,57 @@ ZLOCM_LOG=trace cargo zlocm-run IMAGE python script.py 2>&1 | grep '^zlocm:' | s
 
 ### HIP
 
-1. Print its generated signature: `cargo xtask sig hipFoo`.
-2. Write `hipFoo(...)` with that signature in the module of its area under `crates/zlocm-hip/src/imp/` (`device`,
-   `memory`, `stream`, `graph`, `launch`, ...). A pointer to one value that must not be null (an output, or a
-   struct read) is taken as `Option<&mut T>` / `Option<&T>` (`entry::FromC` converts it): `let Some(p) = p else {
-   return hipErrorInvalidValue };`, then plain reads and writes. Without raw pointer or handle arguments left, it
-   is a `pub fn`; otherwise `pub unsafe fn`. Use the helpers in `imp/ctx.rs` (`ctx::bind()` for the driver with
-   the current device's context made current, `cu!` for a CUDA call whose error is returned, `tri!` for a
-   `Result<_, hipError_t>`) and `imp/conv.rs` (pointers, streams, memory locations).
-3. Add the name to the list in `crates/zlocm-hip/src/lib.rs`: `cargo xtask implement hipFoo`. The macro fails to
-   compile if the name is not an exported declaration, and if the signatures differ (beyond those Options).
-4. Add a test: GPU behaviour in `tests/integration/hip_cuda.rs` (plain API) or `hip_runtime.rs` (copies, managed
-   and virtual memory, pools, streams, graphs, cooperative launches), or `tests/unit/zlocm-hip/` when no GPU is
-   involved.
-5. A CUDA driver function not yet loaded goes into the `driver!` list in `crates/zlocm-cuda/src/lib.rs`, with its
-   exported symbol name (`cuMemAlloc_v2`, not the header's `cuMemAlloc`).
+1. Run `cargo xtask sig hipFoo` to print the generated signature.
+2. Implement `hipFoo` in the matching module under `crates/zlocm-hip/src/imp/`, such as `memory` or `stream`. For
+   a required pointer to one value, accept `Option<&mut T>` or `Option<&T>` through `entry::FromC`. Return
+   `hipErrorInvalidValue` for `None`. Use `pub unsafe fn` for implementations that take raw pointers or handles.
+   Use `pub fn` for the others.
+3. Use `ctx::bind()` in `imp/ctx.rs` to set the current device's context before calling CUDA. Return CUDA errors
+   with `cu!` and propagate `Result<_, hipError_t>` with `tri!`. Use `imp/conv.rs` for pointer, stream and memory
+   location conversion.
+4. Run `cargo xtask implement hipFoo` to register the function in `crates/zlocm-hip/src/lib.rs`. The entry point
+   macro rejects unexported names and signature mismatches, allowing the reference wrappers above.
+5. Put GPU tests in `tests/integration/hip_cuda.rs` for the basic API or `hip_runtime.rs` for memory, streams,
+   graphs and cooperative launches. Put CPU-only tests under `tests/unit/zlocm-hip/`.
 
-Exports no header declares are written by hand in `crates/zlocm-hip/src/extra.rs`.
+Add driver calls to the `driver!` list in `crates/zlocm-cuda/src/lib.rs`. Use the exported symbol name, such as
+`cuMemAlloc_v2`. Put HIP exports without header declarations in `crates/zlocm-hip/src/extra.rs`.
 
 ### hipBLAS and hipBLASLt
 
-hipBLAS is AMD's port onto rocBLAS and rocSOLVER: `crates/zlocm-blas/build.rs` generates, at build time, each
-function that passes its arguments to the rocBLAS function of its name; a function hipBLAS's `hipblas.cpp` writes
-otherwise is written by hand in `crates/zlocm-blas/src/hipblas.rs` and named in build.rs's `BY_HAND` lists. A hipBLASLt
-function is written in `hipblaslt.rs` with the generated signature and listed in `blas_entry_points!`
-(`crates/zlocm-blas/src/lib.rs`); a `hipblaslt_ext` C++ function is written in `ext.rs` under its mangled name,
-listed in the macro's last list. Tests go to `tests/integration/blas.rs` or `blaslt.rs`.
+`crates/zlocm-blas/build.rs` generates hipBLAS entries that forward to the rocBLAS function of the same name.
+Implement the remaining entries in `crates/zlocm-blas/src/hipblas.rs` using AMD's `hipblas.cpp` and add them to the
+`BY_HAND` lists in `build.rs`.
+
+Implement hipBLASLt functions in `hipblaslt.rs` with their generated signatures. Add them to `blas_entry_points!`
+in `crates/zlocm-blas/src/lib.rs`. Put `hipblaslt_ext` functions in `ext.rs` under their mangled C++ names and add
+them to the macro's last list. Use `tests/integration/blas.rs` or `blaslt.rs` for tests.
 
 ### hipSPARSE and hipSPARSELt
 
-A hipSPARSE function is a translation of ROCm's `amd_detail` one into zlocm-rocsparse's `rocsparse_*`, in the module
-of `crates/zlocm-sparse/src/` of its kind (`thin.rs`: argument conversion only, `conversion.rs`, `generic.rs`,
-`auxiliary.rs`); a semantic fix belongs in zlocm-rocsparse. hipSPARSELt's functions are in
-`crates/zlocm-sparselt/src/hipsparselt.rs`, its kernels in `kernels/sparselt.cu`, the C++ symbols it exports in
-`csrc/hipsparselt_ostream.cpp`.
-Tests go to `tests/integration/sparse*.rs` and `sparselt.rs`.
+Port the ROCm `amd_detail` hipSPARSE function to calls into `zlocm-rocsparse`. Pick the matching module under
+`crates/zlocm-sparse/src/`. `thin.rs` converts arguments. `conversion.rs`, `generic.rs` and `auxiliary.rs` cover
+their API groups. Fix sparse operation semantics in `zlocm-rocsparse`.
+
+Put hipSPARSELt functions in `crates/zlocm-sparselt/src/hipsparselt.rs`, kernels in `kernels/sparselt.cu` and the
+exported C++ symbols in `csrc/hipsparselt_ostream.cpp`. Add tests in `tests/integration/sparse*.rs` or `sparselt.rs`.
 
 ### rocSPARSE
 
-A function of `crates/zlocm-rocsparse/exports-rocsparse.txt` is written in the module of its family (`level1.rs`,
-`level2.rs`, `solve.rs`, `precond.rs`, `conversion.rs`, `generic.rs`, `gdescr.rs`, ...) with the generated signature's
-argument types (references for pointers it writes, as `FromC` converts) and listed in that module's
-`rocsparse_entry_points!`; one not declared by the header is written by hand in `extra.rs`. Kernels go to
-`cu/<family>.cu` (one fat binary each, listed in `fatbins!` of `src/kernels.rs`), instantiated per type with the
-`INST_*` macros of `cu/common.cuh`; nvcc compiles the changed files only, in parallel. Tests go to
-`tests/integration/rocsparse_<family>.rs`, with the helpers of `common/sparse.rs` (random CSR matrices, CPU references,
-one test body for the four value types).
+Implement functions from `crates/zlocm-rocsparse/exports-rocsparse.txt` in their family modules and register them
+in `rocsparse_entry_points!`. Use the generated argument types or the references that `FromC` accepts for pointer
+outputs. Put exports without header declarations in `extra.rs`.
+
+Add kernels to `cu/<family>.cu` and register each fat binary in `fatbins!` in `src/kernels.rs`. Use `INST_*` in
+`cu/common.cuh` to instantiate the kernel per type. nvcc recompiles changed files in parallel. Put tests in
+`tests/integration/rocsparse_<family>.rs`. The helpers in `common/sparse.rs` build CSR inputs and CPU references
+for the four value types.
 
 ### RCCL
 
-`crates/zlocm-rccl/exports-rccl.txt` (written by hand) lists librccl's exports; each is defined in
-`crates/zlocm-rccl/src/lib.rs`, most as `forward!` to NCCL's function of the same name (all-reduce with bias in
-`bias.rs`). Tests go to
-`tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
+Add exports by hand to `crates/zlocm-rccl/exports-rccl.txt` and implement them in `crates/zlocm-rccl/src/lib.rs`.
+Use `forward!` for calls that map to the NCCL function of the same name. `bias.rs` implements all-reduce with bias.
+Test in `tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
 
 ### rocFFT, hipFFT and hipFFTW
 
@@ -299,36 +289,31 @@ target/release/zlocm precompile FILE...       # compile the shared functions of 
 target/release/zlocm extract OUT LIST         # the code objects of the files in LIST, once each, by content hash
 ```
 
-`zlocm coverage` translates on every core (`ZLOCM_THREADS` to limit it: a whole library needs about 2 GB of memory
-per thread) and writes nothing. Over a whole library it runs inside the image (mount `target/release/zlocm`) or on a
-copy of the library. `ZLOCM_VERBOSE=1` prints each failing kernel's name, and where translation time goes (a
-histogram and the slowest kernels, with their PTX size).
+`zlocm coverage` translates on all cores and writes no files. Set `ZLOCM_THREADS` to cap parallel work. Translating
+an entire library can use about 2 GB per thread. Run against a library copy or mount `target/release/zlocm` over a
+path in the container. Set `ZLOCM_VERBOSE=1` for failed kernel names, the timing histogram and PTX sizes for the
+slowest kernels.
 
-`zlocm precompile` fills the kernel cache (`ZLOCM_CACHE`) with the functions that kernels compile apart (torch's
-dtype-casting functions: about 600 MB for libtorch_hip.so, a few minutes of ptxas each), so that no process pays for
-them. It needs as much memory as ptxas does: run it in a memory-capped scope.
+`zlocm precompile` caches shared functions that would otherwise compile on demand. The dtype-casting functions
+in `libtorch_hip.so` use about 600 MB of cache and can take a few minutes each in ptxas. Use a memory-capped scope
+for the compiler.
 
-Long PTX functions and kernels are cut into pieces before CUDA compilation. After changing the translation, `cargo test -p
-zlocm-ptx` checks that every test kernel cut in pieces of 7 and 40 lines is the uncut code once the pieces are put
-back, and zlocm-hip's `variants` test runs the kernel tests with pieces of 7 lines. Run new kernel code on the GPU under
-`compute-sanitizer --tool memcheck` first (`ZLOCM_CACHE=off`). The tool reports invalid accesses during the test.
-[GPU memory checks](#gpu-memory-checks)
+`cargo test -p zlocm-ptx` reassembles 7- and 40-line PTX pieces and compares them with the uncut kernels. The
+`zlocm-hip` `variants` test runs kernels with 7-line pieces. Run new GPU kernel code under memcheck with
+`ZLOCM_CACHE=off`. [GPU memory checks](#gpu-memory-checks)
 
-Debugging a kernel that runs but computes the wrong thing, in zlocm-run:
-
-- `ZLOCM_DUMP=DIR` writes each code object (`<hash>.co`) and each kernel's PTX (`<hash>-<name prefix>-<name hash>.ptx`,
-  `-global-lds` before `.ptx` for a translation with LDS in global memory; the full name on its first line). Disassemble
-  with the image's `llvm-objdump -d`.
-- `ZLOCM_TRACE='[KERNEL_PART@]PC:REG,REG;...'` prints the registers (`v<n>`, `s<n>`, `exec`, `vcc`) of every
-  active lane before the instruction at code-object address `PC` (hex, as `llvm-objdump` shows it).
-- `ZLOCM_DOCKER_ARGS="-v /usr/local/cuda:/usr/local/cuda:ro"` lets the container run the host's
-  `compute-sanitizer`, which finds misaligned and out-of-bounds accesses of translated kernels.
-- A feature kernel in `tests/data/kernels/features.hip` with its test in `tests/integration/hip_features.rs`
-  reproduces an instruction group in isolation. Single instructions in inline assembly, checked against a CPU
-  model, go to the instruction tests' kernel files (`valu.hip`, `valu12.hip`, `convert.hip`, `scalar.hip`,
-  `memory.hip`, `matrix2.hip`; [tests/README.md](../tests/README.md)).
-- `cargo test -p zlocm-ptx every_` translates every opcode and every encoded form of both architectures
-  (`tests/data/<arch>/opcodes.txt`, `forms.txt`) and lists those that fail, with why.
+- Set `ZLOCM_DUMP=DIR` to write code objects (`<hash>.co`) and PTX (`<hash>-<name prefix>-<name hash>.ptx`).
+  The PTX filename ends in `-global-lds.ptx` when the kernel uses global LDS, and its first line gives the full
+  kernel name. Disassemble the object with `llvm-objdump -d`.
+- Set `ZLOCM_TRACE='[KERNEL_PART@]PC:REG,REG;...'` to print `v<n>`, `s<n>`, `exec` or `vcc` for active lanes
+  before the instruction at hex address `PC`. Use the address from `llvm-objdump`.
+- Set `ZLOCM_DOCKER_ARGS="-v /usr/local/cuda:/usr/local/cuda:ro"` to run the host's `compute-sanitizer`
+  against translated kernels in the container.
+- Add an instruction group to `tests/data/kernels/features.hip` and test it in `tests/integration/hip_features.rs`.
+  Use `valu.hip`, `valu12.hip`, `convert.hip`, `scalar.hip`, `memory.hip` or `matrix2.hip` for inline assembly
+  that tests one instruction against a CPU model. [Test inventory](../tests/README.md)
+- Run `cargo test -p zlocm-ptx every_` to check both ISAs against `tests/data/<arch>/opcodes.txt` and `forms.txt`.
+  The census lists the opcode or form and its error when translation fails.
 
 ## Regenerate
 
@@ -350,8 +335,7 @@ Commands that take a ROCm image use its headers, libraries or compiler tools and
 | `python3 crates/zlocm-dnn/kernels/conv_fft.py MIOpenConvFFT.cl crates/zlocm-dnn/kernels/conv_fft.cuh` | the CUDA port of MIOpen's FFT kernels | ROCm 7.2.4's `MIOpenConvFFT.cl` |
 | `tests/data/build.sh [IMAGE]` | `tests/data/<arch>/*.co` and their `.s` (a source whose first line is `// arch: A B` only for those) | `tests/data/kernels/*.hip`, with the image's hipcc |
 
-After a ROCm upgrade, check what changed in the export lists, and run the census tests on the new `opcodes.txt` and
-`forms.txt`: a new opcode or form shows there.
+After a ROCm upgrade, compare the export lists and run the census tests against the new `opcodes.txt` and `forms.txt`.
 
 ### Bindings and exports
 
@@ -384,8 +368,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ZLOCM_IMAGE=IMAGE cargo test --workspace --no-fail-fast
 ```
 
-Run individual suites during development. The full workspace command runs these alongside the unit tests and
-library integration tests. [Test inventory](../tests/README.md)
+Run a suite on its own while making changes. The workspace command also runs the unit tests and library integration
+tests. [Test inventory](../tests/README.md)
 
 | command | coverage |
 |---|---|
@@ -401,10 +385,9 @@ Append a test name to select a single case, for example
 
 ### GPU memory checks
 
-The sanitizer runner builds the GPU test executables with `cargo test --no-run` and runs them under memcheck with
-one test thread per executable. Concurrent module loading within a test process can deadlock under instrumentation.
-It disables the kernel cache during these runs. The trap test, the nested variant runner and RCCL are outside the
-sanitizer suite. RCCL's NCCL backend probes driver features with calls that may return errors by design.
+The sanitizer runner uses `cargo test --no-run` to build GPU test executables. It disables the kernel cache and
+runs one test thread per executable because concurrent module loads can deadlock under instrumentation. The runner
+excludes the trap test, the variant runner and RCCL. NCCL can return errors when probing driver features.
 
 Memcheck reports CUDA API errors for ordinary tests. The runner suppresses that reporting for HIP capture, reset
 and invalid-capture tests that assert those errors. Memory checking still runs in those cases. It sets
@@ -425,10 +408,8 @@ processes on that device.
 
 ## Working with images
 
-- Images are tens of GB and hold thousands of code objects (an image's gfx950 objects alone are about 35 GB
-  uncompressed). Check free space (`df -h`) before extracting from a whole image, and never write a disassembly
-  per code object to disk: process one object at a time and keep only the result.
-- Containers run as root, so files they write into a mounted directory are root's. Run the container as the
-  calling user (`docker run --user`, as `cargo xtask` does), or delete them through a container.
-- Extract code objects with `zlocm extract OUT LIST` (paths in `LIST`, one per line): it writes each object of a
-  known architecture once, by content hash, with `OUT/index.tsv` saying where each came from.
+- Check free space with `df -h` before extracting from a whole image. The gfx950 objects can occupy about 35 GB
+  uncompressed. Process one object at a time and save only the analysis results.
+- Use `docker run --user` for mounted output, as `cargo xtask` does. Delete root-owned output through a container.
+- Pass `zlocm extract OUT LIST` one path per line in `LIST`. It deduplicates objects by hash and records their
+  sources in `OUT/index.tsv`.
