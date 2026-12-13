@@ -1,10 +1,12 @@
 //! rocFFT's and hipFFT's load and store callbacks, device functions of a HIP code object (tests/data/kernels/
 //! fft_callbacks.hip) loaded through zlocm-hip, linked in: zlocm-fft runs them through its `hipGetProcAddress`.
-//! Against a CPU DFT with the same callbacks applied. Each test returns early, passing, when there is no CUDA
+//! Against a CPU DFT with the same callbacks applied. Each test fails when there is no CUDA
 //! device or no cuFFT.
 
 #![allow(non_upper_case_globals)]
 
+#[path = "common/require.rs"]
+mod require;
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
 use zlocm_fft::{hipfft::*, rocfft::*};
@@ -22,6 +24,8 @@ use zlocm_fft_sys::rocfft_transform_type_e::*;
 mod cuda;
 #[path = "common/dft.rs"]
 mod dft;
+#[path = "common/rocm.rs"]
+mod rocm;
 
 use cuda::*;
 use dft::*;
@@ -43,15 +47,42 @@ fn code() -> &'static [u8] {
     }
 }
 
+/// The code object `elf` with 4 MiB more zeroed memory at the end of its last segment: its image is a large
+/// allocation, which the CUDA driver places past those before it, where it puts small ones in earlier gaps.
+fn large(elf: &[u8]) -> Vec<u8> {
+    let mut elf = elf.to_vec();
+    let word = |e: &[u8], at: usize, n: usize| e[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    let (phoff, size, count) = (word(&elf, 0x20, 8) as usize, word(&elf, 0x36, 2) as usize, word(&elf, 0x38, 2));
+    // The PT_LOAD header with the highest address; its p_memsz at 0x28.
+    let last = (0..count as usize)
+        .map(|i| phoff + i * size)
+        .filter(|&h| word(&elf, h, 4) == 1)
+        .max_by_key(|&h| word(&elf, h + 0x10, 8))
+        .unwrap();
+    let memsz = word(&elf, last + 0x28, 8) + (4 << 20);
+    elf[last + 0x28..last + 0x30].copy_from_slice(&memsz.to_le_bytes());
+    elf
+}
+
 /// The callbacks' module, loaded once.
 fn module() -> zlocm_hip_sys::hipModule_t {
     static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *M.get_or_init(|| {
+    static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let load = |code: &[u8]| {
         let mut m = null_mut();
-        assert_eq!(unsafe { amdhip64::hipModuleLoadData(&mut m, code().as_ptr().cast()) }, 0);
+        assert_eq!(unsafe { amdhip64::hipModuleLoadData(&mut m, code.as_ptr().cast()) }, 0);
         m as usize
-    }) as zlocm_hip_sys::hipModule_t
+    };
+    let m = if LARGE.load(std::sync::atomic::Ordering::Relaxed) {
+        *L.get_or_init(|| load(&large(code())))
+    } else {
+        *M.get_or_init(|| load(code()))
+    };
+    m as zlocm_hip_sys::hipModule_t
 }
+
+/// The callbacks come from a second module of the code made large (`large`), from now on.
+static LARGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The device function the variable `d_<name>` of the module points at.
 fn callback(name: &str) -> *mut c_void {
@@ -68,6 +99,7 @@ fn callback(name: &str) -> *mut c_void {
 /// The device's primary context current, rocFFT set up and the callbacks' module loaded; false without a device or
 /// cuFFT.
 fn setup() -> bool {
+    rocm::rocfft();
     if !context() {
         return false;
     }
@@ -86,15 +118,17 @@ fn setup() -> bool {
         )
     };
     if s != rocfft_status_success {
-        eprintln!("no cuFFT (status {s}): skipped");
-        return false;
+        require::missing(&format!("cuFFT (status {s})"), require::TOOLKIT);
     }
     ok!(rocfft_plan_destroy(plan));
     module();
     true
 }
 
-/// One side of a transform: its lengths (fastest first, the batch's count last), strides, distance and offset.
+/// One side of a transform: its lengths (fastest first, the batch's count last), strides, distance and offset. The
+/// data starts at the offset, and the callbacks see the buffer from there, as rocFFT's kernels see a pointer it
+/// moved by an offset (`ptr_offset`, powX.cpp). (ROCm 7.2.4's rocFFT keeps a description's offsets only to print
+/// them; zlocm applies them.)
 #[derive(Clone)]
 struct Side {
     lengths: Vec<usize>,
@@ -109,7 +143,7 @@ impl Side {
         let count: usize = self.lengths.iter().product::<usize>() * batch;
         (0..count)
             .map(|mut i| {
-                let mut off = self.offset;
+                let mut off = 0;
                 for (l, s) in self.lengths.iter().zip(&self.strides) {
                     off += (i % l) * s;
                     i /= l;
@@ -119,9 +153,9 @@ impl Side {
             .collect()
     }
 
-    /// Elements the buffer holds.
+    /// Elements the buffer holds: the data, and as many again as the offset.
     fn size(&self, batch: usize) -> usize {
-        self.offsets(batch).into_iter().max().unwrap() + 1
+        self.offset + self.offsets(batch).into_iter().max().unwrap() + 1
     }
 }
 
@@ -189,7 +223,10 @@ impl Case {
             .input
             .offsets(self.batch)
             .into_iter()
-            .map(|off| self.load.map_or(buffer[off], |f| load(buffer[off], off, f)))
+            .map(|off| {
+                let v = buffer[self.input.offset + off];
+                self.load.map_or(v, |f| load(v, off, f))
+            })
             .collect();
         let x: Vec<C> = if self.real_in() { x.iter().map(|c| [c[0], 0.0]).collect() } else { x };
         let y = reference(self.kind, &x, &self.lengths, self.batch);
@@ -197,7 +234,7 @@ impl Case {
         for (v, off) in y.iter().zip(self.output.offsets(self.batch)) {
             let v = [v[0] * self.scale, v[1] * self.scale];
             let v = self.store.map_or(v, |g| store(v, off, g));
-            out[off] = if self.real_out() { [v[0], 0.0] } else { v };
+            out[self.output.offset + off] = if self.real_out() { [v[0], 0.0] } else { v };
         }
         (buffer, out)
     }
@@ -330,6 +367,61 @@ fn complex_callbacks_with_strides_offsets_and_scale_match_the_cpu() {
     assert!(e < 5e-3, "half: {e}");
 }
 
+/// A load callback alone, rocFFT's default store callback on the other side, the callbacks' image copied to the
+/// device more than 4 GiB from rocFFT's (5 GiB allocated between the two; in a child, which traces the distance
+/// zlocm's libamdhip64 translates the kernel with): the calls reach both functions wherever they lie.
+#[test]
+fn a_callback_far_from_rocfft_default_one_matches_the_cpu() {
+    if std::env::var("ZLOCM_TEST_FAR_CHILD").is_ok() || !context() {
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "far_child", "--nocapture"])
+        .env("ZLOCM_TEST_FAR_CHILD", "1")
+        .env("ZLOCM_LOG", "trace")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let far: Vec<i64> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("zlocm: calling into a program ")?.split(' ').next()?.parse().ok())
+        .collect();
+    assert!(far.iter().any(|d| d.unsigned_abs() > 4 << 30), "{far:?}");
+}
+
+#[test]
+fn far_child() {
+    if std::env::var("ZLOCM_TEST_FAR_CHILD").is_err() || !setup() {
+        return;
+    }
+    let c = Case {
+        kind: rocfft_transform_type_complex_forward,
+        lengths: vec![16],
+        batch: 2,
+        input: packed(&[16]),
+        output: packed(&[16]),
+        scale: 1.0,
+        load: Some(0.5),
+        store: None,
+    };
+    // A first execution copies rocFFT's image (with its default callbacks) to the device.
+    assert!(c.rocfft::<f32>(rocfft_precision_single) < 1e-5);
+    // 5 GiB later, the callbacks' second module, large, is copied past the allocations.
+    let d = zlocm_cuda::driver().unwrap();
+    let gap: Vec<u64> = (0..(5usize << 30) / (2 << 20))
+        .map(|_| {
+            let mut p = 0;
+            assert_eq!(unsafe { (d.cuMemAlloc_v2)(&mut p, 2 << 20) }, zlocm_cuda::CUDA_SUCCESS);
+            p
+        })
+        .collect();
+    LARGE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let e = c.rocfft::<f32>(rocfft_precision_single);
+    assert!(e < 1e-5, "{e}");
+    gap.into_iter().for_each(free);
+}
+
 #[test]
 fn real_callbacks_match_the_cpu() {
     if !setup() {
@@ -380,12 +472,13 @@ fn hipfft_callbacks_match_the_cpu() {
     let mut h = null_mut();
     assert_eq!(hipfftPlan1d(Some(&mut h), n as i32, HIPFFT_C2C, batch as i32), HIPFFT_SUCCESS);
     let [Some((l, ld)), Some((s, sd))] = case.callbacks(32) else { unreachable!() };
-    let set = |f: *mut c_void, d: u64, t| {
-        let (mut f, mut d) = ([f], [d as *mut c_void]);
+    // hipFFT keeps the arrays, and rocFFT reads them at execution: they outlive it.
+    let (mut lf, mut lp, mut sf, mut sp) = ([l], [ld as *mut c_void], [s], [sd as *mut c_void]);
+    let set = |f: &mut [*mut c_void; 1], d: &mut [*mut c_void; 1], t| {
         assert_eq!(unsafe { hipfftXtSetCallback(h, f.as_mut_ptr(), t, d.as_mut_ptr()) }, HIPFFT_SUCCESS);
     };
-    set(l, ld, HIPFFT_CB_LD_COMPLEX);
-    set(s, sd, HIPFFT_CB_ST_COMPLEX);
+    set(&mut lf, &mut lp, HIPFFT_CB_LD_COMPLEX);
+    set(&mut sf, &mut sp, HIPFFT_CB_ST_COMPLEX);
     assert_eq!(unsafe { hipfftExecC2C(h, i as *mut _, o as *mut _, -1) }, HIPFFT_SUCCESS);
     let got = deinterleave(&download::<f32>(o, 2 * want.len()));
     assert!(error(&got, &want) < 1e-5, "{}", error(&got, &want));
@@ -428,4 +521,210 @@ fn an_address_that_is_no_function_fails_the_execution() {
     ok!(rocfft_execution_info_destroy(info));
     ok!(rocfft_plan_destroy(p));
     [i, o].into_iter().for_each(free);
+}
+
+/// A field of bricks on device 0, each `(lower, upper, stride)`, added to `desc` as input (`input`) or output.
+fn add_field(
+    desc: zlocm_fft_sys::rocfft_plan_description,
+    bricks: &[([usize; 2], [usize; 2], [usize; 2])],
+    input: bool,
+) {
+    let mut field = null_mut();
+    ok!(rocfft_field_create(Some(&mut field)));
+    for (lower, upper, stride) in bricks {
+        let mut brick = null_mut();
+        ok!(rocfft_brick_create(Some(&mut brick), lower.as_ptr(), upper.as_ptr(), stride.as_ptr(), 2, 0));
+        ok!(rocfft_field_add_brick(field, brick));
+        ok!(rocfft_brick_destroy(brick));
+    }
+    if input {
+        ok!(rocfft_plan_description_add_infield(desc, field));
+    } else {
+        ok!(rocfft_plan_description_add_outfield(desc, field));
+    }
+    ok!(rocfft_field_destroy(field));
+}
+
+#[test]
+fn callbacks_with_fields_of_bricks_match_the_cpu() {
+    if !setup() {
+        return;
+    }
+    // Length 8, batch 4; the input two bricks by batch, the second strided, the output two bricks by halves of the
+    // transform. The callbacks see the field in the description's (packed) layout, one entry per brick in rocFFT's
+    // arrays, one function for the device. (ROCm 7.2.4's plan for this input packs the second brick past its
+    // temporary buffer and never moves the first into the buffer the transform reads, so its answer is whatever
+    // that memory held.)
+    let (n, batch) = (8usize, 4usize);
+    let (scale, f, g) = (0.5, 0.25, 3.0);
+    let x = complex(n * batch, 21);
+    let loaded: Vec<C> = x.iter().enumerate().map(|(k, v)| load(*v, k, f)).collect();
+    let y = dft(&loaded, &[n], batch, -1.0);
+    let want: Vec<C> = y.iter().enumerate().map(|(k, v)| store([v[0] * scale, v[1] * scale], k, g)).collect();
+    let mut desc = null_mut();
+    ok!(rocfft_plan_description_create(Some(&mut desc)));
+    ok!(rocfft_plan_description_set_scale_factor(desc, scale));
+    let pad = n + 3;
+    add_field(desc, &[([0, 0], [n, 2], [1, n]), ([0, 2], [n, batch], [1, pad])], true);
+    add_field(desc, &[([0, 0], [n / 2, batch], [1, n / 2]), ([n / 2, 0], [n, batch], [1, n / 2])], false);
+    let mut p = null_mut();
+    let len = [n];
+    ok!(rocfft_plan_create(
+        Some(&mut p),
+        rocfft_placement_notinplace,
+        rocfft_transform_type_complex_forward,
+        rocfft_precision_single,
+        1,
+        len.as_ptr(),
+        batch,
+        desc
+    ));
+    ok!(rocfft_plan_description_destroy(desc));
+    let mut strided = vec![[0.0, 0.0]; 2 * pad];
+    for b in 0..2 {
+        strided[b * pad..b * pad + n].copy_from_slice(&x[(2 + b) * n..(3 + b) * n]);
+    }
+    let inputs = [upload(&interleave::<f32>(&x[..2 * n])), upload(&interleave::<f32>(&strided))];
+    let outs = [upload(&vec![0f32; n * batch]), upload(&vec![0f32; n * batch])];
+    let (fd, gd) = (upload(&[f as f32]), upload(&[g as f32]));
+    let run = |lf: [*mut c_void; 2], sf: [*mut c_void; 2]| {
+        let mut info = null_mut();
+        ok!(rocfft_execution_info_create(Some(&mut info)));
+        let (mut lf, mut sf) = (lf, sf);
+        let mut ld = [fd as *mut c_void, null_mut()];
+        let mut sd = [null_mut(), gd as *mut c_void];
+        ok!(rocfft_execution_info_set_load_callback(info, lf.as_mut_ptr(), ld.as_mut_ptr(), 0));
+        ok!(rocfft_execution_info_set_store_callback(info, sf.as_mut_ptr(), sd.as_mut_ptr(), 0));
+        let (mut ip, mut op) = (inputs.map(|b| b as *mut c_void), outs.map(|b| b as *mut c_void));
+        let s = unsafe { rocfft_execute(p, ip.as_mut_ptr(), op.as_mut_ptr(), info) };
+        ok!(rocfft_execution_info_destroy(info));
+        s
+    };
+    let (l, s) = (callback("load_c32"), callback("store_c32"));
+    // The store function given for the second brick (its data too), none for the first.
+    assert_eq!(run([l, null_mut()], [null_mut(), s]), rocfft_status_success);
+    let halves: Vec<Vec<C>> = outs.iter().map(|&o| deinterleave(&download::<f32>(o, n * batch))).collect();
+    let got: Vec<C> = (0..n * batch).map(|k| halves[(k % n) / (n / 2)][k / n * (n / 2) + k % (n / 2)]).collect();
+    assert!(error(&got, &want) < 1e-4, "{}", error(&got, &want));
+    // Two functions for one device: rocFFT's "Conflicting store callbacks" fails the execution.
+    assert_eq!(run([l, null_mut()], [s, s]), rocfft_status_failure);
+    ok!(rocfft_plan_destroy(p));
+    inputs.into_iter().chain([fd, gd]).for_each(free);
+}
+
+#[test]
+fn callbacks_with_planar_data_fail_as_in_rocfft() {
+    if !setup() {
+        return;
+    }
+    let n = 8usize;
+    let mut desc = null_mut();
+    ok!(rocfft_plan_description_create(Some(&mut desc)));
+    let zero = [0usize; 2];
+    let none: *const usize = std::ptr::null();
+    ok!(rocfft_plan_description_set_data_layout(
+        desc,
+        rocfft_array_type_complex_planar,
+        rocfft_array_type_complex_interleaved,
+        zero.as_ptr(),
+        zero.as_ptr(),
+        0,
+        none,
+        0,
+        0,
+        none,
+        0
+    ));
+    let mut p = null_mut();
+    let len = [n];
+    ok!(rocfft_plan_create(
+        Some(&mut p),
+        rocfft_placement_notinplace,
+        0,
+        rocfft_precision_single,
+        1,
+        len.as_ptr(),
+        1,
+        desc
+    ));
+    ok!(rocfft_plan_description_destroy(desc));
+    let (re, im, o) = (upload(&[1f32; 8]), upload(&[0f32; 8]), upload(&[0f32; 16]));
+    let mut info = null_mut();
+    ok!(rocfft_execution_info_create(Some(&mut info)));
+    let mut f = [callback("load_c32")];
+    ok!(rocfft_execution_info_set_load_callback(info, f.as_mut_ptr(), null_mut(), 0));
+    let (mut ip, mut op) = ([re as *mut c_void, im as *mut c_void], [o as *mut c_void]);
+    assert_eq!(unsafe { rocfft_execute(p, ip.as_mut_ptr(), op.as_mut_ptr(), info) }, rocfft_status_failure);
+    ok!(rocfft_execution_info_destroy(info));
+    ok!(rocfft_plan_destroy(p));
+    [re, im, o].into_iter().for_each(free);
+}
+
+/// Callbacks on rocFFT's multi-device plan (a 2-D transform, the input split along the second dimension, the output
+/// along the first, all on device 0): the transform runs gathered, as rocFFT's single-device fallback runs it, and the
+/// callbacks see the fields in the description's (packed) layout. (ROCm 7.2.4's multi-device plan fails the
+/// execution.)
+#[test]
+fn callbacks_on_a_multi_device_plan_match_the_cpu() {
+    if !setup() {
+        return;
+    }
+    let (n0, n1) = (8usize, 4usize);
+    let (f, g) = (0.25, 3.0);
+    let x = complex(n0 * n1, 23);
+    let loaded: Vec<C> = x.iter().enumerate().map(|(k, v)| load(*v, k, f)).collect();
+    let y = dft(&loaded, &[n1, n0], 1, -1.0);
+    let want: Vec<C> = y.iter().enumerate().map(|(k, v)| store(*v, k, g)).collect();
+    let mut desc = null_mut();
+    ok!(rocfft_plan_description_create(Some(&mut desc)));
+    let bricks = |b: [([usize; 3], [usize; 3], [usize; 3]); 2], input: bool| {
+        let mut field = null_mut();
+        ok!(rocfft_field_create(Some(&mut field)));
+        for (lower, upper, stride) in b {
+            let mut brick = null_mut();
+            ok!(rocfft_brick_create(Some(&mut brick), lower.as_ptr(), upper.as_ptr(), stride.as_ptr(), 3, 0));
+            ok!(rocfft_field_add_brick(field, brick));
+            ok!(rocfft_brick_destroy(brick));
+        }
+        if input {
+            ok!(rocfft_plan_description_add_infield(desc, field));
+        } else {
+            ok!(rocfft_plan_description_add_outfield(desc, field));
+        }
+        ok!(rocfft_field_destroy(field));
+    };
+    let h = n1 / 2;
+    bricks([([0, 0, 0], [n0, h, 1], [1, n0, n0 * h]), ([0, h, 0], [n0, n1, 1], [1, n0, n0 * h])], true);
+    let w = n0 / 2;
+    bricks([([0, 0, 0], [w, n1, 1], [1, w, w * n1]), ([w, 0, 0], [n0, n1, 1], [1, w, w * n1])], false);
+    let mut p = null_mut();
+    let len = [n0, n1];
+    ok!(rocfft_plan_create(
+        Some(&mut p),
+        rocfft_placement_notinplace,
+        rocfft_transform_type_complex_forward,
+        rocfft_precision_single,
+        2,
+        len.as_ptr(),
+        1,
+        desc
+    ));
+    ok!(rocfft_plan_description_destroy(desc));
+    let ins = [upload(&interleave::<f32>(&x[..n0 * h])), upload(&interleave::<f32>(&x[n0 * h..]))];
+    let outs = [upload(&vec![0f32; 2 * w * n1]), upload(&vec![0f32; 2 * w * n1])];
+    let (fd, gd) = (upload(&[f as f32]), upload(&[g as f32]));
+    let mut info = null_mut();
+    ok!(rocfft_execution_info_create(Some(&mut info)));
+    let (mut lf, mut ld) = ([callback("load_c32"), null_mut()], [fd as *mut c_void, null_mut()]);
+    let (mut sf, mut sd) = ([callback("store_c32"), null_mut()], [gd as *mut c_void, null_mut()]);
+    ok!(rocfft_execution_info_set_load_callback(info, lf.as_mut_ptr(), ld.as_mut_ptr(), 0));
+    ok!(rocfft_execution_info_set_store_callback(info, sf.as_mut_ptr(), sd.as_mut_ptr(), 0));
+    let (mut ip, mut op) = (ins.map(|b| b as *mut c_void), outs.map(|b| b as *mut c_void));
+    ok!(rocfft_execute(p, ip.as_mut_ptr(), op.as_mut_ptr(), info));
+    ok!(rocfft_execution_info_destroy(info));
+    let parts: Vec<Vec<C>> = outs.iter().map(|&o| deinterleave(&download::<f32>(o, 2 * w * n1))).collect();
+    let got: Vec<C> = (0..n0 * n1).map(|k| parts[(k % n0) / w][k / n0 * w + k % w]).collect();
+    assert!(error(&got, &want) < 1e-4, "{}", error(&got, &want));
+    ok!(rocfft_plan_destroy(p));
+    ins.into_iter().chain([fd, gd]).for_each(free);
 }

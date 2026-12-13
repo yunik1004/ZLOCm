@@ -1,14 +1,15 @@
 //! MIOpen's convolution operations over `algo`.
 
-use super::algo::{self, Buffers, Dir, Perf, Problem};
+use super::algo::{self, Buffers, Dir, Problem};
 use super::desc::{ConvDesc, conv};
+use super::{finddb, gfx950, solve};
 use crate::entry::{BAD_PARM, R, Status, check, deref, status};
-use crate::handle::{Handle, handle};
+use crate::handle::handle;
+use crate::solvers;
 use crate::tensor::{TensorDesc, tensor};
-use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::sync::Mutex;
 use zlocm_dnn_sys::miopenDataType_t::*;
+use zlocm_dnn_sys::miopenTensorLayout_t::*;
 use zlocm_dnn_sys::*;
 
 /// What a MIOpen call names: forward (`y` from `x`), backward data (`dx` from `dy`) or backward weights.
@@ -37,6 +38,49 @@ pub(crate) fn problem(op: Op, c: &ConvDesc, a: &TensorDesc, w: &TensorDesc, b: &
     Ok(Problem { dir, x: x.clone(), w: w.clone(), y: y.clone(), conv: c.clone() })
 }
 
+/// MIOpen's `ConvolutionDescriptor::ValidateTensors` (`convolutionocl.cpp:698-772`), run by the legacy and immediate
+/// calls before anything else: null buffers, an input of fewer than 3 dimensions or tensors of different ranks
+/// `miopenStatusBadParm`; x and y of different types unless x is int8, BadParm; with more than one group, the
+/// stride left of C (N's for NCHW and NCDHW, W's for NHWC and NDHWC, as MIOpen keeps its strides in NCHW order) of x
+/// and of y not a multiple of the group count, BadParm, and a layout other than those `miopenStatusInternalError`.
+/// `a`, `w`, `b` in the call's argument order: x is `a` forward and `b` backward, y the other.
+fn validate_tensors(op: Op, c: &ConvDesc, a: (&TensorDesc, u64), w: (&TensorDesc, u64), b: (&TensorDesc, u64)) -> R {
+    let bad = |line, msg| Err(crate::errors::throw(miopenStatus_t::miopenStatusBadParm, OCL, line, msg));
+    let ((x, px), (y, py)) = if op == Op::Forward { (a, b) } else { (b, a) };
+    if px == 0 || w.1 == 0 || py == 0 {
+        return bad(734, "One of the convolution tensors is null");
+    }
+    if x.lens.len() < 3 {
+        return bad(740, "input tensor's number of dimensions is wrong");
+    }
+    if x.lens.len() != y.lens.len() || x.lens.len() != w.0.lens.len() {
+        return bad(747, "number of dimensions mismatch between input, output and weights tensors");
+    }
+    if x.dtype != y.dtype && x.dtype != miopenInt8 {
+        return bad(754, "input/output tensor data types do not match");
+    }
+    if c.groups > 1 {
+        let g = c.groups as usize;
+        for (t, line, what) in [(x, 763, "input"), (y, 769, "output")] {
+            let at = match t.layout_enum() {
+                Some(l) if l == miopenTensorNCHW || l == miopenTensorNCDHW => 0,
+                Some(l) if l == miopenTensorNHWC || l == miopenTensorNDHWC => t.strides.len() - 1,
+                _ => {
+                    let msg = "Layout not supported for grouped convolution";
+                    return Err(crate::errors::throw(miopenStatus_t::miopenStatusInternalError, OCL, 720, msg));
+                }
+            };
+            if !t.strides[at].is_multiple_of(g) {
+                return bad(
+                    line,
+                    &format!("Invalid {what} tensor strides. Channel stride must be a multiple of group count"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pointers `pa`, `pw`, `pb` of a MIOpen call as cuDNN's x, w, y.
 pub(crate) fn buffers(op: Op, transposed: bool, pa: u64, pw: u64, pb: u64, ws: *mut c_void, ws_size: usize) -> Buffers {
     let (x, y) = match (op, transposed) {
@@ -55,18 +99,27 @@ pub fn scale(p: *const c_void, t: u32, default: f64) -> f64 {
     unsafe { if t == miopenDouble { *p.cast::<f64>() } else { f64::from(*p.cast::<f32>()) } }
 }
 
-/// The cuDNN algorithm Find chose for each MIOpen algorithm class of a problem, by problem key.
-static FOUND: Mutex<Option<HashMap<(String, u32), u32>>> = Mutex::new(None);
+/// MIOpen's `src/ocl/convolutionocl.cpp`, where its convolution calls throw.
+const OCL: &str = "ocl/convolutionocl.cpp";
 
-fn found_key(p: &Problem) -> String {
-    format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}",
-        p.dir,
-        (&p.x.lens, &p.x.strides),
-        (&p.w.lens, &p.w.strides),
-        (&p.y.lens, &p.y.strides),
-        p.conv
-    )
+/// The tensors MIOpen's numerics checks of a convolution call read (`crate::check_numerics::conv`), as the operation it
+/// runs (a transposed forward one is MIOpen's backward data, and back): forward x, w then y; backward data dy, w then
+/// dx; backward weights dy, x then dw. With whether the output is also an input when beta is not 0 (all but forward).
+type Checked<'a> = [(&'a TensorDesc, u64, &'static str); 3];
+fn numerics_tensors<'a>(
+    op: Op,
+    transposed: bool,
+    a: (&'a TensorDesc, u64),
+    w: (&'a TensorDesc, u64),
+    b: (&'a TensorDesc, u64),
+) -> (Checked<'a>, bool) {
+    match (op, transposed) {
+        (Op::Forward, false) | (Op::BackwardData, true) => ([(a.0, a.1, "x"), (w.0, w.1, "w"), (b.0, b.1, "y")], false),
+        (Op::Forward, true) | (Op::BackwardData, false) => {
+            ([(a.0, a.1, "dy"), (w.0, w.1, "w"), (b.0, b.1, "dx")], true)
+        }
+        (Op::BackwardWeights, _) => ([(a.0, a.1, "dy"), (b.0, b.1, "x"), (w.0, w.1, "dw")], true),
+    }
 }
 
 fn workspace_size(
@@ -81,14 +134,15 @@ fn workspace_size(
     status((|| {
         let size = deref(size)?;
         let p = problem(op, conv(c)?, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        *size = p.max_workspace(handle(h)?);
+        let cus = crate::newop::compute_units(handle(h)?)?;
+        *size = solve::workspace(&p, cus);
         Ok(())
     })())
 }
 
-/// MIOpen's Find: cuDNN's benchmark when the search is exhaustive or the find mode is normal or trust-verify, its
-/// heuristics otherwise (MIOpen's fast and hybrid modes do not run kernels either); one result per algorithm class,
-/// best first.
+/// MIOpen's Find (`finddb::find` over gfx950's solvers, `conv::solve`): one result per algorithm class, best first,
+/// each registered on the handle as the invoker of its class, as `EvaluateInvokers` registers the best of each
+/// finder. An exhaustive search only tunes MIOpen's tunable solvers, of which zlocm has none.
 #[allow(clippy::too_many_arguments)]
 fn find(
     op: Op,
@@ -105,53 +159,49 @@ fn find(
     results: *mut miopenConvAlgoPerf_t,
     ws: *mut c_void,
     ws_size: usize,
-    exhaustive: bool,
+    _exhaustive: bool,
 ) -> Status {
     status((|| {
         let returned = deref(returned)?;
         check(request >= 1 && !results.is_null(), "no room for results")?;
+        check(pa != 0 && pw != 0 && pb != 0, "Buffers cannot be NULL")?;
         let cd = conv(c)?;
         let p = problem(op, cd, tensor(a)?, tensor(w)?, tensor(b)?)?;
         let hd = handle(h)?;
         let bufs = buffers(op, cd.transposed(), pa, pw, pb, ws, ws_size);
-        let benchmark = exhaustive || matches!(cd.find_mode, 1 | 6 | 7) || handle(h)?.searching();
-        let perf: Vec<Perf> = hd.timed(|hd| {
-            let mut v = if benchmark { p.find(hd, bufs)? } else { p.heuristics(hd) };
-            v.retain(|q| p.workspace(hd, q.algo).is_ok_and(|s| s <= bufs.ws_size));
-            Ok(v)
-        })?;
-        let mut out: Vec<(u32, u32, f32, usize)> = Vec::new();
-        for q in &perf {
-            let class = algo::class(p.dir, q.algo);
-            if !out.iter().any(|o| o.0 == class) {
-                let mem = p.workspace(hd, q.algo)?;
-                out.push((class, q.algo, if q.time > 0.0 { q.time } else { 0.0 }, mem));
-            }
-        }
+        let mut out = hd.timed(|hd| finddb::find(hd, &p, bufs))?;
+        algo::compile_only()?;
         if out.is_empty() {
-            out.push((algo::class(p.dir, algo::DIRECT), algo::DIRECT, 0.0, 0));
+            let line = match p.dir {
+                Dir::Fwd => 610,
+                Dir::BwdData => 1151,
+                Dir::BwdFilter => 1358,
+            };
+            let msg = "No suitable algorithm was found to execute the required convolution";
+            return Err(crate::errors::throw(miopenStatus_t::miopenStatusUnknownError, OCL, line, msg));
         }
         out.truncate(request as usize);
-        let key = found_key(&p);
-        let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-        let found = found.get_or_insert_default();
+        let key = finddb::network_config(&p);
         // SAFETY: `results` has room for `request` entries (the API's contract).
         let results = unsafe { std::slice::from_raw_parts_mut(results, out.len()) };
-        for (r, &(class, a, time, mem)) in results.iter_mut().zip(&out) {
-            found.insert((key.clone(), class), a);
+        for (r, f) in results.iter_mut().zip(&out) {
+            let class = gfx950::algorithm(f.solver);
+            hd.invokers.found.insert((key.clone(), class), f.solver);
             *r = miopenConvAlgoPerf_t::default();
             // The three algorithm enums share their values; the union is written through its forward member.
             r.__bindgen_anon_1.fwd_algo = class;
-            r.time = time;
-            r.memory = mem;
+            r.time = f.time;
+            r.memory = f.workspace;
         }
         *returned = out.len() as c_int;
         Ok(())
     })())
 }
 
-/// Runs a MIOpen operation with algorithm class `class`: the algorithm Find chose for it, else cuDNN's best one of
-/// the class that fits the workspace, else any that fits, else the direct kernels.
+/// Runs a MIOpen operation with algorithm class `class` as `ConvolutionDescriptor::ConvolutionForward` (and the
+/// backward ones) do (`convolutionocl.cpp:791-835`): `ValidateTensors` (`validate_tensors`); 2-dimensional problems take alpha 1 and
+/// beta 0 only (`ValidateAlphaBeta`, NotImplemented); then the invoker a Find on this handle registered for the
+/// problem and the class runs, alone, and without one the call fails ("No invoker was registered", UnknownError).
 #[allow(clippy::too_many_arguments)]
 fn run(
     op: Op,
@@ -171,51 +221,45 @@ fn run(
 ) -> Status {
     status((|| {
         let cd = conv(c)?;
+        validate_tensors(op, cd, (tensor(a)?, pa), (tensor(w)?, pw), (tensor(b)?, pb))?;
         let p = problem(op, cd, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        check(pa != 0 && pw != 0 && pb != 0, "null tensor")?;
-        let t = p.x.dtype;
+        let t = p.y.dtype;
         let (al, be) = (scale(alpha, t, 1.0), scale(beta, t, 0.0));
+        if cd.spatial() == 2 && !(al == 1.0 && be == 0.0) {
+            return Err(miopenStatus_t::miopenStatusNotImplemented);
+        }
         let bufs = buffers(op, cd.transposed(), pa, pw, pb, ws, ws_size);
         let hd = handle(h)?;
-        let chosen = FOUND
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_default()
-            .get(&(found_key(&p), class))
-            .copied();
-        hd.timed(|hd| {
-            let mut algos = p.candidates(hd, Some(class), bufs.ws_size);
-            if let Some(a) = chosen
-                && p.workspace(hd, a).is_ok_and(|s| s <= bufs.ws_size)
-            {
-                algos.insert(0, a);
-            }
-            p.run(hd, &algos, bufs, al, be)
+        let Some(&id) = hd.invokers.found.get(&(finddb::network_config(&p), class)) else {
+            let (line, what) = match p.dir {
+                Dir::Fwd => (835, "forward"),
+                Dir::BwdData => (1229, "backward"),
+                Dir::BwdFilter => (1433, "weights"),
+            };
+            let msg = format!("No invoker was registered for convolution {what}. Was find executed?");
+            return Err(crate::errors::throw(miopenStatus_t::miopenStatusUnknownError, OCL, line, &msg));
+        };
+        let tensors = numerics_tensors(op, cd.transposed(), (tensor(a)?, pa), (tensor(w)?, pw), (tensor(b)?, pb));
+        crate::check_numerics::conv(hd, tensors.0, tensors.1 && be != 0.0, |hd| {
+            hd.timed(|hd| solve::run(&p, hd, id, bufs, al, be))
         })
     })())
 }
 
-/// The solutions of a problem, best first: cuDNN's algorithms (heuristic order), then zlocm's direct kernels.
-pub(crate) fn solutions(p: &Problem, h: &mut Handle) -> Vec<miopenConvSolution_t> {
-    let mut v: Vec<miopenConvSolution_t> = p
-        .heuristics(h)
+/// The solutions of a problem without a find-db record, best first, as `GetSolutionsFallback` gives them
+/// (TunaNet's ranking, else the WTI's; `gfx950::fallback`).
+pub(crate) fn solutions(p: &Problem, cus: usize) -> Vec<miopenConvSolution_t> {
+    let max = solvers::REGISTRY.iter().filter(|e| e.primitive == solvers::CONVOLUTION).count();
+    gfx950::fallback(p, max, None, cus)
+        .0
         .iter()
-        .filter_map(|q| {
-            Some(miopenConvSolution_t {
-                time: if q.time > 0.0 { q.time } else { -1.0 },
-                workspace_size: p.workspace(h, q.algo).ok()?,
-                solution_id: algo::solution_id(p.dir, q.algo),
-                algorithm: algo::class(p.dir, q.algo),
-            })
+        .map(|r| miopenConvSolution_t {
+            time: r.time,
+            workspace_size: r.workspace,
+            solution_id: r.id,
+            algorithm: r.algo,
         })
-        .collect();
-    v.push(miopenConvSolution_t {
-        time: -1.0,
-        workspace_size: 0,
-        solution_id: algo::solution_id(p.dir, algo::DIRECT),
-        algorithm: algo::class(p.dir, algo::DIRECT),
-    });
-    v
+        .collect()
 }
 
 fn solution_count(
@@ -230,7 +274,7 @@ fn solution_count(
     status((|| {
         let count = deref(count)?;
         let p = problem(op, conv(c)?, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        *count = solutions(&p, handle(h)?).len();
+        *count = finddb::solution_count(handle(h)?, &p)?;
         Ok(())
     })())
 }
@@ -249,8 +293,7 @@ fn get_solutions(
 ) -> Status {
     status((|| {
         let p = problem(op, conv(c)?, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        let mut v = solutions(&p, handle(h)?);
-        v.truncate(max);
+        let (v, _) = finddb::get_solutions(handle(h)?, &p, max, None)?;
         // SAFETY: each output is null or valid, `out` with room for `max` solutions (the API's contract).
         unsafe {
             if let Some(n) = count.as_mut() {
@@ -264,12 +307,12 @@ fn get_solutions(
     })())
 }
 
-/// The cuDNN algorithm of a solution id for a problem; `miopenStatusBadParm` for an id of another direction.
-pub(crate) fn solution_algo(p: &Problem, id: u64) -> R<u32> {
-    match algo::decode_solution(id) {
-        Some((d, a)) if d == p.dir => Ok(a),
-        _ => Err(BAD_PARM),
-    }
+/// Solver `id` applied to the problem: `miopenStatusBadParm` for an id that is no convolution solver of the problem's
+/// direction or one not applicable to the problem (`GetForwardSolutionWorkspaceSize` and the like,
+/// `convolutionocl.cpp:1034-1056`).
+pub(crate) fn solution_solver(p: &Problem, id: u64, cus: usize) -> R<gfx950::Applicable> {
+    check(solvers::is_conv_solver(p.dir, id), "not a convolution solver of the direction")?;
+    gfx950::applicable_one(p, id, cus).ok_or(BAD_PARM)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,8 +329,8 @@ fn solution_workspace(
     status((|| {
         let size = deref(size)?;
         let p = problem(op, conv(c)?, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        let algo = solution_algo(&p, id)?;
-        *size = p.workspace(handle(h)?, algo)?;
+        let cus = crate::newop::compute_units(handle(h)?)?;
+        *size = solution_solver(&p, id, cus)?.workspace;
         Ok(())
     })())
 }
@@ -303,9 +346,13 @@ fn compile_solution(
 ) -> Status {
     status((|| {
         let p = problem(op, conv(c)?, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        let algo = solution_algo(&p, id)?;
-        // Nothing to compile: cuDNN's kernels and zlocm's are built; the workspace query checks applicability.
-        p.workspace(handle(h)?, algo).map(drop)
+        let hd = handle(h)?;
+        // Nothing to compile: cuDNN's kernels and zlocm's are built. MIOpen prepares the invoker without checking
+        // applicability (`CompileSolution`, `convolutionocl.cpp:226-235`).
+        check(solvers::is_conv_solver(p.dir, id), "not a convolution solver of the direction")?;
+        solve::prepare(&p, id)?;
+        finddb::prepared(hd, &p, id);
+        Ok(())
     })())
 }
 
@@ -326,13 +373,20 @@ fn immediate(
 ) -> Status {
     status((|| {
         let cd = conv(c)?;
+        validate_tensors(op, cd, (tensor(a)?, pa), (tensor(w)?, pw), (tensor(b)?, pb))?;
         let p = problem(op, cd, tensor(a)?, tensor(w)?, tensor(b)?)?;
-        check(pa != 0 && pw != 0 && pb != 0, "null tensor")?;
-        let algo = solution_algo(&p, id)?;
         let bufs = buffers(op, cd.transposed(), pa, pw, pb, ws, ws_size);
         let hd = handle(h)?;
-        check(p.workspace(hd, algo)? <= bufs.ws_size, "workspace too small for the solution")?;
-        hd.timed(|hd| p.run_one(hd, algo, bufs, 1.0, 0.0))
+        // MIOpen runs the solver's invoker without checking applicability (`LoadOrPrepareInvoker`,
+        // `convolutionocl.cpp:213-224`): a solver that does not apply fails where its executors do.
+        check(solvers::is_conv_solver(p.dir, id), "not a convolution solver of the direction")?;
+        let cus = crate::newop::compute_units(hd)?;
+        let need = gfx950::applicable_one(&p, id, cus).map_or(0, |s| s.workspace);
+        check(need <= bufs.ws_size, "workspace too small for the solution")?;
+        solve::prepare(&p, id)?;
+        finddb::prepared(hd, &p, id);
+        let tensors = numerics_tensors(op, cd.transposed(), (tensor(a)?, pa), (tensor(w)?, pw), (tensor(b)?, pb));
+        crate::check_numerics::conv(hd, tensors.0, false, |hd| hd.timed(|hd| solve::run(&p, hd, id, bufs, 1.0, 0.0)))
     })())
 }
 

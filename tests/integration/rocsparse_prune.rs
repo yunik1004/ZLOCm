@@ -1,5 +1,5 @@
 //! zlocm's rocSPARSE pruning (CSR and dense to CSR, by threshold and by percentage) against the CPU. Each test
-//! returns early, passing, when there is no CUDA device or no cuSPARSE.
+//! fails when there is no CUDA device or no cuSPARSE.
 #![allow(clippy::macro_metavars_in_unsafe)] // ok! wraps the call it checks
 
 #[path = "common/cuda.rs"]

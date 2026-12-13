@@ -101,22 +101,30 @@ pub fn nv_vec<T: Scalar>(n: i64, v: *const T) -> Result<nv::DnVec> {
     Ok(nv::DnVec(d))
 }
 
-/// cuSPARSE's descriptor of a column-major `rows` x `cols` matrix.
-pub fn nv_mat<T: Scalar>(rows: i64, cols: i64, ld: i64, v: *const T) -> Result<nv::DnMat> {
-    let mut d = std::ptr::null_mut();
-    nv!(cusparseCreateDnMat(
-        &mut d,
-        rows,
-        cols,
-        ld,
-        v as *mut c_void,
-        T::CUDA,
-        nv::cusparseOrder_t::CUSPARSE_ORDER_COL
-    ))?;
-    Ok(nv::DnMat(d))
+/// The bytes cuSPARSE's SpMV asks for to compute `y = alpha * op(A) * x + beta * y`, A an `m` x `n` CSR matrix
+/// (the scalars are not read).
+pub fn spmv_csr_size<T: Scalar>(
+    h: &Handle,
+    trans: rocsparse_operation,
+    (m, n, nnz): (i64, i64, i64),
+    (ptr, ind, val, base): (*const i32, *const i32, *const T, u32),
+) -> Result<usize> {
+    let (xs, ys) = if trans == rocsparse_operation_none { (n, m) } else { (m, n) };
+    let a = nv_csr(m, n, nnz, ptr, ind, val, base)?;
+    let (xv, yv) = (nv_vec(xs, val)?, nv_vec(ys, val)?);
+    let (handle, op) = (h.nv()?, nv_op::<T>(trans)?);
+    let alg = nv::cusparseSpMVAlg_t::CUSPARSE_SPMV_ALG_DEFAULT;
+    let one = T::one();
+    let p = (&raw const one).cast::<c_void>();
+    let mut size = 0usize;
+    nv!(cusparseSetPointerMode(handle, nv::cusparsePointerMode_t::CUSPARSE_POINTER_MODE_HOST))?;
+    let r = nv!(cusparseSpMV_bufferSize(handle, op, p, a.0, xv.0, p, yv.0, T::CUDA, alg, &mut size));
+    h.nv()?;
+    r.map(|()| size)
 }
 
-/// `y = alpha * op(A) * x + beta * y` by cuSPARSE's SpMV, A an `m` x `n` CSR matrix.
+/// `y = alpha * op(A) * x + beta * y` by cuSPARSE's SpMV in `buf` (of `spmv_csr_size` bytes), A an `m` x `n` CSR
+/// matrix.
 #[allow(clippy::too_many_arguments)]
 pub fn spmv_csr<T: Scalar>(
     h: &Handle,
@@ -129,53 +137,94 @@ pub fn spmv_csr<T: Scalar>(
     x: *const T,
     beta: *const T,
     y: *mut T,
+    buf: *mut c_void,
 ) -> Result {
     let (xs, ys) = if trans == rocsparse_operation_none { (n, m) } else { (m, n) };
     let a = nv_csr(m, n, nnz, ptr, ind, val, base)?;
     let (xv, yv) = (nv_vec(xs, x)?, nv_vec(ys, y)?);
     let (handle, op) = (h.nv()?, nv_op::<T>(trans)?);
     let alg = nv::cusparseSpMVAlg_t::CUSPARSE_SPMV_ALG_DEFAULT;
-    let mut size = 0usize;
-    nv!(cusparseSpMV_bufferSize(handle, op, alpha.cast(), a.0, xv.0, beta.cast(), yv.0, T::CUDA, alg, &mut size))?;
-    let buf = DevMem::new(h.stream, size)?;
-    nv!(cusparseSpMV(handle, op, alpha.cast(), a.0, xv.0, beta.cast(), yv.0, T::CUDA, alg, buf.as_ptr()))
+    nv!(cusparseSpMV(handle, op, alpha.cast(), a.0, xv.0, beta.cast(), yv.0, T::CUDA, alg, buf))
 }
 
-/// `C = alpha * op(A) * op(B) + beta * C` by cuSPARSE's SpMM, A an `m` x `k` CSR matrix, B and C column-major,
-/// C with `n` columns.
+/// `y = alpha * op(A) * x + beta * y` by zlocm's kernels, A an `m` x `n` CSR matrix: a warp per row without an
+/// operation (rocSPARSE's row-split product), y scaled by beta and the products of each row added to it otherwise.
+/// It needs no memory beyond its arguments.
 #[allow(clippy::too_many_arguments)]
-pub fn spmm_csr<T: Scalar>(
+pub fn csrmv_kernels<T: Scalar>(
+    h: &Handle,
+    trans: rocsparse_operation,
+    m: i64,
+    n: i64,
+    alpha: *const T,
+    (ptr, ind, val, base): (*const i32, *const i32, *const T, u32),
+    x: *const T,
+    beta: *const T,
+    y: *mut T,
+) -> Result {
+    let conj = trans == rocsparse_operation_conjugate_transpose;
+    let a = h.scal(alpha)?;
+    // SAFETY: the arrays hold the matrix and the vectors their sizes, the callers' contract.
+    unsafe {
+        if trans == rocsparse_operation_none {
+            let b = h.scal(beta)?;
+            return h.launch(
+                &kernels::level2,
+                &format!("csrmvn_{}", T::T),
+                (m * 32) as u64,
+                &args![false, m, a, ptr, ind, val, x, b, y, base],
+            );
+        }
+        scale(h, n, beta, y)?;
+        h.launch(
+            &kernels::level2,
+            &format!("csrmvt_{}", T::T),
+            m as u64,
+            &args![false, conj, m, a, ptr, ind, val, x, y, base],
+        )
+    }
+}
+
+/// `C = alpha * op(A) * op(B) + beta * C` by zlocm's kernels, A an `m` x `k` CSR matrix, B and C column-major, C
+/// with `n` columns: an entry of C per thread without an operation on A, C scaled by beta and the products of each
+/// row of A added to it otherwise. It needs no memory beyond its arguments, as rocSPARSE's csrmm.
+#[allow(clippy::too_many_arguments)]
+pub fn csrmm_kernels<T: Scalar>(
     h: &Handle,
     (trans_a, trans_b): (rocsparse_operation, rocsparse_operation),
-    (m, n, k, nnz): (i64, i64, i64, i64),
+    (m, n, k): (i64, i64, i64),
     alpha: *const T,
     (ptr, ind, val, base): (*const i32, *const i32, *const T, u32),
     (b, ldb): (*const T, i64),
     beta: *const T,
     (c, ldc): (*mut T, i64),
 ) -> Result {
-    let (crows, inner) = if trans_a == rocsparse_operation_none { (m, k) } else { (k, m) };
-    let (brows, bcols) = if trans_b == rocsparse_operation_none { (inner, n) } else { (n, inner) };
-    let a = nv_csr(m, k, nnz, ptr, ind, val, base)?;
-    let (bm, cm) = (nv_mat(brows, bcols, ldb, b)?, nv_mat(crows, n, ldc, c)?);
-    let (handle, opa, opb) = (h.nv()?, nv_op::<T>(trans_a)?, nv_op::<T>(trans_b)?);
-    let alg = nv::cusparseSpMMAlg_t::CUSPARSE_SPMM_ALG_DEFAULT;
-    let mut size = 0usize;
-    nv!(cusparseSpMM_bufferSize(
-        handle,
-        opa,
-        opb,
-        alpha.cast(),
-        a.0,
-        bm.0,
-        beta.cast(),
-        cm.0,
-        T::CUDA,
-        alg,
-        &mut size
-    ))?;
-    let buf = DevMem::new(h.stream, size)?;
-    nv!(cusparseSpMM(handle, opa, opb, alpha.cast(), a.0, bm.0, beta.cast(), cm.0, T::CUDA, alg, buf.as_ptr()))
+    let crows = if trans_a == rocsparse_operation_none { m } else { k };
+    let conj_a = (trans_a == rocsparse_operation_conjugate_transpose) as i32;
+    let op_b = trans_b as i32 - rocsparse_operation_none as i32;
+    let a = h.scal(alpha)?;
+    if crows == 0 || n == 0 {
+        return Ok(());
+    }
+    // SAFETY: the arrays hold the matrices their sizes and leading dimensions, the callers' contract.
+    unsafe {
+        if trans_a == rocsparse_operation_none {
+            let bt = h.scal(beta)?;
+            return h.launch(
+                &kernels::level3,
+                &format!("csrmmn_{}", T::T),
+                (m * n) as u64,
+                &args![m, n, a, ptr, ind, val, op_b, b, ldb, bt, c, ldc, base],
+            );
+        }
+        scale2d(h, crows, n, beta, c, ldc)?;
+        h.launch(
+            &kernels::level3,
+            &format!("csrmmt_{}", T::T),
+            (m * n) as u64,
+            &args![m, n, a, ptr, ind, val, conj_a, op_b, b, ldb, c, ldc, base],
+        )
+    }
 }
 
 /// Calls the cuSPARSE function of `T` among four typed ones (`S`, `D`, `C`, `Z`), each argument cast with `as _`.

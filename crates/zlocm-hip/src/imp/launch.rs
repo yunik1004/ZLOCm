@@ -4,7 +4,7 @@ use super::conv::per_thread;
 use crate::imp::ctx::{self, cu, tri};
 use crate::kernel::{self, Args, Function, Loaded, Program, dim};
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use zlocm_hip_sys::*;
 
 /// The function of a `hipFunction_t`.
@@ -14,7 +14,11 @@ fn function<'a>(f: hipFunction_t) -> Result<&'a Function, hipError_t> {
 
 /// The kernel of a `hipFunction_t`, loaded on the current device.
 fn module_kernel(f: hipFunction_t) -> Result<Arc<Loaded>, hipError_t> {
-    function(f)?.load()
+    let function = function(f)?;
+    match crate::callback::targets() {
+        Some(targets) => crate::callback::module_kernel_calling(&function.program()?, &function.name, &targets),
+        None => function.load(),
+    }
 }
 
 pub unsafe fn hipLaunchKernel(
@@ -69,10 +73,13 @@ pub unsafe fn hipModuleLoadData(module: Option<&mut hipModule_t>, image: *const 
         return hipErrorInvalidValue;
     }
     let bytes = tri!(unsafe { kernel::image_at(image as *const u8) });
-    *module = tri!(Program::new(bytes)).into_module().cast();
+    let program = tri!(Program::new(bytes));
+    let _ = program.source.set(std::sync::Arc::new(bytes.to_vec()));
+    *module = program.into_module().cast();
     hipSuccess
 }
 
+/// The JIT options are not used, as hip_runtime_api.h documents and AMD's runtime does (hip_module.cpp).
 pub unsafe fn hipModuleLoadDataEx(
     module: Option<&mut hipModule_t>,
     image: *const c_void,
@@ -87,13 +94,22 @@ pub unsafe fn hipModuleLoad(module: Option<&mut hipModule_t>, fname: *const c_ch
     let Some(module) = module else { return hipErrorInvalidValue };
     let path = tri!(kernel::c_name(fname));
     let Ok(bytes) = std::fs::read(&path) else { return hipErrorFileNotFound };
-    *module = tri!(Program::new(&bytes)).into_module().cast();
+    let program = tri!(Program::new(&bytes));
+    let _ = program.source.set(std::sync::Arc::new(bytes));
+    *module = program.into_module().cast();
     hipSuccess
 }
 
 /// Unloads the module: its kernels' device code and image are freed once no launch made before holds them, and its
 /// function handles answer `hipErrorInvalidResourceHandle` from then on.
+///
+/// As CLR's: a null module is `hipErrorInvalidResourceHandle`, then the call is refused during a capture as
+/// `capture::supported` says.
 pub unsafe fn hipModuleUnload(module: hipModule_t) -> hipError_t {
+    if module.is_null() {
+        return hipErrorInvalidResourceHandle;
+    }
+    let _capture = tri!(super::capture::supported());
     tri!(Program::unload(module.cast()));
     hipSuccess
 }
@@ -136,8 +152,16 @@ pub unsafe fn hipModuleLaunchKernel(
     kernel::launch(&l, grid, block, sharedMemBytes, stream as _, Args::new(kernelParams, extra))
 }
 
-/// `hipModuleLaunchKernel` with sizes in threads, as OpenCL counts them, and events recorded around the launch. A
-/// size that is not a multiple of its workgroup's runs whole workgroups: CUDA has no partial ones.
+/// `hipModuleLaunchKernel` with sizes in work-items, as OpenCL counts them, and events recorded around the launch,
+/// as CLR's `ihipModuleLaunchKernel`: a workgroup larger than the grid is cut to it, and a grid size that is not a
+/// multiple of the workgroup's ends in a partial workgroup, refused (`hipErrorInvalidValue`) for a kernel compiled
+/// for uniform workgroups (hipcc's default). `hipExtAnyOrderLaunch` lets the launch start before earlier work on the
+/// stream ends, which in-order execution satisfies.
+/// A flag of zlocm's own for `hipExtModuleLaunchKernel`, which zlocm's HSA runtime sets: an AQL dispatch packet's
+/// launch, which ROCr runs with partial workgroups whatever the kernel's uniform-workgroup attribute (CLR's check of
+/// it is CLR's, not the packet processor's).
+pub const DISPATCH_PACKET: u32 = 1 << 31;
+
 pub unsafe fn hipExtModuleLaunchKernel(
     f: hipFunction_t,
     globalWorkSizeX: u32,
@@ -152,23 +176,30 @@ pub unsafe fn hipExtModuleLaunchKernel(
     extra: *mut *mut c_void,
     startEvent: hipEvent_t,
     stopEvent: hipEvent_t,
-    _flags: u32,
+    flags: u32,
 ) -> hipError_t {
-    let groups = |global: u32, local: u32| if local == 0 { 0 } else { global.div_ceil(local) };
-    with_events(startEvent, stopEvent, hStream, || unsafe {
-        hipModuleLaunchKernel(
-            f,
-            groups(globalWorkSizeX, localWorkSizeX),
-            groups(globalWorkSizeY, localWorkSizeY),
-            groups(globalWorkSizeZ, localWorkSizeZ),
-            localWorkSizeX,
-            localWorkSizeY,
-            localWorkSizeZ,
-            sharedMemBytes as c_uint,
-            hStream,
-            kernelParams,
-            extra,
-        )
+    let l = tri!(module_kernel(f));
+    if !kernelParams.is_null() && !extra.is_null() {
+        return hipErrorInvalidValue;
+    }
+    let global = [globalWorkSizeX, globalWorkSizeY, globalWorkSizeZ];
+    let mut local = [localWorkSizeX, localWorkSizeY, localWorkSizeZ];
+    if global.contains(&0) || local.contains(&0) {
+        return hipErrorInvalidConfiguration;
+    }
+    for (l, g) in local.iter_mut().zip(global) {
+        *l = (*l).min(g);
+    }
+    if l.kernel.uniform_work_group_size
+        && flags & DISPATCH_PACKET == 0
+        && global.iter().zip(local).any(|(g, l)| g % l != 0)
+    {
+        return hipErrorInvalidValue;
+    }
+    let Ok(shared) = c_uint::try_from(sharedMemBytes) else { return hipErrorInvalidValue };
+    let block = dim(local[0], local[1], local[2]);
+    with_events(startEvent, stopEvent, hStream, || {
+        kernel::launch_global(&l, global, block, shared, hStream as _, Args::new(kernelParams, extra))
     })
 }
 
@@ -208,20 +239,34 @@ pub unsafe fn hipHccModuleLaunchKernel(
     }
 }
 
-/// What HIP reports of a kernel before (or without) running it.
-fn attributes(program: &Program, name: &str) -> Result<hipFuncAttributes, hipError_t> {
+/// What HIP reports of a kernel before (or without) running it, as CLR's `DeviceFunc::getAttributes`: the
+/// architecture's version, its VGPRs, its LDS and the most dynamic LDS it may take (the device's LDS less its own,
+/// unless `hipFuncSetAttribute` set it), `constSizeBytes` CLR's 0 - 1.
+fn attributes(program: &Arc<Program>, name: &str) -> Result<hipFuncAttributes, hipError_t> {
     let k = program.kernels.get(name).ok_or(hipErrorInvalidDeviceFunction)?;
+    let max_dynamic = (ctx::profile().lds_per_workgroup - k.group_segment_fixed_size) as c_int;
+    let set = MAX_DYNAMIC_LDS
+        .lock()
+        .unwrap()
+        .get(&(Arc::as_ptr(program) as usize, name.to_string(), ctx::current()))
+        .copied();
     Ok(hipFuncAttributes {
         binaryVersion: 95,
         ptxVersion: 95,
+        constSizeBytes: usize::MAX,
         maxThreadsPerBlock: kernel::max_threads(k) as c_int,
         sharedSizeBytes: k.group_segment_fixed_size as usize,
         localSizeBytes: k.private_segment_fixed_size as usize,
-        maxDynamicSharedSizeBytes: (ctx::profile().lds_per_workgroup - k.group_segment_fixed_size) as c_int,
-        numRegs: 32,
+        maxDynamicSharedSizeBytes: set.unwrap_or(max_dynamic),
+        numRegs: k.vgpr_count as c_int,
         ..Default::default()
     })
 }
+
+/// `hipFuncAttributeMaxDynamicSharedMemorySize` set by `hipFuncSetAttribute`, by program, kernel and device (CLR
+/// keeps it in the device kernel's work-group information).
+static MAX_DYNAMIC_LDS: Mutex<std::collections::BTreeMap<(usize, String, c_int), c_int>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 pub unsafe fn hipFuncGetAttributes(attr: Option<&mut hipFuncAttributes>, func: *const c_void) -> hipError_t {
     let Some(attr) = attr else { return hipErrorInvalidValue };
@@ -230,14 +275,38 @@ pub unsafe fn hipFuncGetAttributes(attr: Option<&mut hipFuncAttributes>, func: *
     hipSuccess
 }
 
-pub unsafe fn hipFuncSetAttribute(func: *const c_void, _attr: hipFuncAttribute, _value: c_int) -> hipError_t {
-    // Dynamic shared memory above 48 KiB is allowed at launch.
-    tri!(kernel::kernel_of(func));
+/// As CLR's: the most dynamic LDS (from 0 to the device's LDS less the kernel's own) is kept and reported; a
+/// carveout must be from -1 to 100 and changes nothing (as in CLR); other attributes are accepted.
+pub unsafe fn hipFuncSetAttribute(func: *const c_void, attr: hipFuncAttribute, value: c_int) -> hipError_t {
+    if func.is_null() {
+        return hipErrorInvalidDeviceFunction;
+    }
+    if attr > hipFuncAttributeMax {
+        return hipErrorInvalidValue;
+    }
+    let (program, name) = tri!(kernel::kernel_of(func));
+    let k = tri!(program.kernels.get(&name).ok_or(hipErrorInvalidDeviceFunction));
+    if attr == hipFuncAttributeMaxDynamicSharedMemorySize {
+        let available = (ctx::profile().lds_per_workgroup - k.group_segment_fixed_size) as c_int;
+        if !(0..=available).contains(&value) {
+            return hipErrorInvalidValue;
+        }
+        MAX_DYNAMIC_LDS.lock().unwrap().insert((Arc::as_ptr(&program) as usize, name, ctx::current()), value);
+    }
+    if attr == hipFuncAttributePreferredSharedMemoryCarveout && !(-1..=100).contains(&value) {
+        return hipErrorInvalidValue;
+    }
     hipSuccess
 }
 
-pub unsafe fn hipFuncSetCacheConfig(func: *const c_void, _config: hipFuncCache_t) -> hipError_t {
-    tri!(kernel::kernel_of(func));
+/// As CLR's: one of HIP's four cache configurations, which change nothing.
+pub unsafe fn hipFuncSetCacheConfig(func: *const c_void, config: hipFuncCache_t) -> hipError_t {
+    if func.is_null() {
+        return hipErrorInvalidDeviceFunction;
+    }
+    if config > hipFuncCachePreferEqual {
+        return hipErrorInvalidValue;
+    }
     hipSuccess
 }
 
@@ -280,6 +349,7 @@ pub unsafe fn hipMemcpyToSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     let dst = tri!(kernel::symbol_range(symbol, offset, sizeBytes));
     unsafe { crate::imp::hipMemcpy(dst, src, sizeBytes, kind) }
 }
@@ -291,8 +361,15 @@ pub unsafe fn hipMemcpyFromSymbol(
     offset: usize,
     kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     let src = tri!(kernel::symbol_range(symbol, offset, sizeBytes));
-    unsafe { crate::imp::hipMemcpy(dst, src, sizeBytes, kind) }
+    let r = unsafe { crate::imp::hipMemcpy(dst, src, sizeBytes, kind) };
+    // A function pointer read to the host while the thread names its callbacks (`callback::note_read`).
+    if r == hipSuccess && sizeBytes == 8 && kind == hipMemcpyDeviceToHost && !dst.is_null() {
+        // SAFETY: the copy just wrote 8 bytes there.
+        crate::callback::note_read(unsafe { dst.cast::<u64>().read_unaligned() });
+    }
+    r
 }
 
 pub unsafe fn hipMemcpyToSymbolAsync(
@@ -417,9 +494,21 @@ pub unsafe fn hipModuleOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
     active_blocks(module_kernel(f), numBlocks, blockSize, dynSharedMemPerBlk)
 }
 
+/// A grid of a multi-device cooperative launch (the rest of ockl's `mg_info`): the multi-grid barrier all its
+/// grids share, its rank, how many grids there are, and the work-items of the grids before it and of all.
+struct MultiGrid {
+    mgs: u64,
+    grid_id: u32,
+    num_grids: u32,
+    prev_sum: u64,
+    all_sum: u64,
+}
+
 /// A cooperative launch: CUDA guarantees every workgroup is resident at once, and grid-wide synchronization
-/// (`__ockl_grid_sync`) gets the buffer it counts arrivals in through `hidden_multigrid_sync_arg`: 48 zeroed
-/// bytes, the workgroup count at byte 40. The buffer lives on the stream for the one launch.
+/// (`__ockl_grid_sync`, `__ockl_multi_grid_sync`) reads ockl's `mg_info` through `hidden_multigrid_sync_arg`, as
+/// CLR fills it: the multi-grid barrier and the grid's place among the grids (zero for a single grid), the
+/// grid's barrier zeroed and its workgroup count. It is written on the stream into the next of the device's
+/// sync slots (CLR takes it from its kernel argument ring), so a launch allocates nothing.
 fn launch_cooperative(
     l: &Arc<kernel::Loaded>,
     grid: dim3,
@@ -427,25 +516,79 @@ fn launch_cooperative(
     shared: u32,
     stream: hipStream_t,
     args: Args,
+    multi: Option<&MultiGrid>,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     let s: zlocm_cuda::CUstream = stream.cast();
     let mut sync = 0;
     if kernel::wants_grid_sync(l) {
         let groups = grid.x.saturating_mul(grid.y).saturating_mul(grid.z);
-        cu!((d.cuMemAllocAsync)(&mut sync, 48, s));
+        sync = tri!(sync_slot(d));
+        let m = multi.unwrap_or(&MultiGrid { mgs: 0, grid_id: 0, num_grids: 0, prev_sum: 0, all_sum: 0 });
+        let words = [
+            (0, m.mgs as u32),
+            (4, (m.mgs >> 32) as u32),
+            (8, m.grid_id),
+            (12, m.num_grids),
+            (16, m.prev_sum as u32),
+            (20, (m.prev_sum >> 32) as u32),
+            (24, m.all_sum as u32),
+            (28, (m.all_sum >> 32) as u32),
+            (40, groups),
+        ];
         // Fills, not a copy from the host: those wait for the stream's work before returning.
-        cu!((d.cuMemsetD8Async)(sync, 0, 48, s));
-        cu!((d.cuMemsetD32Async)(sync + 40, groups, 1, s));
+        cu!((d.cuMemsetD8Async)(sync, 0, SYNC_SLOT as usize, s));
+        for (at, v) in words.into_iter().filter(|&(_, v)| v != 0) {
+            cu!((d.cuMemsetD32Async)(sync + at, v, 1, s));
+        }
     }
-    let r = match kernel::prepare(l, grid, block, shared, args, sync) {
+    match kernel::prepare(l, grid, block, shared, args, sync) {
         Ok(mut p) => p.launch(s, true),
         Err(e) => e,
-    };
-    if sync != 0 {
-        unsafe { (d.cuMemFreeAsync)(sync, s) };
     }
-    r
+}
+
+/// Bytes of a sync slot (ockl's `mg_info`, 48 bytes, aligned to 64) and the slots of a device.
+const SYNC_SLOT: u64 = 64;
+const SYNC_SLOTS: u64 = 1024;
+
+/// The current device's next sync slot. The slots are made at its first cooperative launch and taken in turn;
+/// a slot comes round again only after 1023 other cooperative launches, which cannot all still be running.
+fn sync_slot(d: &'static zlocm_cuda::Driver) -> Result<u64, hipError_t> {
+    static SLOTS: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
+    let device = ctx::current();
+    let mut all = SLOTS.lock().unwrap();
+    if !all.iter().any(|(dev, _, _)| *dev == device) {
+        let _relaxed = ctx::RelaxedCapture::new(d);
+        let mut at = 0;
+        ctx::check(unsafe { (d.cuMemAlloc_v2)(&mut at, (SYNC_SLOT * SYNC_SLOTS) as usize) })?;
+        all.push((device, at, 0));
+    }
+    let slot = all.iter_mut().find(|(dev, _, _)| *dev == device).unwrap();
+    let at = slot.1 + SYNC_SLOT * (slot.2 % SYNC_SLOTS);
+    slot.2 += 1;
+    Ok(at)
+}
+
+/// The multi-grid barrier (ockl's `mg_sync`) of launches whose first grid is on `device`, as CLR keeps one per
+/// first device: in pinned host memory every device reaches, zeroed once (its count returns to zero after each
+/// barrier).
+fn multi_grid_barrier(device: c_int) -> Result<u64, hipError_t> {
+    static BARRIERS: Mutex<u64> = Mutex::new(0);
+    let d = ctx::bind()?;
+    let mut base = BARRIERS.lock().unwrap();
+    if *base == 0 {
+        let n = ctx::device_count().max(1) as usize;
+        let mut host = std::ptr::null_mut();
+        // Portable and mapped: at the same address on every device.
+        ctx::check(unsafe { (d.cuMemHostAlloc)(&mut host, 64 * n, 0x1 | 0x2) })?;
+        // SAFETY: fresh host memory of that size.
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, 64 * n) };
+        let mut dev = 0;
+        ctx::check(unsafe { (d.cuMemHostGetDevicePointer_v2)(&mut dev, host, 0) })?;
+        *base = dev;
+    }
+    Ok(*base + 64 * device as u64)
 }
 
 pub unsafe fn hipLaunchCooperativeKernel(
@@ -457,7 +600,7 @@ pub unsafe fn hipLaunchCooperativeKernel(
     stream: hipStream_t,
 ) -> hipError_t {
     let l = tri!(kernel::loaded(f));
-    launch_cooperative(&l, gridDim, blockDimX, sharedMemBytes, stream, Args::Pointers(kernelParams))
+    launch_cooperative(&l, gridDim, blockDimX, sharedMemBytes, stream, Args::Pointers(kernelParams), None)
 }
 
 pub unsafe fn hipLaunchCooperativeKernel_spt(
@@ -487,24 +630,137 @@ pub unsafe fn hipModuleLaunchCooperativeKernel(
 ) -> hipError_t {
     let l = tri!(module_kernel(f));
     let (grid, block) = (dim(gridDimX, gridDimY, gridDimZ), dim(blockDimX, blockDimY, blockDimZ));
-    launch_cooperative(&l, grid, block, sharedMemBytes, stream, Args::Pointers(kernelParams))
+    launch_cooperative(&l, grid, block, sharedMemBytes, stream, Args::Pointers(kernelParams), None)
 }
 
-/// Cooperative launches on several devices, each its own cooperative grid on its stream's device: grid-wide
-/// synchronization holds within each device's grid; there is no multi-grid synchronization across devices.
+/// One grid of a multi-device launch.
+struct DeviceLaunch {
+    function: Result<Arc<Loaded>, hipError_t>,
+    grid: dim3,
+    block: dim3,
+    shared: c_uint,
+    stream: hipStream_t,
+    args: *mut *mut c_void,
+}
+
+/// The device of `stream`.
+fn stream_device(stream: hipStream_t) -> Result<c_int, hipError_t> {
+    let mut device = ctx::current();
+    // SAFETY: a stream of the caller's.
+    match unsafe { super::hipStreamGetDevice(stream, Some(&mut device)) } {
+        hipSuccess => Ok(device),
+        e => Err(e),
+    }
+}
+
+/// Waits for the work on each of `streams` (CLR's `hip::Stream::finish`).
+fn finish(streams: &[(hipStream_t, c_int)]) -> Result<(), hipError_t> {
+    for &(s, device) in streams {
+        ctx::set_current(device)?;
+        let d = ctx::bind()?;
+        ctx::check(unsafe { (d.cuStreamSynchronize)(s.cast()) })?;
+    }
+    Ok(())
+}
+
+/// Launches one grid on each device, as CLR's `ihipModuleLaunchCooperativeKernelMultiDevice`: grid `k` on device
+/// `k` (its stream's), all with the same grid, workgroup and LDS sizes; unless `flags` has
+/// `hipCooperativeLaunchMultiDeviceNoPreSync`, after the work on all the streams has ended, and unless it has
+/// `hipCooperativeLaunchMultiDeviceNoPostSync`, returning once the launches have ended. Cooperative launches share
+/// a multi-grid barrier; with `cooperative` false they are independent (`hipExtLaunchMultiKernelMultiDevice`).
+fn launch_multi(list: &[DeviceLaunch], flags: c_uint, cooperative: bool) -> hipError_t {
+    let n = list.len();
+    if n == 0 || n > ctx::device_count() as usize {
+        return hipErrorInvalidValue;
+    }
+    if flags > hipCooperativeLaunchMultiDeviceNoPostSync + hipCooperativeLaunchMultiDeviceNoPreSync {
+        return hipErrorInvalidValue;
+    }
+    let items = |p: &DeviceLaunch| {
+        let b = p.block.x as u64 * p.block.y as u64 * p.block.z as u64;
+        (p.grid.x as u64 * p.grid.y as u64 * p.grid.z as u64 * b, b)
+    };
+    let mut streams = Vec::with_capacity(n);
+    for p in list {
+        if items(p).1 == 0 {
+            return hipErrorInvalidConfiguration;
+        }
+        if p.stream.is_null() {
+            return hipErrorInvalidResourceHandle;
+        }
+        let device = tri!(stream_device(p.stream));
+        if streams.iter().any(|&(_, d)| d == device) {
+            return hipErrorInvalidDevice;
+        }
+        streams.push((p.stream, device));
+    }
+    let all_sum: u64 = list.iter().map(|p| items(p).0).sum();
+    let saved = ctx::current();
+    let run = || -> Result<(), hipError_t> {
+        if flags & hipCooperativeLaunchMultiDeviceNoPreSync == 0 {
+            finish(&streams)?;
+        }
+        for w in list.windows(2) {
+            let same = |a: dim3, b: dim3| (a.x, a.y, a.z) == (b.x, b.y, b.z);
+            if !same(w[0].grid, w[1].grid) || !same(w[0].block, w[1].block) || w[0].shared != w[1].shared {
+                return Err(hipErrorInvalidValue);
+            }
+        }
+        let mgs = if cooperative { multi_grid_barrier(streams[0].1)? } else { 0 };
+        let mut prev_sum = 0;
+        for (k, p) in list.iter().enumerate() {
+            // CLR launches grid k on device k.
+            if streams[k].1 != k as c_int {
+                return Err(hipErrorInvalidResourceHandle);
+            }
+            ctx::set_current(streams[k].1)?;
+            let l = p.function.clone()?;
+            let args = Args::Pointers(p.args);
+            let r = if cooperative {
+                let m = MultiGrid { mgs, grid_id: k as u32, num_grids: n as u32, prev_sum, all_sum };
+                launch_cooperative(&l, p.grid, p.block, p.shared, p.stream, args, Some(&m))
+            } else {
+                kernel::launch(&l, p.grid, p.block, p.shared, p.stream.cast(), args)
+            };
+            if r != hipSuccess {
+                return Err(r);
+            }
+            prev_sum += items(p).0;
+        }
+        if flags & hipCooperativeLaunchMultiDeviceNoPostSync == 0 {
+            finish(&streams)?;
+        }
+        Ok(())
+    };
+    let r = run();
+    let _ = ctx::set_current(saved);
+    r.err().unwrap_or(hipSuccess)
+}
+
 pub unsafe fn hipModuleLaunchCooperativeKernelMultiDevice(
     launchParamsList: *mut hipFunctionLaunchParams,
     numDevices: c_uint,
     flags: c_uint,
 ) -> hipError_t {
     let list = tri!(unsafe { launch_list(launchParamsList, numDevices as usize) });
-    let streams: Vec<_> = list.iter().map(|p| p.hStream).collect();
-    launch_on_devices(&streams, flags, |k| {
-        let p = &list[k];
-        let l = tri!(module_kernel(p.function));
-        let (grid, block) = (dim(p.gridDimX, p.gridDimY, p.gridDimZ), dim(p.blockDimX, p.blockDimY, p.blockDimZ));
-        launch_cooperative(&l, grid, block, p.sharedMemBytes, p.hStream, Args::Pointers(p.kernelParams))
-    })
+    let launches: Vec<_> = list
+        .iter()
+        .map(|p| DeviceLaunch {
+            function: stream_device(p.hStream).and_then(|device| {
+                let saved = ctx::current();
+                ctx::set_current(device)?;
+                let l = module_kernel(p.function);
+                ctx::set_current(saved)?;
+                l
+            }),
+            grid: dim(p.gridDimX, p.gridDimY, p.gridDimZ),
+            block: dim(p.blockDimX, p.blockDimY, p.blockDimZ),
+            shared: p.sharedMemBytes,
+            stream: p.hStream,
+            args: p.kernelParams,
+        })
+        .collect();
+    launch_multi(&launches, flags, true)
 }
 
 /// The `n` launch parameters at `list`.
@@ -516,102 +772,51 @@ unsafe fn launch_list<'a, T>(list: *mut T, n: usize) -> Result<&'a [T], hipError
     Ok(unsafe { std::slice::from_raw_parts(list, n) })
 }
 
-/// Runs `launch(k)` for each of `streams` with the stream's device current, the current device restored after.
-/// Unless `flags` has `hipCooperativeLaunchMultiDeviceNoPreSync`, each launch waits for the work submitted before
-/// it to all the streams; unless it has `hipCooperativeLaunchMultiDeviceNoPostSync`, work submitted after it to
-/// any of the streams waits for all the launches.
-fn launch_on_devices(
-    streams: &[hipStream_t],
-    flags: c_uint,
-    mut launch: impl FnMut(usize) -> hipError_t,
-) -> hipError_t {
-    let saved = ctx::current();
-    let devices: Vec<c_int> = streams
-        .iter()
-        .map(|&s| {
-            let mut device = saved;
-            // SAFETY: a stream of the caller's.
-            match unsafe { super::hipStreamGetDevice(s, Some(&mut device)) } {
-                hipSuccess => device,
-                _ => saved,
-            }
-        })
-        .collect();
-    let mut run = || -> Result<(), hipError_t> {
-        if flags & hipCooperativeLaunchMultiDeviceNoPreSync == 0 {
-            join(streams, &devices)?;
-        }
-        for (k, &device) in devices.iter().enumerate() {
-            ctx::set_current(device)?;
-            match launch(k) {
-                hipSuccess => {}
-                e => return Err(e),
-            }
-        }
-        if flags & hipCooperativeLaunchMultiDeviceNoPostSync == 0 {
-            join(streams, &devices)?;
-        }
-        Ok(())
-    };
-    let r = run();
-    let _ = ctx::set_current(saved);
-    r.err().unwrap_or(hipSuccess)
-}
-
-/// Makes each of `streams` (each on its device of `devices`) wait for the work submitted so far to all of them.
-fn join(streams: &[hipStream_t], devices: &[c_int]) -> Result<(), hipError_t> {
-    /// `CU_EVENT_DISABLE_TIMING`.
-    const DISABLE_TIMING: c_uint = 2;
-    let mut events = Vec::with_capacity(streams.len());
-    let mut record = || -> Result<(), hipError_t> {
-        for (&s, &device) in streams.iter().zip(devices) {
-            ctx::set_current(device)?;
-            let d = ctx::bind()?;
-            let mut e = std::ptr::null_mut();
-            // SAFETY: a new event, recorded on a stream of its device.
-            ctx::check(unsafe { (d.cuEventCreate)(&mut e, DISABLE_TIMING) })?;
-            events.push((device, e));
-            ctx::check(unsafe { (d.cuEventRecord)(e, s.cast()) })?;
-        }
-        for (&s, &device) in streams.iter().zip(devices) {
-            ctx::set_current(device)?;
-            let d = ctx::bind()?;
-            for &(_, e) in &events {
-                // SAFETY: recorded events; CUDA lets a stream wait for another device's.
-                ctx::check(unsafe { (d.cuStreamWaitEvent)(s.cast(), e, 0) })?;
-            }
-        }
-        Ok(())
-    };
-    let r = record();
-    for (device, e) in events {
-        if let (Ok(()), Ok(d)) = (ctx::set_current(device), ctx::bind()) {
-            // SAFETY: an event made above; CUDA keeps it until the waits on it are done.
-            unsafe { (d.cuEventDestroy_v2)(e) };
-        }
-    }
-    r
-}
-
-/// Launches on several devices, each on its stream's device; with `cooperative`, as cooperative launches.
+/// Launches of a host function on several devices, as CLR's `ihipLaunchCooperativeKernelMultiDevice`: each on its
+/// stream (not the null or legacy stream, not one capturing), all the same function.
 unsafe fn launch_each(list: *mut hipLaunchParams, n: c_int, flags: c_uint, cooperative: bool) -> hipError_t {
-    if n < 0 {
-        return hipErrorInvalidValue;
+    let list = tri!(unsafe { launch_list(list, n.max(0) as usize) });
+    if n > ctx::device_count() {
+        return hipErrorInvalidDevice;
     }
-    let list = tri!(unsafe { launch_list(list, n as usize) });
-    let streams: Vec<_> = list.iter().map(|p| p.stream).collect();
-    launch_on_devices(&streams, flags, |k| {
-        let p = &list[k];
-        let l = tri!(kernel::loaded(p.func));
-        let (shared, args) = (p.sharedMem as c_uint, Args::Pointers(p.args));
-        match cooperative {
-            true => launch_cooperative(&l, p.gridDim, p.blockDim, shared, p.stream, args),
-            false => kernel::launch(&l, p.gridDim, p.blockDim, shared, p.stream.cast(), args),
+    let mut launches = Vec::with_capacity(list.len());
+    for (k, p) in list.iter().enumerate() {
+        if p.stream.is_null() || p.stream as usize == 1 {
+            return hipErrorInvalidResourceHandle;
         }
-    })
+        let mut status = hipStreamCaptureStatusNone;
+        // SAFETY: a stream of the caller's.
+        tri!(match unsafe { super::hipStreamIsCapturing(p.stream, &mut status) } {
+            hipSuccess => Ok(()),
+            _ => Err(hipErrorInvalidValue),
+        });
+        if status == hipStreamCaptureStatusActive {
+            return hipErrorStreamCaptureUnsupported;
+        }
+        if status == hipStreamCaptureStatusInvalidated {
+            return hipErrorStreamCaptureInvalidated;
+        }
+        let device = tri!(stream_device(p.stream));
+        let saved = ctx::current();
+        tri!(ctx::set_current(device));
+        let l = kernel::loaded(p.func).map_err(|_| hipErrorInvalidDeviceFunction);
+        tri!(ctx::set_current(saved));
+        let l = tri!(l);
+        if k > 0 && p.func != list[k - 1].func {
+            return hipErrorInvalidValue;
+        }
+        launches.push(DeviceLaunch {
+            function: Ok(l),
+            grid: p.gridDim,
+            block: p.blockDim,
+            shared: p.sharedMem as c_uint,
+            stream: p.stream,
+            args: p.args,
+        });
+    }
+    launch_multi(&launches, flags, cooperative)
 }
 
-/// As `hipModuleLaunchCooperativeKernelMultiDevice`: one cooperative grid per device.
 pub unsafe fn hipLaunchCooperativeKernelMultiDevice(
     launchParamsList: *mut hipLaunchParams,
     numDevices: c_int,
@@ -620,14 +825,14 @@ pub unsafe fn hipLaunchCooperativeKernelMultiDevice(
     unsafe { launch_each(launchParamsList, numDevices, flags, true) }
 }
 
-/// Independent launches, each on its stream's device; `flags` is reserved.
+/// As `hipLaunchCooperativeKernelMultiDevice` with independent launches (CLR runs both through
+/// `ihipLaunchCooperativeKernelMultiDevice`, the same checks and synchronization).
 pub unsafe fn hipExtLaunchMultiKernelMultiDevice(
     launchParamsList: *mut hipLaunchParams,
     numDevices: c_int,
-    _flags: c_uint,
+    flags: c_uint,
 ) -> hipError_t {
-    let independent = hipCooperativeLaunchMultiDeviceNoPreSync | hipCooperativeLaunchMultiDeviceNoPostSync;
-    unsafe { launch_each(launchParamsList, numDevices, independent, false) }
+    unsafe { launch_each(launchParamsList, numDevices, flags, false) }
 }
 
 pub unsafe fn hipLaunchKernel_spt(
@@ -641,14 +846,27 @@ pub unsafe fn hipLaunchKernel_spt(
     unsafe { hipLaunchKernel(function_address, numBlocks, dimBlocks, args, sharedMemBytes, per_thread(stream).cast()) }
 }
 
-/// Whether launch attributes ask for a cooperative launch; the others (priority, access policy, sync domains)
-/// are hints a translated kernel runs correctly without.
-fn cooperative(attrs: *const hipLaunchAttribute, n: c_uint) -> bool {
-    (0..n as usize).any(|k| {
-        let a = unsafe { &*attrs.add(k) };
-        // SAFETY: the value of a cooperative attribute is its int.
-        a.id == hipLaunchAttributeCooperative && unsafe { *(&raw const a.__bindgen_anon_1).cast::<c_int>() } != 0
-    })
+/// How CLR's `hipLaunchKernelExC` and `hipDrvLaunchKernelEx` take launch attributes: without any, a plain launch;
+/// the first cooperative one that is set makes a cooperative launch; any other list (only unset cooperative
+/// attributes, or other attributes, which CLR logs as not supported) is `hipErrorInvalidConfiguration`.
+fn attribute_launch(attrs: *const hipLaunchAttribute, n: c_uint) -> Result<bool, hipError_t> {
+    if n == 0 {
+        return Ok(false);
+    }
+    if attrs.is_null() {
+        return Err(hipErrorInvalidValue);
+    }
+    // SAFETY: the caller's config holds `n` attributes.
+    let attrs = unsafe { std::slice::from_raw_parts(attrs, n as usize) };
+    // SAFETY: the value of a cooperative attribute is its int.
+    let set = |a: &hipLaunchAttribute| unsafe { *(&raw const a.__bindgen_anon_1).cast::<c_int>() } != 0;
+    if attrs.iter().any(|a| a.id == hipLaunchAttributeCooperative && set(a)) {
+        return Ok(true);
+    }
+    for a in attrs.iter().filter(|a| a.id != hipLaunchAttributeCooperative) {
+        crate::entry::warn_once(&format!("launch attribute {} not supported (as in AMD's runtime)", a.id));
+    }
+    Err(hipErrorInvalidConfiguration)
 }
 
 pub unsafe fn hipLaunchKernelExC(
@@ -656,28 +874,37 @@ pub unsafe fn hipLaunchKernelExC(
     fPtr: *const c_void,
     args: *mut *mut c_void,
 ) -> hipError_t {
-    let Some(c) = config else { return hipErrorInvalidValue };
+    if fPtr.is_null() {
+        return hipErrorInvalidDeviceFunction;
+    }
+    let Some(c) = config else { return hipErrorInvalidConfiguration };
+    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs));
     let l = tri!(kernel::loaded(fPtr));
     let shared = c.dynamicSmemBytes as u32;
-    if !c.attrs.is_null() && cooperative(c.attrs, c.numAttrs) {
-        launch_cooperative(&l, c.gridDim, c.blockDim, shared, c.stream, Args::Pointers(args))
+    if cooperative {
+        launch_cooperative(&l, c.gridDim, c.blockDim, shared, c.stream, Args::Pointers(args), None)
     } else {
         kernel::launch(&l, c.gridDim, c.blockDim, shared, c.stream as _, Args::Pointers(args))
     }
 }
 
+/// As CLR's: the kernel's parameters come from `params` only (`extra` is not read).
 pub unsafe fn hipDrvLaunchKernelEx(
     config: Option<&HIP_LAUNCH_CONFIG>,
     f: hipFunction_t,
     params: *mut *mut c_void,
-    extra: *mut *mut c_void,
+    _extra: *mut *mut c_void,
 ) -> hipError_t {
+    if f.is_null() {
+        return hipErrorInvalidResourceHandle;
+    }
     let Some(c) = config else { return hipErrorInvalidValue };
-    let l = tri!(module_kernel(f));
     let (grid, block) = (dim(c.gridDimX, c.gridDimY, c.gridDimZ), dim(c.blockDimX, c.blockDimY, c.blockDimZ));
-    let args = Args::new(params, extra);
-    if !c.attrs.is_null() && cooperative(c.attrs, c.numAttrs) {
-        launch_cooperative(&l, grid, block, c.sharedMemBytes, c.hStream, args)
+    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs));
+    let l = tri!(module_kernel(f));
+    let args = Args::Pointers(params);
+    if cooperative {
+        launch_cooperative(&l, grid, block, c.sharedMemBytes, c.hStream, args, None)
     } else {
         kernel::launch(&l, grid, block, c.sharedMemBytes, c.hStream as _, args)
     }
@@ -769,8 +996,14 @@ pub unsafe fn hipOccupancyAvailableDynamicSMemPerBlock(
     hipSuccess
 }
 
-pub unsafe fn hipFuncSetSharedMemConfig(func: *const c_void, _config: hipSharedMemConfig) -> hipError_t {
-    tri!(kernel::kernel_of(func));
+/// As CLR's: one of HIP's three bank sizes, which change nothing.
+pub unsafe fn hipFuncSetSharedMemConfig(func: *const c_void, config: hipSharedMemConfig) -> hipError_t {
+    if func.is_null() {
+        return hipErrorInvalidDeviceFunction;
+    }
+    if config > hipSharedMemBankSizeEightByte {
+        return hipErrorInvalidValue;
+    }
     hipSuccess
 }
 
@@ -824,8 +1057,8 @@ pub unsafe fn hipLaunchByPtr(func: *const c_void) -> hipError_t {
 fn proc_address(symbol: *const c_char, old: bool, flags: u64) -> Option<*mut c_void> {
     let name = kernel::c_name(symbol).ok()?;
     // zlocm's own libraries' entry into HIP, which is no export.
-    if name == crate::callback::NAME {
-        return Some(crate::callback::launch_with_function as *mut c_void);
+    if name == crate::callback::CALLING {
+        return Some(crate::callback::calling as *mut c_void);
     }
     let versioned = format!("{name}{}", if old { "R0000" } else { "R0600" });
     let per_thread = flags & hipEnablePerThreadDefaultStream as u64 != 0;
@@ -909,39 +1142,58 @@ pub unsafe fn hipGetDriverEntryPoint_spt(
 
 /// Libraries are modules and their kernels functions: a `hipLibrary_t` is a module handle, a `hipKernel_t` a
 /// function handle.
+/// A library is a module. As AMD's runtime (hip_library.cpp), JIT options are refused (library options are
+/// ignored). AMD's builds the library at its first kernel lookup; zlocm loads it here, so an image that does not
+/// load fails here rather than there.
 pub unsafe fn hipLibraryLoadData(
     library: *mut hipLibrary_t,
     code: *const c_void,
     _jitOptions: *mut hipJitOption,
     _jitOptionsValues: *mut *mut c_void,
-    _numJitOptions: c_uint,
+    numJitOptions: c_uint,
     _libraryOptions: *mut hipLibraryOption,
     _libraryOptionValues: *mut *mut c_void,
     _numLibraryOptions: c_uint,
 ) -> hipError_t {
+    if library.is_null() || code.is_null() || numJitOptions > 0 {
+        return hipErrorInvalidValue;
+    }
     // SAFETY: a library is a module.
     unsafe { hipModuleLoadData(library.cast::<hipModule_t>().as_mut(), code) }
 }
 
+/// As `hipLibraryLoadData`; a file that does not exist is `hipErrorInvalidValue`, as in AMD's runtime.
 pub unsafe fn hipLibraryLoadFromFile(
     library: *mut hipLibrary_t,
     fileName: *const c_char,
     _jitOptions: *mut hipJitOption,
     _jitOptionsValues: *mut *mut c_void,
-    _numJitOptions: c_uint,
+    numJitOptions: c_uint,
     _libraryOptions: *mut hipLibraryOption,
     _libraryOptionValues: *mut *mut c_void,
     _numLibraryOptions: c_uint,
 ) -> hipError_t {
+    let exists = kernel::c_name(fileName).is_ok_and(|p| std::path::Path::new(&p).exists());
+    if library.is_null() || !exists || numJitOptions > 0 {
+        return hipErrorInvalidValue;
+    }
     // SAFETY: a library is a module.
     unsafe { hipModuleLoad(library.cast::<hipModule_t>().as_mut(), fileName) }
 }
 
+/// As CLR's: a null library is `hipErrorInvalidResourceHandle`; no capture refuses it.
 pub unsafe fn hipLibraryUnload(library: hipLibrary_t) -> hipError_t {
-    unsafe { hipModuleUnload(library.cast()) }
+    if library.is_null() {
+        return hipErrorInvalidResourceHandle;
+    }
+    tri!(Program::unload(library.cast()));
+    hipSuccess
 }
 
 pub unsafe fn hipLibraryGetKernel(pKernel: *mut hipKernel_t, library: hipLibrary_t, name: *const c_char) -> hipError_t {
+    if pKernel.is_null() || library.is_null() || name.is_null() {
+        return hipErrorInvalidValue;
+    }
     unsafe { hipModuleGetFunction(pKernel.cast(), library.cast(), name) }
 }
 

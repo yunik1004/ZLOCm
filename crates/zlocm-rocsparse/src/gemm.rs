@@ -26,9 +26,6 @@ zlocm_hip_macros::rocsparse_entry_points!(
     bsrgemm => [rocsparse_sbsrgemm, rocsparse_dbsrgemm, rocsparse_cbsrgemm, rocsparse_zbsrgemm],
 );
 
-/// The buffer size the product functions ask for (they allocate their workspaces themselves).
-const BUFFER: usize = 256;
-
 /// What `*_buffer_size` decided for a product, kept in its info (rocSPARSE's `csrgemm_info`): whether it multiplies
 /// (alpha given, and A and B not empty) and adds (beta given, and D not empty).
 #[derive(Clone, Copy, Debug)]
@@ -142,9 +139,7 @@ unsafe fn geam_nnz_common(
     a.general()?;
     b.general()?;
     let t = Terms { a: Src::NONE, b: Src::NONE, d1: a.src()?, d2: b.src()? };
-    let counts = product::row_counts(h, Ix::II, m as i64, &t)?;
-    let nnz = product::write_offsets(h, Ix::II, &counts, cp.cast(), dc.base)?;
-    put_count(h, nnz_c, nnz)
+    product::sum_offsets(h, m as i64, &t, cp, dc.base, nnz_c)
 }
 
 /// The numeric stage of a sum, C's columns included.
@@ -181,7 +176,7 @@ unsafe fn geam_common<T: Scalar>(
     a.general()?;
     b.general()?;
     let t = Terms { a: Src::NONE, b: Src::NONE, d1: a.src()?, d2: b.src()? };
-    product::write_cols(h, Ix::II, mb as i64, &t, cp.cast(), ci.cast(), dc.base)?;
+    product::write_cols(h, Ix::II, mb as i64, &t, std::ptr::null_mut(), cp.cast(), ci.cast(), dc.base)?;
     let scal = [product::none(), h.scal(alpha)?, h.scal(beta)?];
     product::write_values(h, Ix::II, mb as i64, bd as i64, dircol, &t, scal, cp.cast(), ci.cast(), dc.base, val_c)
 }
@@ -388,8 +383,10 @@ unsafe fn gemm_buffer_common(
     }
     gemm_checks(f, m, k, &a, &b, &d, false)?;
     untransposed(trans_a, trans_b)?;
+    gemm_terms(f, &a, &b, &d)?;
+    let bytes = product::buffer_bytes(m as i64, if f.mul { a.nnz as i64 } else { 0 });
     // SAFETY: checked above.
-    unsafe { buffer_size.write(BUFFER) };
+    unsafe { buffer_size.write(bytes) };
     Ok(())
 }
 
@@ -436,8 +433,7 @@ unsafe fn gemm_nnz_common(
         return put_count(h, nnz_c, 0);
     }
     let t = gemm_terms(f, &a, &b, &d)?;
-    let counts = product::row_counts(h, Ix::II, m as i64, &t)?;
-    let nnz = product::write_offsets(h, Ix::II, &counts, cp.cast(), dc.base)?;
+    let nnz = product::write_offsets(h, Ix::II, m as i64, &t, temp, cp.cast(), dc.base)?;
     put_count(h, nnz_c, nnz)
 }
 
@@ -493,7 +489,7 @@ unsafe fn gemm_fill<T: Scalar>(
     ptr!(cp, ci);
     let t = gemm_terms(f, &a, &b, &d)?;
     if cols {
-        product::write_cols(h, Ix::II, m as i64, &t, cp.cast(), ci.cast(), dc.base)?;
+        product::write_cols(h, Ix::II, m as i64, &t, temp, cp.cast(), ci.cast(), dc.base)?;
     }
     if val_c.is_null() {
         return Ok(());

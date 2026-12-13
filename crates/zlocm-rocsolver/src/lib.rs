@@ -8,6 +8,7 @@
 mod arg;
 mod entry;
 pub mod imp;
+mod log;
 #[macro_use]
 mod nv;
 mod rocblas;
@@ -15,6 +16,9 @@ mod rocblas;
 mod run;
 
 pub use arg::{Buf, Elem, Ints};
+/// The live cuSOLVER / cuBLAS handle sets of a thread (for the tests: an exited thread destroyed its sets).
+#[doc(hidden)]
+pub use nv::live_handles;
 use zlocm_rocsolver_sys::*;
 
 /// `rocblas_status`.

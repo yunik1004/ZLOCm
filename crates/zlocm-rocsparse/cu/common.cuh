@@ -117,5 +117,68 @@ __device__ __forceinline__ int64_t nthreads() { return (int64_t)gridDim.x * bloc
     INST_I1(name, i32, int32_t, PARAMS, ARGS)      \
     INST_I1(name, i64, int64_t, PARAMS, ARGS)
 
+// Kernels over (I, J): name_i32_i32, name_i64_i32, name_i64_i64, name_i32_i64.
+#define INST_IJ1(name, i, I, j, J, PARAMS, ARGS) \
+    extern "C" __global__ void name##_##i##_##j(PARAMS(I, J)) { name<I, J> ARGS; }
+#define INST_IJ(name, PARAMS, ARGS)                                    \
+    INST_IJ1(name, i32, int32_t, i32, int32_t, PARAMS, ARGS)           \
+    INST_IJ1(name, i64, int64_t, i32, int32_t, PARAMS, ARGS)           \
+    INST_IJ1(name, i64, int64_t, i64, int64_t, PARAMS, ARGS)           \
+    INST_IJ1(name, i32, int32_t, i64, int64_t, PARAMS, ARGS)
+// Kernels over (T, I, J): name_s_i32_i32 .. name_z_i32_i64.
+#define INST_TIJ1(name, t, T, PARAMS, ARGS)                                                               \
+    extern "C" __global__ void name##_##t##_i32_i32(PARAMS(T, int32_t, int32_t)) { name<T, int32_t, int32_t> ARGS; } \
+    extern "C" __global__ void name##_##t##_i64_i32(PARAMS(T, int64_t, int32_t)) { name<T, int64_t, int32_t> ARGS; } \
+    extern "C" __global__ void name##_##t##_i64_i64(PARAMS(T, int64_t, int64_t)) { name<T, int64_t, int64_t> ARGS; } \
+    extern "C" __global__ void name##_##t##_i32_i64(PARAMS(T, int32_t, int64_t)) { name<T, int32_t, int64_t> ARGS; }
+#define INST_TIJ(name, PARAMS, ARGS)          \
+    INST_TIJ1(name, s, float, PARAMS, ARGS)   \
+    INST_TIJ1(name, d, double, PARAMS, ARGS)  \
+    INST_TIJ1(name, c, cf, PARAMS, ARGS)      \
+    INST_TIJ1(name, z, cd, PARAMS, ARGS)
+
+// Atomic minimum and maximum of a position of either index type.
+__device__ __forceinline__ void atomic_min_idx(int32_t* p, int64_t v) { atomicMin(p, (int32_t)v); }
+__device__ __forceinline__ void atomic_min_idx(int64_t* p, int64_t v) { atomicMin((long long*)p, (long long)v); }
+__device__ __forceinline__ void atomic_max_idx(int32_t* p, int64_t v) { atomicMax(p, (int32_t)v); }
+__device__ __forceinline__ void atomic_max_idx(int64_t* p, int64_t v) { atomicMax((long long*)p, (long long)v); }
+
+// offs[0] = 0 and offs[i + 1] = counts[0] + .. + counts[i]: the offsets of n counts (offs holds n + 1), by one
+// block of 1024 threads, so that offsets need no trip through the host. Every file has it.
+extern "C" __global__ void scan_offsets_i64(int64_t n, const int64_t* counts, int64_t* offs) {
+    __shared__ int64_t s[1024];
+    __shared__ int64_t carry;
+    if (threadIdx.x == 0) {
+        carry = 0;
+        offs[0] = 0;
+    }
+    __syncthreads();
+    for (int64_t start = 0; start < n; start += 1024) {
+        int64_t i = start + threadIdx.x;
+        s[threadIdx.x] = i < n ? counts[i] : 0;
+        __syncthreads();
+        for (int off = 1; off < 1024; off *= 2) {
+            int64_t v = threadIdx.x >= off ? s[threadIdx.x - off] : 0;
+            __syncthreads();
+            s[threadIdx.x] += v;
+            __syncthreads();
+        }
+        if (i < n) offs[i + 1] = s[threadIdx.x] + carry;
+        __syncthreads();
+        if (threadIdx.x == 0) carry += s[1023];
+        __syncthreads();
+    }
+}
+
+// dst[i] = offs[i] + base for i < n, dst of 64-bit (wide) or 32-bit integers. Every file has it.
+extern "C" __global__ void store_offsets(int64_t n, const int64_t* offs, int64_t base, void* dst, int64_t wide) {
+    GRID_LOOP(i, n) {
+        if (wide)
+            ((int64_t*)dst)[i] = offs[i] + base;
+        else
+            ((int32_t*)dst)[i] = (int32_t)(offs[i] + base);
+    }
+}
+
 // A kernel every file has, which loading the module looks up (`kernels::ready`).
 extern "C" __global__ void zlocm_ready() {}

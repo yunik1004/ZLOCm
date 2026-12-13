@@ -1,0 +1,15 @@
+[package]
+name = "zlocm-comgr"
+description = "ROCm's code object manager loaded at run time, and the compile and link steps AMD's runtime takes with it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+zlocm-entry = { path = "../zlocm-entry" }
+libloading = "0.8"
+
+[lints]
+workspace = true

@@ -91,3 +91,60 @@ fn only_wanted_entries_are_kept_and_compressed_ones_are_streamed() {
     let (raw, _) = decompress(&c).unwrap();
     assert_eq!(parse_plain(&raw, &|_| true).unwrap().0.len(), 3);
 }
+
+/// The code object in each of clang-offload-bundler's compressed bundles (ROCm 7.2.4's, versions 2 and 3, zstd).
+#[test]
+fn bundler_compressed_versions_2_and_3() {
+    let co = include_bytes!("../../data/gfx950/basic.co");
+    for b in
+        [&include_bytes!("../../data/bundles/basic-v2.ccob")[..], include_bytes!("../../data/bundles/basic-v3.ccob")]
+    {
+        let (e, len) = parse(b, &|_| true).unwrap();
+        assert_eq!(len, b.len());
+        assert_eq!(e[1].triple, "hipv4-amdgcn-amd-amdhsa--gfx950");
+        assert_eq!(e[1].data, co);
+    }
+}
+
+/// A version 1 bundle (no length: its stream ends it) and zlib ones, as LLVM's offload bundler lays them out and
+/// AMD's runtime takes them through comgr.
+#[test]
+fn version_1_and_zlib_bundles() {
+    let raw = plain(&[("host-x86_64-unknown-linux-gnu-", b""), ("hipv4-amdgcn-amd-amdhsa--gfx950", b"code object")]);
+    let header = |version: u16, method: u16, sizes: &[u8]| {
+        let mut out = CCOB_MAGIC.to_vec();
+        out.extend(version.to_le_bytes());
+        out.extend(method.to_le_bytes());
+        out.extend(sizes);
+        out.extend(0u64.to_le_bytes());
+        out
+    };
+    let zstd = zstd::bulk::compress(&raw, 3).unwrap();
+    let zlib = {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        z.finish().unwrap()
+    };
+    let v1 = |method, data: &[u8]| {
+        let mut b = header(1, method, &(raw.len() as u32).to_le_bytes());
+        b.extend(data);
+        b
+    };
+    let v2 = |method, data: &[u8]| {
+        let mut sizes = ((24 + data.len()) as u32).to_le_bytes().to_vec();
+        sizes.extend((raw.len() as u32).to_le_bytes());
+        let mut b = header(2, method, &sizes);
+        b.extend(data);
+        b
+    };
+    for b in [v1(ZSTD, &zstd), v1(ZLIB, &zlib), v2(ZLIB, &zlib)] {
+        let mut padded = b.clone();
+        padded.extend([0u8; 64]);
+        let (e, len) = parse(&padded, &|_| true).unwrap();
+        assert_eq!(len, b.len());
+        assert_eq!(e[1].data, b"code object");
+        assert_eq!(decompress(&padded).unwrap(), (raw.clone(), b.len()));
+    }
+    assert!(parse(&header(2, 2, &[0; 8]), &|_| true).is_err());
+}

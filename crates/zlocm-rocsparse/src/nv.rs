@@ -127,18 +127,6 @@ impl Drop for DnVec {
     }
 }
 
-/// A cuSPARSE dense matrix descriptor, destroyed when dropped.
-pub struct DnMat(pub cusparseDnMatDescr_t);
-
-impl Drop for DnMat {
-    fn drop(&mut self) {
-        if let Ok(lib) = lib() {
-            // SAFETY: a descriptor this value made.
-            unsafe { (lib.cusparseDestroyDnMat)(self.0) };
-        }
-    }
-}
-
 /// A cuSPARSE sparse vector descriptor, destroyed when dropped.
 pub struct SpVec(pub cusparseSpVecDescr_t);
 

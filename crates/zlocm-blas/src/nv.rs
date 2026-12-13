@@ -51,18 +51,6 @@ pub mod op {
     pub const C: u32 = 2;
 }
 
-/// `cublasFillMode_t`, `cublasDiagType_t` and `cublasSideMode_t` values, and `CUBLAS_GEMM_DEFAULT` (-1).
-pub mod blas {
-    pub const FILL_LOWER: u32 = 0;
-    pub const FILL_UPPER: u32 = 1;
-    pub const FILL_FULL: u32 = 2;
-    pub const DIAG_NON_UNIT: u32 = 0;
-    pub const DIAG_UNIT: u32 = 1;
-    pub const SIDE_LEFT: u32 = 0;
-    pub const SIDE_RIGHT: u32 = 1;
-    pub const GEMM_DEFAULT: u32 = -1i32 as u32;
-}
-
 /// `cublasComputeType_t` values.
 pub mod compute {
     pub const C16F: u32 = 64;
@@ -155,6 +143,10 @@ lt! {
         *const c_void, *const c_void, MatrixLayout, *mut c_void, MatrixLayout, *const Algo, *mut c_void, usize,
         *mut c_void);
     cublasLtMatmulAlgoConfigGetAttribute(*const Algo, u32, *mut c_void, usize, *mut usize);
+    cublasLtMatmulAlgoConfigSetAttribute(*mut Algo, u32, *const c_void, usize);
+    cublasLtMatmulAlgoCapGetAttribute(*const Algo, u32, *mut c_void, usize, *mut usize);
+    cublasLtMatmulAlgoGetIds(Handle, u32, u32, u32, u32, u32, u32, c_int, *mut c_int, *mut c_int);
+    cublasLtMatmulAlgoInit(Handle, u32, u32, u32, u32, u32, u32, c_int, *mut Algo);
     cublasLtMatmulAlgoCheck(Handle, MatmulDesc, MatrixLayout, MatrixLayout, MatrixLayout, MatrixLayout, *const Algo,
         *mut HeuristicResult);
     cublasLtMatrixTransformDescCreate(*mut TransformDesc, u32);
@@ -165,7 +157,7 @@ lt! {
         *const c_void, MatrixLayout, *mut c_void, MatrixLayout, *mut c_void);
 }
 
-/// An NVIDIA library (`name` without `.so`): the path in the environment variable `var` (`tools/run.sh` mounts the
+/// An NVIDIA library (`name` without `.so`): the path in the environment variable `var` (zlocm-run mounts the
 /// host's library there), else CUDA 13's then 12's, each by name from the loader's path, then from the CUDA toolkit.
 /// libcublas finds its libcublasLt beside itself.
 pub fn open(var: &str, name: &str) -> Result<libloading::Library, String> {

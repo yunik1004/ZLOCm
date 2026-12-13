@@ -16,7 +16,7 @@
 //! the functions kernels in the files share (`Module::parts`: torch's dtype-casting ones), each compiled once by
 //! `ptxas -c` for sm_86 (ZLOCM_SM to choose) under the same memory budget as `check`, so that no process compiles
 //! them when it first runs such a kernel. The objects are keyed by ptxas's version, which is nvPTXCompiler's when
-//! both come from one CUDA toolkit (`tools/build-ptxcompiler.sh`). `ZLOCM_MAX_KIB` leaves out larger functions;
+//! both come from one CUDA toolkit (zlocm-so's `libnvptxcompiler.so`). `ZLOCM_MAX_KIB` leaves out larger functions;
 //! `ZLOCM_LIST_ONLY=DIR` only lists those left to compile, writing each's PTX to DIR.
 //!
 //! `zlocm extract OUT LIST`: every code object of a known architecture in the files listed in LIST, written once

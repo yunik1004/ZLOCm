@@ -135,6 +135,56 @@ impl Value {
     }
 }
 
+impl Value {
+    /// The bytes `nlohmann::json::to_msgpack` writes for this value as MIOpen builds its JSON: an object's members
+    /// in the order of their keys' bytes (its `std::map`), a float as float 32 when that holds it exactly and as
+    /// float 64 otherwise (`binary_writer::write_compact_float`), the rest as `write`.
+    pub fn write_json(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Float(v) => {
+                let f = *v as f32;
+                // Within float's finite range and exact: neither NaN nor an infinity.
+                if (f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(v) && f64::from(f) == *v {
+                    out.push(0xca);
+                    out.extend(f.to_be_bytes());
+                } else {
+                    out.push(0xcb);
+                    out.extend(v.to_be_bytes());
+                }
+            }
+            Self::Array(v) => {
+                Self::Array(Vec::new()).header(v.len(), out);
+                for x in v {
+                    x.write_json(out);
+                }
+            }
+            Self::Map(m) => {
+                let mut sorted: Vec<&(Value, Value)> = m.iter().collect();
+                sorted.sort_by(|a, b| match (&a.0, &b.0) {
+                    (Self::Str(x), Self::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+                    _ => std::cmp::Ordering::Equal,
+                });
+                Self::Map(Vec::new()).header(m.len(), out);
+                for (k, v) in sorted {
+                    k.write_json(out);
+                    v.write_json(out);
+                }
+            }
+            _ => self.write(out),
+        }
+    }
+
+    /// The header of an array or map of `n` elements (`self` names the kind).
+    fn header(&self, n: usize, out: &mut Vec<u8>) {
+        let (fix, tags) = if matches!(self, Self::Map(_)) { (0x80, [0xde, 0xdf]) } else { (0x90, [0xdc, 0xdd]) };
+        if n < 16 {
+            out.push(fix | n as u8);
+        } else {
+            write_len16(n, tags, out);
+        }
+    }
+}
+
 /// An integer in its shortest MessagePack form (`v` within i64 or u64).
 fn write_int(v: i128, out: &mut Vec<u8>) {
     if (0..128).contains(&v) {

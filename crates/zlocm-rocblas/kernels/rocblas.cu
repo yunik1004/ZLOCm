@@ -1,8 +1,7 @@
 // zlocm-rocblas's kernels: what rocBLAS computes and cuBLAS does not (or not for every type rocBLAS takes): the
-// mixed-precision level-1 `_ex` functions and their half / bfloat16 forms (haxpy, hdot, bfdot), geam_ex's min-plus
-// and plus-min products, the complex symmetric packed rank-1 update (cspr, zspr), int8 GEMMs of shapes cuBLAS
-// refuses, syrk_ex's mixed-precision rank-k update, triangle copies and identities (gemmt, trtri), and the
-// numerics checks of ROCBLAS_CHECK_NUMERICS. Scalars come as a device pointer, or (when it is null) by value in a 16-byte Scalar.
+// mixed-precision level-1 `_ex` functions but the reductions (those are blas.cu's) and haxpy, geam_ex's min-plus
+// and plus-min products, the complex symmetric packed rank-1 update (cspr, zspr), syrk_ex's mixed-precision rank-k
+// update, triangle copies and identities (gemmt, trtri), gemm_ex's batched copies of C to D, hgemm's scalars. Scalars come as a device pointer, or (when it is null) by value in a 16-byte Scalar.
 // Vectors with a negative increment start at their last element, as BLAS's.
 
 #include <cuda_bf16.h>
@@ -151,101 +150,52 @@ ROT(c, s, c)
 ROT(z, z, z)
 ROT(z, d, z)
 
-// ---- reductions: one block of 1024 threads ----
-template <typename T> __device__ inline T zero();
-template <> __device__ inline h zero<h>() { return __float2half(0.f); }
-template <> __device__ inline float zero<float>() { return 0.f; }
-template <> __device__ inline double zero<double>() { return 0.; }
-template <> __device__ inline c zero<c>() { return {0.f, 0.f}; }
-template <> __device__ inline z zero<z>() { return {0., 0.}; }
-
-template <typename Te> __device__ Te block_sum(Te v) {
-    __shared__ unsigned char raw[1024 * sizeof(Te)];
-    Te* buf = reinterpret_cast<Te*>(raw);
-    buf[threadIdx.x] = v;
-    __syncthreads();
-    for (unsigned w = blockDim.x / 2; w > 0; w /= 2) {
-        if (threadIdx.x < w) buf[threadIdx.x] = buf[threadIdx.x] + buf[threadIdx.x + w];
-        __syncthreads();
-    }
-    return buf[0];
-}
-
-// dot_ex / dotc_ex: result = sum x_i y_i (x conjugated with conj_x).
-template <typename Tx, typename Tr, typename Te>
-__device__ void dot(int64_t n, const Tx* x, int64_t incx, const Tx* y, int64_t incy, Tr* result, int conj_x) {
-    Te acc = zero<Te>();
-    int64_t x0 = start(n, incx), y0 = start(n, incy);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
-        Te xi = cvt<Te>(x[x0 + i * incx]);
-        if (conj_x) xi = conj(xi);
-        acc = acc + xi * cvt<Te>(y[y0 + i * incy]);
-    }
-    Te sum = block_sum(acc);
-    if (threadIdx.x == 0) *result = cvt<Tr>(sum);
-}
-#define DOT(Tx, Tr, Te)                                                                                             \
-    extern "C" __global__ void dot_##Tx##_##Tr##_##Te(int64_t n, const Tx* x, int64_t incx, const Tx* y,           \
-                                                      int64_t incy, Tr* result, int conj_x) {                       \
-        dot<Tx, Tr, Te>(n, x, incx, y, incy, result, conj_x);                                                       \
-    }
-DOT(h, h, h)
-DOT(b, b, s)
-DOT(h, h, s)
-DOT(s, s, s)
-DOT(d, d, d)
-DOT(c, c, c)
-DOT(z, z, z)
-DOT(s, d, d)
-
-// nrm2_ex: result = sqrt(sum |x_i|^2), squares summed in the execution type.
-template <typename Te> __device__ inline Te sq(h v) { return cvt<Te>(v) * cvt<Te>(v); }
-template <typename Te> __device__ inline Te sq(b v) { return cvt<Te>(v) * cvt<Te>(v); }
-template <typename Te> __device__ inline Te sq(float v) { return cvt<Te>(v) * cvt<Te>(v); }
-template <typename Te> __device__ inline Te sq(double v) { return cvt<Te>(v) * cvt<Te>(v); }
-template <typename Te> __device__ inline Te sq(c v) { return cvt<Te>(v.x) * cvt<Te>(v.x) + cvt<Te>(v.y) * cvt<Te>(v.y); }
-template <typename Te> __device__ inline Te sq(z v) { return cvt<Te>(v.x) * cvt<Te>(v.x) + cvt<Te>(v.y) * cvt<Te>(v.y); }
-
-template <typename Tx, typename Tr, typename Te>
-__device__ void nrm2(int64_t n, const Tx* x, int64_t incx, Tr* result) {
-    Te acc = zero<Te>();
-    if (incx > 0)
-        for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc = acc + sq<Te>(x[i * incx]);
-    Te sum = block_sum(acc);
-    if (threadIdx.x == 0) *result = cvt<Tr>(sqrt(sum));
-}
-#define NRM2(Tx, Tr, Te)                                                                                            \
-    extern "C" __global__ void nrm2_##Tx##_##Tr##_##Te(int64_t n, const Tx* x, int64_t incx, Tr* result) {         \
-        nrm2<Tx, Tr, Te>(n, x, incx, result);                                                                       \
-    }
-NRM2(h, h, s)
-NRM2(b, b, s)
-NRM2(s, s, s)
-NRM2(d, d, d)
-NRM2(c, s, s)
-NRM2(z, d, d)
-
 // ---- geam_ex: D = min-plus or plus-min product of op(A) (m x k) and op(B) (k x n), with beta C ----
+// As rocBLAS's geam_ex_source.hpp: the terms are alpha a and alpha b (0, A and B unread, when alpha is 0), beta C
+// is 0 when beta is 0 (C unread); min-plus is fmin(beta C, fmin over p of the sums), starting from the type's
+// largest value (half's infinity), plus-min beta C + the sum of the fmins: fmin ignores a NaN operand. With k = 0,
+// or a host alpha of 0 for plus-min, D = beta C; with a host alpha of 0 for min-plus, D = min(beta C, 0) (a NaN kept).
+__device__ inline float geam_min(float a, float b) { return fminf(a, b); }
+__device__ inline double geam_min(double a, double b) { return fmin(a, b); }
+__device__ inline h geam_min(h a, h b) { return __float2half(fminf(__half2float(a), __half2float(b))); }
+template <typename T> __device__ inline T geam_max();
+template <> __device__ inline float geam_max<float>() { return 3.402823466e+38f; }
+template <> __device__ inline double geam_max<double>() { return 1.7976931348623158e+308; }
+template <> __device__ inline h geam_max<h>() { return __ushort_as_half(0x7c00); }
+
 template <typename T>
 __device__ void geam_ex(int op, int ta, int tb, int64_t m, int64_t n, int64_t k, const T* alpha_d, Scalar alpha_h,
                         const T* A, int64_t lda, const T* B, int64_t ldb, const T* beta_d, Scalar beta_h, const T* C,
                         int64_t ldc, T* D, int64_t ldd) {
     T alpha = load_scalar(alpha_d, alpha_h), beta = load_scalar(beta_d, beta_h);
+    const T zero = cvt<T>(0.f);
+    const bool alpha_zero = !(alpha != zero), beta_zero = !(beta != zero), host_alpha = alpha_d == nullptr;
     GRID_LOOP(idx, m * n) {
         int64_t i = idx % m, j = idx / m;
-        T acc = beta * C[i + j * ldc];
-        for (int64_t p = 0; p < k; p++) {
-            T a = A[ta ? p + i * lda : i + p * lda];
-            T bb = B[tb ? j + p * ldb : p + j * ldb];
-            if (op == 0) {
-                T v = alpha * (a + bb);
-                acc = v < acc ? v : acc;
-            } else {
-                T x = alpha * a, y = alpha * bb;
-                acc = acc + (x < y ? x : y);
+        T dc = beta_zero ? zero : beta * C[i + j * ldc];
+        T out;
+        if (k == 0 || (host_alpha && alpha_zero && op == 1)) {
+            out = dc;
+        } else if (host_alpha && alpha_zero) {
+            out = dc > zero ? zero : dc;
+        } else if (op == 0) {
+            T acc = geam_max<T>();
+            for (int64_t p = 0; p < k; p++) {
+                T a = alpha_zero ? zero : alpha * A[ta ? p + i * lda : i + p * lda];
+                T bb = alpha_zero ? zero : alpha * B[tb ? j + p * ldb : p + j * ldb];
+                acc = geam_min(a + bb, acc);
             }
+            out = geam_min(dc, acc);
+        } else {
+            T acc = zero;
+            for (int64_t p = 0; p < k; p++) {
+                T a = alpha_zero ? zero : alpha * A[ta ? p + i * lda : i + p * lda];
+                T bb = alpha_zero ? zero : alpha * B[tb ? j + p * ldb : p + j * ldb];
+                acc = acc + geam_min(a, bb);
+            }
+            out = dc + acc;
         }
-        D[i + j * ldd] = acc;
+        D[i + j * ldd] = out;
     }
 }
 #define GEAM_EX(T)                                                                                                  \
@@ -276,28 +226,6 @@ extern "C" __global__ void spr_c(int upper, int64_t n, const c* ad, Scalar ah, c
 }
 extern "C" __global__ void spr_z(int upper, int64_t n, const z* ad, Scalar ah, const z* x, int64_t incx, z* AP) {
     spr<z>(upper, n, ad, ah, x, incx, AP);
-}
-
-// ---- int8 GEMM: C = alpha op(A) op(B) + beta C, i8 inputs, i32 output and scalars; A, B, C batch-strided or
-// arrays of pointers (when the array is not null) ----
-extern "C" __global__ void gemm_i8(int ta, int tb, int64_t m, int64_t n, int64_t k, const int32_t* alpha_d,
-                                   Scalar alpha_h, const int8_t* A, const int8_t* const* As, int64_t lda,
-                                   int64_t sa, const int8_t* B, const int8_t* const* Bs, int64_t ldb, int64_t sb,
-                                   const int32_t* beta_d, Scalar beta_h, int32_t* C, int32_t* const* Cs, int64_t ldc,
-                                   int64_t sc) {
-    int32_t alpha = load_scalar(alpha_d, alpha_h), beta = load_scalar(beta_d, beta_h);
-    int64_t batch = blockIdx.y;
-    const int8_t* a = As ? As[batch] : A + batch * sa;
-    const int8_t* bm = Bs ? Bs[batch] : B + batch * sb;
-    int32_t* cm = Cs ? Cs[batch] : C + batch * sc;
-    GRID_LOOP(idx, m * n) {
-        int64_t i = idx % m, j = idx / m;
-        int32_t acc = 0;
-        for (int64_t p = 0; p < k; p++)
-            acc += int32_t(a[ta ? p + i * lda : i + p * lda]) * int32_t(bm[tb ? j + p * ldb : p + j * ldb]);
-        int32_t* out = &cm[i + j * ldc];
-        *out = alpha * acc + (beta ? beta * *out : 0);
-    }
 }
 
 // ---- syrk_ex: the uplo triangle of C = alpha op(A) op(A)^T + beta C, op(A) n x k, summed in Te ----
@@ -364,41 +292,59 @@ extern "C" __global__ void identity(int kind, int64_t n, void* w, int64_t ldw) {
     }
 }
 
-// ---- numerics: flags[0..3] |= has NaN, Inf, zero, denormal over a rows x cols matrix (a vector: rows 1,
-// ld its increment) ----
-__device__ inline void classify(double re, double tiny, unsigned* flags) {
-    if (isnan(re)) atomicOr(&flags[0], 1u);
-    else if (isinf(re)) atomicOr(&flags[1], 1u);
-    else if (re == 0.) atomicOr(&flags[2], 1u);
-    else if (fabs(re) < tiny) atomicOr(&flags[3], 1u);
-}
-template <typename T> __device__ inline void parts(T v, double* re, double* im);
-template <> __device__ inline void parts(h v, double* re, double* im) { *re = __half2float(v); *im = 0.; }
-template <> __device__ inline void parts(b v, double* re, double* im) { *re = __bfloat162float(v); *im = 0.; }
-template <> __device__ inline void parts(float v, double* re, double* im) { *re = v; *im = 0.; }
-template <> __device__ inline void parts(double v, double* re, double* im) { *re = v; *im = 0.; }
-template <> __device__ inline void parts(c v, double* re, double* im) { *re = v.x; *im = v.y; }
-template <> __device__ inline void parts(z v, double* re, double* im) { *re = v.x; *im = v.y; }
 
-template <typename T>
-__device__ void numerics(int64_t rows, int64_t cols, const T* p, int64_t ld, int64_t inc, double tiny,
-                         unsigned* flags) {
-    GRID_LOOP(idx, rows * cols) {
-        int64_t i = idx % rows, j = idx / rows;
-        double re, im;
-        parts(p[i * inc + j * ld], &re, &im);
-        classify(re, tiny, flags);
-        if (im != 0.) classify(im, tiny, flags);
+// ---- gemm_ex's C copied to D in the batched form, the matrices read from the arrays of pointers on the device ----
+// `rows` rows of `width` bytes at each pitch; a block row per batch.
+extern "C" __global__ void copy_batched_2d(const char* const* src, int64_t src_pitch, char* const* dst,
+                                           int64_t dst_pitch, int64_t width, int64_t rows, int64_t batch) {
+    const int64_t total = width * rows;
+    for (int64_t k = blockIdx.y; k < batch; k += gridDim.y) {
+        const char* sp = src[k];
+        char* dp = dst[k];
+        if (sp == dp)
+            continue;
+        GRID_LOOP(i, total) {
+            const int64_t r = i / width, col = i % width;
+            dp[r * dst_pitch + col] = sp[r * src_pitch + col];
+        }
     }
 }
-#define NUMERICS(T, TINY)                                                                                           \
-    extern "C" __global__ void numerics_##T(int64_t rows, int64_t cols, const T* p, int64_t ld, int64_t inc,       \
-                                            unsigned* flags) {                                                      \
-        numerics<T>(rows, cols, p, ld, inc, TINY, flags);                                                           \
+
+// ---- batched operands between arrays of pointers and strided workspace, the arrays read on the device ----
+// Batch k's rows x cols matrix of `bytes`-byte elements at array[k] (leading dimension ld; a vector: rows 1, ld its
+// increment's magnitude) to or from rows x cols packed elements at ws + k * stride bytes; null pointers skipped.
+template <typename T>
+__device__ void gather_one(char* p, int64_t rows, int64_t ld, char* w, int64_t idx, int scatter) {
+    const int64_t i = idx % rows, j = idx / rows;
+    T* a = (T*)p + (i + j * ld);
+    T* b = (T*)w + idx;
+    if (scatter) *a = *b;
+    else *b = *a;
+}
+extern "C" __global__ void batch_gather(char* const* array, int64_t batch, int64_t rows, int64_t cols, int64_t ld,
+                                        int64_t bytes, char* ws, int64_t stride, int scatter) {
+    for (int64_t k = blockIdx.y; k < batch; k += gridDim.y) {
+        char* p = array[k];
+        if (!p)
+            continue;
+        char* w = ws + k * stride;
+        GRID_LOOP(idx, rows * cols) {
+            switch (bytes) {
+            case 1: gather_one<uint8_t>(p, rows, ld, w, idx, scatter); break;
+            case 2: gather_one<uint16_t>(p, rows, ld, w, idx, scatter); break;
+            case 4: gather_one<uint32_t>(p, rows, ld, w, idx, scatter); break;
+            case 8: gather_one<uint64_t>(p, rows, ld, w, idx, scatter); break;
+            default: // 16 bytes (double complex) as two halves, its alignment the caller's
+                gather_one<uint64_t>(p, rows * 2, ld * 2, w, (idx % rows) * 2 + (idx / rows) * rows * 2, scatter);
+                gather_one<uint64_t>(p, rows * 2, ld * 2, w, (idx % rows) * 2 + 1 + (idx / rows) * rows * 2, scatter);
+                break;
+            }
+        }
     }
-NUMERICS(h, 6.103515625e-05)
-NUMERICS(b, 1.1754943508222875e-38)
-NUMERICS(s, 1.1754943508222875e-38)
-NUMERICS(d, 2.2250738585072014e-308)
-NUMERICS(c, 1.1754943508222875e-38)
-NUMERICS(z, 2.2250738585072014e-308)
+}
+
+// hgemm's alpha and beta as single (its product accumulates in single precision): out[0] = alpha, out[1] = beta.
+extern "C" __global__ void half_scalars(const h* alpha, const h* beta, float* out) {
+    out[0] = __half2float(*alpha);
+    out[1] = __half2float(*beta);
+}

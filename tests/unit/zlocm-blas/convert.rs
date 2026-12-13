@@ -44,18 +44,6 @@ fn attributes_renumber() {
 }
 
 #[test]
-fn blas_enums_convert() {
-    assert_eq!(operation(HIPBLAS_OP_C), Some(lt::op::C));
-    assert_eq!(fill_mode(HIPBLAS_FILL_MODE_UPPER), Some(lt::blas::FILL_UPPER));
-    assert_eq!(fill_mode(HIPBLAS_FILL_MODE_LOWER), Some(lt::blas::FILL_LOWER));
-    assert_eq!(diag_type(HIPBLAS_DIAG_UNIT), Some(lt::blas::DIAG_UNIT));
-    assert_eq!(side_mode(HIPBLAS_SIDE_RIGHT), Some(lt::blas::SIDE_RIGHT));
-    assert_eq!(side_mode(HIPBLAS_SIDE_BOTH), None);
-    assert_eq!(gemm_algo(HIPBLAS_GEMM_DEFAULT), Some(-1i32 as u32));
-    assert_eq!(gemm_algo(0), None);
-}
-
-#[test]
 fn refused_values_tell_unsupported_from_unknown() {
     assert_eq!(Value::Epilogue.refused(HIPBLASLT_EPILOGUE_SWISH_EXT), HIPBLAS_STATUS_NOT_SUPPORTED);
     assert_eq!(Value::Epilogue.refused(1 << 30), HIPBLAS_STATUS_INVALID_VALUE);

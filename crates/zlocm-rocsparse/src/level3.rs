@@ -1,5 +1,5 @@
-//! Sparse level 3 products with column-major dense matrices: CSR (cuSPARSE's SpMM), BSR (cuSPARSE's bsrmm), general
-//! BSR and the dense-times-sparse `gemmi` (`cu/level3.cu`).
+//! Sparse level 3 products with column-major dense matrices: CSR (`csrmmn` and `csrmmt`), BSR (cuSPARSE's bsrmm),
+//! general BSR and the dense-times-sparse `gemmi` (`cu/level3.cu`); none allocates, as rocSPARSE's take no buffer.
 
 use crate::core::*;
 use crate::descr::*;
@@ -30,7 +30,7 @@ fn scale_c<T: Scalar>(h: &Handle, rows: i64, n: i64, beta: *const T, c: *mut T, 
     scale2d(h, rows, n, beta, c, ldc)
 }
 
-/// `C = alpha * op(A) * op(B) + beta * C`, A an `m` x `k` CSR matrix: cuSPARSE's SpMM.
+/// `C = alpha * op(A) * op(B) + beta * C`, A an `m` x `k` CSR matrix: zlocm's `csrmmn` and `csrmmt`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn csrmm<T: Scalar>(
     handle: rocsparse_handle,
@@ -78,7 +78,7 @@ unsafe fn csrmm<T: Scalar>(
     size!(ldc);
     ld(ldc, crows)?;
     ld(ldb, if trans_b == rocsparse_operation_none { inner } else { n })?;
-    spmm_csr(h, (trans_a, trans_b), (m, n, k, nnz), alpha, (ptr, ind, val, d.base), (b, ldb), beta, (c, ldc))
+    csrmm_kernels(h, (trans_a, trans_b), (m, n, k), alpha, (ptr, ind, val, d.base), (b, ldb), beta, (c, ldc))
 }
 
 /// The checks of `bsrmm` and `gebsrmm` before the quick return: operations (A not transposed, B not conjugated),
@@ -125,8 +125,8 @@ fn dense_args<T>(
     ld(ldb, if trans_b == rocsparse_operation_none { k } else { n })
 }
 
-/// `C = alpha * A * op(B) + beta * C`, A in BSR (`mb` x `kb` blocks of `block_dim`): cuSPARSE's bsrmm (SpMM for
-/// 1 x 1 blocks).
+/// `C = alpha * A * op(B) + beta * C`, A in BSR (`mb` x `kb` blocks of `block_dim`): cuSPARSE's bsrmm (`csrmmn`
+/// for 1 x 1 blocks).
 #[allow(clippy::too_many_arguments)]
 unsafe fn bsrmm<T: Scalar>(
     handle: rocsparse_handle,
@@ -165,9 +165,8 @@ unsafe fn bsrmm<T: Scalar>(
     }
     dense_args(trans_b, (m, n64, k), alpha, (b, ldb as i64), beta, (c, ldc as i64))?;
     if block_dim == 1 {
-        let shape = (m, n64, k, nnzb as i64);
         let csr = (ptr, ind, val, d.base);
-        return spmm_csr(h, (trans_a, trans_b), shape, alpha, csr, (b, ldb as i64), beta, (c, ldc as i64));
+        return csrmm_kernels(h, (trans_a, trans_b), (m, n64, k), alpha, csr, (b, ldb as i64), beta, (c, ldc as i64));
     }
     let nd = nv::MatDescr::general(d.base)?;
     let (cu, cdir, opa, opb) = (h.nv()?, nv::dir(dir)?, nv::op(trans_a)?, nv::op(trans_b)?);

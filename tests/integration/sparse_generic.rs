@@ -1,14 +1,18 @@
 //! zlocm's hipSPARSE generic API (sparse and dense vector and matrix descriptors in every format, Axpby, Gather,
 //! Scatter, Rot, SpVV, SpMV, SpMM, SpSV, SpSM, SpGEMM, SpGEMMreuse, SDDMM, DenseToSparse and SparseToDense) and its
-//! legacy sparse sums and products (csrgeam, csrgeam2, csrgemm, csrgemm2) on this machine's cuSPARSE, against
-//! results computed on the CPU. Each test returns early, passing, when there is no CUDA device or no cuSPARSE.
+//! legacy sparse sums and products (csrgeam, csrgeam2, csrgemm, csrgemm2) on zlocm's rocSPARSE, against
+//! results computed on the CPU. Each test fails when there is no CUDA device or no rocSPARSE handle.
 
+#[path = "common/require.rs"]
+mod require;
+#[path = "common/sparse_links.rs"]
+mod sparse_links;
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::fmt::Debug;
 use std::ptr::{null, null_mut};
 use zlocm_cuda::{CUDA_SUCCESS, driver};
-use zlocm_sparse::hipsparse::*;
+use zlocm_sparse::*;
 use zlocm_sparse_sys::hipDataType::*;
 use zlocm_sparse_sys::hipsparseDenseToSparseAlg_t::*;
 use zlocm_sparse_sys::hipsparseDiagType_t::*;
@@ -61,7 +65,7 @@ const OP_C: Op = HIPSPARSE_OPERATION_CONJUGATE_TRANSPOSE;
 const ORDERS: [Order; 2] = [HIPSPARSE_ORDER_COL, HIPSPARSE_ORDER_ROW];
 
 /// A hipSPARSE handle with the device's primary context current, or `None` (and the reason printed) without a device
-/// or cuSPARSE.
+/// or rocSPARSE handle.
 fn setup() -> Option<hipsparseHandle_t> {
     if !context() {
         return None;
@@ -70,8 +74,7 @@ fn setup() -> Option<hipsparseHandle_t> {
     match unsafe { hipsparseCreate(&mut h) } {
         HIPSPARSE_STATUS_SUCCESS => Some(h),
         s => {
-            eprintln!("no cuSPARSE (status {s}): skipped");
-            None
+            require::missing(&format!("a rocSPARSE handle (status {s})"), require::TOOLKIT);
         }
     }
 }
@@ -485,7 +488,8 @@ enum Fmt {
 
 const FORMATS: [Fmt; 4] = [Fmt::Csr, Fmt::Csc, Fmt::Coo, Fmt::CooAos];
 
-/// The formats of the triangular solves: cuSPARSE's SpSV and SpSM take no CSC matrix.
+/// The formats of the triangular solves: rocSPARSE's SpSV and SpSM take no CSC matrix (rocsparse_spsv.cpp:282,
+/// rocsparse_spsm.cpp:245); COO array-of-structures ones they refuse.
 const SOLVE_FORMATS: [Fmt; 3] = [Fmt::Csr, Fmt::Coo, Fmt::CooAos];
 
 /// A sparse-matrix descriptor of `a` in `fmt` with indices of `base` (COO array-of-structures ones 64-bit for base
@@ -789,9 +793,11 @@ fn descriptors_report_what_they_were_created_with() {
     assert_eq!((rows, cols, nnz), (2, 3, 3));
     ok!(hipsparseDestroySpMat(a));
     status!(hipsparseCreateCooAoS(&mut a, 2, 3, -1, pairs, vals, i32_, one, f64_), HIPSPARSE_STATUS_INVALID_VALUE);
+    // An index type rocSPARSE has no counterpart of: ROCm's hipSPARSE throws (std::terminate), zlocm reports an
+    // internal error.
     status!(
         hipsparseCreateCooAoS(&mut a, 2, 3, 3, pairs, vals, HIPSPARSE_INDEX_16U, one, f64_),
-        HIPSPARSE_STATUS_INVALID_VALUE
+        HIPSPARSE_STATUS_INTERNAL_ERROR
     );
     drop(ar);
     ok!(hipsparseDestroy(h));
@@ -926,9 +932,25 @@ fn check_spmv<T: Num>(h: hipsparseHandle_t) {
                     let alg = HIPSPARSE_SPMV_ALG_DEFAULT;
                     let mut size = 0;
                     ok!(hipsparseSpMV_bufferSize(h, op, al, sa, dx, be, dy, T::DATA, alg, &mut size));
-                    let buf = ar.zeros(size);
+                    // rocSPARSE's analysis takes no buffer (size 0), and with size 0 a buffer must be null, as
+                    // hipMalloc of 0 bytes gives (rocsparse_v2_spmv.cpp:919-925).
+                    assert_eq!(size, 0, "{what}: buffer size");
+                    let buf = null_mut();
                     ok!(hipsparseSpMV_preprocess(h, op, al, sa, dx, be, dy, T::DATA, alg, buf));
-                    ok!(hipsparseSpMV(h, op, al, sa, dx, be, dy, T::DATA, alg, buf));
+                    let st = unsafe { hipsparseSpMV(h, op, al, sa, dx, be, dy, T::DATA, alg, buf) };
+                    // The default algorithm is csrmv's adaptive one, which rocsparse_v2_spmv runs without falling
+                    // back to row split and which multiplies by A only (rocsparse_csrmv_template_adaptive.cpp:611;
+                    // CSC is csrmv of the transpose, rocsparse_cscmv_impl.cpp:128-176): hipSPARSE passes the
+                    // refusal on.
+                    let csr_op = if fmt == Fmt::Csc { op == OP_N } else { op != OP_N };
+                    if matches!(fmt, Fmt::Csr | Fmt::Csc) && csr_op {
+                        assert_eq!(st, HIPSPARSE_STATUS_NOT_SUPPORTED, "{what}");
+                        ok!(hipsparseDestroySpMat(sa));
+                        ok!(hipsparseDestroyDnVec(dx));
+                        ok!(hipsparseDestroyDnVec(dy));
+                        continue;
+                    }
+                    assert_eq!(st, HIPSPARSE_STATUS_SUCCESS, "{what}");
                     let ax = matmul(&op_of(&ad, m, n, op), rows, cols, &zs(&x), 1);
                     close(&ar.get::<T>(yp, rows), &axpby(alpha.z(), &ax, beta.z(), &zs(&y)), &what);
                     ok!(hipsparseDestroySpMat(sa));
@@ -975,7 +997,18 @@ fn check_spmm<T: Num>(h: hipsparseHandle_t) {
                             let (al, be) = (scalar(&mut ar, device, &alpha), scalar(&mut ar, device, &beta));
                             let alg = HIPSPARSE_SPMM_ALG_DEFAULT;
                             let mut size = 0;
-                            ok!(hipsparseSpMM_bufferSize(h, opa, opb, al, sa, db, be, dc, T::DATA, alg, &mut size));
+                            let st = unsafe {
+                                hipsparseSpMM_bufferSize(h, opa, opb, al, sa, db, be, dc, T::DATA, alg, &mut size)
+                            };
+                            if fmt == Fmt::CooAos {
+                                // rocSPARSE's SpMM takes no COO array-of-structures matrix (rocsparse_spmm.cpp:782).
+                                assert_eq!(st, HIPSPARSE_STATUS_NOT_SUPPORTED, "{what}");
+                                ok!(hipsparseDestroySpMat(sa));
+                                ok!(hipsparseDestroyDnMat(db));
+                                ok!(hipsparseDestroyDnMat(dc));
+                                continue;
+                            }
+                            assert_eq!(st, HIPSPARSE_STATUS_SUCCESS, "{what}");
                             let buf = ar.zeros(size);
                             ok!(hipsparseSpMM_preprocess(h, opa, opb, al, sa, db, be, dc, T::DATA, alg, buf));
                             ok!(hipsparseSpMM(h, opa, opb, al, sa, db, be, dc, T::DATA, alg, buf));
@@ -1010,9 +1043,13 @@ fn spmm_matches_the_cpu() {
 /// SpMM of a Blocked ELL matrix: 8 x 6 in 2 x 2 blocks, two block slots per block row, some empty.
 fn check_spmm_blocked_ell<T: Num>(h: hipsparseHandle_t) {
     let (m, k, n, bs, slots) = (8, 6, 4, 2, 2);
-    // Block columns of each block row; -1 an empty slot.
+    let mb = m / bs;
+    // Block columns of each block row (row by row here); -1 an empty slot.
     let bcols = [0i32, 2, 1, -1, 0, 1, 2, -1];
     let ell_cols = bs * slots;
+    // rocSPARSE's layout, which hipSPARSE's descriptor hands it (block direction column): slot j of block row i is
+    // block j mb + i, its values contiguous, column by column (bellmm_device_general.h).
+    let at = |br: usize, slot: usize| slot * mb + br;
     let vals = rand::<T>(m * ell_cols, 51);
     let mut vals_t = vals.clone();
     let mut ad = vec![Z::default(); m * k];
@@ -1020,7 +1057,7 @@ fn check_spmm_blocked_ell<T: Num>(h: hipsparseHandle_t) {
         let (br, slot) = (s / slots, s % slots);
         for r in 0..bs {
             for c in 0..bs {
-                let p = (br * bs + r) * ell_cols + slot * bs + c;
+                let p = bs * bs * at(br, slot) + bs * c + r;
                 if bc < 0 {
                     vals_t[p] = T::default();
                 } else {
@@ -1034,7 +1071,10 @@ fn check_spmm_blocked_ell<T: Num>(h: hipsparseHandle_t) {
         for order in ORDERS {
             let what = format!("SpMM Blocked ELL {:?} order {order} base {base}", T::DATA);
             let mut ar = Arena::default();
-            let cols: Vec<i32> = bcols.iter().map(|&c| if c < 0 { base - 1 } else { c + base }).collect();
+            let mut cols = vec![0i32; bcols.len()];
+            for (s, &c) in bcols.iter().enumerate() {
+                cols[at(s / slots, s % slots)] = if c < 0 { base - 1 } else { c + base };
+            }
             let (ci, vp) = (ar.put(&cols), ar.put(&vals_t));
             let mut sa = null_mut();
             let b = index_base(base);
@@ -1064,10 +1104,8 @@ fn check_spmm_blocked_ell<T: Num>(h: hipsparseHandle_t) {
             ok!(hipsparseSpMM(h, OP_N, OP_N, al, sa, db, be, dc, T::DATA, alg, buf));
             let ab = matmul(&ad, m, k, &zs(&bd), n);
             let len = ldc * if order == HIPSPARSE_ORDER_COL { n } else { m };
-            // cuSPARSE multiplies single-precision blocks in TF32.
-            let tol = if T::TOL > 1e-6 { 5e-3 } else { T::TOL };
             let got = unlay(&ar.get::<T>(cp, len), m, n, ldc, order);
-            close_to(&got, &axpby(alpha.z(), &ab, beta.z(), &zs(&cd)), tol, &what);
+            close(&got, &axpby(alpha.z(), &ab, beta.z(), &zs(&cd)), &what);
             ok!(hipsparseDestroySpMat(sa));
             ok!(hipsparseDestroyDnMat(db));
             ok!(hipsparseDestroyDnMat(dc));
@@ -1078,9 +1116,10 @@ fn check_spmm_blocked_ell<T: Num>(h: hipsparseHandle_t) {
 #[test]
 fn spmm_of_a_blocked_ell_matrix_matches_the_cpu() {
     let Some(h) = setup() else { return };
-    // cuSPARSE's Blocked ELL SpMM has no complex types.
     check_spmm_blocked_ell::<f32>(h);
     check_spmm_blocked_ell::<f64>(h);
+    check_spmm_blocked_ell::<hipComplex>(h);
+    check_spmm_blocked_ell::<hipDoubleComplex>(h);
     ok!(hipsparseDestroy(h));
 }
 
@@ -1210,7 +1249,18 @@ fn check_spsv<T: Num>(h: hipsparseHandle_t) {
                             ok!(hipsparseSpSV_createDescr(&mut d));
                             let alg = HIPSPARSE_SPSV_ALG_DEFAULT;
                             let mut size = 0;
-                            ok!(hipsparseSpSV_bufferSize(h, op, al, sa, dx, dy, T::DATA, alg, d, &mut size));
+                            let st =
+                                unsafe { hipsparseSpSV_bufferSize(h, op, al, sa, dx, dy, T::DATA, alg, d, &mut size) };
+                            if fmt == Fmt::CooAos {
+                                // rocSPARSE's SpSV takes no COO array-of-structures matrix (rocsparse_spsv.cpp:286).
+                                assert_eq!(st, HIPSPARSE_STATUS_NOT_SUPPORTED, "{what}");
+                                ok!(hipsparseSpSV_destroyDescr(d));
+                                ok!(hipsparseDestroySpMat(sa));
+                                ok!(hipsparseDestroyDnVec(dx));
+                                ok!(hipsparseDestroyDnVec(dy));
+                                continue;
+                            }
+                            assert_eq!(st, HIPSPARSE_STATUS_SUCCESS, "{what}");
                             let buf = ar.zeros(size);
                             ok!(hipsparseSpSV_analysis(h, op, al, sa, dx, dy, T::DATA, alg, d, buf));
                             ok!(hipsparseSpSV_solve(h, op, al, sa, dx, dy, T::DATA, alg, d));
@@ -1268,7 +1318,19 @@ fn check_spsm<T: Num>(h: hipsparseHandle_t) {
                             ok!(hipsparseSpSM_createDescr(&mut d));
                             let alg = HIPSPARSE_SPSM_ALG_DEFAULT;
                             let mut size = 0;
-                            ok!(hipsparseSpSM_bufferSize(h, op, OP_N, al, sa, db, dc, T::DATA, alg, d, &mut size));
+                            let st = unsafe {
+                                hipsparseSpSM_bufferSize(h, op, OP_N, al, sa, db, dc, T::DATA, alg, d, &mut size)
+                            };
+                            if fmt == Fmt::CooAos {
+                                // rocSPARSE's SpSM takes no COO array-of-structures matrix (rocsparse_spsm.cpp:244).
+                                assert_eq!(st, HIPSPARSE_STATUS_NOT_SUPPORTED, "{what}");
+                                ok!(hipsparseSpSM_destroyDescr(d));
+                                ok!(hipsparseDestroySpMat(sa));
+                                ok!(hipsparseDestroyDnMat(db));
+                                ok!(hipsparseDestroyDnMat(dc));
+                                continue;
+                            }
+                            assert_eq!(st, HIPSPARSE_STATUS_SUCCESS, "{what}");
                             let buf = ar.zeros(size);
                             ok!(hipsparseSpSM_analysis(h, op, OP_N, al, sa, db, dc, T::DATA, alg, d, buf));
                             ok!(hipsparseSpSM_solve(h, op, OP_N, al, sa, db, dc, T::DATA, alg, d, buf));
@@ -1582,6 +1644,13 @@ fn check_dense_sparse<T: Num>(h: hipsparseHandle_t) {
                 let mut size = 0;
                 ok!(hipsparseSparseToDense_bufferSize(h, sa, dd, alg, &mut size));
                 let buf = ar.zeros(size);
+                if fmt == Fmt::CooAos {
+                    // rocSPARSE converts COO, CSR and CSC matrices only (rocsparse_sparse_to_dense.cpp:84-134).
+                    status!(hipsparseSparseToDense(h, sa, dd, alg, buf), HIPSPARSE_STATUS_NOT_SUPPORTED);
+                    ok!(hipsparseDestroySpMat(sa));
+                    ok!(hipsparseDestroyDnMat(dd));
+                    continue;
+                }
                 ok!(hipsparseSparseToDense(h, sa, dd, alg, buf));
                 let got = unlay(&ar.get::<T>(dp, len), m, n, ld, order);
                 assert_eq!(got, dense, "{}", what(&format!("SparseToDense {fmt:?}")));
@@ -1635,7 +1704,7 @@ impl Total {
 }
 
 type Mat = hipsparseMatDescr_t;
-type Geam<T> = unsafe fn(
+type Geam<T> = unsafe extern "C" fn(
     hipsparseHandle_t,
     c_int,
     c_int,
@@ -1656,7 +1725,7 @@ type Geam<T> = unsafe fn(
     *mut c_int,
     *mut c_int,
 ) -> u32;
-type Geam2<T> = unsafe fn(
+type Geam2<T> = unsafe extern "C" fn(
     hipsparseHandle_t,
     c_int,
     c_int,
@@ -1678,7 +1747,7 @@ type Geam2<T> = unsafe fn(
     *mut c_int,
     *mut c_void,
 ) -> u32;
-type Geam2Size<T> = unsafe fn(
+type Geam2Size<T> = unsafe extern "C" fn(
     hipsparseHandle_t,
     c_int,
     c_int,
@@ -1700,7 +1769,7 @@ type Geam2Size<T> = unsafe fn(
     *const c_int,
     *mut usize,
 ) -> u32;
-type Gemm<T> = unsafe fn(
+type Gemm<T> = unsafe extern "C" fn(
     hipsparseHandle_t,
     Op,
     Op,
@@ -1722,7 +1791,7 @@ type Gemm<T> = unsafe fn(
     *const c_int,
     *mut c_int,
 ) -> u32;
-type Gemm2<T> = unsafe fn(
+type Gemm2<T> = unsafe extern "C" fn(
     hipsparseHandle_t,
     c_int,
     c_int,
@@ -1751,7 +1820,7 @@ type Gemm2<T> = unsafe fn(
     csrgemm2Info_t,
     *mut c_void,
 ) -> u32;
-type Gemm2Size<T> = unsafe fn(
+type Gemm2Size<T> = unsafe extern "C" fn(
     hipsparseHandle_t,
     c_int,
     c_int,
@@ -1802,10 +1871,6 @@ fn check_csrgeam<T: Num>(h: hipsparseHandle_t, geam: Geam<T>, geam2: Geam2<T>, g
             ok!(geam(h, mi, ni, al, da, nza, va, ra, ca, be, db, nzb, vb, rb, cb, dc, vc, rc, cc));
             check_csr::<T>(&ar, (rc.cast(), cc.cast(), vc.cast()), &want, bc, &what("csrgeam"));
 
-            // cuSPARSE's csrgeam2 takes the operands' bases for C's.
-            if (ba, bb) != (bc, bc) {
-                continue;
-            }
             let rc = ar.zeros((m + 1) * 4).cast::<c_int>();
             let mut size = 0;
             let (nv, ni_) = (null::<T>(), null::<c_int>());
@@ -1862,7 +1927,16 @@ fn check_csrgemm<T: Num>(h: hipsparseHandle_t, gemm: Gemm<T>, gemm2: Gemm2<T>, g
             let (cc, vc) = (ar.zeros(nnz_c * 4).cast(), ar.zeros(nnz_c * size_of::<T>()).cast());
             ok!(gemm(h, OP_N, OP_N, mi, ni, ki, da, nza, va, ra, ca, db, nzb, vb, rb, cb, dc, vc, rc, cc));
             check_csr::<T>(&ar, (rc.cast(), cc.cast(), vc.cast()), &want, bc, &what("csrgemm"));
-            // Transposed operands are not supported.
+            // Transposed operands are not implemented in rocSPARSE either (rocsparse_csrgemm.cpp:383-400), checked
+            // after the sizes.
+            status!(
+                hipsparseXcsrgemmNnz(h, OP_T, OP_N, -1, ni, ki, da, nza, ra, ca, db, nzb, rb, cb, dc, rc, total.ptr()),
+                HIPSPARSE_STATUS_INVALID_VALUE
+            );
+            status!(
+                gemm(h, OP_T, OP_T, mi, ni, ki, da, -1, va, ra, ca, db, nzb, vb, rb, cb, dc, vc, rc, cc),
+                HIPSPARSE_STATUS_INVALID_VALUE
+            );
             status!(
                 gemm(h, OP_T, OP_N, mi, ni, ki, da, nza, va, ra, ca, db, nzb, vb, rb, cb, dc, vc, rc, cc),
                 HIPSPARSE_STATUS_NOT_SUPPORTED
@@ -1955,7 +2029,7 @@ fn legacy_sums_and_products_check_their_arguments() {
     let nm = null_mut::<c_int>();
     let (nfm, ncm) = (null_mut::<f32>(), null_mut::<hipComplex>());
     // A null handle.
-    let not_init = HIPSPARSE_STATUS_NOT_INITIALIZED;
+    let not_init = HIPSPARSE_STATUS_INVALID_VALUE; // rocSPARSE's invalid handle, as hipSPARSE maps it
     status!(hipsparseXcsrgeamNnz(nh, 2, 2, d, 0, ni, ni, d, 0, ni, ni, d, nm, &mut total), not_init);
     status!(hipsparseXcsrgemmNnz(nh, OP_N, OP_N, 2, 2, 2, d, 0, ni, ni, d, 0, ni, ni, d, nm, &mut total), not_init);
     status!(

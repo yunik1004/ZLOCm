@@ -1,6 +1,6 @@
 //! Sparse level 2 products: a sparse matrix (CSR, COO, ELL, BSR, general BSR) or a dense one with a sparse vector,
-//! times a dense vector. General CSR and BSR products forward to cuSPARSE;
-//! symmetric CSR, COO, ELL, general BSR products and `gemvi` run `cu/level2.cu`.
+//! times a dense vector. General CSR products after an analysis and BSR products forward to cuSPARSE;
+//! CSR products without an analysis, symmetric CSR, COO, ELL, general BSR products and `gemvi` run `cu/level2.cu`.
 
 use crate::core::*;
 use crate::descr::*;
@@ -52,7 +52,15 @@ fn csrmv_descr(d: &MatDescr, m: i64, n: i64) -> Result {
     Ok(())
 }
 
-/// Checks the matrix; the products need no analysis, so it records that one ran.
+/// What `csrmv_analysis` keeps for the products of a general or triangular matrix: cuSPARSE's SpMV buffer for the
+/// operation and sizes it was made for (rocSPARSE's analysis likewise allocates its adaptive product's data in the
+/// info), so the products allocate nothing.
+struct CsrmvAnalysis {
+    key: (rocsparse_operation, i64, i64, i64),
+    buf: DevMem,
+}
+
+/// Checks the matrix and allocates cuSPARSE's product buffer in the info for general and triangular matrices.
 #[allow(clippy::too_many_arguments)]
 unsafe fn csrmv_analysis<T: Scalar>(
     handle: rocsparse_handle,
@@ -67,7 +75,7 @@ unsafe fn csrmv_analysis<T: Scalar>(
     info: rocsparse_mat_info,
 ) -> Result {
     // SAFETY: the API's contract.
-    unsafe { Handle::get(handle) }?;
+    let h = unsafe { Handle::get(handle) }?;
     ptr!(descr, info);
     // SAFETY: the API's contract.
     let (d, info) = unsafe { (MatDescr::get(descr)?, MatInfo::get(info)?) };
@@ -80,7 +88,14 @@ unsafe fn csrmv_analysis<T: Scalar>(
     arr(m as i64, ptr)?;
     arr(nnz as i64, val)?;
     arr(nnz as i64, ind)?;
-    info.set(CSRMV, trans);
+    info.clear(CSRMV);
+    if d.mtype != rocsparse_matrix_type_symmetric {
+        let key = (trans, m as i64, n as i64, nnz as i64);
+        let bytes = spmv_csr_size(h, trans, (key.1, key.2, key.3), (ptr, ind, val, d.base))?;
+        let buf = DevMem::new(h.stream, bytes)?;
+        sync(h.stream)?;
+        info.set(CSRMV, CsrmvAnalysis { key, buf });
+    }
     Ok(())
 }
 
@@ -92,8 +107,9 @@ unsafe fn csrmv_clear(handle: rocsparse_handle, info: rocsparse_mat_info) -> Res
     Ok(())
 }
 
-/// `y = alpha * op(A) * x + beta * y`: general and triangular matrices by cuSPARSE's SpMV, symmetric ones (the
-/// stored entries and their transposes off the diagonal) by `csrmvn` and `csrmvt`.
+/// `y = alpha * op(A) * x + beta * y`: general and triangular matrices by cuSPARSE's SpMV in the buffer their
+/// analysis left in the info, or without one by `csrmvn` (`csrmvt` transposed); symmetric ones (the stored entries
+/// and their transposes off the diagonal) by `csrmvn` and `csrmvt`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn csrmv<T: Scalar>(
     handle: rocsparse_handle,
@@ -106,7 +122,7 @@ unsafe fn csrmv<T: Scalar>(
     val: *const T,
     ptr: *const rocsparse_int,
     ind: *const rocsparse_int,
-    _info: rocsparse_mat_info,
+    info: rocsparse_mat_info,
     x: *const T,
     beta: *const T,
     y: *mut T,
@@ -134,7 +150,15 @@ unsafe fn csrmv<T: Scalar>(
         return Ok(());
     }
     if d.mtype != rocsparse_matrix_type_symmetric {
-        return spmv_csr(h, trans, m, n, nnz, alpha, (ptr, ind, val, d.base), x, beta, y);
+        let csr = (ptr, ind, val, d.base);
+        // SAFETY: null or an info, the API's contract.
+        let an = unsafe { info.cast::<MatInfo>().as_ref() }.and_then(|i| i.slot::<CsrmvAnalysis>(CSRMV));
+        return match an {
+            Some(an) if an.key == (trans, m, n, nnz) => {
+                spmv_csr(h, trans, m, n, nnz, alpha, csr, x, beta, y, an.buf.as_ptr())
+            }
+            _ => csrmv_kernels(h, trans, m, n, alpha, csr, x, beta, y),
+        };
     }
     let conj = trans == rocsparse_operation_conjugate_transpose;
     let (a, b) = (h.scal(alpha)?, h.scal(beta)?);

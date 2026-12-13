@@ -884,3 +884,24 @@ fn typed_buffers_without_an_index() {
         }
     }
 }
+
+/// The tensor data mover's descriptor iteration (three 4 x 2 tiles, the addresses moving on each time) and its
+/// atomic barrier (one arrive after the copy): CDNA 5 ISA 10.11.3.
+#[test]
+fn tensor_iteration_and_atomic_barrier() {
+    if !have_device() || !gfx1250() {
+        return;
+    }
+    let a: Vec<u32> = (0..512).map(|k| 1000 + k).collect();
+    let got = run_kernel(include_bytes!("../data/gfx1250/tdm.co"), "tdm_iterate", 1, 32, &a, &a, 34);
+    let mut want = [0xDEAD; 32];
+    for it in 0..3 {
+        for r in 0..2 {
+            for c in 0..4 {
+                want[it * 8 + r * 4 + c] = a[it * 4 + r * 16 + c];
+            }
+        }
+    }
+    assert_eq!(&got[..32], &want[..]);
+    assert_eq!(&got[32..], &[4, 5], "barrier state");
+}

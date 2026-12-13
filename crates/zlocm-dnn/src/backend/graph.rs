@@ -1,18 +1,12 @@
-//! What finalized backend descriptors hold: tensors, operations, and operation graphs with their engines; and the
-//! execution plans of an engine. A graph's engines are those cuDNN's heuristics offer for its cuDNN counterpart,
-//! then zlocm's own (`interp`), which runs the operations one by one, when it can run each of them. A graph of one of
-//! MIOpen's attention patterns has zlocm's engine only, which runs its MHA problem (`mha`).
+//! What finalized backend descriptors hold: tensors, operations, and operation graphs with their engines (MIOpen's
+//! executors, `pattern`); and the execution plans of an engine.
 
-use super::cudnn::{self as cb, CudnnGraph, CudnnPlan};
-use super::interp::{self, Layout};
-use super::mha::{self, Attention};
+use super::pattern::{self, GraphEngine};
 use crate::conv::algo::Dir;
 use crate::entry::{BAD_PARM, R};
-use crate::handle::handle;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::rc::Rc;
-use zlocm_dnn_sys::miopenDataType_t::*;
 use zlocm_dnn_sys::miopenHandle_t;
 use zlocm_dnn_sys::miopenPointwiseMode_t::*;
 use zlocm_dnn_sys::miopenStatus_t::*;
@@ -95,7 +89,7 @@ pub struct Rng {
 /// The seed of a random number operation: a value, or a one-element tensor.
 #[derive(Clone, Debug)]
 pub enum Seed {
-    Value(i64),
+    Value,
     Tensor(Rc<Tensor>),
 }
 
@@ -174,7 +168,6 @@ pub enum Op {
         w: Rc<Tensor>,
         y: Rc<Tensor>,
         alpha: f64,
-        beta: f64,
     },
     Pointwise {
         pw: Rc<Pointwise>,
@@ -186,35 +179,26 @@ pub enum Op {
         dy: Option<Rc<Tensor>>,
         alpha1: Fp,
         alpha2: Fp,
-        alpha2_set: bool,
     },
-    /// `c = a b` over the last two dimensions; `transposed_b` when B is given as [.., N, K].
+    /// `c = a b`.
     Matmul {
-        comp: u32,
         a: Rc<Tensor>,
         b: Rc<Tensor>,
         c: Rc<Tensor>,
-        transposed_b: bool,
-        batch: i64,
-        overrides: [Option<Rc<Tensor>>; 3],
     },
     Reduction {
         op: u32,
-        comp: u32,
         x: Rc<Tensor>,
         y: Rc<Tensor>,
     },
     Rng {
-        rng: Rc<Rng>,
         y: Rc<Tensor>,
         seed: Seed,
         offset: Rc<Tensor>,
     },
-    /// `transpose` when y is x with its last two dimensions swapped (MIOpen's `OpKind::TRANSPOSE`).
     Reshape {
         x: Rc<Tensor>,
         y: Rc<Tensor>,
-        transpose: bool,
     },
 }
 
@@ -233,7 +217,7 @@ impl Op {
             Self::Reduction { x, .. } | Self::Reshape { x, .. } => vec![x],
             Self::Rng { seed, offset, .. } => match seed {
                 Seed::Tensor(s) => vec![s, offset],
-                Seed::Value(_) => vec![offset],
+                Seed::Value => vec![offset],
             },
         }
     }
@@ -254,37 +238,26 @@ impl Op {
     }
 }
 
-/// An engine of a graph: one of cuDNN's, by its global index, or zlocm's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Engine {
-    Cudnn(i64),
-    Zlocm,
-}
-
-/// A finalized operation graph: its operations in an order that runs producers first, its tensors by id, and its
-/// engines.
+/// A finalized operation graph: its operations as given, its tensors by id, and its engines (`pattern`).
 pub struct Graph {
     pub handle: miopenHandle_t,
     pub ops: Vec<Rc<Op>>,
     pub tensors: BTreeMap<i64, Rc<Tensor>>,
-    pub engines: Vec<Engine>,
-    cudnn: Option<CudnnGraph>,
-    /// The attention problem the graph is, when it is one of MIOpen's attention patterns (`mha`).
-    attention: Option<Attention>,
+    pub engines: Vec<Rc<GraphEngine>>,
 }
 
 impl Graph {
-    /// The graph of `ops` on the handle `h` (MIOpen's `OpGraphBuilder::build`): no output written twice, no cycle;
-    /// its engines found.
+    /// The graph of `ops` on the handle `h` (MIOpen's `OpGraphBuilder::build`, `opgraph.cpp:35-102`): no output
+    /// written twice; its engines found (`OpGraph::initEngines`), the statuses of finding them failing.
     pub fn new(h: miopenHandle_t, ops: Vec<Rc<Op>>) -> R<Self> {
         if ops.is_empty() {
             return Err(BAD_PARM);
         }
-        let mut producer = BTreeMap::new();
+        let mut written = BTreeSet::new();
         let mut tensors = BTreeMap::new();
-        for (i, op) in ops.iter().enumerate() {
+        for op in &ops {
             for t in op.outputs() {
-                if producer.insert(t.id, i).is_some() {
+                if !written.insert(t.id) {
                     // MIOpen: "Output tensor with two source op nodes".
                     return Err(miopenStatusInternalError);
                 }
@@ -293,136 +266,28 @@ impl Graph {
                 tensors.entry(t.id).or_insert_with(|| t.clone());
             }
         }
-        // Kahn's order, ties in the program's order.
-        let deps: Vec<Vec<usize>> =
-            ops.iter().map(|op| op.inputs().iter().filter_map(|t| producer.get(&t.id).copied()).collect()).collect();
-        let mut done = vec![false; ops.len()];
-        let mut order = Vec::with_capacity(ops.len());
-        while order.len() < ops.len() {
-            let next = (0..ops.len()).find(|&i| !done[i] && deps[i].iter().all(|&d| done[d] && d != i));
-            let Some(i) = next else { return Err(BAD_PARM) };
-            done[i] = true;
-            order.push(ops[i].clone());
-        }
-        let mut g = Self { handle: h, ops: order, tensors, engines: Vec::new(), cudnn: None, attention: None };
-        g.find_engines();
+        let mut g = Self { handle: h, ops, tensors, engines: Vec::new() };
+        g.engines = pattern::engines(&g)?.into_iter().map(Rc::new).collect();
         Ok(g)
     }
-
-    fn find_engines(&mut self) {
-        // MIOpen's attention patterns have the engines of their MHA problem only: zlocm's, which runs it.
-        self.attention = mha::recognize(self);
-        if self.attention.is_some() {
-            self.engines.push(Engine::Zlocm);
-            return;
-        }
-        let built = handle(self.handle).and_then(|h| h.cudnn()).and_then(|ch| cb::build(ch, self));
-        match built {
-            Ok(c) => {
-                let full = self
-                    .tensors
-                    .values()
-                    .all(|t| matches!(t.dtype, miopenFloat | miopenDouble | miopenInt32 | miopenInt64));
-                self.engines.extend(cb::engines(&c, full).into_iter().map(Engine::Cudnn));
-                self.cudnn = Some(c);
-            }
-            Err(e) => {
-                if zlocm_entry::tracing() {
-                    eprintln!("zlocm: MIOpen: backend graph: no cuDNN graph (status {e})");
-                }
-            }
-        }
-        if interp::supports(self) {
-            self.engines.push(Engine::Zlocm);
-        }
-    }
-
-    /// The non-virtual tensors, which a variant pack gives memory for.
-    pub fn io(&self) -> impl Iterator<Item = &Rc<Tensor>> {
-        self.tensors.values().filter(|t| !t.virt)
-    }
 }
 
-/// A finalized execution plan: an engine of a graph, ready to run.
+/// A finalized execution plan: an engine's executor, the JSON MIOpen writes it as, and the engine's global index
+/// and SM count.
 pub struct Plan {
-    pub graph: Rc<Graph>,
-    pub engine: Engine,
-    pub workspace: usize,
-    kind: PlanKind,
-}
-
-enum PlanKind {
-    Cudnn(CudnnPlan),
-    Zlocm(Layout),
-    Attention,
+    pub engine: Rc<GraphEngine>,
+    pub index: i64,
+    pub sm: i32,
 }
 
 impl Plan {
-    /// The plan of engine `index` of `graph` on the handle `h`.
-    pub fn new(h: miopenHandle_t, graph: Rc<Graph>, index: usize) -> R<Self> {
-        let engine = *graph.engines.get(index).ok_or(BAD_PARM)?;
-        Self::with_engine(h, graph, engine)
+    /// The workspace the plan needs (`getWorkspaceSize`): its find 2.0 solution's, none for the fused convolution.
+    pub fn workspace(&self) -> usize {
+        self.engine.exec.workspace()
     }
 
-    /// The plan of `engine` for `graph` on the handle `h`: one of cuDNN's engines for the graph's cuDNN counterpart
-    /// (also one its heuristics do not list, which cuDNN may refuse), or zlocm's when it is among the graph's.
-    pub fn with_engine(h: miopenHandle_t, graph: Rc<Graph>, engine: Engine) -> R<Self> {
-        let hd = handle(h)?;
-        let kind = match engine {
-            Engine::Cudnn(i) => {
-                let c = graph.cudnn.as_ref().ok_or(miopenStatusUnsupportedOp)?;
-                PlanKind::Cudnn(cb::plan(hd.cudnn()?, c, i)?)
-            }
-            Engine::Zlocm if graph.attention.is_some() => PlanKind::Attention,
-            Engine::Zlocm if graph.engines.contains(&Engine::Zlocm) => PlanKind::Zlocm(interp::layout(hd, &graph)?),
-            Engine::Zlocm => return Err(BAD_PARM),
-        };
-        let workspace = match &kind {
-            PlanKind::Cudnn(p) => p.workspace,
-            PlanKind::Zlocm(l) => l.total,
-            PlanKind::Attention => graph.attention.as_ref().map_or(0, |a| a.workspace),
-        };
-        Ok(Self { graph, engine, workspace, kind })
-    }
-
-    /// Runs the plan on the handle `h` with the tensors `ids` at `ptrs` and the workspace `ws` (allocated when null
-    /// and the plan needs one).
+    /// Runs the plan on the handle `h` with the tensors `ids` at `ptrs` and the workspace `ws`.
     pub fn execute(&self, h: miopenHandle_t, ids: &[i64], ptrs: &[*mut c_void], ws: *mut c_void) -> R {
-        let hd = handle(h)?;
-        let mut mem = BTreeMap::new();
-        for (&id, &p) in ids.iter().zip(ptrs) {
-            mem.insert(id, p);
-        }
-        // Every tensor the program provides memory for must be given.
-        let io: Vec<(i64, *mut c_void)> =
-            self.graph.io().map(|t| mem.get(&t.id).map(|&p| (t.id, p)).ok_or(BAD_PARM)).collect::<R<_>>()?;
-        let scratch;
-        let ws = if ws.is_null() && self.workspace > 0 {
-            scratch = hd.scratch(self.workspace)?;
-            scratch.ptr as *mut c_void
-        } else {
-            ws
-        };
-        hd.timed(|hd| match &self.kind {
-            PlanKind::Cudnn(p) => {
-                if io.iter().any(|&(_, p)| p as i64 % cb::ALIGNMENT != 0) || ws as i64 % cb::ALIGNMENT != 0 {
-                    if zlocm_entry::tracing() {
-                        eprintln!("zlocm: MIOpen: backend execute: a pointer is not {}-byte aligned", cb::ALIGNMENT);
-                    }
-                    return Err(BAD_PARM);
-                }
-                let (ids, ptrs): (Vec<i64>, Vec<*mut c_void>) = io.iter().copied().unzip();
-                cb::execute(hd.cudnn()?, p, &ids, &ptrs, ws)
-            }
-            PlanKind::Zlocm(l) => {
-                let io: BTreeMap<i64, u64> = io.iter().map(|&(id, p)| (id, p as u64)).collect();
-                interp::run(hd, &self.graph, l, &io, ws as u64)
-            }
-            PlanKind::Attention => {
-                let a = self.graph.attention.as_ref().ok_or(miopenStatusInternalError)?;
-                let io: BTreeMap<i64, u64> = io.iter().map(|&(id, p)| (id, p as u64)).collect();
-                a.run(hd, &io, ws, self.workspace)
-            }
-        })
+        self.engine.exec.execute(h, ids, ptrs, ws)
     }
 }

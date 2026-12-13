@@ -2,25 +2,36 @@
 //! primary context and device memory. Included with `#[path = "common/cuda.rs"]`.
 #![allow(dead_code)]
 
+/// The shared `missing` (common/require.rs), textually: a test may also load the file as its own module.
+mod require {
+    include!("require.rs");
+}
 use std::ptr::null_mut;
 use zlocm_cuda::{CUDA_SUCCESS, driver};
 
-/// Makes device 0's primary context current; false (and the reason printed) without a CUDA driver or device.
+/// Makes device 0's primary context current; fails the test without a CUDA driver or device (always true).
 pub fn context() -> bool {
     let Ok(d) = driver() else {
-        eprintln!("no CUDA driver: skipped");
-        return false;
+        require::missing("CUDA driver", require::GPU);
     };
     let (mut n, mut ctx) = (0, null_mut());
     unsafe {
         if (d.cuInit)(0) != CUDA_SUCCESS || (d.cuDeviceGetCount)(&mut n) != CUDA_SUCCESS || n == 0 {
-            eprintln!("no CUDA device: skipped");
-            return false;
+            require::missing("CUDA device", require::GPU);
         }
         assert_eq!((d.cuDevicePrimaryCtxRetain)(&mut ctx, 0), CUDA_SUCCESS);
         assert_eq!((d.cuCtxSetCurrent)(ctx), CUDA_SUCCESS);
     }
     true
+}
+
+/// Device 0's multiprocessors.
+pub fn multiprocessors() -> usize {
+    let d = driver().unwrap();
+    let mut n = 0;
+    const MULTIPROCESSOR_COUNT: i32 = 16;
+    assert_eq!(unsafe { (d.cuDeviceGetAttribute)(&mut n, MULTIPROCESSOR_COUNT, 0) }, CUDA_SUCCESS);
+    n as usize
 }
 
 /// Device memory holding `data`.

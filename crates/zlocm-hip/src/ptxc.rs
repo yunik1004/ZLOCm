@@ -1,8 +1,8 @@
 //! NVIDIA's PTX compiler library (nvPTXCompiler), which compiles PTX to a relocatable object: the CUDA driver
 //! only compiles PTX it links, so a function many kernels call (torch's dtype-casting ones, minutes of ptxas each)
 //! is compiled once this way and linked into each (`Module::parts`). CUDA ships it as a static library only;
-//! `tools/build-ptxcompiler.sh` makes it a shared one, which `ZLOCM_PTXCOMPILER` names (`tools/run.sh` mounts and
-//! sets it). Without it, a kernel is compiled whole, as the driver does.
+//! zlocm-so makes it a shared one (`target/zlocm/libnvptxcompiler.so`), which `ZLOCM_PTXCOMPILER` names (zlocm-run
+//! mounts and sets it). Without it, a kernel is compiled whole, as the driver does.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;

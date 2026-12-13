@@ -1,5 +1,5 @@
 //! GFX12 instruction decoding, for gfx1250. Opcode names come from `tables/gfx1250.rs`, generated from ROCm's
-//! disassembler by `tools/gen-isa.sh`; field layouts are the GFX12 encodings, as ROCm's assembler encodes them.
+//! disassembler by `cargo xtask gen-isa`; field layouts are the GFX12 encodings, as ROCm's assembler encodes them.
 //!
 //! Instructions decode to [`Inst`], as GFX9's do, with GFX12's own mnemonics. Scalar registers keep the GFX9
 //! numbering of [`Operand::S`]: GFX12's m0 (125) is `S(M0)`, and its null register (124), which reads 0 and drops

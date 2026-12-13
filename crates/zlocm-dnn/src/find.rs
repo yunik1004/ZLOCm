@@ -4,13 +4,14 @@
 //! Solutions of convolutions are cuDNN's algorithms and zlocm's direct kernels, benchmarked by Find; solutions of
 //! the other operators run the operator's MIOpen call; a fused problem runs as a fusion plan (`crate::fusion`).
 
-use crate::conv::algo;
 use crate::conv::api::{Op as ConvOp, buffers as conv_buffers, problem as conv_problem};
 use crate::conv::{ConvDesc, conv};
 use crate::entry::{BAD_PARM, R, Status, check, deref, status};
 use crate::handle::{Handle, Scratch, handle};
 use crate::object::{self, Kind};
 use crate::ops_find::{self, Operator};
+use crate::solvers;
+use crate::stdhash::Order;
 use crate::tensor::{TensorDesc, tensor};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -24,7 +25,49 @@ use zlocm_dnn_sys::*;
 pub struct Problem {
     pub op: Operator,
     pub dir: u32,
-    pub tensors: BTreeMap<u32, TensorDesc>,
+    pub tensors: Tensors,
+}
+
+/// A problem's tensor descriptors by argument id, iterated in the order of MIOpen's
+/// `std::unordered_map<miopenTensorArgumentId_t, TensorDescriptor>` filled in the same order, which its JSON keeps.
+#[derive(Clone, Debug, Default)]
+pub struct Tensors {
+    order: Order<u32>,
+    map: BTreeMap<u32, TensorDesc>,
+}
+
+impl PartialEq for Tensors {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl Tensors {
+    pub fn get(&self, id: &u32) -> Option<&TensorDesc> {
+        self.map.get(id)
+    }
+
+    pub fn contains_key(&self, id: &u32) -> bool {
+        self.map.contains_key(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Adds descriptor `d` for argument `id` unless it has one (`try_emplace`); whether it was added.
+    pub fn insert(&mut self, id: u32, d: TensorDesc) -> bool {
+        if !self.order.insert(id, u64::from(id)) {
+            return false;
+        }
+        self.map.insert(id, d);
+        true
+    }
+
+    /// The descriptors in the map's iteration order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &TensorDesc)> {
+        self.order.iter().map(|&id| (id, &self.map[&id]))
+    }
 }
 
 /// A problem made with `miopenCreate*Problem`, or problems fused into one with `miopenFuseProblems`.
@@ -46,6 +89,8 @@ pub struct FindOptions {
     pub workspace_limit: usize,
     pub workspace: Option<(u64, usize)>,
     pub tensors: HashMap<u32, u64>,
+    /// `miopenSetFindOptionAttachBinaries`: MIOpen attaches its solutions' code objects; zlocm's solutions have none
+    /// (cuDNN's algorithms and the direct kernels are no AMD code objects), so they save the same either way.
     pub attach_binaries: bool,
 }
 
@@ -66,53 +111,36 @@ impl Kind for FindOptions {
     const TAG: u64 = 0x7a6c_6f63_6d66_6f70;
 }
 
-/// A solution: the problem it solves, the solver (`solver_id`), its measured time and workspace.
+/// A solution: the problem it solves, the solver (an id of MIOpen 7.2.4's registry, `crate::solvers`; 0, MIOpen's
+/// invalid id, for a loaded solution of a solver MIOpen 7.2.4 does not name), its measured time and workspace, and
+/// what a solution MIOpen saved carried beyond them: its tuning (`perf_cfg`, saved again) and its kernels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
     pub problem: Container,
     pub solver: u64,
     pub time: f32,
     pub workspace: usize,
+    pub perf_cfg: Option<String>,
+    /// AMD kernels and their code objects (`crate::miopen_ser::Kernel`), kept as loaded; zlocm's own solutions
+    /// have none.
+    pub kernels: Vec<crate::miopen_ser::Kernel>,
+}
+
+impl Solution {
+    pub fn new(problem: Container, solver: u64, time: f32, workspace: usize) -> Self {
+        Self { problem, solver, time, workspace, perf_cfg: None, kernels: Vec::new() }
+    }
 }
 
 impl Kind for Solution {
     const TAG: u64 = 0x7a6c_6f63_6d73_6f6c;
 }
 
-/// Solver ids of the operators other than convolutions (whose ids are `algo::solution_id`'s, 1000 to 1299, and
-/// `class_solution_id`'s, 2000 to 2299).
-pub mod solver {
-    pub const FUSION: u64 = 3000;
-    pub const SOFTMAX: u64 = 3100;
-    pub const MHA_FORWARD: u64 = 3200;
-    pub const MHA_BACKWARD: u64 = 3201;
-    pub const ACTIVATION: u64 = 3300;
-    pub const BIAS: u64 = 3400;
-    pub const BATCHNORM: u64 = 3500;
-}
-
-/// The id of a convolution solution read from MIOpen's bytes: its problem's direction and the MIOpen algorithm
-/// class of its solver (`ANY_CLASS` for a solver MIOpen 7.2.4 does not name), whose algorithm is chosen when it
-/// runs, among cuDNN's of that class that fit the workspace given, then the others, then zlocm's direct kernels.
-pub fn class_solution_id(problem_dir: u32, class: u32) -> u64 {
-    2000 + 100 * u64::from(problem_dir) + u64::from(class)
-}
-
-/// The class of a solver whose MIOpen algorithm class is unknown.
-pub const ANY_CLASS: u32 = 99;
-
-/// The problem direction and class of a `class_solution_id`.
-pub fn decode_class_solution(id: u64) -> Option<(u32, Option<u32>)> {
-    let (d, c) = (id.checked_sub(2000)? / 100, (id % 100) as u32);
-    if d > 2 || !(c <= 5 || c == ANY_CLASS) {
-        return None;
-    }
-    Some((d as u32, (c != ANY_CLASS).then_some(c)))
-}
+pub use crate::solvers::ids as solver;
 
 impl Problem {
     pub fn new(op: Operator, dir: u32) -> Self {
-        Self { op, dir, tensors: BTreeMap::new() }
+        Self { op, dir, tensors: Tensors::default() }
     }
 
     /// The descriptor of tensor `id`, or `miopenStatusInvalidValue` (MIOpen's "problem is missing" error).
@@ -415,27 +443,16 @@ fn find_conv(h: &mut Handle, p: &Problem, c: &ConvDesc, o: &FindOptions, max: us
         o,
         &[(miopenTensorConvolutionX, x), (miopenTensorConvolutionW, w), (miopenTensorConvolutionY, y)],
     )?;
-    let want = cp.max_workspace(h);
+    let want = crate::conv::solve::workspace(&cp, crate::newop::compute_units(h)?);
     let (_ws, wsp, wss) = find_workspace(h, o, want)?;
     let b =
         conv_buffers(op, c.transposed(), bufs.get(ids[0]), bufs.get(ids[1]), bufs.get(ids[2]), wsp as *mut c_void, wss);
-    let mut perf = cp.find(h, b)?;
-    perf.retain(|q| cp.workspace(h, q.algo).is_ok_and(|s| s <= wss));
-    let mut out: Vec<Solution> = Vec::new();
+    let found = crate::conv::finddb::find(h, &cp, b)?;
     let problem = Container::Single(p.clone());
-    for q in perf {
-        let solver = algo::solution_id(cp.dir, q.algo);
-        if out.iter().any(|s| s.solver == solver) {
-            continue;
-        }
-        let workspace = cp.workspace(h, q.algo)?;
-        out.push(Solution { problem: problem.clone(), solver, time: q.time.max(0.0), workspace });
-    }
-    // zlocm's direct kernels, timed.
-    let time = h.measure(|h| cp.run_one(h, algo::DIRECT, b, 1.0, 0.0))?;
-    out.push(Solution { problem, solver: algo::solution_id(cp.dir, algo::DIRECT), time, workspace: 0 });
-    sort(o, &mut out);
+    let mut out: Vec<Solution> =
+        found.into_iter().map(|f| Solution::new(problem.clone(), f.solver, f.time, f.workspace)).collect();
     out.truncate(max);
+    sort(o, &mut out);
     Ok(out)
 }
 
@@ -463,7 +480,7 @@ pub fn miopenFindSolutions(
         let found = match container(p)? {
             Container::Single(pr) => match &pr.op {
                 Operator::Conv(c) => find_conv(hd, pr, c, &opts, max)?,
-                _ => ops_find::find(hd, pr, &opts, max)?,
+                _ => ops_find::find(pr, max)?,
             },
             Container::Fused(v) => crate::fusion::find_fused(hd, v, &opts, max)?,
         };
@@ -519,14 +536,26 @@ fn run_conv(h: &mut Handle, s: &Solution, p: &Problem, c: &ConvDesc, args: &RunA
     let (a, w_, b) = (get(ids[0]), get(ids[1]), get(ids[2]));
     let cp = conv_problem(op, c, a.0, w_.0, b.0)?;
     let bufs = conv_buffers(op, c.transposed(), a.1, w_.1, b.1, ws as *mut c_void, wss);
-    match (algo::decode_solution(s.solver), decode_class_solution(s.solver)) {
-        (Some((d, a)), _) if d == cp.dir => h.timed(|h| cp.run_one(h, a, bufs, 1.0, 0.0)),
-        (_, Some((d, class))) if d == p.dir => {
-            let algos = cp.candidates(h, class, wss);
-            h.timed(|h| cp.run(h, &algos, bufs, 1.0, 0.0))
-        }
-        _ => Err(BAD_PARM),
+    // The solver's executors (`conv::solve`); a solver MIOpen 7.2.4 does not name (0) runs as a direct one.
+    if s.solver != 0 && !solvers::is_conv_solver(cp.dir, s.solver) {
+        return Err(BAD_PARM);
     }
+    // `Solution::RunImpl`'s numerics checks (`solution.cpp:185-210`): the problem's inputs, then its output.
+    let checked = [(miopenProblemDirectionBackward, &x, xp), (miopenProblemDirectionBackwardWeights, &w, wp)];
+    let checked = checked.into_iter().chain([(miopenProblemDirectionForward, &y, yp)]);
+    let numerics = crate::check_numerics::enabled();
+    if numerics {
+        for (_, t, ptr) in checked.clone().filter(|c| c.0 != p.dir) {
+            crate::check_numerics::check(h, t, ptr, true)?;
+        }
+    }
+    h.timed(|h| crate::conv::solve::run(&cp, h, s.solver, bufs, 1.0, 0.0))?;
+    if numerics {
+        for (_, t, ptr) in checked.filter(|c| c.0 == p.dir) {
+            crate::check_numerics::check(h, t, ptr, false)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn miopenRunSolution(
@@ -562,9 +591,9 @@ pub fn run_solution(hd: &mut Handle, s: &Solution, args: &RunArgs, ws: u64, wss:
     match &s.problem {
         Container::Single(p) => match &p.op {
             Operator::Conv(c) => run_conv(hd, s, p, c, args, ws, wss),
-            _ => ops_find::run(hd, s, p, args, ws, wss),
+            _ => ops_find::run(hd, p, s.solver, args, ws, wss),
         },
-        Container::Fused(v) => crate::fusion::run_fused(hd, v, args, ws, wss),
+        Container::Fused(v) => crate::fusion::run_fused(hd, v, s.solver, args, ws, wss),
     }
 }
 
@@ -597,31 +626,32 @@ pub fn miopenGetSolutionSolverId(s: miopenSolution_t, id: Option<&mut u64>) -> S
     })())
 }
 
-/// The convolution algorithm class of a convolution solver; `miopenStatusInvalidValue` for any other id.
+/// The convolution algorithm of a convolution solver of MIOpen's registry; `miopenStatusInvalidValue` for any other
+/// id (as MIOpen 7.2.4, `projects/miopen/src/api/find2_0_commons.cpp:521-533`).
 pub fn miopenGetSolverIdConvAlgorithm(id: u64, out: Option<&mut miopenConvAlgorithm_t::Type>) -> Status {
     status((|| {
         let out = deref(out)?;
-        *out = match (algo::decode_solution(id), decode_class_solution(id)) {
-            (Some((d, a)), _) => algo::class(d, a),
-            (_, Some((_, Some(class)))) => class,
-            _ => return Err(miopenStatusInvalidValue),
-        };
+        let e = solvers::by_id(id).filter(|e| e.primitive == solvers::CONVOLUTION);
+        *out = e.and_then(|e| e.algo).ok_or(miopenStatusInvalidValue)?;
         Ok(())
     })())
 }
 
+/// `miopenGetSolutionSize`: the size of the bytes `miopenSaveSolution` writes.
 pub fn miopenGetSolutionSize(s: miopenSolution_t, size: Option<&mut usize>) -> Status {
     status((|| {
-        let size = deref(size)?;
-        *size = save(solution(s)?).len();
+        check(size.is_some(), "null size")?;
+        let n = save(solution(s)?)?.len();
+        *deref(size)? = n;
         Ok(())
     })())
 }
 
+/// `miopenSaveSolution`: MIOpen's own bytes (`crate::miopen_ser::save_solution`).
 pub fn miopenSaveSolution(s: miopenSolution_t, data: *mut c_char) -> Status {
     status((|| {
         check(!data.is_null(), "null data")?;
-        let bytes = save(solution(s)?);
+        let bytes = save(solution(s)?)?;
         // SAFETY: `data` has room for `miopenGetSolutionSize` bytes (the API's contract).
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len()) };
         Ok(())
@@ -633,194 +663,16 @@ pub fn miopenLoadSolution(out: Option<&mut miopenSolution_t>, data: *const c_cha
         check(!data.is_null(), "null data")?;
         // SAFETY: `size` bytes at `data` (the API's contract).
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
-        object::create(out, load_any(bytes)?)
+        object::create(out, load(bytes)?)
     })())
 }
 
-/// The solution of the bytes `miopenSaveSolution` wrote: zlocm's (`BAD_PARM` when they are not whole), else
-/// MIOpen's own (`crate::miopen_ser`).
-pub fn load_any(bytes: &[u8]) -> R<Solution> {
-    if bytes.starts_with(ser::MAGIC) { load(bytes).ok_or(BAD_PARM) } else { crate::miopen_ser::load_solution(bytes) }
-}
-
-/// Serialization of solutions: a magic word and version, then the fields in order, little-endian.
-pub mod ser {
-    use super::*;
-
-    pub const MAGIC: &[u8; 8] = b"zlocmSol";
-    pub const VERSION: u32 = 1;
-
-    #[derive(Default)]
-    pub struct W(pub Vec<u8>);
-
-    impl W {
-        pub fn u32(&mut self, v: u32) {
-            self.0.extend_from_slice(&v.to_le_bytes());
-        }
-        pub fn i32(&mut self, v: i32) {
-            self.0.extend_from_slice(&v.to_le_bytes());
-        }
-        pub fn u64(&mut self, v: u64) {
-            self.0.extend_from_slice(&v.to_le_bytes());
-        }
-        pub fn f64(&mut self, v: f64) {
-            self.0.extend_from_slice(&v.to_le_bytes());
-        }
-        pub fn usizes(&mut self, v: &[usize]) {
-            self.u32(v.len() as u32);
-            v.iter().for_each(|&x| self.u64(x as u64));
-        }
-        pub fn i32s(&mut self, v: &[i32]) {
-            self.u32(v.len() as u32);
-            v.iter().for_each(|&x| self.i32(x));
-        }
-        pub fn opt(&mut self, v: Option<u32>) {
-            match v {
-                Some(x) => {
-                    self.u32(1);
-                    self.u32(x);
-                }
-                None => self.u32(0),
-            }
-        }
-        pub fn tensor(&mut self, t: &TensorDesc) {
-            self.u32(t.dtype);
-            self.usizes(&t.lens);
-            self.usizes(&t.strides);
-            self.opt(t.layout);
-            self.u64(t.vector as u64);
-            self.opt(t.cast);
-        }
-        pub fn conv(&mut self, c: &ConvDesc) {
-            self.u32(c.mode);
-            self.i32s(&c.pads);
-            self.i32s(&c.strides);
-            self.i32s(&c.dilations);
-            self.i32s(&c.trans_pads);
-            for v in [c.groups, c.find_mode, c.fp16_alt, c.deterministic, c.fp8_rounding] {
-                self.i32(v);
-            }
-        }
-    }
-
-    pub struct Rd<'a>(pub &'a [u8]);
-
-    impl Rd<'_> {
-        pub fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
-            let (a, b) = self.0.split_at_checked(N)?;
-            self.0 = b;
-            a.try_into().ok()
-        }
-        pub fn u32(&mut self) -> Option<u32> {
-            self.take().map(u32::from_le_bytes)
-        }
-        pub fn i32(&mut self) -> Option<i32> {
-            self.take().map(i32::from_le_bytes)
-        }
-        pub fn u64(&mut self) -> Option<u64> {
-            self.take().map(u64::from_le_bytes)
-        }
-        pub fn f64(&mut self) -> Option<f64> {
-            self.take().map(f64::from_le_bytes)
-        }
-        fn len(&mut self) -> Option<usize> {
-            let n = self.u32()? as usize;
-            (n <= self.0.len()).then_some(n)
-        }
-        pub fn usizes(&mut self) -> Option<Vec<usize>> {
-            let n = self.len()?;
-            (0..n).map(|_| self.u64().map(|v| v as usize)).collect()
-        }
-        pub fn i32s(&mut self) -> Option<Vec<i32>> {
-            let n = self.len()?;
-            (0..n).map(|_| self.i32()).collect()
-        }
-        pub fn opt(&mut self) -> Option<Option<u32>> {
-            match self.u32()? {
-                0 => Some(None),
-                1 => Some(Some(self.u32()?)),
-                _ => None,
-            }
-        }
-        pub fn tensor(&mut self) -> Option<TensorDesc> {
-            Some(TensorDesc {
-                dtype: self.u32()?,
-                lens: self.usizes()?,
-                strides: self.usizes()?,
-                layout: self.opt()?,
-                vector: self.u64()? as usize,
-                cast: self.opt()?,
-            })
-        }
-        pub fn conv(&mut self) -> Option<ConvDesc> {
-            Some(ConvDesc {
-                mode: self.u32()?,
-                pads: self.i32s()?,
-                strides: self.i32s()?,
-                dilations: self.i32s()?,
-                trans_pads: self.i32s()?,
-                groups: self.i32()?,
-                find_mode: self.i32()?,
-                fp16_alt: self.i32()?,
-                deterministic: self.i32()?,
-                fp8_rounding: self.i32()?,
-            })
-        }
-    }
-}
-
-fn save_problem(w: &mut ser::W, p: &Problem) {
-    ops_find::save_operator(w, &p.op);
-    w.u32(p.dir);
-    w.u32(p.tensors.len() as u32);
-    for (&id, t) in &p.tensors {
-        w.u32(id);
-        w.tensor(t);
-    }
-}
-
-fn load_problem(r: &mut ser::Rd) -> Option<Problem> {
-    let op = ops_find::load_operator(r)?;
-    let dir = r.u32()?;
-    let n = r.u32()?;
-    let mut tensors = BTreeMap::new();
-    for _ in 0..n {
-        let id = r.u32()?;
-        tensors.insert(id, r.tensor()?);
-    }
-    Some(Problem { op, dir, tensors })
+/// The solution of the bytes `miopenSaveSolution` wrote (MIOpen's, `crate::miopen_ser::load_solution`).
+pub fn load(bytes: &[u8]) -> R<Solution> {
+    crate::miopen_ser::load_solution(bytes)
 }
 
 /// The bytes `miopenSaveSolution` writes.
-fn save(s: &Solution) -> Vec<u8> {
-    let mut w = ser::W::default();
-    w.0.extend_from_slice(ser::MAGIC);
-    w.u32(ser::VERSION);
-    match &s.problem {
-        Container::Single(p) => {
-            w.u32(0);
-            save_problem(&mut w, p);
-        }
-        Container::Fused(v) => {
-            w.u32(v.len() as u32);
-            v.iter().for_each(|p| save_problem(&mut w, p));
-        }
-    }
-    w.u64(s.solver);
-    w.f64(f64::from(s.time));
-    w.u64(s.workspace as u64);
-    w.0
-}
-
-fn load(bytes: &[u8]) -> Option<Solution> {
-    let mut r = ser::Rd(bytes);
-    if r.take::<8>()? != *ser::MAGIC || r.u32()? != ser::VERSION {
-        return None;
-    }
-    let problem = match r.u32()? {
-        0 => Container::Single(load_problem(&mut r)?),
-        n => Container::Fused((0..n).map(|_| load_problem(&mut r)).collect::<Option<_>>()?),
-    };
-    let s = Solution { problem, solver: r.u64()?, time: r.f64()? as f32, workspace: r.u64()? as usize };
-    r.0.is_empty().then_some(s)
+pub fn save(s: &Solution) -> R<Vec<u8>> {
+    crate::miopen_ser::save_solution(s)
 }

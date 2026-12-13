@@ -1,6 +1,7 @@
 //! MIOpen convolution descriptors: mode, padding, strides, dilations, transposed output padding, groups, find mode
 //! and attributes, and the output shape they give (`GetForwardOutputTensor`).
 
+use crate::cxx::CxxConv;
 use crate::entry::{BAD_PARM, R, Status, check, deref, status};
 use crate::object::{self, Kind};
 use crate::tensor::{TensorDesc, tensor};
@@ -23,24 +24,57 @@ pub struct ConvDesc {
     pub fp16_alt: i32,
     pub deterministic: i32,
     pub fp8_rounding: i32,
+    /// The stochastic rounding seed of FP8 conversions (`FP8RoundingMode::seed`, random per descriptor).
+    pub fp8_seed: u32,
+    /// `miopenPaddingMode_t`: default (the pads as given), same or valid.
+    pub padding_mode: u32,
 }
 
 impl Kind for ConvDesc {
     const TAG: u64 = 0x7a6c_6f63_6d63_6f6e;
+    const HEAD: usize = size_of::<CxxConv>();
+    fn head_init(head: *mut u8) {
+        // SAFETY: `object` gives the head's memory.
+        unsafe { CxxConv::write(head.cast(), &ConvDesc::default(), false) }
+    }
+    fn head_push(&self, head: *mut u8) {
+        // SAFETY: a head `head_init` made.
+        unsafe { CxxConv::write(head.cast(), self, true) }
+    }
+    fn head_drop(head: *mut u8) {
+        // SAFETY: a head `head_init` made.
+        unsafe { CxxConv::drop_at(head.cast()) }
+    }
 }
 
-/// `MIOPEN_FIND_MODE` (a name or number), else MIOpen's default, dynamic hybrid (5).
+/// `MIOPEN_FIND_MODE` (`GetFindModeValue`, `find_controls.cpp:186-232`): a name, or a number from 1 to 7 as `stoul`
+/// reads it, else MIOpen's default, dynamic hybrid (5).
 fn default_find_mode() -> i32 {
-    let v = std::env::var("MIOPEN_FIND_MODE").unwrap_or_default();
-    match v.to_ascii_uppercase().as_str() {
-        "NORMAL" | "1" => 1,
-        "FAST" | "2" => 2,
-        "HYBRID" | "3" => 3,
-        "DYNAMIC_HYBRID" | "5" => 5,
-        "TRUST_VERIFY" | "6" => 6,
-        "TRUST_VERIFY_FULL" | "7" => 7,
-        _ => 5,
+    find_mode_value("MIOPEN_FIND_MODE", 5)
+}
+
+/// A find mode variable (`GetFindModeValueImpl2`): a name, or a number from 1 to 7, else `default`.
+pub(crate) fn find_mode_value(name: &'static str, default: i32) -> i32 {
+    let v = crate::env::string(name).unwrap_or_default().to_ascii_uppercase();
+    match v.as_str() {
+        "" => default,
+        "NORMAL" => 1,
+        "FAST" => 2,
+        "HYBRID" => 3,
+        "DYNAMIC_HYBRID" => 5,
+        "TRUST_VERIFY" => 6,
+        "TRUST_VERIFY_FULL" => 7,
+        _ => match crate::env::strtoull(&v) {
+            n @ 1..=7 => n as i32,
+            _ => default,
+        },
     }
+}
+
+/// A random seed, as `FP8RoundingMode::InitSeed` draws one from `std::random_device` (`convolution.hpp:93-99`).
+fn random_seed() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::time::SystemTime::now()) as u32
 }
 
 impl Default for ConvDesc {
@@ -56,6 +90,8 @@ impl Default for ConvDesc {
             fp16_alt: -1,
             deterministic: 0,
             fp8_rounding: miopenF8RoundingMode_t::miopenF8RoundingModeStochastic as i32,
+            fp8_seed: random_seed(),
+            padding_mode: miopenPaddingMode_t::miopenPaddingDefault,
         }
     }
 }
@@ -78,6 +114,19 @@ impl ConvDesc {
             _ => return Err(BAD_PARM),
         };
         Ok(Self { mode, pads, strides, dilations, trans_pads: vec![0; n], ..Default::default() })
+    }
+
+    /// `ConvolutionAttribute::Deterministic` (`convolution.hpp:118-132`): `MIOPEN_DEBUG_CONVOLUTION_DETERMINISTIC`
+    /// when set, else the attribute, is 1.
+    pub fn is_deterministic(&self) -> bool {
+        crate::env::bool_value("MIOPEN_DEBUG_CONVOLUTION_DETERMINISTIC").map_or(self.deterministic, i32::from) == 1
+    }
+
+    /// `ConvolutionAttribute::Gfx90aFp16alt` (`convolution.hpp:72-89`): `MIOPEN_DEBUG_CONVOLUTION_ATTRIB_FP16_ALT_IMPL`
+    /// when set, else the attribute, is 1 for the forward direction, not 0 for the backward ones.
+    pub fn fp16_alt_impl(&self, forward: bool) -> bool {
+        let v = crate::env::num("MIOPEN_DEBUG_CONVOLUTION_ATTRIB_FP16_ALT_IMPL").map_or(self.fp16_alt, |v| v as i32);
+        if forward { v == 1 } else { v != 0 }
     }
 
     pub fn spatial(&self) -> usize {
@@ -143,8 +192,8 @@ pub fn conv<'a>(d: miopenConvolutionDescriptor_t) -> R<&'a ConvDesc> {
     object::get::<ConvDesc, _>(d)
 }
 
-fn conv_mut<'a>(d: miopenConvolutionDescriptor_t) -> R<&'a mut ConvDesc> {
-    object::get_mut::<ConvDesc, _>(d)
+fn conv_mut<'a>(d: miopenConvolutionDescriptor_t) -> R<object::Mut<'a, ConvDesc>> {
+    object::update::<ConvDesc, _>(d)
 }
 
 /// Replaces `d` with `new` (groups, find mode and attributes back to their defaults, as MIOpen does).
@@ -275,7 +324,7 @@ pub unsafe fn miopenGetConvolutionGroupCount(d: miopenConvolutionDescriptor_t, g
 }
 
 pub unsafe fn miopenSetConvolutionGroupCount(d: miopenConvolutionDescriptor_t, groups: c_int) -> Status {
-    status(conv_mut(d).map(|c| c.groups = groups))
+    status(conv_mut(d).map(|mut c| c.groups = groups))
 }
 
 pub unsafe fn miopenSetTransposeConvOutputPadding(
@@ -284,7 +333,7 @@ pub unsafe fn miopenSetTransposeConvOutputPadding(
     adj_w: c_int,
 ) -> Status {
     status((|| {
-        let c = conv_mut(d)?;
+        let mut c = conv_mut(d)?;
         if c.spatial() != 2 {
             return Err(miopenStatusUnknownError);
         }
@@ -299,7 +348,7 @@ pub unsafe fn miopenSetTransposeConvNdOutputPadding(
     adj: *const c_int,
 ) -> Status {
     status((|| {
-        let c = conv_mut(d)?;
+        let mut c = conv_mut(d)?;
         if spatial < 0 || spatial as usize != c.spatial() {
             return Err(miopenStatusUnknownError);
         }
@@ -380,7 +429,7 @@ pub unsafe fn miopenSetConvolutionAttribute(
     value: c_int,
 ) -> Status {
     status((|| {
-        let c = conv_mut(d)?;
+        let mut c = conv_mut(d)?;
         match attr {
             MIOPEN_CONVOLUTION_ATTRIB_FP16_ALT_IMPL => {
                 check((-1..=1).contains(&value), "invalid FP16_ALT_IMPL")?;
@@ -424,7 +473,7 @@ pub unsafe fn miopenGetConvolutionAttribute(
 /// writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn miopenHiddenSetConvolutionFindMode(d: miopenConvolutionDescriptor_t, mode: c_int) -> Status {
-    crate::entry::call("miopenHiddenSetConvolutionFindMode", || status(conv_mut(d).map(|c| c.find_mode = mode)))
+    crate::entry::call("miopenHiddenSetConvolutionFindMode", || status(conv_mut(d).map(|mut c| c.find_mode = mode)))
 }
 
 /// Exported without a declaration in MIOpen 3.5's header (for MIGraphX): the find mode.
@@ -464,6 +513,18 @@ pub unsafe extern "C" fn miopenConvolutionABBackwardWeightsGetWorkSpaceSize(
     use miopenAlphaBetaCase_t::*;
     use miopenDataType_t::*;
     crate::entry::call("miopenConvolutionABBackwardWeightsGetWorkSpaceSize", || {
+        if crate::log::calls() {
+            let pretty = "miopenStatus_t miopenConvolutionABBackwardWeightsGetWorkSpaceSize(const miopenAlphaBetaCase_t, \
+                          const miopenTensorDescriptor_t, const miopenTensorDescriptor_t, \
+                          const miopenTensorDescriptor_t, const miopenConvolutionDescriptor_t, size_t *)";
+            let args: [(&str, &dyn crate::log::Arg); 4] = [
+                ("alpha_beta_case", &case),
+                ("inputTensorDesc", &x),
+                ("outputTensorDesc", &y),
+                ("weightsTensorDesc", &w),
+            ];
+            crate::log::call(pretty, &args);
+        }
         status((|| {
             let (x, y, w, c) = (tensor(x)?, tensor(y)?, tensor(w)?, conv(d)?);
             check(x.lens.len() >= 2 && y.lens.len() >= 2, "tensors of fewer than 2 dimensions")?;

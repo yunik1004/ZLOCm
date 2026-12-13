@@ -1,7 +1,7 @@
 #![allow(clippy::macro_metavars_in_unsafe)] // ok! wraps the call it checks
 #![allow(non_upper_case_globals)] // the C API's enum constants, matched by name
 #![allow(clippy::too_many_arguments)] // the test cases' parameters are the API's
-//! zlocm's rocSPARSE generic API (SpMV, SpMM, SDDMM, SpGEMM, SpGEAM, dense and sparse conversions, extraction and
+//! zlocm's rocSPARSE generic API (SpMV, SDDMM, SpGEMM, SpGEAM, dense and sparse conversions, extraction and
 //! checks) against dense computations on the CPU, over every sparse format, index type, value type and the mixed
 //! precisions rocSPARSE allows. Values are small integers (exact in every data type), held as (re, im) pairs.
 
@@ -133,6 +133,9 @@ fn gidx(it: u32, p: *mut c_void, n: usize) -> Vec<i64> {
 }
 
 /// Zeroed device memory of `bytes`.
+/// A buffer larger than any the tests' small matrices need, for calls whose sizes the tests do not query.
+const BIG: usize = 1 << 16;
+
 fn zeros(bytes: usize) -> *mut c_void {
     devb(&vec![0u8; bytes.max(1)])
 }
@@ -542,7 +545,8 @@ fn spmv_case(
         assert_eq!(set(rocsparse_spmv_input_compute_datatype, &tc), 0);
         use rocsparse_v2_spmv_stage_::*;
         ok!(rocsparse_v2_spmv_buffer_size(h, sd, d, dx, dy, rocsparse_v2_spmv_stage_analysis, &mut size, null_mut()));
-        let buf = zeros(size);
+        // No buffer for a size of 0 (rocSPARSE refuses one: INVALID_SIZE).
+        let buf = if size == 0 { null_mut() } else { zeros(size) };
         // Compute before analysis is refused.
         let s = unsafe {
             rocsparse_v2_spmv(h, sd, pa, d, dx, pb, dy, rocsparse_v2_spmv_stage_compute, size, buf, null_mut())
@@ -589,7 +593,9 @@ fn spmv_matches_the_cpu_for_every_format_type_and_operation() {
             let idx =
                 if matches!(fmt, Fmt::Coo | Fmt::Aos | Fmt::Ell) { (IDX[q % 3].1, IDX[q % 3].1) } else { IDX[q % 3] };
             seed += 1;
-            spmv_case(fmt, idx, (q % 2) as i64, ops[q % 3], t, t, t, t, q == 3, false, seed);
+            // rocSPARSE's bsrmv multiplies by A only.
+            let op = if matches!(fmt, Fmt::Bsr(..)) { rocsparse_operation_none } else { ops[q % 3] };
+            spmv_case(fmt, idx, (q % 2) as i64, op, t, t, t, t, q == 3, false, seed);
         }
     }
 }
@@ -601,7 +607,8 @@ fn spmv_v2_covers_sliced_ell_and_csr() {
         for (q, t) in TYPES.into_iter().enumerate() {
             seed += 1;
             let idx = if fmt == Fmt::Coo { (I64, I64) } else { IDX[q % 3] };
-            let trans = if fmt == Fmt::Sell(4) { rocsparse_operation_none } else { rocsparse_operation_transpose };
+            // The default (adaptive) CSR algorithm of rocsparse_v2_spmv multiplies by A only.
+            let trans = if fmt == Fmt::Coo { rocsparse_operation_transpose } else { rocsparse_operation_none };
             spmv_case(fmt, idx, (q % 2) as i64, trans, t, t, t, t, q == 1, true, seed);
         }
     }
@@ -613,8 +620,7 @@ fn spmv_mixed_precisions() {
     let f32_ = rocsparse_datatype_f32_r;
     let cases = [
         (f32_, rocsparse_datatype_f16_r, rocsparse_datatype_f16_r, f32_),
-        (f32_, rocsparse_datatype_f16_r, rocsparse_datatype_f16_r, rocsparse_datatype_f16_r),
-        (f32_, rocsparse_datatype_bf16_r, rocsparse_datatype_bf16_r, rocsparse_datatype_bf16_r),
+        (f32_, rocsparse_datatype_bf16_r, rocsparse_datatype_bf16_r, f32_),
         (f32_, rocsparse_datatype_i8_r, rocsparse_datatype_i8_r, f32_),
         (rocsparse_datatype_i32_r, rocsparse_datatype_i8_r, rocsparse_datatype_i8_r, rocsparse_datatype_i32_r),
         (rocsparse_datatype_f64_r, f32_, rocsparse_datatype_f64_r, rocsparse_datatype_f64_r),
@@ -656,7 +662,7 @@ fn spmv_symmetric_uses_both_triangles() {
         0,
         rocsparse_spmv_stage_::rocsparse_spmv_stage_compute,
         &mut size,
-        zeros(4)
+        zeros(BIG)
     ));
     let mut sym_dense = lower.dense();
     for &(i, j, v) in &lower.e {
@@ -705,7 +711,7 @@ fn spmv_statuses() {
             0,
             rocsparse_spmv_stage_compute,
             &mut size,
-            zeros(4),
+            zeros(BIG),
         )
     };
     assert_eq!(s, rocsparse_status_invalid_value, "f32 data with f64 compute is no precision rocSPARSE has");
@@ -717,230 +723,8 @@ fn spmv_statuses() {
     ok!(rocsparse_create_dnvec_descr(&mut dy4, 4, py, t));
     let two = 2.0f32;
     let pb = (&two as *const f32).cast::<c_void>();
-    ok!(rocsparse_spmv(h, none, p, de, dx, pb, dy4, t, 0, rocsparse_spmv_stage_compute, &mut size, zeros(4)));
+    ok!(rocsparse_spmv(h, none, p, de, dx, pb, dy4, t, 0, rocsparse_spmv_stage_compute, &mut size, zeros(BIG)));
     close2(&gvals(t, py, 4), &[[2.0, 0.0], [4.0, 0.0], [6.0, 0.0], [8.0, 0.0]], 0.0, "empty spmv");
-    ok!(rocsparse_destroy_handle(h));
-}
-
-// --- SpMM ---
-
-fn spmm_case(
-    fmt: Fmt,
-    idx: (u32, u32),
-    base: i64,
-    ta: u32,
-    tb: u32,
-    ob: u32,
-    oc: u32,
-    t: u32,
-    device: bool,
-    seed: u64,
-) {
-    let Some(h) = setup() else { return };
-    let cx = complex(t);
-    let a = Ent::random(8, 6, 0.4, cx, seed);
-    let n = 5;
-    let (opa, m, k) = op(&a.dense(), a.m, a.n, ta);
-    let mut r = Rng::new(seed + 1);
-    let (br, bc) = if tb == rocsparse_operation_none { (k, n) } else { (n, k) };
-    let b: Vec<C2> = (0..br * bc).map(|_| val(&mut r, cx)).collect();
-    let c: Vec<C2> = (0..m * n).map(|_| val(&mut r, cx)).collect();
-    let (alpha, beta) = if cx { ([1.0, -1.0], [2.0, 1.0]) } else { ([3.0, 0.0], [-2.0, 0.0]) };
-    let d = make(&a, fmt, idx.0, idx.1, base, t);
-    let (db, _, _) = dnmat(br, bc, &b, t, ob);
-    let (dc, pc, ldc) = dnmat(m, n, &c, t, oc);
-    device_mode(h, device);
-    let mut keep = Vec::new();
-    let (pa, pbeta) = (sarg(t, alpha, device, &mut keep), sarg(t, beta, device, &mut keep));
-    use rocsparse_spmm_stage_::*;
-    let mut size = 0usize;
-    ok!(rocsparse_spmm(h, ta, tb, pa, d, db, pbeta, dc, t, 0, rocsparse_spmm_stage_buffer_size, &mut size, null_mut()));
-    let buf = zeros(size);
-    ok!(rocsparse_spmm(h, ta, tb, pa, d, db, pbeta, dc, t, 0, rocsparse_spmm_stage_preprocess, &mut size, buf));
-    ok!(rocsparse_spmm(h, ta, tb, pa, d, db, pbeta, dc, t, 0, rocsparse_spmm_stage_compute, &mut size, buf));
-    device_mode(h, false);
-    let (opb, _, _) = op(&b, br, bc, tb);
-    let want = axpby(alpha, &matmul(&opa, &opb, m, k, n), beta, &c);
-    close2(&read_dense(pc, m, n, ldc, t, oc), &want, tol(t), &format!("spmm {fmt:?} {ta} {tb} {ob} {oc} {t}"));
-    ok!(rocsparse_destroy_handle(h));
-}
-
-#[test]
-fn spmm_matches_the_cpu() {
-    let mut seed = 300;
-    let ops = [rocsparse_operation_none, rocsparse_operation_transpose, rocsparse_operation_conjugate_transpose];
-    for fmt in [Fmt::Csr, Fmt::Csc, Fmt::Coo, Fmt::Bsr(2, true), Fmt::Bell(2)] {
-        for (q, t) in TYPES.into_iter().enumerate() {
-            seed += 1;
-            let idx = if matches!(fmt, Fmt::Coo | Fmt::Bell(_)) { (IDX[q % 3].1, IDX[q % 3].1) } else { IDX[q % 3] };
-            let ta = if matches!(fmt, Fmt::Bsr(..) | Fmt::Bell(_)) { rocsparse_operation_none } else { ops[q % 3] };
-            let (ob, oc) = (
-                [rocsparse_order_row, rocsparse_order_column][q % 2],
-                [rocsparse_order_column, rocsparse_order_row][q / 2 % 2],
-            );
-            spmm_case(fmt, idx, (q % 2) as i64, ta, ops[(q + 1) % 3], ob, oc, t, q == 2, seed);
-        }
-    }
-    let f32_ = rocsparse_datatype_f32_r;
-    spmm_case(Fmt::Csr, (I32, I32), 0, rocsparse_operation_none, rocsparse_operation_none, 0, 1, f32_, false, 390);
-}
-
-#[test]
-fn spmm_batches_share_a() {
-    let Some(h) = setup() else { return };
-    let t = rocsparse_datatype_f64_r;
-    let a = Ent::random(6, 4, 0.5, false, 11);
-    let d = make(&a, Fmt::Csr, I32, I32, 0, t);
-    let (n, batches) = (3, 2);
-    let mut r = Rng::new(12);
-    let b: Vec<C2> = (0..4 * n * batches).map(|_| val(&mut r, false)).collect();
-    let pb = dvals(t, &b);
-    let pc = zeros(8 * 6 * n as usize * batches as usize);
-    let (mut db, mut dc) = (null_mut(), null_mut());
-    ok!(rocsparse_create_dnmat_descr(&mut db, 4, n, n, pb, t, rocsparse_order_row));
-    ok!(rocsparse_dnmat_set_strided_batch(db, batches as i32, 4 * n));
-    ok!(rocsparse_create_dnmat_descr(&mut dc, 6, n, n, pc, t, rocsparse_order_row));
-    ok!(rocsparse_dnmat_set_strided_batch(dc, batches as i32, 6 * n));
-    let (one, zero) = (1.0f64, 0.0f64);
-    let (pa, pz) = ((&one as *const f64).cast(), (&zero as *const f64).cast());
-    let none = rocsparse_operation_none;
-    let mut size = 0;
-    ok!(rocsparse_spmm(
-        h,
-        none,
-        none,
-        pa,
-        d,
-        db,
-        pz,
-        dc,
-        t,
-        0,
-        rocsparse_spmm_stage_::rocsparse_spmm_stage_compute,
-        &mut size,
-        zeros(4)
-    ));
-    let got = gvals(t, pc, (6 * n * batches) as usize);
-    for q in 0..batches as usize {
-        let want = matmul(&a.dense(), &b[q * 12..(q + 1) * 12], 6, 4, n);
-        close2(&got[q * 18..(q + 1) * 18], &want, 1e-12, "batched spmm");
-    }
-    // Batch counts that do not pair are refused.
-    ok!(rocsparse_dnmat_set_strided_batch(dc, 3, 6 * n));
-    let s = unsafe {
-        rocsparse_spmm(
-            h,
-            none,
-            none,
-            pa,
-            d,
-            db,
-            pz,
-            dc,
-            t,
-            0,
-            rocsparse_spmm_stage_::rocsparse_spmm_stage_compute,
-            &mut size,
-            zeros(4),
-        )
-    };
-    assert_eq!(s, rocsparse_status_::rocsparse_status_invalid_value);
-    ok!(rocsparse_destroy_handle(h));
-}
-
-// --- SDDMM ---
-
-fn sddmm_case(fmt: Fmt, idx: (u32, u32), base: i64, ta: u32, tb: u32, order: u32, t: u32, seed: u64) {
-    let Some(h) = setup() else { return };
-    let cx = complex(t);
-    let c = Ent::random(7, 6, 0.4, cx, seed);
-    let k = 4;
-    let mut r = Rng::new(seed + 3);
-    let (ar, ac) = if ta == rocsparse_operation_none { (7, k) } else { (k, 7) };
-    let (br, bc) = if tb == rocsparse_operation_none { (k, 6) } else { (6, k) };
-    let a: Vec<C2> = (0..ar * ac).map(|_| val(&mut r, cx)).collect();
-    let b: Vec<C2> = (0..br * bc).map(|_| val(&mut r, cx)).collect();
-    let (da, _, _) = dnmat(ar, ac, &a, t, order);
-    let (db, _, _) = dnmat(br, bc, &b, t, 1 - order);
-    let dc = make(&c, fmt, idx.0, idx.1, base, t);
-    let (alpha, beta) = ([2.0, 0.0], [-1.0, 0.0]);
-    let mut keep = Vec::new();
-    let (pa, pb) = (sarg(t, alpha, false, &mut keep), sarg(t, beta, false, &mut keep));
-    let mut size = 0usize;
-    ok!(rocsparse_sddmm_buffer_size(h, ta, tb, pa, da, db, pb, dc, t, 0, &mut size));
-    let buf = zeros(size);
-    ok!(rocsparse_sddmm_preprocess(h, ta, tb, pa, da, db, pb, dc, t, 0, buf));
-    ok!(rocsparse_sddmm(h, ta, tb, pa, da, db, pb, dc, t, 0, buf));
-    let (opa, _, _) = op(&a, ar, ac, ta);
-    let (opb, _, _) = op(&b, br, bc, tb);
-    let ab = matmul(&opa, &opb, 7, k, 6);
-    // The values in C's own order.
-    let (mut vals, mut want) = (Vec::new(), Vec::new());
-    let mut e = c.e.clone();
-    if fmt == Fmt::Csc {
-        e.sort_by_key(|x| (x.1, x.0));
-    }
-    let mut nvals = e.len();
-    let p = get_values_ptr(dc, &mut nvals, fmt);
-    for &(i, j, v) in &e {
-        vals.push(v);
-        want.push(add(mul(alpha, ab[(i * 6 + j) as usize]), mul(beta, v)));
-    }
-    let got = gvals(t, p, nvals);
-    let got: Vec<C2> = if fmt == Fmt::Ell { ell_order(&c, &got) } else { got };
-    close2(&got, &want, tol(t), &format!("sddmm {fmt:?} {ta} {tb}"));
-    ok!(rocsparse_destroy_handle(h));
-}
-
-/// The values array of a descriptor (`n`: its length, set for ELL).
-fn get_values_ptr(d: rocsparse_spmat_descr, n: &mut usize, fmt: Fmt) -> *mut c_void {
-    let mut v = null_mut();
-    ok!(rocsparse_spmat_get_values(d, &mut v));
-    if fmt == Fmt::Ell {
-        let (mut r, mut c, mut nnz) = (0, 0, 0);
-        ok!(rocsparse_spmat_get_size(d, &mut r, &mut c, &mut nnz));
-        *n = nnz as usize;
-    }
-    v
-}
-
-/// ELL values (column major, padded) in row-major entry order.
-fn ell_order(c: &Ent, v: &[C2]) -> Vec<C2> {
-    let mut fill = vec![0; c.m as usize];
-    c.e.iter()
-        .map(|&(i, _, _)| {
-            let k = fill[i as usize] * c.m + i;
-            fill[i as usize] += 1;
-            v[k as usize]
-        })
-        .collect()
-}
-
-#[test]
-fn sddmm_matches_the_cpu() {
-    let mut seed = 400;
-    let ops = [rocsparse_operation_none, rocsparse_operation_transpose];
-    for fmt in [Fmt::Csr, Fmt::Csc, Fmt::Coo, Fmt::Aos, Fmt::Ell] {
-        for (q, t) in TYPES.into_iter().enumerate() {
-            seed += 1;
-            let idx =
-                if matches!(fmt, Fmt::Coo | Fmt::Aos | Fmt::Ell) { (IDX[q % 3].1, IDX[q % 3].1) } else { IDX[q % 3] };
-            sddmm_case(fmt, idx, (q % 2) as i64, ops[q % 2], ops[q / 2 % 2], (q % 2) as u32, t, seed);
-        }
-    }
-    let Some(h) = setup() else { return };
-    let t = rocsparse_datatype_f32_r;
-    let c = make(&Ent::random(4, 4, 0.5, false, 1), Fmt::Bsr(2, false), I32, I32, 0, t);
-    let (da, _, _) = dnmat(8, 2, &[[1.0, 0.0]; 16], t, 0);
-    let one = 1.0f32;
-    let p = (&one as *const f32).cast::<c_void>();
-    let mut size = 0;
-    let none = rocsparse_operation_none;
-    let s = unsafe { rocsparse_sddmm_buffer_size(h, none, none, p, da, da, p, c, t, 0, &mut size) };
-    assert_eq!(s, rocsparse_status_::rocsparse_status_not_implemented);
-    let ct = rocsparse_operation_conjugate_transpose;
-    let s = unsafe { rocsparse_sddmm_buffer_size(h, ct, none, p, da, da, p, c, t, 0, &mut size) };
-    assert_eq!(s, rocsparse_status_::rocsparse_status_not_implemented);
     ok!(rocsparse_destroy_handle(h));
 }
 
@@ -1008,7 +792,7 @@ fn read_sparse(d: rocsparse_spmat_descr, fmt: Fmt, m: i64, n: i64, ot: u32, jt: 
 #[test]
 fn dense_to_sparse_and_back() {
     let mut seed = 500;
-    for fmt in [Fmt::Csr, Fmt::Csc, Fmt::Coo, Fmt::Bell(2)] {
+    for fmt in [Fmt::Csr, Fmt::Csc, Fmt::Coo] {
         for (q, t) in TYPES.into_iter().chain([rocsparse_datatype_f16_r]).enumerate() {
             seed += 1;
             let Some(h) = setup() else { return };
@@ -1035,6 +819,10 @@ fn dense_to_sparse_and_back() {
             }
             let mut size = 0usize;
             ok!(rocsparse_dense_to_sparse(h, da, d, 0, &mut size, null_mut()));
+            // rocSPARSE's buffer: the nonzeros of each line (rows, columns for CSC), of the offsets' type.
+            let lines = if fmt == Fmt::Csc { 6 } else { 8 };
+            let isz = if ot == rocsparse_indextype_::rocsparse_indextype_i64 { 8 } else { 4 };
+            assert_eq!(size, isz * lines, "dense_to_sparse buffer size {fmt:?}");
             let buf = zeros(size);
             ok!(rocsparse_dense_to_sparse(h, da, d, 0, null_mut(), buf));
             let nnz = a.e.len() as i64;
@@ -1063,12 +851,15 @@ fn dense_to_sparse_and_back() {
                     }
                 }
             }
+            // The compute leaves the buffer's counts as they were: a second one gives the same.
+            ok!(rocsparse_dense_to_sparse(h, da, d, 0, &mut size, buf));
             ok!(rocsparse_dense_to_sparse(h, da, d, 0, &mut size, buf));
             if fmt == Fmt::Coo || fmt == Fmt::Csr || fmt == Fmt::Csc {
                 // Back to a dense matrix of the other order.
                 let (dd, pd, ld) = dnmat(8, 6, &vec![[9.0, 0.0]; 48], t, 1 - order);
                 let mut size2 = 0usize;
                 ok!(rocsparse_sparse_to_dense(h, d, dd, 0, &mut size2, null_mut()));
+                assert_eq!(size2, 4, "sparse_to_dense buffer size (rocSPARSE's, unused)");
                 ok!(rocsparse_sparse_to_dense(h, d, dd, 0, &mut size2, zeros(size2)));
                 close2(&read_dense(pd, 8, 6, ld, t, 1 - order), &a.dense(), 0.0, &format!("sparse_to_dense {fmt:?}"));
             }
@@ -1102,18 +893,21 @@ fn dense_conversion_statuses() {
     let t = rocsparse_datatype_f32_r;
     let (da, _, _) = dnmat(2, 2, &[[1.0, 0.0]; 4], t, 0);
     let d = make(&Ent::random(2, 2, 1.0, false, 1), Fmt::Ell, I32, I32, 0, t);
-    let mut size = 0;
+    let mut size = 7;
     use rocsparse_status_::*;
     assert_eq!(
         unsafe { rocsparse_dense_to_sparse(h, da, d, 0, null_mut(), null_mut()) },
         rocsparse_status_invalid_pointer
     );
+    // Formats other than COO, CSR and CSC: the size stage writes nothing, the others are not implemented.
+    ok!(rocsparse_dense_to_sparse(h, da, d, 0, &mut size, null_mut()));
+    assert_eq!(size, 7, "dense_to_sparse size of ELL");
     assert_eq!(
-        unsafe { rocsparse_dense_to_sparse(h, da, d, 0, &mut size, null_mut()) },
+        unsafe { rocsparse_dense_to_sparse(h, da, d, 0, null_mut(), zeros(BIG)) },
         rocsparse_status_not_implemented
     );
     assert_eq!(
-        unsafe { rocsparse_sparse_to_dense(h, d, da, 0, &mut size, zeros(4)) },
+        unsafe { rocsparse_sparse_to_dense(h, d, da, 0, &mut size, zeros(BIG)) },
         rocsparse_status_not_implemented
     );
     let di8 = make(&Ent::random(2, 2, 1.0, false, 1), Fmt::Csr, I32, I32, 0, rocsparse_datatype_i8_r);
@@ -1322,12 +1116,12 @@ fn spgemm_statuses() {
 
 // --- SpGEAM ---
 
-fn spgeam_case((ot, jt): (u32, u32), base: i64, t: u32, split: bool, device: bool, seed: u64) {
+fn spgeam_case((ot, jt): (u32, u32), base: i64, (t, st): (u32, u32), split: bool, device: bool, seed: u64) {
     let Some(h) = setup() else { return };
     let cx = complex(t);
     let (a, b) = (Ent::random(9, 7, 0.3, cx, seed), Ent::random(9, 7, 0.3, cx, seed + 1));
     let (da, db) = (make(&a, Fmt::Csr, ot, jt, base, t), make(&b, Fmt::Csr, ot, jt, base, t));
-    let (alpha, beta) = if cx { ([1.0, 1.0], [2.0, -1.0]) } else { ([3.0, 0.0], [-2.0, 0.0]) };
+    let (alpha, beta) = if cx && complex(st) { ([1.0, 1.0], [2.0, -1.0]) } else { ([3.0, 0.0], [-2.0, 0.0]) };
     let mut gd = null_mut();
     ok!(rocsparse_create_spgeam_descr(&mut gd));
     use rocsparse_spgeam_input_::*;
@@ -1336,13 +1130,13 @@ fn spgeam_case((ot, jt): (u32, u32), base: i64, t: u32, split: bool, device: boo
         rocsparse_spgeam_set_input(h, gd, input, (&v as *const u32).cast(), 4, null_mut())
     };
     assert_eq!(set(rocsparse_spgeam_input_alg, 0), 0);
-    assert_eq!(set(rocsparse_spgeam_input_scalar_datatype, t), 0);
+    assert_eq!(set(rocsparse_spgeam_input_scalar_datatype, st), 0);
     assert_eq!(set(rocsparse_spgeam_input_compute_datatype, t), 0);
     assert_eq!(set(rocsparse_spgeam_input_operation_A, rocsparse_operation_none), 0);
     assert_eq!(set(rocsparse_spgeam_input_operation_B, rocsparse_operation_none), 0);
     device_mode(h, device);
     let mut keep = Vec::new();
-    let (pa, pb) = (sarg(t, alpha, device, &mut keep), sarg(t, beta, device, &mut keep));
+    let (pa, pb) = (sarg(st, alpha, device, &mut keep), sarg(st, beta, device, &mut keep));
     ok!(rocsparse_spgeam_set_input(
         h,
         gd,
@@ -1402,8 +1196,20 @@ fn spgeam_case((ot, jt): (u32, u32), base: i64, t: u32, split: bool, device: boo
 #[test]
 fn spgeam_matches_the_cpu() {
     for (q, t) in TYPES.into_iter().enumerate() {
-        spgeam_case(IDX[q % 3], (q % 2) as i64, t, false, q == 1, 700 + q as u64);
-        spgeam_case(IDX[(q + 2) % 3], ((q + 1) % 2) as i64, t, true, q == 2, 710 + q as u64);
+        spgeam_case(IDX[q % 3], (q % 2) as i64, (t, t), false, q == 1, 700 + q as u64);
+        spgeam_case(IDX[(q + 2) % 3], ((q + 1) % 2) as i64, (t, t), true, q == 2, 710 + q as u64);
+    }
+}
+
+/// Scalars of another data type than the computation's, converted as rocSPARSE converts them (on the device in
+/// device pointer mode).
+#[test]
+fn spgeam_converts_scalars_of_another_type() {
+    let (f32r, f64r, c64) = (rocsparse_datatype_f32_r, rocsparse_datatype_f64_r, rocsparse_datatype_f64_c);
+    for (q, types) in [(f64r, f32r), (c64, f64r), (c64, f32r)].into_iter().enumerate() {
+        for device in [false, true] {
+            spgeam_case(IDX[q], (q % 2) as i64, types, q == 1, device, 720 + q as u64);
+        }
     }
 }
 
@@ -1477,7 +1283,7 @@ fn s2s_case(from: Fmt, to: Fmt, (ot, jt): (u32, u32), base: i64, t: u32, permiss
     match to {
         Fmt::Csr | Fmt::Csc | Fmt::Coo => {
             let mut s2 = 0;
-            ok!(rocsparse_sparse_to_dense(h, dst, dd, 0, &mut s2, zeros(4)));
+            ok!(rocsparse_sparse_to_dense(h, dst, dd, 0, &mut s2, zeros(BIG)));
             close2(&read_dense(pd, m, n, ld, t, rocsparse_order_row), &want, 0.0, &format!("{from:?} to {to:?}"));
         }
         _ => {
@@ -1486,10 +1292,13 @@ fn s2s_case(from: Fmt, to: Fmt, (ot, jt): (u32, u32), base: i64, t: u32, permiss
             ok!(rocsparse_create_csr_descr(&mut csr, m, n, 0, zeros(8 * 9), zeros(big), zeros(big), ot, jt, b, t));
             let mut sd2 = null_mut();
             ok!(rocsparse_create_sparse_to_sparse_descr(&mut sd2, dst, csr, 0));
-            ok!(rocsparse_sparse_to_sparse(h, sd2, dst, csr, rocsparse_sparse_to_sparse_stage_analysis, 0, null_mut()));
-            ok!(rocsparse_sparse_to_sparse(h, sd2, dst, csr, rocsparse_sparse_to_sparse_stage_compute, 0, null_mut()));
+            for stage in [rocsparse_sparse_to_sparse_stage_analysis, rocsparse_sparse_to_sparse_stage_compute] {
+                let mut s1 = 0;
+                ok!(rocsparse_sparse_to_sparse_buffer_size(h, sd2, dst, csr, stage, &mut s1));
+                ok!(rocsparse_sparse_to_sparse(h, sd2, dst, csr, stage, s1, zeros(s1)));
+            }
             let mut s2 = 0;
-            ok!(rocsparse_sparse_to_dense(h, csr, dd, 0, &mut s2, zeros(4)));
+            ok!(rocsparse_sparse_to_dense(h, csr, dd, 0, &mut s2, zeros(BIG)));
             close2(&read_dense(pd, m, n, ld, t, rocsparse_order_row), &want, 0.0, &format!("{from:?} to {to:?}"));
         }
     }

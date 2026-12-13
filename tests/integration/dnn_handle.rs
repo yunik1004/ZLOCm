@@ -1,5 +1,5 @@
 //! zlocm-dnn (`handle`): MIOpen's handles, version, error strings and tensor descriptors through the library's C
-//! functions. Returns early, passing, without a CUDA device or cuDNN.
+//! functions. Fails without a CUDA device or cuDNN.
 
 #[path = "common/cuda.rs"]
 mod cuda;

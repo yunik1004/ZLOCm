@@ -8,9 +8,8 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_rand"
-# Linked twice by tools/build-math.sh: into libhiprand.so.1 and librocrand.so.1, each exporting exactly its list
+# Linked twice by crates/zlocm-so: into libhiprand.so.1 and librocrand.so.1, each exporting exactly its list
 # (exports-hiprand.txt, exports-rocrand.txt).
-crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 zlocm-rand-sys = { path = "../zlocm-rand-sys" }
@@ -22,6 +21,7 @@ libloading = "0.8"
 
 [build-dependencies]
 zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+cc = "1"
 
 [lints]
 workspace = true

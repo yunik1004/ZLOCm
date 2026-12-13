@@ -1,0 +1,22 @@
+[package]
+name = "zlocm-rtc"
+description = "Drop-in libhiprtc.so.7 that compiles HIP source as AMD's does, through ROCm's code object manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_rtc"
+# Linked by crates/zlocm-so into libhiprtc.so.7, exporting exactly exports-hiprtc.txt.
+
+[dependencies]
+zlocm-rtc-sys = { path = "../zlocm-rtc-sys" }
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-comgr = { path = "../zlocm-comgr" }
+libloading = "0.8"
+
+[lints]
+workspace = true

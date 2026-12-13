@@ -67,8 +67,3 @@ pub unsafe fn launch(h: &Handle, name: &str, shape: Shape, args: &[*const c_void
 pub fn linear(n: i64) -> Shape {
     Shape::linear((n.max(1) as u64).min(65535 * 256), 256)
 }
-
-/// One block of 1024 threads: the reductions.
-pub fn reduction() -> Shape {
-    Shape { grid: (1, 1, 1), block: (1024, 1, 1), shared: 0 }
-}

@@ -89,6 +89,8 @@ pub struct Plan {
     handle: Mutex<Handle>,
     /// The work area bytes each execution needs.
     pub work: usize,
+    /// What the plan computes.
+    pub shape: Shape,
 }
 
 impl Drop for Plan {
@@ -120,7 +122,7 @@ impl Plan {
         let mut h = 0;
         // SAFETY: writes the handle.
         check(unsafe { (lib.cufftCreate)(&mut h) })?;
-        let mut plan = Plan { handle: Mutex::new(h), work: 0 };
+        let mut plan = Plan { handle: Mutex::new(h), work: 0, shape: s.clone() };
         // SAFETY: a plan just created.
         check(unsafe { (lib.cufftSetAutoAllocation)(h, 0) })?;
         let (mut n, mut inembed, mut onembed) = (s.n.clone(), s.inembed.clone(), s.onembed.clone());

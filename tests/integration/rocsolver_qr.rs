@@ -1,6 +1,6 @@
 //! zlocm's rocSOLVER: the Householder routines (QR, LQ, QL and RQ factorizations, their factors and products, least
 //! squares, the bidiagonal and tridiagonal reductions and the generalized eigenproblem's), and the auxiliaries on
-//! reflectors and rotations, in every precision and form, against CPU references. The tests pass, skipped, without
+//! reflectors and rotations, in every precision and form, against CPU references. The tests fail without
 //! a CUDA device.
 // Index loops over a batch's parallel arrays read best; the calls' signatures are rocSOLVER's.
 #![allow(clippy::needless_range_loop, clippy::type_complexity, clippy::too_many_arguments)]
@@ -236,17 +236,17 @@ fn qp_of_gebrd(f: &M, tauq: &[Z], taup: &[Z]) -> (M, M) {
     for i in 0..k {
         if m >= n {
             let v: Vec<Z> = (i + 1..m).map(|r| f[(r, i)]).collect();
-            q = q.mul(&reflector(m, i, &v, false, tauq[i]));
+            times_reflector(&mut q, &reflector_v(m, i, &v, false), tauq[i], false);
             if i + 1 < n {
                 let w: Vec<Z> = (i + 2..n).map(|c| f[(i, c)].conj()).collect();
-                p = p.mul(&reflector(n, i + 1, &w, false, taup[i]));
+                times_reflector(&mut p, &reflector_v(n, i + 1, &w, false), taup[i], false);
             }
         } else {
             let w: Vec<Z> = (i + 1..n).map(|c| f[(i, c)].conj()).collect();
-            p = p.mul(&reflector(n, i, &w, false, taup[i]));
+            times_reflector(&mut p, &reflector_v(n, i, &w, false), taup[i], false);
             if i + 1 < m {
                 let v: Vec<Z> = (i + 2..m).map(|r| f[(r, i)]).collect();
-                q = q.mul(&reflector(m, i + 1, &v, false, tauq[i]));
+                times_reflector(&mut q, &reflector_v(m, i + 1, &v, false), tauq[i], false);
             }
         }
     }
@@ -306,6 +306,21 @@ fn gebrd_run<T: S>(h: H, routine: &str, form: Form, ms: &[M], lda: usize) -> Geb
     g
 }
 
+fn gebrd_case<T: S>(h: H, r: &str, form: Form, m: usize, n: usize) {
+    let ms = mats::<T>(form.batch(), (m * 3 + n) as u64, |rg| M::random::<T>(m, n, rg));
+    let g = gebrd_run::<T>(h, r, form, &ms, m + 1);
+    let k = m.min(n);
+    for (b, m0) in ms.iter().enumerate() {
+        let f = get_mat::<T>(&g.a, b, m, n, m + 1);
+        let (q, p) = qp_of_gebrd(&f, &get_vec::<T>(&g.tq, b, k), &get_vec::<T>(&g.tp, b, k));
+        let d = get_reals::<T>(&g.d, b, k);
+        let e = get_reals::<T>(&g.e, b, k.saturating_sub(1));
+        orthonormal::<T>(&q, "gebrd Q");
+        orthonormal::<T>(&p, "gebrd P");
+        close(&q.h().mul(m0).mul(&p), &bidiag(m, n, &d, &e), tol::<T>(m.max(n)), &format!("{r} {m}x{n}"));
+    }
+}
+
 #[test]
 fn gebrd_and_gebd2_reduce_to_bidiagonal_form() {
     let (_g, h) = setup!();
@@ -313,28 +328,59 @@ fn gebrd_and_gebd2_reduce_to_bidiagonal_form() {
         for form in FORMS {
             for (m, n) in [(6, 4), (4, 6), (5, 5), (1, 1), (20, 13)] {
                 for r in ["gebrd", "gebd2"] {
-                    let ms = mats::<T>(form.batch(), (m * 3 + n) as u64, |rg| M::random::<T>(m, n, rg));
-                    let g = gebrd_run::<T>(h, r, form, &ms, m + 1);
-                    let k = m.min(n);
-                    for (b, m0) in ms.iter().enumerate() {
-                        let f = get_mat::<T>(&g.a, b, m, n, m + 1);
-                        let (q, p) = qp_of_gebrd(&f, &get_vec::<T>(&g.tq, b, k), &get_vec::<T>(&g.tp, b, k));
-                        let d = get_reals::<T>(&g.d, b, k);
-                        let e = get_reals::<T>(&g.e, b, k.saturating_sub(1));
-                        orthonormal::<T>(&q, "gebrd Q");
-                        orthonormal::<T>(&p, "gebrd P");
-                        close(
-                            &q.h().mul(m0).mul(&p),
-                            &bidiag(m, n, &d, &e),
-                            tol::<T>(m.max(n)),
-                            &format!("{r} {m}x{n}"),
-                        );
-                    }
+                    gebrd_case::<T>(h, r, form, m, n);
                 }
             }
         }
     }
     each_type!(all, h);
+}
+
+fn orgbr_case<T: S>(h: H, m: usize, n: usize, rng: &mut Rng) {
+    let m0 = M::random::<T>(m, n, rng);
+    let g = gebrd_run::<T>(h, "gebrd", Form::Plain, std::slice::from_ref(&m0), m);
+    let k = m.min(n);
+    let f = get_mat::<T>(&g.a, 0, m, n, m);
+    let (q, p) = qp_of_gebrd(&f, &get_vec::<T>(&g.tq, 0, k), &get_vec::<T>(&g.tp, 0, k));
+    // orgbr: Q's first min(m, n) columns (from the m x n result, k = n), P^H's first min(m, n) rows (k = m)
+    let qa = dev_mats::<T>(std::slice::from_ref(&f), m);
+    let st = rs!(on::<T>("orgbr"), (H, u32, i32, i32, i32, *mut T, i32, *mut T);
+        h, 181, m as i32, k as i32, n as i32, qa.ptr(), m as i32, g.tq.ptr());
+    assert_eq!(st, 0);
+    close(&get_mat::<T>(&qa, 0, m, k, m), &q.cols(0, k), tol::<T>(m), "orgbr Q");
+    let pa = dev_mats::<T>(std::slice::from_ref(&f), m);
+    let st = rs!(on::<T>("orgbr"), (H, u32, i32, i32, i32, *mut T, i32, *mut T);
+        h, 182, k as i32, n as i32, m as i32, pa.ptr(), m as i32, g.tp.ptr());
+    assert_eq!(st, 0);
+    close(&get_mat::<T>(&pa, 0, k, n, m), &p.h().rows(0, k), tol::<T>(n), "orgbr P^H");
+    // ormbr: C := op(Q) C ... and op(P)
+    let ops: &[u32] = if T::COMPLEX { &[111, 113] } else { &[111, 112] };
+    for (storev, mat) in [(181u32, &q), (182u32, &p)] {
+        for left in [true, false] {
+            for &op in ops {
+                let nq = mat.r;
+                let (cm, cn) = if left { (nq, 3) } else { (3, nq) };
+                let c0 = M::random::<T>(cm, cn, rng);
+                let opm = if op == 111 { mat.clone() } else { mat.h() };
+                let want = if left { opm.mul(&c0) } else { c0.mul(&opm) };
+                let c = dev_mats::<T>(std::slice::from_ref(&c0), cm);
+                // k: the order of the original matrix along the other dimension
+                let kk = if storev == 181 { n } else { m };
+                let lda = m;
+                let tau = if storev == 181 { g.tq.ptr() } else { g.tp.ptr() };
+                let fa = dev_mats::<T>(std::slice::from_ref(&f), m);
+                let st = rs!(on::<T>("ormbr"), (H, u32, u32, u32, i32, i32, i32, *mut T, i32, *mut T, *mut T, i32);
+                    h, storev, if left { 141 } else { 142 }, op, cm as i32, cn as i32, kk as i32, fa.ptr(), lda as i32, tau, c.ptr(), cm as i32);
+                assert_eq!(st, 0);
+                close(
+                    &get_mat::<T>(&c, 0, cm, cn, cm),
+                    &want,
+                    tol::<T>(nq),
+                    &format!("ormbr {storev} {left} {op} {m}x{n}"),
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -343,50 +389,7 @@ fn orgbr_and_ormbr_use_gebrd_reflectors() {
     fn all<T: S>(h: H) {
         let mut rng = Rng(23);
         for (m, n) in [(7, 5), (5, 7), (6, 6)] {
-            let m0 = M::random::<T>(m, n, &mut rng);
-            let g = gebrd_run::<T>(h, "gebrd", Form::Plain, std::slice::from_ref(&m0), m);
-            let k = m.min(n);
-            let f = get_mat::<T>(&g.a, 0, m, n, m);
-            let (q, p) = qp_of_gebrd(&f, &get_vec::<T>(&g.tq, 0, k), &get_vec::<T>(&g.tp, 0, k));
-            // orgbr: Q's first min(m, n) columns (from the m x n result, k = n), P^H's first min(m, n) rows (k = m)
-            let qa = dev_mats::<T>(std::slice::from_ref(&f), m);
-            let st = rs!(on::<T>("orgbr"), (H, u32, i32, i32, i32, *mut T, i32, *mut T);
-                h, 181, m as i32, k as i32, n as i32, qa.ptr(), m as i32, g.tq.ptr());
-            assert_eq!(st, 0);
-            close(&get_mat::<T>(&qa, 0, m, k, m), &q.cols(0, k), tol::<T>(m), "orgbr Q");
-            let pa = dev_mats::<T>(std::slice::from_ref(&f), m);
-            let st = rs!(on::<T>("orgbr"), (H, u32, i32, i32, i32, *mut T, i32, *mut T);
-                h, 182, k as i32, n as i32, m as i32, pa.ptr(), m as i32, g.tp.ptr());
-            assert_eq!(st, 0);
-            close(&get_mat::<T>(&pa, 0, k, n, m), &p.h().rows(0, k), tol::<T>(n), "orgbr P^H");
-            // ormbr: C := op(Q) C ... and op(P)
-            let ops: &[u32] = if T::COMPLEX { &[111, 113] } else { &[111, 112] };
-            for (storev, mat) in [(181u32, &q), (182u32, &p)] {
-                for left in [true, false] {
-                    for &op in ops {
-                        let nq = mat.r;
-                        let (cm, cn) = if left { (nq, 3) } else { (3, nq) };
-                        let c0 = M::random::<T>(cm, cn, &mut rng);
-                        let opm = if op == 111 { mat.clone() } else { mat.h() };
-                        let want = if left { opm.mul(&c0) } else { c0.mul(&opm) };
-                        let c = dev_mats::<T>(std::slice::from_ref(&c0), cm);
-                        // k: the order of the original matrix along the other dimension
-                        let kk = if storev == 181 { n } else { m };
-                        let lda = m;
-                        let tau = if storev == 181 { g.tq.ptr() } else { g.tp.ptr() };
-                        let fa = dev_mats::<T>(std::slice::from_ref(&f), m);
-                        let st = rs!(on::<T>("ormbr"), (H, u32, u32, u32, i32, i32, i32, *mut T, i32, *mut T, *mut T, i32);
-                            h, storev, if left { 141 } else { 142 }, op, cm as i32, cn as i32, kk as i32, fa.ptr(), lda as i32, tau, c.ptr(), cm as i32);
-                        assert_eq!(st, 0);
-                        close(
-                            &get_mat::<T>(&c, 0, cm, cn, cm),
-                            &want,
-                            tol::<T>(nq),
-                            &format!("ormbr {storev} {left} {op} {m}x{n}"),
-                        );
-                    }
-                }
-            }
+            orgbr_case::<T>(h, m, n, &mut rng);
         }
     }
     each_type!(all, h);
@@ -400,10 +403,10 @@ fn q_of_sytrd(f: &M, tau: &[Z], upper: bool) -> M {
         if upper {
             // H(i): unit at row i, v(0..i) in column i + 1
             let before: Vec<Z> = (0..i).map(|r| f[(r, i + 1)]).collect();
-            q = reflector(n, i, &before, true, tau[i]).mul(&q);
+            reflector_times(&mut q, &reflector_v(n, i, &before, true), tau[i], false);
         } else {
             let v: Vec<Z> = (i + 2..n).map(|r| f[(r, i)]).collect();
-            q = q.mul(&reflector(n, i + 1, &v, false, tau[i]));
+            times_reflector(&mut q, &reflector_v(n, i + 1, &v, false), tau[i], false);
         }
     }
     q
@@ -443,6 +446,46 @@ fn sy<T: S>(real: &str) -> String {
     if T::COMPLEX { real.replacen("sy", "he", 1) } else { real.to_string() }
 }
 
+fn sytrd_case<T: S>(h: H, r: &str, form: Form, n: usize, upper: bool) {
+    let r = sy::<T>(r);
+    let ms = mats::<T>(form.batch(), n as u64 + 30, |rg| M::hermitian::<T>(n, rg));
+    let (a, d, e, tau) = sytrd_run::<T>(h, &r, form, &ms, upper, n + 1);
+    for (b, m0) in ms.iter().enumerate() {
+        let f = get_mat::<T>(&a, b, n, n, n + 1);
+        let q = q_of_sytrd(&f, &get_vec::<T>(&tau, b, n.saturating_sub(1)), upper);
+        let t = tridiag(&get_reals::<T>(&d, b, n), &get_reals::<T>(&e, b, n.saturating_sub(1)));
+        orthonormal::<T>(&q, "sytrd Q");
+        close(&q.h().mul(m0).mul(&q), &t, tol::<T>(n), &format!("{r} n {n} upper {upper}"));
+    }
+}
+
+fn orgtr_case<T: S>(h: H, n: usize, upper: bool, rng: &mut Rng) {
+    let m0 = M::hermitian::<T>(n, rng);
+    let (a, _d, _e, tau) = sytrd_run::<T>(h, &sy::<T>("sytrd"), Form::Plain, std::slice::from_ref(&m0), upper, n);
+    let f = get_mat::<T>(&a, 0, n, n, n);
+    let q = q_of_sytrd(&f, &get_vec::<T>(&tau, 0, n - 1), upper);
+    let uplo = if upper { 121u32 } else { 122 };
+    let qa = dev_mats::<T>(std::slice::from_ref(&f), n);
+    let st =
+        rs!(on::<T>("orgtr"), (H, u32, i32, *mut T, i32, *mut T); h, uplo, n as i32, qa.ptr(), n as i32, tau.ptr());
+    assert_eq!(st, 0);
+    close(&get_mat::<T>(&qa, 0, n, n, n), &q, tol::<T>(n), "orgtr");
+    let ops: &[u32] = if T::COMPLEX { &[111, 113] } else { &[111, 112] };
+    for left in [true, false] {
+        for &op in ops {
+            let (cm, cn) = if left { (n, 4) } else { (4, n) };
+            let c0 = M::random::<T>(cm, cn, rng);
+            let opq = if op == 111 { q.clone() } else { q.h() };
+            let want = if left { opq.mul(&c0) } else { c0.mul(&opq) };
+            let c = dev_mats::<T>(std::slice::from_ref(&c0), cm);
+            let st = rs!(on::<T>("ormtr"), (H, u32, u32, u32, i32, i32, *mut T, i32, *mut T, *mut T, i32);
+                h, if left { 141 } else { 142 }, uplo, op, cm as i32, cn as i32, a.ptr(), n as i32, tau.ptr(), c.ptr(), cm as i32);
+            assert_eq!(st, 0);
+            close(&get_mat::<T>(&c, 0, cm, cn, cm), &want, tol::<T>(n), "ormtr");
+        }
+    }
+}
+
 #[test]
 fn sytrd_and_hetrd_reduce_to_tridiagonal_form_and_orgtr_ormtr_use_them() {
     let (_g, h) = setup!();
@@ -451,47 +494,14 @@ fn sytrd_and_hetrd_reduce_to_tridiagonal_form_and_orgtr_ormtr_use_them() {
             for n in [1, 5, 17] {
                 for upper in [true, false] {
                     for r in ["sytrd", "sytd2"] {
-                        let r = sy::<T>(r);
-                        let ms = mats::<T>(form.batch(), n as u64 + 30, |rg| M::hermitian::<T>(n, rg));
-                        let (a, d, e, tau) = sytrd_run::<T>(h, &r, form, &ms, upper, n + 1);
-                        for (b, m0) in ms.iter().enumerate() {
-                            let f = get_mat::<T>(&a, b, n, n, n + 1);
-                            let q = q_of_sytrd(&f, &get_vec::<T>(&tau, b, n.saturating_sub(1)), upper);
-                            let t = tridiag(&get_reals::<T>(&d, b, n), &get_reals::<T>(&e, b, n.saturating_sub(1)));
-                            orthonormal::<T>(&q, "sytrd Q");
-                            close(&q.h().mul(m0).mul(&q), &t, tol::<T>(n), &format!("{r} n {n} upper {upper}"));
-                        }
+                        sytrd_case::<T>(h, r, form, n, upper);
                     }
                 }
             }
         }
         let mut rng = Rng(24);
         for upper in [true, false] {
-            let n = 6;
-            let m0 = M::hermitian::<T>(n, &mut rng);
-            let (a, _d, _e, tau) =
-                sytrd_run::<T>(h, &sy::<T>("sytrd"), Form::Plain, std::slice::from_ref(&m0), upper, n);
-            let f = get_mat::<T>(&a, 0, n, n, n);
-            let q = q_of_sytrd(&f, &get_vec::<T>(&tau, 0, n - 1), upper);
-            let uplo = if upper { 121u32 } else { 122 };
-            let qa = dev_mats::<T>(std::slice::from_ref(&f), n);
-            let st = rs!(on::<T>("orgtr"), (H, u32, i32, *mut T, i32, *mut T); h, uplo, n as i32, qa.ptr(), n as i32, tau.ptr());
-            assert_eq!(st, 0);
-            close(&get_mat::<T>(&qa, 0, n, n, n), &q, tol::<T>(n), "orgtr");
-            let ops: &[u32] = if T::COMPLEX { &[111, 113] } else { &[111, 112] };
-            for left in [true, false] {
-                for &op in ops {
-                    let (cm, cn) = if left { (n, 4) } else { (4, n) };
-                    let c0 = M::random::<T>(cm, cn, &mut rng);
-                    let opq = if op == 111 { q.clone() } else { q.h() };
-                    let want = if left { opq.mul(&c0) } else { c0.mul(&opq) };
-                    let c = dev_mats::<T>(std::slice::from_ref(&c0), cm);
-                    let st = rs!(on::<T>("ormtr"), (H, u32, u32, u32, i32, i32, *mut T, i32, *mut T, *mut T, i32);
-                        h, if left { 141 } else { 142 }, uplo, op, cm as i32, cn as i32, a.ptr(), n as i32, tau.ptr(), c.ptr(), cm as i32);
-                    assert_eq!(st, 0);
-                    close(&get_mat::<T>(&c, 0, cm, cn, cm), &want, tol::<T>(n), "ormtr");
-                }
-            }
+            orgtr_case::<T>(h, 6, upper, &mut rng);
         }
     }
     each_type!(all, h);
@@ -503,9 +513,9 @@ fn gels_solves_least_squares_and_minimum_norm_problems() {
     fn all<T: S>(h: H) {
         let ops: &[u32] = if T::COMPLEX { &[111, 113] } else { &[111, 112] };
         for form in FORMS {
-            for (m, n) in [(7, 4), (4, 7), (5, 5)] {
+            // nrhs beyond max(m, n) as well (the reflectors' products then need a row of nrhs)
+            for (m, n, nrhs) in [(7, 4, 2), (4, 7, 2), (5, 5, 2), (4, 2, 10), (2, 4, 9)] {
                 for &op in ops {
-                    let nrhs = 2;
                     let batch = form.batch();
                     let ldb = m.max(n) + 1;
                     let ms = mats::<T>(batch, (m * 5 + n) as u64, |rg| M::random::<T>(m, n, rg));
@@ -584,6 +594,64 @@ fn gels_solves_least_squares_and_minimum_norm_problems() {
     each_type!(all, h);
 }
 
+fn sygst_case<T: S>(h: H, r: &str, form: Form, n: usize, itype: u32, upper: bool) {
+    let r = sy::<T>(r);
+    let batch = form.batch();
+    let ms = mats::<T>(batch, n as u64, |rg| M::hermitian::<T>(n, rg));
+    let bs = mats::<T>(batch, n as u64 + 1, |rg| M::hpd::<T>(n, rg));
+    // B's Cholesky factor, on the CPU
+    let facs: Vec<M> = bs
+        .iter()
+        .map(|b| {
+            let mut l = M::zeros(n, n);
+            for j in 0..n {
+                let mut s = b[(j, j)].re;
+                for k in 0..j {
+                    s -= l[(j, k)].abs().powi(2);
+                }
+                l[(j, j)] = Z::r(s.sqrt());
+                for i in j + 1..n {
+                    let mut v = b[(i, j)];
+                    for k in 0..j {
+                        v = v - l[(i, k)] * l[(j, k)].conj();
+                    }
+                    l[(i, j)] = v / l[(j, j)];
+                }
+            }
+            if upper { l.h() } else { l }
+        })
+        .collect();
+    let a = dev_mats::<T>(&ms, n + 1);
+    let b = dev_mats::<T>(&facs, n + 1);
+    let name = form.name::<T, i32>(&r);
+    let uplo = if upper { 121u32 } else { 122 };
+    let (ni, l, bi) = (n as i32, n as i32 + 1, batch as i32);
+    let st = match form {
+        Form::Plain => {
+            rs!(name, (H, u32, u32, i32, *mut T, i32, *mut T, i32); h, itype, uplo, ni, a.ptr(), l, b.ptr(), l)
+        }
+        Form::Batched => {
+            rs!(name, (H, u32, u32, i32, *const *mut T, i32, *const *mut T, i32, i32);
+            h, itype, uplo, ni, a.array(), l, b.array(), l, bi)
+        }
+        Form::Strided => rs!(name, (H, u32, u32, i32, *mut T, i32, i64, *mut T, i32, i64, i32);
+            h, itype, uplo, ni, a.ptr(), l, a.stride, b.ptr(), l, b.stride, bi),
+    };
+    assert_eq!(st, 0);
+    for bb in 0..batch {
+        let f = &facs[bb];
+        // with U = f (upper) or L = f (lower)
+        let want = match (itype, upper) {
+            (221, true) => inverse(&f.h()).mul(&ms[bb]).mul(&inverse(f)),
+            (221, false) => inverse(f).mul(&ms[bb]).mul(&inverse(&f.h())),
+            (_, true) => f.mul(&ms[bb]).mul(&f.h()),
+            (_, false) => f.h().mul(&ms[bb]).mul(f),
+        };
+        let got = get_mat::<T>(&a, bb, n, n, n + 1).herm_from(upper);
+        close(&got, &want, tol::<T>(n) * 20.0, &format!("{name} itype {itype} upper {upper}"));
+    }
+}
+
 #[test]
 fn sygst_and_hegst_reduce_the_generalized_problem() {
     let (_g, h) = setup!();
@@ -593,61 +661,7 @@ fn sygst_and_hegst_reduce_the_generalized_problem() {
                 for itype in [221u32, 222, 223] {
                     for upper in [true, false] {
                         for r in ["sygst", "sygs2"] {
-                            let r = sy::<T>(r);
-                            let batch = form.batch();
-                            let ms = mats::<T>(batch, n as u64, |rg| M::hermitian::<T>(n, rg));
-                            let bs = mats::<T>(batch, n as u64 + 1, |rg| M::hpd::<T>(n, rg));
-                            // B's Cholesky factor, on the CPU
-                            let facs: Vec<M> = bs
-                                .iter()
-                                .map(|b| {
-                                    let mut l = M::zeros(n, n);
-                                    for j in 0..n {
-                                        let mut s = b[(j, j)].re;
-                                        for k in 0..j {
-                                            s -= l[(j, k)].abs().powi(2);
-                                        }
-                                        l[(j, j)] = Z::r(s.sqrt());
-                                        for i in j + 1..n {
-                                            let mut v = b[(i, j)];
-                                            for k in 0..j {
-                                                v = v - l[(i, k)] * l[(j, k)].conj();
-                                            }
-                                            l[(i, j)] = v / l[(j, j)];
-                                        }
-                                    }
-                                    if upper { l.h() } else { l }
-                                })
-                                .collect();
-                            let a = dev_mats::<T>(&ms, n + 1);
-                            let b = dev_mats::<T>(&facs, n + 1);
-                            let name = form.name::<T, i32>(&r);
-                            let uplo = if upper { 121u32 } else { 122 };
-                            let (ni, l, bi) = (n as i32, n as i32 + 1, batch as i32);
-                            let st = match form {
-                                Form::Plain => {
-                                    rs!(name, (H, u32, u32, i32, *mut T, i32, *mut T, i32); h, itype, uplo, ni, a.ptr(), l, b.ptr(), l)
-                                }
-                                Form::Batched => {
-                                    rs!(name, (H, u32, u32, i32, *const *mut T, i32, *const *mut T, i32, i32);
-                                    h, itype, uplo, ni, a.array(), l, b.array(), l, bi)
-                                }
-                                Form::Strided => rs!(name, (H, u32, u32, i32, *mut T, i32, i64, *mut T, i32, i64, i32);
-                                    h, itype, uplo, ni, a.ptr(), l, a.stride, b.ptr(), l, b.stride, bi),
-                            };
-                            assert_eq!(st, 0);
-                            for bb in 0..batch {
-                                let f = &facs[bb];
-                                // with U = f (upper) or L = f (lower)
-                                let want = match (itype, upper) {
-                                    (221, true) => inverse(&f.h()).mul(&ms[bb]).mul(&inverse(f)),
-                                    (221, false) => inverse(f).mul(&ms[bb]).mul(&inverse(&f.h())),
-                                    (_, true) => f.mul(&ms[bb]).mul(&f.h()),
-                                    (_, false) => f.h().mul(&ms[bb]).mul(f),
-                                };
-                                let got = get_mat::<T>(&a, bb, n, n, n + 1).herm_from(upper);
-                                close(&got, &want, tol::<T>(n) * 20.0, &format!("{name} itype {itype} upper {upper}"));
-                            }
+                            sygst_case::<T>(h, r, form, n, itype, upper);
                         }
                     }
                 }
@@ -1067,4 +1081,245 @@ fn larfg_64_and_larf_64_match_the_32_bit_forms() {
         same::<T>(&results[1].2, &results[0].2, "larf_64");
     }
     each_type!(one, h);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// rocSOLVER's blocked algorithms: both sides of their switch points (rocSOLVER's include/ideal_sizes.hpp)
+
+#[test]
+fn lq_ql_and_rq_factorizations_take_blocks_past_128() {
+    let (_g, h) = setup!();
+    // GEQxF_GEQx2_SWITCHSIZE 128, blocks of GEQxF_BLOCKSIZE 64
+    fn all<T: S>(h: H) {
+        for kind in 1..4 {
+            for (form, m, n) in
+                [(Form::Plain, 128, 140), (Form::Strided, 129, 140), (Form::Batched, 140, 129), (Form::Plain, 200, 230)]
+            {
+                factor_case::<T, i32>(h, kind, KINDS[kind].0, form, m, n);
+            }
+            factor_case::<T, i32>(h, kind, KINDS[kind].0, Form::Plain, 230, 200);
+        }
+    }
+    each_type!(all, h);
+}
+
+/// org*r (kind 0), org*l (1, LQ) or org*l (2, QL) of an m x n factorization with k reflectors, against Q on the
+/// CPU.
+fn org_case<T: S>(h: H, kind: usize, m: usize, n: usize, k: usize, rng: &mut Rng) {
+    let r = ["orgqr", "orglq", "orgql"][kind];
+    let (f, tau, _a, dt) = factored::<T>(h, kind, &M::random::<T>(m, n, rng), m);
+    let a2 = dev_mats::<T>(std::slice::from_ref(&f), m);
+    let taus = match kind {
+        2 => Dev::new(&dt.get(0)[n - k..n], k, 1),
+        _ => Dev::new(&dt.get(0)[..k], k, 1),
+    };
+    let st = rs!(on::<T>(r), (H, i32, i32, i32, *mut T, i32, *mut T);
+        h, m as i32, n as i32, k as i32, a2.ptr(), m as i32, taus.ptr());
+    assert_eq!(st, 0);
+    let want = match kind {
+        0 => q_of_qr(&f, &tau[..k]).cols(0, n),
+        1 => q_of_lq(&f, &tau[..k]).rows(0, m),
+        _ => q_of_ql(&f, &tau[n - k..]).cols(m - n, m),
+    };
+    close(&get_mat::<T>(&a2, 0, m, n, m), &want, tol::<T>(m.max(n)), &format!("{} {m}x{n} k {k}", on::<T>(r)));
+}
+
+#[test]
+fn org_and_ung_take_blocks_past_128_reflectors() {
+    let (_g, h) = setup!();
+    // xxGQx_xxGx2_SWITCHSIZE 128, blocks of 64
+    fn all<T: S>(h: H) {
+        let mut rng = Rng(31);
+        for (m, n, k) in [(150, 140, 128), (150, 140, 129), (220, 200, 200), (220, 200, 150)] {
+            org_case::<T>(h, 0, m, n, k, &mut rng);
+            org_case::<T>(h, 2, m, n, k, &mut rng);
+            org_case::<T>(h, 1, n, m, k, &mut rng);
+        }
+    }
+    each_type!(all, h);
+}
+
+/// orm*r (kind 0), orm*q (1, LQ) or orm*l (2, QL) of C (m x n) with k reflectors, against Q on the CPU.
+fn orm_case<T: S>(h: H, kind: usize, left: bool, op: u32, m: usize, n: usize, k: usize, rng: &mut Rng) {
+    let r = ["ormqr", "ormlq", "ormql"][kind];
+    let nq = if left { m } else { n };
+    let src = if kind == 1 { M::random::<T>(k, nq, rng) } else { M::random::<T>(nq, k, rng) };
+    let lda = src.r;
+    let (f, tau, a, dt) = factored::<T>(h, kind, &src, lda);
+    let q = q_of(kind, &f, &tau);
+    let c0 = M::random::<T>(m, n, rng);
+    let opq = if op == 111 { q.clone() } else { q.h() };
+    let want = if left { opq.mul(&c0) } else { c0.mul(&opq) };
+    let c = dev_mats::<T>(std::slice::from_ref(&c0), m + 1);
+    let side = if left { 141u32 } else { 142 };
+    let st = rs!(on::<T>(r), (H, u32, u32, i32, i32, i32, *mut T, i32, *mut T, *mut T, i32);
+        h, side, op, m as i32, n as i32, k as i32, a.ptr(), lda as i32, dt.ptr(), c.ptr(), m as i32 + 1);
+    assert_eq!(st, 0);
+    let what = format!("{} left {left} op {op} {m}x{n} k {k}", on::<T>(r));
+    close(&get_mat::<T>(&c, 0, m, n, m + 1), &want, tol::<T>(nq), &what);
+}
+
+#[test]
+fn orm_and_unm_take_blocks_past_64_reflectors() {
+    let (_g, h) = setup!();
+    // xxMQx_BLOCKSIZE 64: orm2r etc. up to 64 reflectors
+    fn all<T: S>(h: H) {
+        let mut rng = Rng(32);
+        let ops: &[u32] = if T::COMPLEX { &[111, 113] } else { &[111, 112] };
+        for kind in 0..3 {
+            for left in [true, false] {
+                for &op in ops {
+                    for k in [64, 65, 140] {
+                        orm_case::<T>(h, kind, left, op, 150, 145, k, &mut rng);
+                    }
+                }
+            }
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn gebrd_takes_labrd_blocks_past_64_and_orgbr_ormbr_use_them() {
+    let (_g, h) = setup!();
+    // GEBRD_GEBD2_SWITCHSIZE 64, blocks of GEBRD_BLOCKSIZE 32
+    fn all<T: S>(h: H) {
+        for (form, m, n) in [
+            (Form::Plain, 64, 100),
+            (Form::Plain, 65, 65),
+            (Form::Strided, 100, 70),
+            (Form::Batched, 70, 100),
+            (Form::Plain, 160, 130),
+        ] {
+            gebrd_case::<T>(h, "gebrd", form, m, n);
+        }
+        let mut rng = Rng(33);
+        for (m, n) in [(160, 140), (140, 160)] {
+            orgbr_case::<T>(h, m, n, &mut rng);
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn sytrd_takes_latrd_blocks_past_256_and_orgtr_ormtr_use_them() {
+    let (_g, h) = setup!();
+    // xxTRD_xxTD2_SWITCHSIZE 256, blocks of xxTRD_BLOCKSIZE 64
+    fn all<T: S>(h: H) {
+        let r = "sytrd";
+        for upper in [true, false] {
+            sytrd_case::<T>(h, r, Form::Plain, 256, upper);
+            sytrd_case::<T>(h, r, Form::Plain, 257, upper);
+            sytrd_case::<T>(h, r, Form::Strided, 300, upper);
+        }
+        sytrd_case::<T>(h, r, Form::Batched, 270, false);
+        let mut rng = Rng(34);
+        for upper in [true, false] {
+            orgtr_case::<T>(h, 257, upper, &mut rng);
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn sygst_takes_blocks_past_64() {
+    let (_g, h) = setup!();
+    // xxGST_BLOCKSIZE 64
+    fn all<T: S>(h: H) {
+        for (form, n) in [(Form::Plain, 64), (Form::Plain, 65), (Form::Strided, 150), (Form::Batched, 130)] {
+            for itype in [221u32, 222, 223] {
+                for upper in [true, false] {
+                    sygst_case::<T>(h, "sygst", form, n, itype, upper);
+                }
+            }
+        }
+    }
+    each_type!(all, h);
+}
+
+/// Seconds of `f`'s second call (the first loads the libraries), its work synchronized, and its result.
+fn timed<R>(mut f: impl FnMut() -> R) -> (f64, R) {
+    f();
+    sync();
+    let t = std::time::Instant::now();
+    let r = f();
+    sync();
+    (t.elapsed().as_secs_f64(), r)
+}
+
+#[test]
+fn large_reductions_run_on_the_whole_gpu() {
+    let (_g, h) = setup!();
+    let n = 2048;
+    let ni = n as i32;
+    let mut rng = Rng(35);
+    let a0 = M::random::<f64>(n, n, &mut rng);
+    let s0 = a0.add(&a0.t());
+    let fro2 = |m: &M| m.a.iter().map(|x| x.re * x.re).sum::<f64>();
+    let report = |name: &str, secs: f64| {
+        eprintln!("{name} 2048 (double): {secs:.3} s");
+        if std::env::var_os("ZLOCM_TEST_MEMCHECK").is_none() {
+            assert!(secs < 2.0, "{name} 2048 took {secs} s");
+        }
+    };
+    // gebrd: the bidiagonal's Frobenius norm is A's
+    let (secs, (d, e)) = timed(|| {
+        let g = gebrd_run::<f64>(h, "gebrd", Form::Plain, std::slice::from_ref(&a0), n);
+        (get_reals::<f64>(&g.d, 0, n), get_reals::<f64>(&g.e, 0, n - 1))
+    });
+    report("gebrd", secs);
+    let b2: f64 = d.iter().chain(e.iter()).map(|x| x * x).sum();
+    assert!((b2 - fro2(&a0)).abs() < 1e-9 * fro2(&a0), "gebrd norm {b2} vs {}", fro2(&a0));
+    // sytrd: the tridiagonal's trace and Frobenius norm are A's
+    for upper in [true, false] {
+        let (secs, (d, e)) = timed(|| {
+            let (_a, d, e, _t) = sytrd_run::<f64>(h, "sytrd", Form::Plain, std::slice::from_ref(&s0), upper, n);
+            (get_reals::<f64>(&d, 0, n), get_reals::<f64>(&e, 0, n - 1))
+        });
+        report(&format!("sytrd upper {upper}"), secs);
+        let tr: f64 = (0..n).map(|i| s0[(i, i)].re).sum();
+        assert!((d.iter().sum::<f64>() - tr).abs() < 1e-9 * fro2(&s0).sqrt() * n as f64, "sytrd trace");
+        let t2: f64 = d.iter().map(|x| x * x).sum::<f64>() + 2.0 * e.iter().map(|x| x * x).sum::<f64>();
+        assert!((t2 - fro2(&s0)).abs() < 1e-9 * fro2(&s0), "sytrd norm");
+    }
+    // gelqf, orgqr and ormqr after geqrf: Q's columns orthonormal
+    let (secs, _) = timed(|| factored::<f64>(h, 1, &a0, n));
+    report("gelqf", secs);
+    let (_f, _tau, fa, dt) = factored::<f64>(h, 0, &a0, n);
+    let (secs, q) = timed(|| {
+        let qa = dev_mats::<f64>(std::slice::from_ref(&get_mat::<f64>(&fa, 0, n, n, n)), n);
+        let st =
+            rs!("rocsolver_dorgqr", (H, i32, i32, i32, *mut f64, i32, *mut f64); h, ni, ni, ni, qa.ptr(), ni, dt.ptr());
+        assert_eq!(st, 0);
+        get_mat::<f64>(&qa, 0, n, n, n)
+    });
+    report("orgqr", secs);
+    for (c0, c1) in [(0, 3), (n - 3, n)] {
+        let qc = q.cols(c0, c1);
+        close(&qc.t().mul(&qc), &M::eye(3), 1e-12, "orgqr Q^T Q");
+    }
+    let (secs, _) = timed(|| {
+        let c = dev_mats::<f64>(std::slice::from_ref(&a0), n);
+        let st = rs!("rocsolver_dormqr", (H, u32, u32, i32, i32, i32, *mut f64, i32, *mut f64, *mut f64, i32);
+            h, 141, 112, ni, ni, ni, fa.ptr(), ni, dt.ptr(), c.ptr(), ni);
+        assert_eq!(st, 0);
+    });
+    report("ormqr", secs);
+    // sygst with an upper triangular factor
+    let mut u = M::zeros(n, n);
+    for j in 0..n {
+        for i in 0..=j {
+            u[(i, j)] = if i == j { Z::r(2.0) } else { Z::r(a0[(i, j)].re / n as f64) };
+        }
+    }
+    for itype in [221u32, 222] {
+        let (secs, _) = timed(|| {
+            let a = dev_mats::<f64>(std::slice::from_ref(&s0), n);
+            let b = dev_mats::<f64>(std::slice::from_ref(&u), n);
+            let st = rs!("rocsolver_dsygst", (H, u32, u32, i32, *mut f64, i32, *mut f64, i32);
+                h, itype, 121, ni, a.ptr(), ni, b.ptr(), ni);
+            assert_eq!(st, 0);
+        });
+        report(&format!("sygst itype {itype}"), secs);
+    }
 }

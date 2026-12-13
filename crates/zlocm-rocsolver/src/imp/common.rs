@@ -139,3 +139,32 @@ pub fn zero_fill<T: Elem>(run: &Run, x: Buf<T>, n: i64, real: bool, batch: i64) 
 pub fn info32(run: &mut Run, batch: i64) -> Ints {
     run.work::<i32>(1, batch).cast()
 }
+
+/// The batch's matrices (m x n, leading dimension ld) at addresses the host can name for NVIDIA's one-problem calls:
+/// `a` itself, unless it is an array of device pointers under stream capture (the pointers cannot be read then),
+/// when a strided copy in stream-ordered scratch memory stands in for it ([`unstage`] copies it back).
+pub fn stage<T: Elem>(run: &mut Run, a: Buf<T>, m: i64, n: i64, ld: i64, batch: i64) -> Result<Buf<T>, Status> {
+    if !run.capturing || a.arr == 0 || a.is_null() || m <= 0 || n <= 0 || batch <= 0 {
+        return Ok(a);
+    }
+    let p = run.scratch((ld * n * batch) as usize * size_of::<T>())?;
+    let w = Buf::new(p as _, ld * n);
+    lacpy(run, m, n, a, ld, w, ld, 0, Ints::null(), batch)?;
+    Ok(w)
+}
+
+/// Copies a [`stage`]d copy back into `a`.
+pub fn unstage<T: Elem>(
+    run: &Run,
+    staged: Buf<T>,
+    a: Buf<T>,
+    m: i64,
+    n: i64,
+    ld: i64,
+    batch: i64,
+) -> Result<(), Status> {
+    if staged.p == a.p {
+        return Ok(());
+    }
+    lacpy(run, m, n, staged, ld, a, ld, 0, Ints::null(), batch)
+}

@@ -70,11 +70,14 @@ pub(super) fn inst(em: &mut Em, i: &Inst) -> Option<Result<()>> {
             // As v_log_f32 (the CDNA2 ISA: log2 with legacy semantics; GCN's pseudocode is v_log_f32's).
             return Some(super::valu(em, &Inst { name: "v_log_f32", ..i.clone() }));
         }
+        "v_exp_legacy_f32" => {
+            // 2^x, 0 below -126 (GCN's pseudocode: no denormal results): v_exp_f32, whose denormal results flush.
+            return Some(super::valu(em, &Inst { name: "v_exp_f32", ..i.clone() }));
+        }
         "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" | "v_mqsad_u32_u8" => return Some(qsad(em, i)),
         "v_cvt_off_f32_i4"
         | "v_prng_b32"
         | "v_screen_partition_4se_b32"
-        | "v_exp_legacy_f32"
         | "v_cubeid_f32"
         | "v_cubesc_f32"
         | "v_cubetc_f32"
@@ -104,7 +107,7 @@ pub(super) fn inst(em: &mut Em, i: &Inst) -> Option<Result<()>> {
 
 /// Source `k` as a 16-bit value in the low half (the bits above are not defined): the half VOP3 `op_sel` picks,
 /// with the float modifiers when `float`.
-fn src16(em: &mut Em, i: &Inst, k: usize, h: usize, float: bool) -> Result<String> {
+pub(super) fn src16(em: &mut Em, i: &Inst, k: usize, h: usize, float: bool) -> Result<String> {
     if i.format != Format::Vop3 || i.mods.op_sel >> k & 1 == 0 {
         return vsrc(em, i, k, h, if float { Ty::F16 } else { Ty::B32 });
     }
@@ -225,14 +228,9 @@ fn half(em: &mut Em, i: &Inst, high: High) -> Result<()> {
             }
             "v_med3_f16" => {
                 let s = [src16(em, i, 0, h, true)?, src16(em, i, 1, h, true)?, src16(em, i, 2, h, true)?];
-                // With a NaN source, v_min3_f16 (whose min ignores a NaN operand); else the median.
-                let r = f16_op(
-                    em,
-                    &s,
-                    "{ .reg .b16 %x, %y; .reg .pred %n, %m; min.f16 %x, $0, $1; max.f16 %y, $0, $1; \
-                     min.f16 %y, %y, $2; max.f16 %r, %x, %y; min.f16 %x, %x, $2; setp.nan.f16 %n, $0, $1; \
-                     setp.nan.f16 %m, $2, $2; or.pred %n, %n, %m; @%n mov.b16 %r, %x; }",
-                );
+                let ieee = super::scalar::mode_is(em, 0x200, 0x200);
+                let (r, t) = (em.t(), super::minmax::template("v_med3_f16", &ieee).unwrap());
+                em.line(t.replace("$0", &s[0]).replace("$1", &s[1]).replace("$2", &s[2]).replace("$d", &r));
                 out16(em, i, r)
             }
             "v_mad_legacy_f16" | "v_fma_legacy_f16" => {
@@ -246,11 +244,11 @@ fn half(em: &mut Em, i: &Inst, high: High) -> Result<()> {
                 out16(em, i, r)
             }
             "v_div_fixup_legacy_f16" => {
-                // As v_div_fixup_f16 here: the numerator (src2) divided exactly by the denominator (src1).
-                let (n, d) = (src16(em, i, 2, h, true)?, src16(em, i, 1, h, true)?);
-                let (n, d, q) = (h2f(em, &n), h2f(em, &d), em.t());
-                em.line(format!("div.rn.f32 {q}, {n}, {d}"));
-                let r = f2h(em, &q);
+                // v_div_fixup_f16's pseudocode, its result placed by OPSEL[3].
+                let s = [src16(em, i, 0, h, true)?, src16(em, i, 1, h, true)?, src16(em, i, 2, h, true)?];
+                let r = em.t();
+                let text = super::trans::div_fixup("f16");
+                em.line(text.replace("$0", &s[0]).replace("$1", &s[1]).replace("$2", &s[2]).replace("$d", &r));
                 out16(em, i, r)
             }
             "v_madmk_f16" | "v_madak_f16" | "v_fmamk_f16" | "v_fmaak_f16" => {
@@ -419,12 +417,6 @@ fn word(em: &mut Em, i: &Inst) -> Result<()> {
                     "and.b32 {w}, {a}, 7; shl.b32 {w}, {w}, 2; shr.u32 {r}, {r}, {w}; and.b32 {r}, {r}, 15"
                 ));
                 (r, Ty::B32)
-            }
-            "v_exp_legacy_f32" => {
-                // 2^x, 0 below -126 (GCN's pseudocode: no denormal results); NaN stays NaN.
-                let (a, r, p) = (vsrc(em, i, 0, h, Ty::F32)?, em.t(), em.p());
-                em.line(format!("ex2.approx.f32 {r}, {a}; setp.lt.f32 {p}, {a}, 0fC2FC0000; @{p} mov.b32 {r}, 0"));
-                (r, Ty::F32)
             }
             "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
                 let (x, y, z) = (vsrc(em, i, 0, h, Ty::F32)?, vsrc(em, i, 1, h, Ty::F32)?, vsrc(em, i, 2, h, Ty::F32)?);

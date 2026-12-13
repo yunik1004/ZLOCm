@@ -55,3 +55,40 @@ template <class T> __device__ void gemmi(GEMMI_P(T)) {
     }
 }
 INST_T(gemmi, GEMMI_P, (m, n, alpha, a, lda, ptr, ind, val, beta, c, ldc, base))
+
+// op(B)'s entry (q, j) of the column-major B: B not transposed (op_b 0), transposed (1), conjugate transposed (2).
+template <class T> __device__ __forceinline__ T op_b_at(int op_b, const T* b, int64_t ldb, int64_t q, int64_t j) {
+    return op_b == 0 ? b[j * ldb + q] : cj(b[q * ldb + j], op_b == 2);
+}
+
+// CSR A (m x k) times op(B): C = alpha * A * op(B) + beta * C, one thread per entry of C (m x n).
+#define CSRMMN_P(T) \
+    int64_t m, int64_t n, Scal<T> alpha, const int32_t* ptr, const int32_t* ind, const T* val, int op_b, \
+        const T* b, int64_t ldb, Scal<T> beta, T* c, int64_t ldc, uint32_t base
+template <class T> __device__ void csrmmn(CSRMMN_P(T)) {
+    T a = alpha.get(), bt = beta.get();
+    GRID_LOOP(e, m * n) {
+        int64_t r = e % m, j = e / m;
+        T sum = zero<T>();
+        for (int64_t k = ptr[r] - base; k < ptr[r + 1] - base; k++) sum += val[k] * op_b_at(op_b, b, ldb, ind[k] - base, j);
+        T* p = c + j * ldc + r;
+        *p = bt == zero<T>() ? a * sum : bt * *p + a * sum;
+    }
+}
+INST_T(csrmmn, CSRMMN_P, (m, n, alpha, ptr, ind, val, op_b, b, ldb, beta, c, ldc, base))
+
+// op(A) (A CSR m x k, transposed) times op(B), added to C (k x n, scaled before): C[col, j] += alpha * op(a_rc) *
+// op(B)[r, j], one thread per row of A and column of C.
+#define CSRMMT_P(T) \
+    int64_t m, int64_t n, Scal<T> alpha, const int32_t* ptr, const int32_t* ind, const T* val, int conj_a, \
+        int op_b, const T* b, int64_t ldb, T* c, int64_t ldc, uint32_t base
+template <class T> __device__ void csrmmt(CSRMMT_P(T)) {
+    T a = alpha.get();
+    GRID_LOOP(e, m * n) {
+        int64_t r = e % m, j = e / m;
+        T rv = a * op_b_at(op_b, b, ldb, r, j);
+        for (int64_t k = ptr[r] - base; k < ptr[r + 1] - base; k++)
+            atomic_add(&c[j * ldc + ind[k] - base], cj(val[k], conj_a != 0) * rv);
+    }
+}
+INST_T(csrmmt, CSRMMT_P, (m, n, alpha, ptr, ind, val, conj_a, op_b, b, ldb, c, ldc, base))

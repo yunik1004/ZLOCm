@@ -39,11 +39,13 @@ macro_rules! tri {
 }
 pub(crate) use tri;
 
-/// The driver, initialized; `hipErrorNoDevice` without one.
+/// The driver, initialized; `hipErrorNoDevice` without one. Its devices are reported to a profiling tool that asks
+/// for them (`dispatch::report_devices`).
 pub fn initialized() -> Result<&'static Driver, hipError_t> {
     static INIT: OnceLock<Result<(), hipError_t>> = OnceLock::new();
     let d = driver().map_err(|_| hipErrorNoDevice)?;
     (*INIT.get_or_init(|| check(unsafe { (d.cuInit)(0) })))?;
+    crate::dispatch::report_devices(d);
     Ok(d)
 }
 
@@ -68,8 +70,8 @@ pub fn check_device(device: c_int) -> Result<(), hipError_t> {
 
 thread_local! {
     static CURRENT: Cell<c_int> = const { Cell::new(0) };
-    /// The device whose primary context is current on this thread, if any.
-    static BOUND: Cell<Option<c_int>> = const { Cell::new(None) };
+    /// The last device and primary context bound on this thread.
+    static BOUND: Cell<Option<(c_int, CUcontext)>> = const { Cell::new(None) };
 }
 
 pub fn current() -> c_int {
@@ -107,10 +109,19 @@ pub fn primary(d: &Driver, device: c_int) -> Result<CUcontext, hipError_t> {
 pub fn bind() -> Result<&'static Driver, hipError_t> {
     let d = initialized()?;
     let device = current();
-    if BOUND.with(Cell::get) != Some(device) {
-        check_device(device)?;
-        check(unsafe { (d.cuCtxSetCurrent)(primary(d, device)?) })?;
-        BOUND.with(|b| b.set(Some(device)));
+    let ctx = match BOUND.with(Cell::get) {
+        Some((cached, ctx)) if cached == device => ctx,
+        _ => {
+            let ctx = primary(d, device)?;
+            BOUND.with(|b| b.set(Some((device, ctx))));
+            ctx
+        }
+    };
+    // A library over HIP can restore its caller's CUDA context after HIP binds this device.
+    let mut current = std::ptr::null_mut();
+    check(unsafe { (d.cuCtxGetCurrent)(&mut current) })?;
+    if current != ctx {
+        check(unsafe { (d.cuCtxSetCurrent)(ctx) })?;
     }
     Ok(d)
 }
@@ -155,11 +166,24 @@ impl Drop for RelaxedCapture {
     }
 }
 
-/// The architecture the devices pretend to be: `ZLOCM_ARCH` (default gfx950).
+/// `ZLOCM_ARCH`, when set and not empty.
+fn arch_env() -> Option<String> {
+    std::env::var("ZLOCM_ARCH").ok().filter(|a| !a.is_empty())
+}
+
+/// Whether devices report the real GPU (`ZLOCM_ARCH` unset): its name, multiprocessors and limits, with only what
+/// AMD kernel code depends on (gcnArchName, wave size, major and minor, LDS) from [`profile`]. With
+/// `ZLOCM_ARCH` set, devices report that architecture's whole profile (an AMD Instinct device).
+pub fn native() -> bool {
+    static N: OnceLock<bool> = OnceLock::new();
+    *N.get_or_init(|| arch_env().is_none())
+}
+
+/// The architecture of the kernels programs bring and the translator reads: `ZLOCM_ARCH`, gfx950 when unset.
 pub fn profile() -> &'static zlocm_isa::Profile {
     static P: OnceLock<&'static zlocm_isa::Profile> = OnceLock::new();
     P.get_or_init(|| {
-        let name = std::env::var("ZLOCM_ARCH").unwrap_or_else(|_| "gfx950".into());
+        let name = arch_env().unwrap_or_else(|| "gfx950".into());
         zlocm_isa::profile(&name).unwrap_or_else(|| {
             eprintln!("zlocm: unknown ZLOCM_ARCH {name}, using gfx950");
             zlocm_isa::profile("gfx950").unwrap()

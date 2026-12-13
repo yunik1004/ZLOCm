@@ -1,4 +1,4 @@
-//! The handle: creation (with cuSPARSE's handle it forwards to), its stream and pointer mode, and the version.
+//! The handle: creation (with cuSPARSE's handle it forwards to and rocBLAS's, `blas_handle`), its stream and pointer mode, and the version.
 
 use crate::core::*;
 use crate::descr::*;
@@ -18,13 +18,25 @@ zlocm_hip_macros::rocsparse_entry_points!(
 
 fn create_handle(handle: Option<&mut rocsparse_handle>) -> Result {
     let handle = handle.ok_or(INVALID_POINTER)?;
+    let ctx = zlocm_kernels::device::context().map_err(|_| INTERNAL_ERROR)?;
     let mut cusparse = std::ptr::null_mut();
     crate::nv::nv!(cusparseCreate(&mut cusparse))?;
     crate::kernels::ready();
+    let scratch = DevMem::zeroed_persistent(SCRATCH)?;
+    sync(std::ptr::null_mut())?;
+    let blas = crate::rocblas::create().inspect_err(|_| {
+        if let Ok(lib) = crate::nv::lib() {
+            // SAFETY: the handle made above, not used again.
+            unsafe { (lib.cusparseDestroy)(cusparse) };
+        }
+    })?;
     *handle = boxed(Handle {
         stream: std::ptr::null_mut(),
         pointer_mode: rocsparse_pointer_mode_::rocsparse_pointer_mode_host,
         cusparse,
+        ctx,
+        scratch,
+        blas,
     });
     Ok(())
 }
@@ -36,6 +48,7 @@ unsafe fn destroy_handle(handle: rocsparse_handle) -> Result {
         // SAFETY: the handle this one made.
         unsafe { (lib.cusparseDestroy)(h.cusparse) };
     }
+    crate::rocblas::destroy(h.blas);
     // SAFETY: made by `create_handle`, not used again.
     unsafe { unbox::<Handle, _>(handle) };
     Ok(())
@@ -43,8 +56,10 @@ unsafe fn destroy_handle(handle: rocsparse_handle) -> Result {
 
 unsafe fn set_stream(handle: rocsparse_handle, stream: hipStream_t) -> Result {
     // SAFETY: the API's contract.
-    unsafe { Handle::get(handle) }?.stream = stream.cast();
-    Ok(())
+    let h = unsafe { Handle::get(handle) }?;
+    h.stream = stream.cast();
+    // The rocBLAS handle follows (`_rocsparse_handle::set_stream`).
+    crate::rocblas::set_stream(h.blas, stream.cast())
 }
 
 unsafe fn get_stream(handle: rocsparse_handle, stream: Option<&mut hipStream_t>) -> Result {
@@ -59,7 +74,8 @@ unsafe fn set_pointer_mode(handle: rocsparse_handle, mode: rocsparse_pointer_mod
     let h = unsafe { Handle::get(handle) }?;
     ensure!(mode <= rocsparse_pointer_mode_::rocsparse_pointer_mode_device, INVALID_VALUE);
     h.pointer_mode = mode;
-    Ok(())
+    // The rocBLAS handle follows (`_rocsparse_handle::set_pointer_mode`).
+    crate::rocblas::set_pointer_mode(h.blas, mode)
 }
 
 unsafe fn get_pointer_mode(handle: rocsparse_handle, mode: Option<&mut rocsparse_pointer_mode>) -> Result {

@@ -1,6 +1,6 @@
 //! zlocm's rocSPARSE auxiliary functions: the handle, matrix descriptors, infos, HYB matrices, the generic API's
 //! descriptors with their getters and setters, statuses, errors and the debug switches. The descriptor tests need no
-//! device; those on a handle return early, passing, without a CUDA device or cuSPARSE.
+//! device; those on a handle fail without a CUDA device or cuSPARSE.
 #![allow(clippy::macro_metavars_in_unsafe)] // `ok!` wraps the call it checks
 
 #[path = "common/cuda.rs"]

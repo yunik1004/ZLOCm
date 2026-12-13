@@ -43,9 +43,9 @@ impl zlocm_entry::Ret<Dnn> for std::ffi::c_int {
     }
 }
 
-/// Runs an implemented entry point.
+/// Runs an implemented entry point in the HIP device's context (`zlocm_kernels::device::entry`).
 pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
-    zlocm_entry::call::<Dnn, R>(name, f)
+    zlocm_entry::call::<Dnn, R>(name, || zlocm_kernels::device::entry(f))
 }
 
 /// An entry point zlocm does not implement: logged once (every time with `ZLOCM_LOG=trace`). The stubs
@@ -78,7 +78,8 @@ pub fn check(c: bool, what: &str) -> R {
     }
 }
 
-/// `p`'s value, or `miopenStatusBadParm` when it is null.
+/// `p`'s value, or `miopenStatusBadParm` when it is null, with MIOpen's "Dereferencing nullptr" error printed
+/// (`miopen::deref`).
 pub fn deref<T>(p: Option<T>) -> R<T> {
-    p.ok_or(BAD_PARM)
+    p.ok_or_else(crate::errors::null)
 }

@@ -1,31 +1,31 @@
-//! MIOpen 7.2.4's own serialized solutions and execution plans, read as zlocm's: what a program saved with MIOpen
-//! (`miopenSaveSolution`, `MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION`) loads and runs here.
+//! MIOpen 7.2.4's own serialized solutions and execution plans: what `miopenSaveSolution` writes and reads, and what
+//! a program saved with MIOpen (`miopenSaveSolution`, `MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION`) loads and
+//! runs here.
 //!
 //! Both are the MessagePack form of MIOpen's JSON (`nlohmann::json`'s `to_json` of `Solution` in `solution.cpp`,
 //! `Problem` in `problem.cpp` and the descriptors', and of `ExecutionPlan` in `graphapi/execution_plan.hpp`). A
-//! solution's AMD code objects (`kernels`, `binaries`) and tuning (`perf_cfg`) mean nothing on cuDNN and are
-//! skipped. Its solver, a name of MIOpen's solver registry, becomes a solution of the same kind: a convolution
-//! solver's MIOpen algorithm class (`find::class_solution_id`, the algorithm picked when it runs), the zlocm solver
-//! of the other operators and fused problems. An execution plan's engine is one of MIOpen's two executors: a find
-//! 2.0 solution (base64 in the plan) with the graph's tensor ids mapped to its arguments, or MIOpen's convolution,
-//! bias, residual add and ReLU forward pattern.
+//! solution's solver, a name of MIOpen's solver registry, keeps its registry id (`crate::solvers`): a convolution
+//! solver runs as cuDNN's algorithm it stands for, else one of its MIOpen algorithm class picked when it runs. Its
+//! tuning (`perf_cfg`) is kept and written again; its AMD kernels (`kernels`, `binaries`) are kept and not run, and,
+//! as MIOpen's, a solution loaded with them does not save again. An execution plan's engine is one of MIOpen's two
+//! executors: a find 2.0 solution (base64 in the plan) with the graph's tensor ids mapped to its arguments, or
+//! MIOpen's convolution, bias, residual add and ReLU forward pattern.
 
 use crate::activation::Activation;
 use crate::conv::ConvDesc;
 use crate::entry::{BAD_PARM, R, check};
-use crate::find::{ANY_CLASS, Container, Problem, RunArg, RunArgs, Solution, class_solution_id, run_solution, solver};
+use crate::find::{Container, Problem, RunArg, RunArgs, Solution, Tensors, run_solution};
 use crate::fusion::{ConvBiasActivation, conv_bias_activation};
 use crate::handle::handle;
 use crate::mha::MhaDesc;
 use crate::msgpack::{self, MALFORMED, Value};
 use crate::ops_find::Operator;
 use crate::softmax::Softmax;
+use crate::solvers;
 use crate::tensor::TensorDesc;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use zlocm_dnn_sys::miopenConvAlgorithm_t::*;
 use zlocm_dnn_sys::miopenConvolutionMode_t::*;
-use zlocm_dnn_sys::miopenProblemDirection_t::*;
 use zlocm_dnn_sys::miopenStatus_t::*;
 use zlocm_dnn_sys::*;
 
@@ -49,13 +49,17 @@ fn tensor(v: &Value) -> R<TensorDesc> {
     TensorDesc::make(v.at("type")?.as_()?, None, lens, Some(strides))
 }
 
-/// A `ConvolutionDescriptor`. Its padding mode is MIOpen's default in all that MIOpen's API makes.
+/// A `ConvolutionDescriptor`. Its padding mode (MIOpen's API makes only the default; its JSON carries Same, Valid or
+/// any number) changes nothing of a problem whose tensors are given: MIOpen 7.2.4 reads it unchecked and computes
+/// with the pads as given, the mode deciding only output lengths it derives when a problem has none
+/// (`projects/miopen/src/convolution.cpp:298-352`, `problem.cpp:863-875`) and the asymmetric padding some AMD solvers
+/// refuse (`projects/miopen/src/include/miopen/conv/problem_description.hpp:251-258`).
 fn conv(v: &Value) -> R<ConvDesc> {
     let spatial: usize = v.at("spatialDim")?.as_()?;
     let pads: Vec<i32> = ints(v.at("pads")?)?;
     let mut c = ConvDesc::new(v.at("mode")?.as_()?, pads, ints(v.at("strides")?)?, ints(v.at("dilations")?)?)?;
     check(c.pads.len() == spatial, "spatial dimensions")?;
-    check(v.at("paddingMode")?.as_::<u32>()? == miopenPaddingMode_t::miopenPaddingDefault, "padding mode")?;
+    c.padding_mode = v.at("paddingMode")?.as_()?;
     c.trans_pads = ints(v.at("transOutputPads")?)?;
     check(c.trans_pads.len() == spatial, "output padding")?;
     c.groups = v.at("groupCount")?.as_()?;
@@ -92,7 +96,7 @@ fn operator(primitive: i128, v: &Value) -> R<Operator> {
 /// non-string keys), primitive and operator.
 fn problem(v: &Value) -> R<Problem> {
     let dir: u32 = v.at("direction")?.as_()?;
-    let mut tensors = BTreeMap::new();
+    let mut tensors = Tensors::default();
     for t in v.at("tensors")?.array()? {
         let [id, d] = t.array()? else { return Err(MALFORMED) };
         tensors.insert(id.as_()?, tensor(d)?);
@@ -111,38 +115,10 @@ fn container(v: &Value) -> R<Container> {
     })
 }
 
-/// The MIOpen algorithm class of a convolution solver of MIOpen's registry, by its name (`SolverDbId`).
-fn class_of(name: &str) -> u32 {
-    let lower = name.to_ascii_lowercase();
-    if lower == "fft" {
-        miopenConvolutionAlgoFFT
-    } else if lower.contains("wino") {
-        miopenConvolutionAlgoWinograd
-    } else if lower.starts_with("gemm") {
-        miopenConvolutionAlgoGEMM
-    } else if lower.contains("igemm") || lower.contains("implicitgemm") {
-        miopenConvolutionAlgoImplicitGEMM
-    } else if lower.starts_with("conv") {
-        miopenConvolutionAlgoDirect
-    } else {
-        ANY_CLASS
-    }
-}
-
-/// zlocm's solver id for MIOpen's solver `name` of the problem `c`.
-fn solver_id(name: &str, c: &Container) -> u64 {
-    match c {
-        Container::Fused(_) => solver::FUSION,
-        Container::Single(p) => match p.op {
-            Operator::Conv(_) => class_solution_id(p.dir, class_of(name)),
-            Operator::Activation(_) => solver::ACTIVATION,
-            Operator::Bias => solver::BIAS,
-            Operator::Batchnorm { .. } => solver::BATCHNORM,
-            Operator::Softmax(_) => solver::SOFTMAX,
-            Operator::Mha(_) if p.dir == miopenProblemDirectionForward => solver::MHA_FORWARD,
-            Operator::Mha(_) => solver::MHA_BACKWARD,
-        },
-    }
+/// The id of MIOpen's solver `name` (`solver::Id(name)`, `projects/miopen/src/solver.cpp:172-177`): its registry
+/// id, 0 (MIOpen's invalid id) for a name MIOpen 7.2.4 does not know.
+fn solver_id(name: &str) -> u64 {
+    solvers::by_name(name).map_or(0, |e| e.id)
 }
 
 /// A `Solution`. Statuses as MIOpen's `from_json`: `miopenStatusInvalidValue` for another validation number,
@@ -159,10 +135,161 @@ fn solution(v: &Value) -> R<Solution> {
     let workspace = v.at("workspace")?.as_()?;
     let name = v.at("solver")?.string()?;
     let problem = container(v.at("problem")?)?;
-    if let Some(p) = v.member("perf_cfg") {
-        p.string()?;
+    let perf_cfg = v.member("perf_cfg").map(|p| p.string().map(str::to_owned)).transpose()?;
+    let mut kernels = Vec::new();
+    // MIOpen reads `kernels` only with `binaries` (`solution.cpp:848-879`).
+    if let Some(b) = v.member("binaries") {
+        let programs: Vec<&[u8]> = b
+            .array()?
+            .iter()
+            .map(|x| match x {
+                Value::Bin(b) => Ok(&b[..]),
+                _ => Err(MALFORMED),
+            })
+            .collect::<R<_>>()?;
+        for k in v.at("kernels")?.array()? {
+            let program: i32 = k.at("program")?.as_()?;
+            let code = usize::try_from(program).ok().and_then(|i| programs.get(i)).ok_or(MALFORMED)?;
+            kernels.push(Kernel {
+                name: k.at("name")?.string()?.to_owned(),
+                file: k.at("file")?.string()?.to_owned(),
+                local_work_dims: ints(k.at("local_work_dims")?)?,
+                global_work_dims: ints(k.at("global_work_dims")?)?,
+                code: code.to_vec(),
+            });
+        }
     }
-    Ok(Solution { solver: solver_id(name, &problem), problem, time, workspace })
+    let mut s = Solution::new(problem, solver_id(name), time, workspace);
+    s.perf_cfg = perf_cfg;
+    s.kernels = kernels;
+    Ok(s)
+}
+
+/// A kernel of a solution MIOpen saved with its code object (`Solution::KernelInfo`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kernel {
+    pub name: String,
+    pub file: String,
+    pub local_work_dims: Vec<u64>,
+    pub global_work_dims: Vec<u64>,
+    /// The AMD code object of the kernel's program.
+    pub code: Vec<u8>,
+}
+
+fn int_array<T: Copy + Into<i128>>(v: &[T]) -> Value {
+    Value::Array(v.iter().map(|&x| Value::Int(x.into())).collect())
+}
+
+/// `to_json(TensorDescriptor)`.
+fn tensor_json(t: &TensorDesc) -> Value {
+    let lens: Vec<u64> = t.lens.iter().map(|&x| x as u64).collect();
+    let strides: Vec<u64> = t.strides.iter().map(|&x| x as u64).collect();
+    Value::map(vec![
+        ("lengths", int_array(&lens)),
+        ("strides", int_array(&strides)),
+        ("packed", Value::Bool(t.is_packed())),
+        ("type", Value::Int(t.dtype.into())),
+    ])
+}
+
+/// `to_json` of a problem's operator descriptor, and its index in `OperatorDescriptor`.
+fn operator_json(op: &Operator) -> (u32, Value) {
+    let f32v = |x: f32| Value::Float(f64::from(x));
+    match op {
+        Operator::Conv(c) => (
+            0,
+            Value::map(vec![
+                ("spatialDim", Value::Int(c.spatial() as i128)),
+                ("mode", Value::Int(c.mode.into())),
+                ("paddingMode", Value::Int(c.padding_mode.into())),
+                ("pads", int_array(&c.pads)),
+                ("strides", int_array(&c.strides)),
+                ("dilations", int_array(&c.dilations)),
+                ("transOutputPads", int_array(&c.trans_pads)),
+                ("groupCount", Value::Int(c.groups.into())),
+                ("lowpQuant", Value::Float(1.0)),
+                (
+                    "attribute",
+                    Value::map(vec![("gfx90aFp16alt", Value::map(vec![("value", Value::Int(c.fp16_alt.into()))]))]),
+                ),
+            ]),
+        ),
+        Operator::Activation(a) => (
+            1,
+            Value::map(vec![
+                ("mode", Value::Int(a.mode.into())),
+                ("params", Value::Array(vec![Value::Float(a.alpha), Value::Float(a.beta), Value::Float(a.gamma)])),
+            ]),
+        ),
+        // `nlohmann::json{}`: null.
+        Operator::Bias => (2, Value::Nil),
+        Operator::Softmax(s) => (
+            3,
+            Value::map(vec![
+                ("alpha", f32v(s.alpha)),
+                ("beta", f32v(s.beta)),
+                ("algorithm", Value::Int(s.algorithm.into())),
+                ("mode", Value::Int(s.mode.into())),
+            ]),
+        ),
+        Operator::Mha(m) => (4, Value::map(vec![("scale", f32v(m.scale))])),
+        Operator::Batchnorm { mode, running } => {
+            (5, Value::map(vec![("mode", Value::Int((*mode).into())), ("runningMeanVariance", Value::Bool(*running))]))
+        }
+    }
+}
+
+/// `to_json(Problem)`: the tensors as `[id, descriptor]` pairs in the map's order.
+fn problem_json(p: &Problem) -> Value {
+    let tensors = p.tensors.iter().map(|(id, d)| Value::Array(vec![Value::Int(id.into()), tensor_json(d)])).collect();
+    let (primitive, op) = operator_json(&p.op);
+    Value::map(vec![
+        ("direction", Value::Int(p.dir.into())),
+        ("tensors", Value::Array(tensors)),
+        ("primitive", Value::Int(primitive.into())),
+        ("operator", op),
+    ])
+}
+
+/// `to_json(ProblemContainer)`.
+fn container_json(c: &Container) -> Value {
+    match c {
+        Container::Single(p) => Value::map(vec![("problem_type", Value::Int(0)), ("value", problem_json(p))]),
+        Container::Fused(v) => Value::map(vec![
+            ("problem_type", Value::Int(1)),
+            ("value", Value::map(vec![("problems", Value::Array(v.iter().map(problem_json).collect()))])),
+        ]),
+    }
+}
+
+/// The bytes `miopenSaveSolution` writes: `to_msgpack` of `to_json(Solution)` (`solution.cpp:720-817`). The solver
+/// is its registry name (`INVALID_SOLVER_ID_0` for id 0, `solver::Id::ToString`), `perf_cfg` is written when the
+/// solution has one, and a solution with kernels is MIOpen's loaded one, which it refuses to save again
+/// (`miopenStatusInvalidValue`, `solution.cpp:740-744`): its programs come from memory without their code object.
+pub fn save_solution(s: &Solution) -> R<Vec<u8>> {
+    if !s.kernels.is_empty() {
+        return Err(miopenStatusInvalidValue);
+    }
+    let name = solvers::by_id(s.solver).map_or_else(|| format!("INVALID_SOLVER_ID_{}", s.solver), |e| e.name.into());
+    let mut members = vec![
+        (
+            "header",
+            Value::map(vec![
+                ("validation", Value::Int(SOLUTION_VALIDATION.into())),
+                ("version", Value::Int(SOLUTION_VERSION.into())),
+            ]),
+        ),
+        ("time", Value::Float(f64::from(s.time))),
+        ("workspace", Value::Int(s.workspace as i128)),
+        ("solver", Value::Str(name)),
+        ("problem", container_json(&s.problem)),
+    ];
+    if let Some(p) = &s.perf_cfg {
+        members.push(("perf_cfg", Value::str(p)));
+    }
+    let mut out = Vec::new();
+    Value::map(members).write_json(&mut out);
+    Ok(out)
 }
 
 /// The solution of bytes MIOpen's `miopenSaveSolution` wrote: one MessagePack value and nothing after it
@@ -176,7 +303,7 @@ pub fn load_solution(b: &[u8]) -> R<Solution> {
 }
 
 /// MIOpen's base64 (`base64Decode`): the standard alphabet, padded to a multiple of four.
-fn base64(s: &str) -> Option<Vec<u8>> {
+pub fn base64(s: &str) -> Option<Vec<u8>> {
     const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let b = s.as_bytes();
     if b.is_empty() || !b.len().is_multiple_of(4) {
@@ -205,7 +332,7 @@ fn graph_tensor(v: &Value) -> R<(i64, TensorDesc)> {
 /// One of MIOpen's two graph executors, the engine of an execution plan it serialized.
 pub enum Executor {
     /// `GraphExecutorFind20`: a find 2.0 solution and the argument id of each graph tensor id.
-    Find20 { solution: Solution, args: BTreeMap<i64, u32> },
+    Find20 { solution: Box<Solution>, args: BTreeMap<i64, u32> },
     /// `ConvBiasResAddActivForwardExecutor`: `y = relu(alpha1 * conv(x, w) + alpha2 * z + bias)`.
     ConvBiasResAddActiv(Box<ConvBiasResAddActiv>),
 }
@@ -268,13 +395,13 @@ pub fn engine(v: &Value) -> R<Executor> {
     Ok(match e.at("name")?.string()? {
         "GraphExecutorFind20" => {
             let bytes = base64(e.at("solution")?.string()?).ok_or(miopenStatusInternalError)?;
-            let solution = crate::find::load_any(&bytes).map_err(|_| miopenStatusInternalError)?;
+            let solution = crate::find::load(&bytes).map_err(|_| miopenStatusInternalError)?;
             let mut args = BTreeMap::new();
             for pair in e.at("id_to_argument_map")?.array()? {
                 let [id, arg] = pair.array()? else { return Err(MALFORMED) };
                 args.insert(id.as_()?, arg.as_()?);
             }
-            Executor::Find20 { solution, args }
+            Executor::Find20 { solution: Box::new(solution), args }
         }
         "ConvBiasResAddActivForwardExecutor" => Executor::ConvBiasResAddActiv(Box::new(ConvBiasResAddActiv {
             x: graph_tensor(e.at("x_tensor")?)?,
@@ -300,8 +427,7 @@ impl Executor {
         }
     }
 
-    /// Runs the plan on the handle `h` with the graph tensors `ids` at `ptrs` and the workspace `ws` (allocated
-    /// when null and the plan needs one).
+    /// Runs the plan on the handle `h` with the graph tensors `ids` at `ptrs` and the workspace `ws`.
     pub fn execute(&self, h: miopenHandle_t, ids: &[i64], ptrs: &[*mut c_void], ws: *mut c_void) -> R {
         let hd = handle(h)?;
         let mem: BTreeMap<i64, u64> = ids.iter().zip(ptrs).map(|(&i, &p)| (i, p as u64)).collect();
@@ -313,15 +439,14 @@ impl Executor {
                     let arg = *args.get(&id).ok_or(miopenStatusInternalError)?;
                     run.insert(arg, RunArg { desc: None, ptr });
                 }
+                // MIOpen hands the variant pack's workspace and the solution's size to `miopenRunSolution`
+                // (graphapi/engine.cpp:140-147), allocating none: a null one where the solution needs one fails
+                // ("Run Solution failed", a `MIOPEN_THROW_IF`: `miopenStatusUnknownError`) instead of reaching kernels.
                 let wss = solution.workspace;
-                let scratch;
-                let ws = if ws.is_null() && wss > 0 {
-                    scratch = hd.scratch(wss)?;
-                    scratch.ptr
-                } else {
-                    ws as u64
-                };
-                run_solution(hd, solution, &run, ws, if ws == 0 { 0 } else { wss })
+                if ws.is_null() && wss > 0 {
+                    return Err(miopenStatusUnknownError);
+                }
+                run_solution(hd, solution, &run, ws as u64, wss)
             }
             Self::ConvBiasResAddActiv(e) => {
                 let ConvBiasResAddActiv { x, w, conv, z, bias, y, alpha1, alpha2, activation_alpha } = &**e;

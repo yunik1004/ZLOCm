@@ -221,7 +221,21 @@ pub const CUDA_SUCCESS: CUresult = 0;
 /// `CUdevice_attribute` values zlocm reads.
 pub mod attr {
     use std::ffi::c_int;
+    pub const MAX_THREADS_PER_BLOCK: c_int = 1;
+    pub const MAX_BLOCK_DIM_X: c_int = 2;
+    pub const MAX_BLOCK_DIM_Y: c_int = 3;
+    pub const MAX_BLOCK_DIM_Z: c_int = 4;
+    pub const MAX_GRID_DIM_X: c_int = 5;
+    pub const MAX_GRID_DIM_Y: c_int = 6;
+    pub const MAX_GRID_DIM_Z: c_int = 7;
+    pub const WARP_SIZE: c_int = 10;
+    pub const MAX_REGISTERS_PER_BLOCK: c_int = 12;
     pub const CLOCK_RATE: c_int = 13;
+    pub const MAX_THREADS_PER_MULTIPROCESSOR: c_int = 39;
+    pub const MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
+    pub const MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
+    pub const MAX_BLOCKS_PER_MULTIPROCESSOR: c_int = 106;
+    pub const RESERVED_SHARED_MEMORY_PER_BLOCK: c_int = 111;
     pub const TOTAL_CONSTANT_MEMORY: c_int = 9;
     pub const CONCURRENT_KERNELS: c_int = 31;
     pub const ECC_ENABLED: c_int = 32;
@@ -264,6 +278,7 @@ pub const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 /// `CUpointer_attribute` values zlocm reads.
 pub mod pointer_attr {
     use std::ffi::c_int;
+    pub const CONTEXT: c_int = 1;
     pub const MEMORY_TYPE: c_int = 2;
     pub const DEVICE_POINTER: c_int = 3;
     pub const HOST_POINTER: c_int = 4;
@@ -296,6 +311,7 @@ macro_rules! driver {
 driver! {
     cuInit(c_uint);
     cuDeviceGetCount(*mut c_int);
+    cuDeviceGetName(*mut c_char, c_int, CUdevice);
     cuDeviceGetAttribute(*mut c_int, c_int, CUdevice);
     cuDeviceTotalMem_v2(*mut usize, CUdevice);
     cuDeviceGetPCIBusId(*mut c_char, c_int, CUdevice);
@@ -309,6 +325,8 @@ driver! {
     cuCtxGetDevice(*mut CUdevice);
     cuCtxPushCurrent_v2(CUcontext);
     cuCtxPopCurrent_v2(*mut CUcontext);
+    cuCtxCreate_v2(*mut CUcontext, c_uint, CUdevice);
+    cuCtxDestroy_v2(CUcontext);
     cuCtxSynchronize();
     cuCtxGetStreamPriorityRange(*mut c_int, *mut c_int);
     cuMemAlloc_v2(*mut CUdeviceptr, usize);
@@ -350,6 +368,7 @@ driver! {
     cuEventDestroy_v2(CUevent);
     cuModuleLoadDataEx(*mut CUmodule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     cuModuleGetFunction(*mut CUfunction, CUmodule, *const c_char);
+    cuModuleGetGlobal_v2(*mut CUdeviceptr, *mut usize, CUmodule, *const c_char);
     cuModuleUnload(CUmodule);
     cuLinkCreate_v2(c_uint, *mut c_int, *mut *mut c_void, *mut CUlinkState);
     cuLinkAddData_v2(CUlinkState, c_int, *mut c_void, usize, *const c_char, c_uint, *mut c_int, *mut *mut c_void);
@@ -511,6 +530,7 @@ driver! {
     cuGraphExecHostNodeSetParams(CUgraphExec, CUgraphNode, *const c_void);
     cuGraphAddChildGraphNode(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, CUgraph);
     cuGraphChildGraphNodeGetGraph(CUgraphNode, *mut CUgraph);
+    cuGraphNodeSetParams(CUgraphNode, *mut c_void);
     cuGraphExecChildGraphNodeSetParams(CUgraphExec, CUgraphNode, CUgraph);
     cuGraphAddEmptyNode(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize);
     cuGraphAddEventRecordNode(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, CUevent);
@@ -567,4 +587,113 @@ driver! {
 pub fn driver() -> Result<&'static Driver, &'static str> {
     static DRIVER: OnceLock<Result<Driver, String>> = OnceLock::new();
     DRIVER.get_or_init(Driver::load).as_ref().map_err(String::as_str)
+}
+
+/// `CUgreenCtx`.
+pub type CUgreenCtx = *mut c_void;
+/// `CUdevResourceDesc`.
+pub type CUdevResourceDesc = *mut c_void;
+
+/// `CU_DEV_RESOURCE_TYPE_SM`.
+pub const DEV_RESOURCE_TYPE_SM: c_int = 1;
+/// `CU_GREEN_CTX_DEFAULT_STREAM`, which `cuGreenCtxCreate` requires.
+pub const GREEN_CTX_DEFAULT_STREAM: c_uint = 1;
+/// `CU_STREAM_NON_BLOCKING`, which `cuGreenCtxStreamCreate` requires.
+pub const STREAM_NON_BLOCKING: c_uint = 1;
+
+/// `CUdevSmResource`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DevSmResource {
+    pub sm_count: c_uint,
+    pub min_sm_partition_size: c_uint,
+    pub sm_coscheduled_alignment: c_uint,
+    pub flags: c_uint,
+}
+
+/// `CUdevResource` (`RESOURCE_ABI_VERSION` 1, 144 bytes): its type, internal padding, the union whose SM member
+/// is `sm` (40 bytes) and the next-resource pointer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DevResource {
+    pub kind: c_int,
+    _internal: [u8; 92],
+    pub sm: DevSmResource,
+    _union_rest: [u8; 24],
+    _next: *mut c_void,
+}
+
+impl Default for DevResource {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            _internal: [0; 92],
+            sm: DevSmResource::default(),
+            _union_rest: [0; 24],
+            _next: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// `CUgraphEdgeData`: the ports an edge joins and its type (`CU_GRAPH_DEPENDENCY_TYPE_*`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphEdgeData {
+    pub from_port: u8,
+    pub to_port: u8,
+    pub kind: u8,
+    pub reserved: [u8; 5],
+}
+
+/// The green-context entry points (CUDA 12.4 and later), resolved apart from `Driver` so that an older driver
+/// still loads; with them the graph edge functions that carry edge data (12.3 and later).
+pub struct Green {
+    pub cuDeviceGetDevResource: unsafe extern "C" fn(CUdevice, *mut DevResource, c_int) -> CUresult,
+    pub cuDevSmResourceSplitByCount: unsafe extern "C" fn(
+        *mut DevResource,
+        *mut c_uint,
+        *const DevResource,
+        *mut DevResource,
+        c_uint,
+        c_uint,
+    ) -> CUresult,
+    pub cuDevResourceGenerateDesc: unsafe extern "C" fn(*mut CUdevResourceDesc, *mut DevResource, c_uint) -> CUresult,
+    pub cuGreenCtxCreate: unsafe extern "C" fn(*mut CUgreenCtx, CUdevResourceDesc, CUdevice, c_uint) -> CUresult,
+    pub cuGreenCtxStreamCreate: unsafe extern "C" fn(*mut CUstream, CUgreenCtx, c_uint, c_int) -> CUresult,
+    pub cuCtxFromGreenCtx: unsafe extern "C" fn(*mut CUcontext, CUgreenCtx) -> CUresult,
+    pub cuGraphGetEdges_v2:
+        unsafe extern "C" fn(CUgraph, *mut CUgraphNode, *mut CUgraphNode, *mut GraphEdgeData, *mut usize) -> CUresult,
+    pub cuGraphNodeGetDependencies_v2:
+        unsafe extern "C" fn(CUgraphNode, *mut CUgraphNode, *mut GraphEdgeData, *mut usize) -> CUresult,
+    pub cuGraphNodeGetDependentNodes_v2:
+        unsafe extern "C" fn(CUgraphNode, *mut CUgraphNode, *mut GraphEdgeData, *mut usize) -> CUresult,
+    pub cuGraphAddDependencies_v2:
+        unsafe extern "C" fn(CUgraph, *const CUgraphNode, *const CUgraphNode, *const GraphEdgeData, usize) -> CUresult,
+    _lib: libloading::Library,
+}
+
+/// The green-context entry points, if the driver has them.
+pub fn green() -> Option<&'static Green> {
+    static GREEN: OnceLock<Option<Green>> = OnceLock::new();
+    GREEN
+        .get_or_init(|| {
+            // SAFETY: the system CUDA driver, already loaded by `driver`; the symbols have the types above (cuda.h).
+            unsafe {
+                let lib = libloading::Library::new("libcuda.so.1").ok()?;
+                Some(Green {
+                    cuDeviceGetDevResource: *lib.get(b"cuDeviceGetDevResource\0").ok()?,
+                    cuDevSmResourceSplitByCount: *lib.get(b"cuDevSmResourceSplitByCount\0").ok()?,
+                    cuDevResourceGenerateDesc: *lib.get(b"cuDevResourceGenerateDesc\0").ok()?,
+                    cuGreenCtxCreate: *lib.get(b"cuGreenCtxCreate\0").ok()?,
+                    cuGreenCtxStreamCreate: *lib.get(b"cuGreenCtxStreamCreate\0").ok()?,
+                    cuCtxFromGreenCtx: *lib.get(b"cuCtxFromGreenCtx\0").ok()?,
+                    cuGraphGetEdges_v2: *lib.get(b"cuGraphGetEdges_v2\0").ok()?,
+                    cuGraphNodeGetDependencies_v2: *lib.get(b"cuGraphNodeGetDependencies_v2\0").ok()?,
+                    cuGraphNodeGetDependentNodes_v2: *lib.get(b"cuGraphNodeGetDependentNodes_v2\0").ok()?,
+                    cuGraphAddDependencies_v2: *lib.get(b"cuGraphAddDependencies_v2\0").ok()?,
+                    _lib: lib,
+                })
+            }
+        })
+        .as_ref()
 }

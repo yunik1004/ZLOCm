@@ -1,5 +1,4 @@
-//! zlocm's rocSPARSE compression, coloring, matrix checks and BSR padding against the CPU. Each test returns early,
-//! passing, when there is no CUDA device or no cuSPARSE.
+//! zlocm's rocSPARSE compression, coloring, matrix checks and BSR padding against the CPU. Each test fails when there is no CUDA device or no cuSPARSE.
 #![allow(clippy::macro_metavars_in_unsafe)] // ok! wraps the call it checks
 
 #[path = "common/cuda.rs"]
@@ -153,10 +152,62 @@ fn symmetric<T: V>(n: usize, density: f64, seed: u64) -> Csr<T> {
     Csr { m: n, n, ptr, ind, val }
 }
 
+/// rocSPARSE's csrcolor on the CPU: Jones-Plassmann-Luby rounds (two colors a round, murmur3 hashes of the rows),
+/// until no more than `m - m * fraction` rows are uncolored (computed in `T`'s real type), then the uncolored rows
+/// numbered from the color count in row order. Returns the colors and their count.
+fn jpl_reference<T: V>(a: &Csr<T>, fraction: f64) -> (Vec<i32>, i32) {
+    let hash = |mut h: u32| {
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x85ebca6b);
+        h ^= h >> 13;
+        h = h.wrapping_mul(0xc2b2ae35);
+        h ^ (h >> 16)
+    };
+    let m = a.m;
+    let max_uncolored = if T::EPS > 1e-6 {
+        (m as f32 - m as f32 * fraction as f32) as i32
+    } else {
+        (m as f64 - m as f64 * fraction) as i32
+    };
+    let mut colors = vec![-1i32; m];
+    let (mut uncolored, mut color) = (m as i32, -2);
+    while uncolored > max_uncolored {
+        color += 2;
+        let before = colors.clone();
+        for r in 0..m {
+            if before[r] != -1 {
+                continue;
+            }
+            let (mut mx, mut mn, rh) = (true, true, hash(r as u32));
+            for &c in &a.ind[a.ptr[r] as usize..a.ptr[r + 1] as usize] {
+                let c = c as usize;
+                if c == r || before[c] != -1 {
+                    continue;
+                }
+                let ch = hash(c as u32);
+                mx &= rh > ch;
+                mn &= rh < ch;
+            }
+            if mx {
+                colors[r] = color;
+            } else if mn {
+                colors[r] = color + 1;
+            }
+        }
+        uncolored = colors.iter().filter(|&&c| c == -1).count() as i32;
+    }
+    let mut n = colors.iter().copied().max().unwrap_or(-1) + 1;
+    for c in colors.iter_mut().filter(|c| **c == -1) {
+        *c = n;
+        n += 1;
+    }
+    (colors, n)
+}
+
 fn color<T: V>() {
     let Some(h) = setup() else { return };
     let a = symmetric::<T>(300, 0.02, 5);
-    for (base, fraction) in [(0, 1.0), (1, 0.6)] {
+    for (base, fraction) in [(0, 1.0), (1, 0.6), (0, 0.25)] {
         let d = descr(base as u32);
         let (p, i) = a.based(base);
         let (dv, dp, di) = (dev(&a.val), dev(&p), dev(&i));
@@ -171,6 +222,7 @@ fn color<T: V>() {
         let colors = get(dc, a.m);
         let order = get(dr, a.m);
         assert!(ncolors > 0);
+        assert_eq!((colors.clone(), ncolors), jpl_reference(&a, fraction), "rocSPARSE's colors, fraction {fraction}");
         assert!(colors.iter().all(|&c| c >= 0 && c < ncolors), "colors within [0, ncolors)");
         assert_eq!(colors.iter().max().copied(), Some(ncolors - 1), "ncolors is the largest color + 1");
         for r in 0..a.m {

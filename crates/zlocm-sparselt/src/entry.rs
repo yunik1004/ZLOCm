@@ -28,9 +28,48 @@ impl zlocm_entry::Ret<SparseLt> for () {
     fn unimplemented() -> Self {}
 }
 
-/// Runs an implemented entry point.
+/// Runs an implemented entry point in the HIP device's context (`zlocm_kernels::device::entry`).
 pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
-    zlocm_entry::call::<SparseLt, R>(name, f)
+    zlocm_entry::call::<SparseLt, R>(name, || zlocm_kernels::device::entry(f))
+}
+
+/// The context each handle was made in (its address to the context), current for the calls on it.
+pub static HANDLES: zlocm_kernels::device::Owners = zlocm_kernels::device::Owners::new();
+
+/// Runs an implemented entry point on a handle (its first argument, by address): in the HIP device's context, or the
+/// context the handle was made in if it is one of [`HANDLES`].
+pub fn call_on<R: Ret>(name: &str, handle: *const std::ffi::c_void, f: impl FnOnce() -> R) -> R {
+    zlocm_entry::call::<SparseLt, R>(name, || {
+        zlocm_kernels::device::entry(|| {
+            // A handle whose context cannot be made current runs in the HIP device's, and fails there if it must.
+            let _ = HANDLES.bind(handle);
+            f()
+        })
+    })
+}
+
+/// The address a `handle` argument passes ([`call_on`]): its value, a pointer.
+pub trait HandleArg {
+    fn address(&self) -> *const std::ffi::c_void;
+}
+
+impl<T> HandleArg for *mut T {
+    fn address(&self) -> *const std::ffi::c_void {
+        self.cast()
+    }
+}
+
+impl<T> HandleArg for *const T {
+    fn address(&self) -> *const std::ffi::c_void {
+        self.cast()
+    }
+}
+
+/// A handle passed by value (`hipsparseLtGetGitRevision`'s), whose address is none the library knows.
+impl HandleArg for zlocm_sparse_sys::hipsparseLtHandle_t {
+    fn address(&self) -> *const std::ffi::c_void {
+        std::ptr::null()
+    }
 }
 
 /// An entry point zlocm does not implement: logged once (every time with `ZLOCM_LOG=trace`). The stubs

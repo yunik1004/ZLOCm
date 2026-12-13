@@ -29,11 +29,37 @@
 
 #include <hip/hip_runtime.h>
 
-// Half normals and log-normals in single precision, as rocRAND's host generators compute them (its device code takes
-// half-precision `hlog`, `hsqrt`, `hsin` and `hcos` where the device has them, whose results differ by device): the
-// last bits of rocRAND's host results, and none of half precision's coarser error.
+// The device math rocRAND's distributions take is librocrand's on gfx950 (crates/zlocm-kernels/cu/amd_math.h), and
+// half normals and log-normals are computed in half precision, as there. In nvcc's device pass, the
+// using-declarations below make rocRAND's unqualified calls in `rocrand_device::detail` (rocrand_normal.h) and
+// `rocrand_impl::host` (rng/distributions.hpp) take these functions, and the half functions (whose `__half` arguments
+// would find CUDA's by argument-dependent lookup too) are macros.
+#include "amd_math.h"
+
+#ifdef __CUDA_ARCH__
+namespace rocrand_device::detail
+{
+using zlocm_amd::__sincosf;
+using zlocm_amd::exp;
+using zlocm_amd::expf;
+using zlocm_amd::log;
+using zlocm_amd::logf;
+using zlocm_amd::sincospi;
+using zlocm_amd::sqrt;
+} // namespace rocrand_device::detail
+namespace rocrand_impl::host
+{
+using zlocm_amd::exp;
+using zlocm_amd::expf;
+} // namespace rocrand_impl::host
+#define hlog zlocm_amd::hlog
+#define hsqrt zlocm_amd::hsqrt
+#define hsin zlocm_amd::hsin
+#define hcos zlocm_amd::hcos
+#define h2exp zlocm_amd::h2exp
+#endif
+
 #include "rocrand/rocrand_common.h"
-#undef ROCRAND_HALF_MATH_SUPPORTED
 
 #include "rng/distributions.hpp"
 #include "rng/mt19937_octo_engine.hpp"

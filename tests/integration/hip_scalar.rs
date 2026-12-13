@@ -151,7 +151,11 @@ fn mode_rounding_and_denormals_apply() {
             assert_eq!(out(8, i), arith(sum, b[0] & 3, f32_flush).to_bits(), "add, mode from a register, lane {i}");
             let flushed = flush(flush(x[i]) * flush(y[i]));
             assert_eq!(out(9, i), flushed.to_bits(), "mul with denormals flushed, lane {i}");
-            let d = if b[1] & 3 == 0 { flushed } else { x[i] * y[i] };
+            // Denormal modes: 0 flushes inputs and outputs, 1 outputs, 2 inputs, 3 neither.
+            let dm = b[1] & 3;
+            let (fi, fo) = (dm == 0 || dm == 2, dm == 0 || dm == 1);
+            let (p, q) = if fi { (flush(x[i]), flush(y[i])) } else { (x[i], y[i]) };
+            let d = if fo { flush(p * q) } else { p * q };
             assert_eq!(out(10, i), d.to_bits(), "mul with the denormal mode from a register, lane {i}");
             assert_eq!(out(11, i), b[2] & 0xFF, "MODE read back");
             assert_eq!(out(12, i), round_f16(x[i] as f64, 3) as u32, "f16 conversion toward zero, lane {i}");

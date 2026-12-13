@@ -1,0 +1,32 @@
+[package]
+name = "zlocm-hsa"
+description = "Drop-in libhsa-runtime64 that runs on zlocm's HIP runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_hsa"
+# Linked by crates/zlocm-so into libhsa-runtime64.so.1, exporting exactly exports-hsa-runtime64.txt.
+
+[dependencies]
+zlocm-hsa-sys = { path = "../zlocm-hsa-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+# Types and constants of the HIP API only: HIP is called through the libamdhip64 loaded at run time.
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+zlocm-loader.workspace = true
+zlocm-isa.workspace = true
+libloading = "0.8"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The tests link zlocm's HIP runtime; zlocm-hsa finds its functions among the process's symbols (build.rs).
+zlocm-hip = { path = "../zlocm-hip" }
+
+[[test]]
+name = "hsa"
+path = "../../tests/integration/hsa.rs"

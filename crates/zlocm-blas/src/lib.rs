@@ -1,9 +1,9 @@
-//! Drop-in `libhipblas.so.3` and `libhipblaslt.so.1` over NVIDIA's cuBLAS and cuBLASLt, from one static library
-//! that `tools/build-blas.sh` links into both, each exporting its own list. Every function the real libraries
+//! Drop-in `libhipblas.so.3` and `libhipblaslt.so.1` over NVIDIA's cuBLAS and cuBLASLt, from one crate
+//! that zlocm-so links into both, each exporting its own list. Every function the real libraries
 //! export is defined here: the C functions with their exact signatures (from the hipBLAS and hipBLASLt headers,
 //! `blas_entry_points!`) call `hipblas` / `hipblaslt` or report themselves unimplemented; hipblaslt_ext's C++
-//! functions (`ext`) and the undeclared `hipblaslt_abort` are written by hand under their exported names (the list
-//! below).
+//! functions (`ext`) are written by hand under their exported names, and the undeclared `hipblaslt_abort` and the
+//! class `hipblaslt_internal_ostream` are AMD's C++ (`csrc/hipblaslt_ostream.cpp`) (the list below).
 
 /// The `Ok` value of a `Result<T, status>`, or returns the `Err` status from the enclosing function.
 macro_rules! or_return {
@@ -15,6 +15,7 @@ macro_rules! or_return {
     };
 }
 
+mod algo;
 mod convert;
 mod entry;
 mod ext;
@@ -22,7 +23,9 @@ pub mod hipblas;
 pub mod hipblaslt;
 mod nv;
 mod ops;
+mod own;
 pub mod perf;
+pub mod real;
 
 use zlocm_blas_sys::*;
 
@@ -1449,5 +1452,49 @@ zlocm_hip_macros::blas_entry_points!(
         "_ZNK13hipblaslt_ext15GemmProblemType9getOrderAEv",
         "_ZNK13hipblaslt_ext15GemmProblemType9getOrderBEv",
         "hipblaslt_abort",
+        "_ZGVZN26hipblaslt_internal_ostream10worker_mapEvE21file_id_to_worker_map",
+        "_ZN26hipblaslt_internal_ostream10get_workerEi",
+        "_ZN26hipblaslt_internal_ostream13clear_workersEv",
+        "_ZN26hipblaslt_internal_ostream5clearEv",
+        "_ZN26hipblaslt_internal_ostream5flushEv",
+        "_ZN26hipblaslt_internal_ostream6worker15thread_functionEv",
+        "_ZN26hipblaslt_internal_ostream6worker4sendENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
+        "_ZN26hipblaslt_internal_ostream6worker6task_tD2Ev",
+        "_ZN26hipblaslt_internal_ostream6workerC1Ei",
+        "_ZN26hipblaslt_internal_ostream6workerC2Ei",
+        "_ZN26hipblaslt_internal_ostream6workerD1Ev",
+        "_ZN26hipblaslt_internal_ostream6workerD2Ev",
+        "_ZN26hipblaslt_internal_ostream7yaml_onERSo",
+        "_ZN26hipblaslt_internal_ostream8yaml_offERSo",
+        "_ZN26hipblaslt_internal_ostreamC1EPKc",
+        "_ZN26hipblaslt_internal_ostreamC1Ei",
+        "_ZN26hipblaslt_internal_ostreamC2EPKc",
+        "_ZN26hipblaslt_internal_ostreamC2Ei",
+        "_ZN26hipblaslt_internal_ostreamD0Ev",
+        "_ZN26hipblaslt_internal_ostreamD1Ev",
+        "_ZN26hipblaslt_internal_ostreamD2Ev",
+        "_ZNSt11_Deque_baseIN26hipblaslt_internal_ostream6worker6task_tESaIS2_EE17_M_initialize_mapEm",
+        "_ZNSt12__shared_ptrIN26hipblaslt_internal_ostream6workerELN9__gnu_cxx12_Lock_policyE2EED2Ev",
+        "_ZNSt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EE10_M_destroyEv",
+        "_ZNSt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EE10_M_disposeEv",
+        "_ZNSt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EE14_M_get_deleterERKSt9type_info",
+        "_ZNSt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EED0Ev",
+        "_ZNSt3mapIN26hipblaslt_internal_ostream9file_id_tESt10shared_ptrINS0_6workerEENS0_12file_id_lessESaISt4pairIKS1_S4_EEED2Ev",
+        "_ZNSt5dequeIN26hipblaslt_internal_ostream6worker6task_tESaIS2_EE16_M_push_back_auxIJS2_EEEvDpOT_",
+        "_ZNSt5dequeIN26hipblaslt_internal_ostream6worker6task_tESaIS2_EE17_M_reallocate_mapEmb",
+        "_ZNSt5dequeIN26hipblaslt_internal_ostream6worker6task_tESaIS2_EE19_M_destroy_data_auxESt15_Deque_iteratorIS2_RS2_PS2_ES8_",
+        "_ZNSt5dequeIN26hipblaslt_internal_ostream6worker6task_tESaIS2_EED2Ev",
+        "_ZNSt8_Rb_treeIN26hipblaslt_internal_ostream9file_id_tESt4pairIKS1_St10shared_ptrINS0_6workerEEESt10_Select1stIS7_ENS0_12file_id_lessESaIS7_EE10_Auto_nodeD2Ev",
+        "_ZNSt8_Rb_treeIN26hipblaslt_internal_ostream9file_id_tESt4pairIKS1_St10shared_ptrINS0_6workerEEESt10_Select1stIS7_ENS0_12file_id_lessESaIS7_EE22_M_emplace_hint_uniqueIJRS1_DnEEESt17_Rb_tree_iteratorIS7_ESt23_Rb_tree_const_iteratorIS7_EDpOT_",
+        "_ZNSt8_Rb_treeIN26hipblaslt_internal_ostream9file_id_tESt4pairIKS1_St10shared_ptrINS0_6workerEEESt10_Select1stIS7_ENS0_12file_id_lessESaIS7_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS7_ERS3_",
+        "_ZNSt8_Rb_treeIN26hipblaslt_internal_ostream9file_id_tESt4pairIKS1_St10shared_ptrINS0_6workerEEESt10_Select1stIS7_ENS0_12file_id_lessESaIS7_EE8_M_eraseEPSt13_Rb_tree_nodeIS7_E",
+        "_ZTI26hipblaslt_internal_ostream",
+        "_ZTISt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EE",
+        "_ZTS26hipblaslt_internal_ostream",
+        "_ZTSSt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EE",
+        "_ZTV26hipblaslt_internal_ostream",
+        "_ZTVSt23_Sp_counted_ptr_inplaceIN26hipblaslt_internal_ostream6workerESaIvELN9__gnu_cxx12_Lock_policyE2EE",
+        "_ZZN26hipblaslt_internal_ostream10worker_mapEvE21file_id_to_worker_map",
+        "_ZZN26hipblaslt_internal_ostream16worker_map_mutexEvE9map_mutex",
     ]
 );

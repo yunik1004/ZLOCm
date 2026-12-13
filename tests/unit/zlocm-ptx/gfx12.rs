@@ -108,3 +108,17 @@ fn mode_writes_set_vgpr_msbs_in_their_rotated_order() {
     setreg(&mut em, &i).unwrap();
     assert_eq!(em.mode & 0xF, 2);
 }
+
+/// Named barriers past 16 are not allocated: S_NOP behaviour (CDNA 5 ISA 5.6.2), not a trap.
+#[test]
+fn unallocated_named_barriers_do_nothing() {
+    for name in ["s_barrier_init", "s_barrier_signal"] {
+        let mut em = Em::new(1);
+        em.family = zlocm_isa::Family::Gfx12;
+        let i = common::inst(Format::Sop1, name, Operand::None, [Operand::S(124), Operand::None, Operand::None]);
+        named_barrier(&mut em, &i).unwrap();
+        assert!(em.body.contains("setp.gt.u32") && em.body.contains("or.pred"), "{name}: {}", em.body);
+        let before_skip = em.body.split("bra.uni").next().unwrap();
+        assert!(!before_skip.contains("trap"), "{name}: {}", em.body);
+    }
+}

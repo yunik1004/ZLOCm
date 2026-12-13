@@ -10,16 +10,30 @@
 //! - XORWOW, MRG32K3A, MRG31K3P and LFSR113 keep 131072 engines in device memory and the index of the next one;
 //! - MTGP32 keeps 512 engines (one a block), made from the seed and MTGP32's parameter sets;
 //! - MT19937 keeps 8192 engines, each the seed's jumped ahead with rocRAND's jump table, and the inputs left over;
-//! - the Sobol types take the direction vectors (cuRAND's, which are rocRAND's; see `tables`) and their position.
+//! - the Sobol types take rocRAND's direction vectors (`tables`) and their position.
 //!
-//! A host generator writes host memory: the generation runs on the device into memory of the same alignment modulo
-//! 256 (which decides how rocRAND's kernels split the output) and is copied back before the call returns.
+//! A host generator runs on the CPU, as rocRAND's do (`rng/system.hpp`'s `host_system`): rocRAND's kernels for the
+//! host (`host/host.cpp`, launched by the names of the device kernels doing the same, with the same parameters), on
+//! engines in host memory, writing host memory: on the calling thread for a blocking generator
+//! (`rocrand_create_generator_host_blocking`, hipRAND's host generators), in host functions enqueued in the
+//! generator's stream for one of `rocrand_create_generator_host`. Their configuration is rocRAND's default one, as a
+//! host generator has no dynamic ordering.
+//!
+//! The ordering of a device generator decides its launch configuration in rocRAND only through
+//! `get_generator_config` (`library/src/rng/config_types.hpp`): `ROCRAND_ORDERING_PSEUDO_DYNAMIC` takes the
+//! configuration tuned for the device's architecture, which `parse_gcn_arch` finds only for the architectures of
+//! `target_arch` (gfx900 to gfx1201); for gfx950 and gfx1250 (whose `gcnArchName` zlocm reports) it is `unknown`, whose
+//! configuration is the default one (`config/*_config.hpp`: `default:` of `get_threads` and `get_blocks`). Every other
+//! ordering takes the default configuration; `ROCRAND_ORDERING_PSEUDO_SEEDED` (XORWOW's) is accepted and changes
+//! nothing else. So every ordering runs the same grid here, as on gfx950, and setting one only makes the state again
+//! (`reset`).
 
 use crate::discrete::{LAMBDA_THRESHOLD_HUGE, PoissonTable};
 use crate::gpu::{self, Scratch, Status};
+use crate::host;
 use crate::tables;
 use std::ffi::c_void;
-use zlocm_cuda::{CUdeviceptr, CUstream};
+use zlocm_cuda::{CUcontext, CUdeviceptr, CUstream};
 use zlocm_rand_sys::rocrand_ordering::*;
 use zlocm_rand_sys::rocrand_rng_type::*;
 use zlocm_rand_sys::rocrand_status::*;
@@ -90,8 +104,6 @@ const MT19937_BLOCKS: u32 = 256;
 const MT19937_THREADS: u64 = 256 * MT19937_BLOCKS as u64;
 const MT19937_ENGINES: u32 = 256 * MT19937_BLOCKS / 8;
 const MT19937_N: usize = 624;
-/// MT19937's jump table (`rocrand_h_mt19937_jump`, from `cu/src/rocrand_mt19937_precomputed.cpp`).
-static MT19937_JUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mt19937_jump.bin"));
 
 /// A generator made from its seed and the position of its next number (the four Threefry ones, PHILOX4_32_10): its
 /// kernels' prefix, whether its numbers are 64-bit, and the maximum input width of its double normals (2 for
@@ -150,7 +162,7 @@ enum Backend {
         start_input: u32,
         prev_input_width: u32,
     },
-    /// The direction vectors of the generator's dimensions in device memory, and the position of the next point.
+    /// The type's direction vectors (in device memory for a device generator), and the position of the next point.
     Sobol {
         wide: bool,
         scrambled: bool,
@@ -163,13 +175,19 @@ enum Backend {
 #[derive(Debug)]
 pub struct Generator {
     rng: rocrand_rng_type::Type,
+    /// A host generator, and whether its launches are host functions in its stream (else run on the calling
+    /// thread).
     host: bool,
+    host_func: bool,
     stream: CUstream,
     seed: u64,
     seed4: [u32; 4],
     offset: u64,
     dimensions: u32,
     initialized: bool,
+    /// The context the generator's state was made in (at its first use, in HIP's current device), current for its
+    /// calls after.
+    ctx: Option<usize>,
     backend: Backend,
     poisson: PoissonTable,
 }
@@ -198,8 +216,10 @@ fn is_quasi(rng: rocrand_rng_type::Type) -> bool {
 }
 
 impl Generator {
-    /// A generator of `rng` (`host`: writing host memory), or `ROCRAND_STATUS_TYPE_ERROR` for an unknown type.
-    pub fn new(rng: rocrand_rng_type::Type, host: bool) -> Result<Box<Self>, Status> {
+    /// A generator of `rng` (`host`: a host generator, whose launches are host functions in its stream with
+    /// `host_func`), or `ROCRAND_STATUS_TYPE_ERROR` for an unknown type. A device Sobol generator's direction vectors
+    /// are copied to the current context's device memory the first time (`tables::device_vectors`).
+    pub fn new(rng: rocrand_rng_type::Type, host: bool, host_func: bool) -> Result<Box<Self>, Status> {
         let rng = match rng {
             ROCRAND_RNG_PSEUDO_DEFAULT => ROCRAND_RNG_PSEUDO_XORWOW,
             ROCRAND_RNG_QUASI_DEFAULT => ROCRAND_RNG_QUASI_SOBOL32,
@@ -229,9 +249,16 @@ impl Generator {
             ROCRAND_RNG_QUASI_SCRAMBLED_SOBOL64 => sobol(true, true),
             _ => return Err(ROCRAND_STATUS_TYPE_ERROR),
         };
+        if let Backend::Sobol { wide, scrambled, .. } = backend
+            && !host
+        {
+            let ctx = zlocm_kernels::device::context().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
+            tables::device_vectors(ctx as usize, wide, scrambled)?;
+        }
         Ok(Box::new(Self {
             rng,
             host,
+            host_func: host && host_func,
             stream: std::ptr::null_mut(),
             seed: match rng {
                 ROCRAND_RNG_PSEUDO_MRG31K3P | ROCRAND_RNG_PSEUDO_MRG32K3A => 12345,
@@ -241,6 +268,7 @@ impl Generator {
             offset: 0,
             dimensions: 1,
             initialized: false,
+            ctx: None,
             backend,
             poisson: PoissonTable::default(),
         }))
@@ -296,8 +324,8 @@ impl Generator {
     }
 
     /// Sets the ordering among those the type supports, else `ROCRAND_STATUS_OUT_OF_RANGE` (a host generator has
-    /// no dynamic ordering). Every ordering runs the same grid here, as on a device rocRAND's tuning tables do not
-    /// list.
+    /// no dynamic ordering), as each generator's `set_order`. Every ordering runs the same grid (see the module's
+    /// documentation); the state is made again.
     pub fn set_order(&mut self, order: rocrand_ordering::Type) -> Status {
         let supported: &[rocrand_ordering::Type] = match self.rng {
             r if is_quasi(r) => &[ROCRAND_ORDERING_QUASI_DEFAULT],
@@ -344,6 +372,11 @@ impl Generator {
     /// # Safety
     /// `stream` is null or a stream of the current context, alive while the generator uses it.
     pub unsafe fn set_stream(&mut self, stream: CUstream) -> Status {
+        if stream != self.stream
+            && let Err(s) = self.poisson.leave(self.stream)
+        {
+            return s;
+        }
         self.stream = stream;
         ROCRAND_STATUS_SUCCESS
     }
@@ -360,82 +393,102 @@ impl Generator {
         if self.initialized {
             return Ok(());
         }
-        gpu::ensure_context()?;
+        if self.ctx.is_none() {
+            let ctx = zlocm_kernels::device::context().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
+            self.ctx = Some(ctx as usize);
+        }
         let stream = self.stream;
+        let (is_host, host_func) = (self.host, self.host_func);
+        // rocRAND's host system synchronizes the device before it allocates or frees a host generator's memory
+        // (`host_system::alloc` and `free`), which its `init` does: earlier launches of the generator are done.
+        if is_host {
+            host::device_synchronize()?;
+        }
+        self.poisson.init(is_host, host_func)?;
+        let alloc = |bytes| if is_host { host::alloc(bytes) } else { gpu::alloc(bytes) };
+        let launch = |name: &str, grid: (u32, u32), threads: u32, args: &[*const c_void]| {
+            // SAFETY: the callers': the kernel's parameters, and memory of the generator's kind (host or device).
+            unsafe { launch(is_host, host_func, name, grid, threads, stream, args) }
+        };
         match &mut self.backend {
             Backend::Counter { position, .. } => *position = self.offset,
             Backend::Stateful { engine, engines, start } => {
                 if *engines == 0 {
-                    *engines = gpu::alloc(ENGINES as usize * engine.state_bytes())?;
+                    *engines = alloc(ENGINES as usize * engine.state_bytes())?;
                 }
                 *start = (self.offset % u64::from(ENGINES)) as u32;
                 let (e, s, size) = (*engines, *start, ENGINES);
                 let skip = self.offset / u64::from(ENGINES);
                 let grid = ENGINES / 256;
                 let kernel = format!("rand_{}_init", engine.name());
-                // SAFETY: the engines' memory holds `ENGINES` states; the parameters are the kernels'.
-                unsafe {
-                    if *engine == Stateful::Lfsr113 {
-                        #[repr(C, align(16))]
-                        struct Uint4([u32; 4]);
-                        let (seeds, skip) = (Uint4(self.seed4), skip as u32);
-                        let args = zlocm_kernels::args![e, s, size, seeds, skip];
-                        gpu::launch(&kernel, grid, stream, &args)?;
-                    } else {
-                        let seed = self.seed;
-                        let args = zlocm_kernels::args![e, s, size, seed, skip];
-                        gpu::launch(&kernel, grid, stream, &args)?;
-                    }
+                // The engines' memory holds `ENGINES` states; the parameters are the kernels'.
+                if *engine == Stateful::Lfsr113 {
+                    #[repr(C, align(16))]
+                    struct Uint4([u32; 4]);
+                    let (seeds, skip) = (Uint4(self.seed4), skip as u32);
+                    let args = zlocm_kernels::args![e, s, size, seeds, skip];
+                    launch(&kernel, (grid, 1), 256, &args)?;
+                } else {
+                    let seed = self.seed;
+                    let args = zlocm_kernels::args![e, s, size, seed, skip];
+                    launch(&kernel, (grid, 1), 256, &args)?;
                 }
             }
             Backend::Mtgp32 { engines } => {
                 if *engines == 0 {
-                    *engines = gpu::alloc(MTGP32_ENGINES as usize * MTGP32_STATE_BYTES)?;
+                    *engines = alloc(MTGP32_ENGINES as usize * MTGP32_STATE_BYTES)?;
                 }
                 let (e, n, seed) = (*engines, MTGP32_ENGINES as i32, self.seed);
                 let args = zlocm_kernels::args![e, n, seed];
-                // SAFETY: the engines' memory holds `MTGP32_ENGINES` states.
-                unsafe { gpu::launch("rand_mtgp32_init", MTGP32_ENGINES / 256, stream, &args)? };
+                // The engines' memory holds `MTGP32_ENGINES` states. (A host generator makes them on this thread,
+                // as rocRAND's `init` calls `rocrand_make_state_mtgp32`.)
+                launch("rand_mtgp32_init", (MTGP32_ENGINES / 256, 1), 256, &args)?;
             }
             Backend::Mt19937 { engines, start_input, prev_input_width } => {
                 let bytes = MT19937_ENGINES as usize * MT19937_N * 4;
                 if *engines == 0 {
-                    *engines = gpu::alloc(bytes)?;
+                    *engines = alloc(bytes)?;
                 }
                 // Each engine jumped ahead from the seed's, then spread over its eight threads' octo engines.
-                let unspread = Scratch::new(bytes, stream)?;
-                let jump = Scratch::new(MT19937_JUMP.len(), stream)?;
-                gpu::upload(jump.ptr, MT19937_JUMP, stream)?;
-                let (u, seed, j, e) = (unspread.ptr, self.seed, jump.ptr, *engines);
-                let args = zlocm_kernels::args![u, seed, j];
-                // SAFETY: `u` holds `MT19937_ENGINES` engines of `MT19937_N` words, `j` the jump table.
-                unsafe { gpu::launch_grid("rand_mt19937_jump", (MT19937_ENGINES, 1), 128, stream, &args)? };
-                let args = zlocm_kernels::args![e, u];
-                // SAFETY: `e` holds as many words as `u`.
-                unsafe { gpu::launch("rand_mt19937_init", MT19937_BLOCKS, stream, &args)? };
+                if is_host {
+                    // rocRAND's host `init` frees the jump table's copy and the engines jumped ahead after each
+                    // launch, synchronizing the device first: each launch is done before the next.
+                    let unspread = host::alloc(bytes)?;
+                    let (u, seed, j, e) = (unspread, self.seed, tables::mt19937_jump().as_ptr() as u64, *engines);
+                    let args = zlocm_kernels::args![u, seed, j];
+                    let jumped = launch("rand_mt19937_jump", (MT19937_ENGINES, 1), 128, &args)
+                        .and_then(|()| host::device_synchronize());
+                    let args = zlocm_kernels::args![e, u];
+                    let spread = jumped
+                        .and_then(|()| launch("rand_mt19937_init", (MT19937_BLOCKS, 1), 256, &args))
+                        .and_then(|()| host::device_synchronize());
+                    host::free_memory(unspread);
+                    spread?;
+                } else {
+                    let unspread = Scratch::new(bytes, stream)?;
+                    let jump = Scratch::new(size_of_val(tables::mt19937_jump()), stream)?;
+                    gpu::upload(jump.ptr, tables::mt19937_jump(), stream)?;
+                    let (u, seed, j, e) = (unspread.ptr, self.seed, jump.ptr, *engines);
+                    let args = zlocm_kernels::args![u, seed, j];
+                    // `u` holds `MT19937_ENGINES` engines of `MT19937_N` words, `j` the jump table.
+                    launch("rand_mt19937_jump", (MT19937_ENGINES, 1), 128, &args)?;
+                    let args = zlocm_kernels::args![e, u];
+                    // `e` holds as many words as `u`.
+                    launch("rand_mt19937_init", (MT19937_BLOCKS, 1), 256, &args)?;
+                }
                 *start_input = 0;
                 *prev_input_width = 0;
             }
             Backend::Sobol { wide, scrambled, vectors, position } => {
-                // The vectors of the generator's dimensions, which rocRAND also takes for the scramble constants
-                // (see `generate_device`).
-                let words = self.dimensions as usize * if *wide { 64 } else { 32 };
-                let _ = gpu::free(std::mem::take(vectors));
-                *vectors = gpu::alloc(words * if *wide { 8 } else { 4 })?;
-                let missing = || {
-                    zlocm_entry::warn_once("zlocm-rand: cuRAND's Sobol direction vectors are unavailable");
-                    ROCRAND_STATUS_INTERNAL_ERROR
+                // The whole table of the type's direction vectors, which rocRAND also takes for the scramble
+                // constants (see `generate_launch`): librocrand's for a host generator, its device copy otherwise.
+                *vectors = match (is_host, *wide, *scrambled) {
+                    (true, false, false) => tables::vectors32().as_ptr() as u64,
+                    (true, false, true) => tables::scrambled_vectors32().as_ptr() as u64,
+                    (true, true, false) => tables::vectors64().as_ptr() as u64,
+                    (true, true, true) => tables::scrambled_vectors64().as_ptr() as u64,
+                    (false, ..) => tables::device_vectors(self.ctx.unwrap_or(0), *wide, *scrambled)?,
                 };
-                match (*wide, *scrambled) {
-                    (false, false) => gpu::upload(*vectors, &tables::vectors32().ok_or_else(missing)?[..words], stream),
-                    (false, true) => {
-                        gpu::upload(*vectors, &tables::scrambled_vectors32().ok_or_else(missing)?[..words], stream)
-                    }
-                    (true, false) => gpu::upload(*vectors, &tables::vectors64().ok_or_else(missing)?[..words], stream),
-                    (true, true) => {
-                        gpu::upload(*vectors, &tables::scrambled_vectors64().ok_or_else(missing)?[..words], stream)
-                    }
-                }?;
                 *position = self.offset as u32;
             }
         }
@@ -472,19 +525,19 @@ impl Generator {
         if data.is_null() {
             return Ok(());
         }
-        if !self.host {
-            return self.generate_device(data as CUdeviceptr, n, kind, a, b);
-        }
-        let bytes = n * kind.size();
-        let scratch = Scratch::new(bytes + 256, self.stream)?;
-        let dst = scratch.ptr + (data as usize % 256) as u64;
-        self.generate_device(dst, n, kind, a, b)?;
-        // SAFETY: `data` is the caller's host memory of `bytes`.
-        unsafe { gpu::download(data, dst, bytes, self.stream) }
+        self.generate_launch(data as u64, n, kind, a, b)
     }
 
-    fn generate_device(&mut self, dst: CUdeviceptr, n: usize, kind: Kind, a: f64, b: f64) -> Result<(), Status> {
+    /// Launches the generation of `n` values of `kind` into `dst` (device memory, or host memory for a host
+    /// generator) and advances the state past them.
+    fn generate_launch(&mut self, dst: u64, n: usize, kind: Kind, a: f64, b: f64) -> Result<(), Status> {
         let stream = self.stream;
+        let (is_host, host_func) = (self.host, self.host_func);
+        let launch = |name: &str, grid: (u32, u32), args: &[*const c_void]| {
+            // SAFETY: the callers': `dst` holds `n` values of `kind` and the state is initialized, in memory of the
+            // generator's kind.
+            unsafe { launch(is_host, host_func, name, grid, 256, stream, args) }
+        };
         let mut a = a;
         let mut dis = no_distribution();
         let mut name = kind.name();
@@ -502,8 +555,7 @@ impl Generator {
                 let (seed, offset) = (self.seed, *position);
                 let kernel = format!("rand_{}_{name}", family.name);
                 let args = zlocm_kernels::args![seed, offset, dst, n, a, b, dis];
-                // SAFETY: `dst` holds `n` values of `kind`; the parameters are the kernel's.
-                unsafe { gpu::launch(&kernel, COUNTER_BLOCKS, stream, &args)? };
+                launch(&kernel, (COUNTER_BLOCKS, 1), &args)?;
                 let (input, output) = functor_widths(family.wide, family.double_normal_width, kind);
                 *position = position.wrapping_add(n.div_ceil(output as usize) as u64 * u64::from(input));
             }
@@ -511,8 +563,7 @@ impl Generator {
                 let kernel = format!("rand_{}_{name}", engine.name());
                 let (e, s) = (*engines, *start);
                 let args = zlocm_kernels::args![e, s, dst, n, a, b, dis];
-                // SAFETY: as above; the engines are initialized.
-                unsafe { gpu::launch(&kernel, ENGINES / 256, stream, &args)? };
+                launch(&kernel, (ENGINES / 256, 1), &args)?;
                 let touched = n.div_ceil(stateful_output_width(kind) as usize) as u64;
                 *start = ((u64::from(*start) + touched) % u64::from(ENGINES)) as u32;
             }
@@ -520,8 +571,7 @@ impl Generator {
                 let kernel = format!("rand_mtgp32_{name}");
                 let e = *engines;
                 let args = zlocm_kernels::args![e, dst, n, a, b, dis];
-                // SAFETY: as above.
-                unsafe { gpu::launch(&kernel, MTGP32_ENGINES, stream, &args)? };
+                launch(&kernel, (MTGP32_ENGINES, 1), &args)?;
             }
             Backend::Mt19937 { engines, start_input, prev_input_width } => {
                 // rocRAND's choice between its kernels: a short one taking the inputs left from the last generation
@@ -546,8 +596,7 @@ impl Generator {
                 let kernel = format!("rand_mt19937_{}_{name}", if short { "short" } else { "long" });
                 let (e, s) = (*engines, start as u32);
                 let args = zlocm_kernels::args![e, s, dst, n, a, b, dis];
-                // SAFETY: as above.
-                unsafe { gpu::launch(&kernel, MT19937_BLOCKS, stream, &args)? };
+                launch(&kernel, (MT19937_BLOCKS, 1), &args)?;
                 *start_input = ((start + vec_size + extra) % full_stride) as u32;
                 *prev_input_width = input_width;
             }
@@ -569,12 +618,37 @@ impl Generator {
                 // scrambled generator's dimension `d` takes the `d`th word of the table as its constant.
                 let (v, offset) = (*vectors, *position);
                 let args = zlocm_kernels::args![v, v, offset, dst, size, a, b, dis];
-                // SAFETY: as above; `v` holds the dimensions' vectors.
-                unsafe { gpu::launch_grid(&kernel, (blocks_x, dimensions), 256, stream, &args)? };
+                // `v` holds the type's vectors.
+                launch(&kernel, (blocks_x, dimensions), &args)?;
                 *position = position.wrapping_add(size as u32);
             }
         }
         Ok(())
+    }
+}
+
+/// Launches kernel `name` on `grid` blocks of `threads` threads in `stream`: on the device, or its host version for a
+/// host generator (`host::launch`).
+///
+/// # Safety
+/// `args` are the kernel's parameters, the memory they refer to valid for what it does with it (host memory for a
+/// host generator).
+unsafe fn launch(
+    host: bool,
+    host_func: bool,
+    name: &str,
+    grid: (u32, u32),
+    threads: u32,
+    stream: CUstream,
+    args: &[*const c_void],
+) -> Result<(), Status> {
+    // SAFETY: the caller's.
+    unsafe {
+        if host {
+            host::launch(name, host_func, stream, grid, args)
+        } else {
+            gpu::launch_grid(name, grid, threads, stream, args)
+        }
     }
 }
 
@@ -619,15 +693,33 @@ fn stateful_output_width(kind: Kind) -> u32 {
     }
 }
 
+impl Generator {
+    /// Makes the context of the generator's state current until the entry point returns, once it has state.
+    pub fn bind(&self) -> Result<(), Status> {
+        match self.ctx {
+            Some(ctx) => zlocm_kernels::device::bind(ctx as CUcontext).map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR),
+            None => Ok(()),
+        }
+    }
+}
+
 impl Drop for Generator {
     fn drop(&mut self) {
-        let memory = match self.backend {
+        let _ = self.bind();
+        let engines = match self.backend {
             Backend::Stateful { engines, .. } | Backend::Mtgp32 { engines } | Backend::Mt19937 { engines, .. } => {
                 engines
             }
-            Backend::Sobol { vectors, .. } => vectors,
-            Backend::Counter { .. } => 0,
+            Backend::Sobol { .. } | Backend::Counter { .. } => 0,
         };
-        let _ = gpu::free(memory);
+        if self.host {
+            // rocRAND's host system frees after synchronizing the device: the launches enqueued are done.
+            if engines != 0 && self.ctx.is_some() {
+                let _ = host::device_synchronize();
+            }
+            host::free_memory(engines);
+        } else {
+            let _ = gpu::free(engines);
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Pruning to CSR: the entries of a CSR or dense (column-major) matrix whose magnitude exceeds a threshold, given or
 //! chosen so that a percentage of the entries falls at or under it. Kernels of `cu/util.cu`; the percentage's
-//! threshold is the magnitude at that rank, sorted on the host and kept in `temp_buffer[0]` for the compute step
-//! as rocSPARSE keeps it.
+//! threshold is the magnitude at that rank, selected on the device by a radix selection (the value rocSPARSE's radix
+//! sort puts there) and kept in `temp_buffer[0]` for the compute step as rocSPARSE keeps it.
 
 use crate::core::*;
 use crate::descr::*;
@@ -28,7 +28,7 @@ zlocm_hip_macros::rocsparse_entry_points!(
     dense_pct => [rocsparse_sprune_dense2csr_by_percentage, rocsparse_dprune_dense2csr_by_percentage],
 );
 
-/// The bytes the pruning functions use of a temporary buffer: the percentage's threshold (none for a given one).
+/// The bytes the pruning functions with a given threshold ask for.
 const BUFFER: usize = 256;
 
 /// A descriptor that must exist and declare sorted storage.
@@ -46,23 +46,40 @@ fn check_percentage<T: Scalar>(percentage: T) -> Result {
     Ok(())
 }
 
-/// The threshold that `percentage` percent of `mags` (magnitudes) do not exceed: the value at rank
-/// `ceil(len * percentage / 100) - 1` (clamped) of the sorted magnitudes, rocSPARSE's choice, computed in `T`.
-fn percentile<T: Scalar>(mut mags: Vec<f64>, percentage: T) -> T {
-    let len = mags.len() as i64;
+/// The rank `ceil(len * (percentage / 100)) - 1` (clamped to the values), rocSPARSE's, computed in `T`.
+fn rank<T: Scalar>(len: i64, percentage: T) -> i64 {
     let rank = if size_of::<T>() == 4 {
         (len as f32 * (percentage.re() as f32 / 100.0)).ceil() as i64
     } else {
         (len as f64 * (percentage.re() / 100.0)).ceil() as i64
     };
-    let pos = (rank - 1).min(len - 1).max(0) as usize;
-    mags.sort_by(f64::total_cmp);
-    T::from_f64(mags[pos])
+    (rank - 1).min(len - 1).max(0)
 }
 
-/// The magnitude of `v`.
-fn mag<T: Scalar>(v: T) -> f64 {
-    v.re().hypot(v.im())
+/// Writes to `out` (device memory) the magnitude at rank `pos` of the increasing magnitudes of the `m` x `n` values
+/// `a` (column-major, leading dimension `lda`), selected on the device by their bits, the counts in the handle's
+/// scratch memory as rocSPARSE's sort works in its handle's buffer.
+fn select<T: Scalar>(h: &Handle, m: i64, n: i64, a: *const T, lda: i64, pos: i64, out: *mut T) -> Result {
+    let state = h.scratch.as_ptr::<u64>();
+    let hist = state.wrapping_add(2);
+    upload(h.stream, state, &[0u64, pos as u64])?;
+    memset(h.stream, hist.cast(), 0, 16 * 8)?;
+    let one = zlocm_kernels::Shape { grid: (1, 1, 1), block: (1, 1, 1), shared: 0 };
+    let bits = 8 * size_of::<T>() as i32;
+    for shift in (0..bits).step_by(4).rev() {
+        // SAFETY: `a` holds the m x n values, the caller's; the scratch the state and 16 counts.
+        unsafe {
+            h.launch(
+                &kernels::util,
+                &format!("sel_hist_{}", T::T),
+                (m * n) as u64,
+                &args![m, n, a, lda, shift, state, hist],
+            )?;
+            h.launch_shape(&kernels::util, "sel_pick", one, &args![shift, state, hist])?;
+        }
+    }
+    // SAFETY: `out` holds one value, the caller's.
+    unsafe { h.launch_shape(&kernels::util, &format!("sel_out_{}", T::T), one, &args![state, out]) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,8 +273,9 @@ unsafe fn csr_pct_buffer_size<T: Scalar>(
     unsafe { Handle::get(handle) }?;
     csr_pct_args(m, n, nnz_a, descr_a, val_a, row_ptr_a, col_a, percentage, descr_c, row_ptr_c)?;
     ptr!(info);
+    // rocSPARSE's size: its sort's two arrays of magnitudes, at least 512 bytes.
     // SAFETY: a host pointer, the API's contract.
-    unsafe { put(buffer_size, BUFFER) }
+    unsafe { put(buffer_size, (2 * size_of::<T>() * nnz_a.max(0) as usize).max(512)) }
 }
 
 /// As `csr_nnz` with the threshold the `percentage` of A's magnitudes do not exceed, kept in `temp_buffer[0]`.
@@ -287,12 +305,9 @@ unsafe fn csr_pct_nnz<T: Scalar>(
     }
     ptr!(nnz_total);
     let m = m as i64;
-    let first = download1(h.stream, row_ptr_a)? - da.base as i32;
-    // SAFETY: A's values from its first offset, the API's contract.
-    let vals = download(h.stream, unsafe { val_a.add(first.max(0) as usize) }, nnz_a as usize)?;
-    let threshold = percentile(vals.into_iter().map(mag).collect(), percentage);
     let slot: *mut T = temp_buffer.cast();
-    upload(h.stream, slot, &[threshold])?;
+    let nnz = nnz_a as i64;
+    select(h, nnz, 1, val_a, nnz, rank(nnz, percentage), slot)?;
     let base_c = dc.base as i32;
     csr_nnz_with(h, m, da.base as i32, val_a, row_ptr_a, Scal { p: slot, v: T::zero() }, base_c, row_ptr_c, nnz_total)
 }
@@ -486,8 +501,9 @@ unsafe fn dense_pct_buffer_size<T: Scalar>(
     sorted_descr(descr)?;
     arr!(m, row_ptr);
     ptr!(info);
+    // rocSPARSE's size: its sort's two arrays of magnitudes.
     // SAFETY: a host pointer, the API's contract.
-    unsafe { put(buffer_size, BUFFER) }
+    unsafe { put(buffer_size, 2 * size_of::<T>() * m as usize * n as usize) }
 }
 
 /// As `dense_nnz` with the threshold the `percentage` of A's m×n magnitudes do not exceed, kept in
@@ -517,14 +533,11 @@ unsafe fn dense_pct_nnz<T: Scalar>(
         return empty_nnz(h, m as i64, d.base as i32, row_ptr, nnz_total);
     }
     ptr!(nnz_total, temp_buffer);
-    let (mu, nu, ldu) = (m as usize, n as usize, lda as usize);
-    let all = download(h.stream, a, (nu - 1) * ldu + mu)?;
-    let mags = (0..nu).flat_map(|j| all[j * ldu..j * ldu + mu].iter().map(|&v| mag(v))).collect();
-    let threshold = percentile(mags, percentage);
     let slot: *mut T = temp_buffer.cast();
-    upload(h.stream, slot, &[threshold])?;
+    let (m, n) = (m as i64, n as i64);
+    select(h, m, n, a, lda as i64, rank(m * n, percentage), slot)?;
     let threshold = Scal { p: slot.cast_const(), v: T::zero() };
-    dense_nnz_with(h, m as i64, n as i64, a, lda as i64, threshold, d.base as i32, row_ptr, nnz_total)
+    dense_nnz_with(h, m, n, a, lda as i64, threshold, d.base as i32, row_ptr, nnz_total)
 }
 
 /// As `dense` with the threshold `dense_pct_nnz` left in `temp_buffer[0]`.

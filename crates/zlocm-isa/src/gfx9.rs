@@ -1,5 +1,5 @@
 //! GFX9 instruction decoding, for gfx950. Opcode names come from `tables/gfx950.rs`, generated from ROCm's
-//! disassembler by `tools/gen-isa.sh`; field layouts are the GFX9 encodings (AMD's CDNA3/CDNA4 ISA references).
+//! disassembler by `cargo xtask gen-isa`; field layouts are the GFX9 encodings (AMD's CDNA3/CDNA4 ISA references).
 
 #[path = "tables/gfx950.rs"]
 mod table;

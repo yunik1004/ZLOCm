@@ -1,5 +1,5 @@
 //! zlocm's rocSOLVER: the factorizations and solves (LU, Cholesky, triangular and symmetric indefinite ones, block
-//! tridiagonal ones) in every precision and form, against CPU references. The tests pass, skipped, without a CUDA
+//! tridiagonal ones) in every precision and form, against CPU references. The tests fail without a CUDA
 //! device.
 // Index loops over a batch's parallel arrays read best; the calls' signatures are rocSOLVER's.
 #![allow(clippy::needless_range_loop, clippy::type_complexity, clippy::too_many_arguments)]
@@ -391,9 +391,13 @@ fn trtri_case<T: S>(h: H, form: Form, n: usize, upper: bool, unit: bool, singula
     let batch = form.batch();
     let lda = n + 2;
     let mut ms = mats::<T>(batch, n, n, 8, |r| {
+        // off-diagonal parts of 1 / sqrt(n): unit triangles well conditioned at every size
         let mut m = M::random::<T>(n, n, r);
-        for i in 0..n {
-            m[(i, i)] = m[(i, i)] + Z::r(3.0);
+        let s = Z::r(1.0 / (n as f64).sqrt());
+        for j in 0..n {
+            for i in 0..n {
+                m[(i, j)] = if i == j { m[(i, j)] + Z::r(3.0) } else { m[(i, j)] * s };
+            }
         }
         m
     });
@@ -424,7 +428,12 @@ fn trtri_case<T: S>(h: H, form: Form, n: usize, upper: bool, unit: bool, singula
         assert_eq!(inf, 0);
         let tri = ms[b].tri(upper, unit);
         let inv = got.tri(upper, unit);
-        close(&tri.mul(&inv), &M::eye(n), tol::<T>(n) * 10.0, "trtri");
+        close(
+            &tri.mul(&inv),
+            &M::eye(n),
+            tol::<T>(n) * 10.0,
+            &format!("trtri {form:?} {n} upper {upper} unit {unit} {}", T::P),
+        );
         // the other triangle is kept
         let other_got = got.tri(!upper, true);
         let other_want = ms[b].tri(!upper, true);
@@ -624,6 +633,50 @@ fn posv_keeps_b_when_a_is_not_positive_definite() {
     each_type!(one, h);
 }
 
+fn potri_case<T: S>(h: H, form: Form, n: usize, upper: bool) {
+    let batch = form.batch();
+    let lda = n + 1;
+    let ms = mats::<T>(batch, n, n, 15, |r| M::hpd::<T>(n, r));
+    // the factor, by potrf itself (tested above)
+    let a = dev_mats::<T>(&ms, lda);
+    let info = dev_info::<i32>(batch);
+    let uplo = if upper { 121u32 } else { 122 };
+    let (ni, la, bi) = (n as i32, lda as i32, batch as i32);
+    let st = rs!(format!("rocsolver_{}potrf_strided_batched", T::P), (H, u32, i32, *mut T, i32, i64, *mut i32, i32);
+        h, uplo, ni, a.ptr(), la, a.stride, info.ptr(), bi);
+    assert_eq!(st, 0);
+    let name = form.name::<T, i32>("potri");
+    let st = match form {
+        Form::Plain => {
+            rs!(name, (H, u32, i32, *mut T, i32, *mut i32); h, uplo, ni, a.ptr(), la, info.ptr())
+        }
+        Form::Batched => rs!(name, (H, u32, i32, *const *mut T, i32, *mut i32, i32);
+            h, uplo, ni, a.array(), la, info.ptr(), bi),
+        Form::Strided => rs!(name, (H, u32, i32, *mut T, i32, i64, *mut i32, i32);
+            h, uplo, ni, a.ptr(), la, a.stride, info.ptr(), bi),
+    };
+    assert_eq!(st, 0);
+    for b in 0..batch {
+        let got = get_mat::<T>(&a, b, n, n, lda).herm_from(upper);
+        close(&got, &inverse(&ms[b]), tol::<T>(n) * 20.0, "potri");
+        assert_eq!(get_ints(&info, b, 1)[0], 0);
+    }
+}
+
+fn lauum_case<T: S>(h: H, n: usize, upper: bool) {
+    let mut rng = Rng(16);
+    let m0 = M::random::<T>(n, n, &mut rng);
+    let a = dev_mats::<T>(std::slice::from_ref(&m0), n + 1);
+    let st = rs!(format!("rocsolver_{}lauum", T::P), (H, u32, i32, *mut T, i32);
+        h, if upper { 121 } else { 122 }, n as i32, a.ptr(), n as i32 + 1);
+    assert_eq!(st, 0);
+    let t = m0.tri(upper, false);
+    let want = if upper { t.mul(&t.h()) } else { t.h().mul(&t) };
+    let got = get_mat::<T>(&a, 0, n, n, n + 1);
+    close(&got.tri(upper, false), &want.tri(upper, false), tol::<T>(n), "lauum");
+    same::<T>(&got.tri(!upper, true), &m0.tri(!upper, true), "lauum keeps the other triangle");
+}
+
 #[test]
 fn potri_inverts_from_the_cholesky_factor_and_lauum_multiplies_it() {
     let (_g, h) = setup!();
@@ -631,50 +684,13 @@ fn potri_inverts_from_the_cholesky_factor_and_lauum_multiplies_it() {
         for form in FORMS {
             for n in [1, 5, 30] {
                 for upper in [true, false] {
-                    let batch = form.batch();
-                    let lda = n + 1;
-                    let ms = mats::<T>(batch, n, n, 15, |r| M::hpd::<T>(n, r));
-                    // the factor, by potrf itself (tested above)
-                    let a = dev_mats::<T>(&ms, lda);
-                    let info = dev_info::<i32>(batch);
-                    let uplo = if upper { 121u32 } else { 122 };
-                    let (ni, la, bi) = (n as i32, lda as i32, batch as i32);
-                    let st = rs!(format!("rocsolver_{}potrf_strided_batched", T::P), (H, u32, i32, *mut T, i32, i64, *mut i32, i32);
-                        h, uplo, ni, a.ptr(), la, a.stride, info.ptr(), bi);
-                    assert_eq!(st, 0);
-                    let name = form.name::<T, i32>("potri");
-                    let st = match form {
-                        Form::Plain => {
-                            rs!(name, (H, u32, i32, *mut T, i32, *mut i32); h, uplo, ni, a.ptr(), la, info.ptr())
-                        }
-                        Form::Batched => rs!(name, (H, u32, i32, *const *mut T, i32, *mut i32, i32);
-                            h, uplo, ni, a.array(), la, info.ptr(), bi),
-                        Form::Strided => rs!(name, (H, u32, i32, *mut T, i32, i64, *mut i32, i32);
-                            h, uplo, ni, a.ptr(), la, a.stride, info.ptr(), bi),
-                    };
-                    assert_eq!(st, 0);
-                    for b in 0..batch {
-                        let got = get_mat::<T>(&a, b, n, n, lda).herm_from(upper);
-                        close(&got, &inverse(&ms[b]), tol::<T>(n) * 20.0, "potri");
-                        assert_eq!(get_ints(&info, b, 1)[0], 0);
-                    }
+                    potri_case::<T>(h, form, n, upper);
                 }
             }
         }
         // lauum: U U^H or L^H L of the triangle
         for upper in [true, false] {
-            let n = 7;
-            let mut rng = Rng(16);
-            let m0 = M::random::<T>(n, n, &mut rng);
-            let a = dev_mats::<T>(std::slice::from_ref(&m0), n + 1);
-            let st = rs!(format!("rocsolver_{}lauum", T::P), (H, u32, i32, *mut T, i32);
-                h, if upper { 121 } else { 122 }, n as i32, a.ptr(), n as i32 + 1);
-            assert_eq!(st, 0);
-            let t = m0.tri(upper, false);
-            let want = if upper { t.mul(&t.h()) } else { t.h().mul(&t) };
-            let got = get_mat::<T>(&a, 0, n, n, n + 1);
-            close(&got.tri(upper, false), &want.tri(upper, false), tol::<T>(n), "lauum");
-            same::<T>(&got.tri(!upper, true), &m0.tri(!upper, true), "lauum keeps the other triangle");
+            lauum_case::<T>(h, 7, upper);
         }
     }
     each_type!(all, h);
@@ -686,25 +702,33 @@ fn potri_inverts_from_the_cholesky_factor_and_lauum_multiplies_it() {
 /// The matrix of sytrf's factors (LAPACK's representation): U D U^T (upper) or L D L^T.
 fn sytrf_product(f: &M, ipiv: &[i64], upper: bool) -> M {
     let n = f.r;
-    // build U (or L) and D explicitly
+    // D and the product of the P(k) U(k) (L(k)), built by column operations
     let mut d = M::zeros(n, n);
     let mut factor = M::eye(n);
+    // factor := factor P (P swaps a and b)
+    let swap = |x: &mut M, a: usize, b: usize| {
+        for i in 0..n {
+            x.a.swap(i + a * n, i + b * n);
+        }
+    };
+    // factor := factor (I + v e_c^T), v from column c of f on rows `rows`
+    let axpy = |x: &mut M, c: usize, rows: std::ops::Range<usize>| {
+        for i in 0..n {
+            let mut s = Z::default();
+            for r in rows.clone() {
+                s = s + x[(i, r)] * f[(r, c)];
+            }
+            x[(i, c)] = x[(i, c)] + s;
+        }
+    };
     if upper {
         let mut k = n as i64 - 1;
         while k >= 0 {
             let ku = k as usize;
             if ipiv[ku] > 0 {
                 d[(ku, ku)] = f[(ku, ku)];
-                // U(k) = P(k) * [I v; 0 1]
-                let mut uk = M::eye(n);
-                for i in 0..ku {
-                    uk[(i, ku)] = f[(i, ku)];
-                }
-                let p = ipiv[ku] as usize - 1;
-                let mut pk = M::eye(n);
-                pk.a.swap(ku + ku * n, p + ku * n);
-                pk.a.swap(ku + p * n, p + p * n);
-                factor = factor.mul(&pk).mul(&uk);
+                swap(&mut factor, ku, ipiv[ku] as usize - 1);
+                axpy(&mut factor, ku, 0..ku);
                 k -= 1;
             } else {
                 let k1 = ku - 1;
@@ -712,16 +736,9 @@ fn sytrf_product(f: &M, ipiv: &[i64], upper: bool) -> M {
                 d[(k1, ku)] = f[(k1, ku)];
                 d[(ku, k1)] = f[(k1, ku)];
                 d[(ku, ku)] = f[(ku, ku)];
-                let mut uk = M::eye(n);
-                for i in 0..k1 {
-                    uk[(i, k1)] = f[(i, k1)];
-                    uk[(i, ku)] = f[(i, ku)];
-                }
-                let p = (-ipiv[ku]) as usize - 1;
-                let mut pk = M::eye(n);
-                pk.a.swap(k1 + k1 * n, p + k1 * n);
-                pk.a.swap(k1 + p * n, p + p * n);
-                factor = factor.mul(&pk).mul(&uk);
+                swap(&mut factor, k1, (-ipiv[ku]) as usize - 1);
+                axpy(&mut factor, k1, 0..k1);
+                axpy(&mut factor, ku, 0..k1);
                 k -= 2;
             }
         }
@@ -730,31 +747,17 @@ fn sytrf_product(f: &M, ipiv: &[i64], upper: bool) -> M {
         while k < n {
             if ipiv[k] > 0 {
                 d[(k, k)] = f[(k, k)];
-                let mut lk = M::eye(n);
-                for i in k + 1..n {
-                    lk[(i, k)] = f[(i, k)];
-                }
-                let p = ipiv[k] as usize - 1;
-                let mut pk = M::eye(n);
-                pk.a.swap(k + k * n, p + k * n);
-                pk.a.swap(k + p * n, p + p * n);
-                factor = factor.mul(&pk).mul(&lk);
+                swap(&mut factor, k, ipiv[k] as usize - 1);
+                axpy(&mut factor, k, k + 1..n);
                 k += 1;
             } else {
                 d[(k, k)] = f[(k, k)];
                 d[(k + 1, k)] = f[(k + 1, k)];
                 d[(k, k + 1)] = f[(k + 1, k)];
                 d[(k + 1, k + 1)] = f[(k + 1, k + 1)];
-                let mut lk = M::eye(n);
-                for i in k + 2..n {
-                    lk[(i, k)] = f[(i, k)];
-                    lk[(i, k + 1)] = f[(i, k + 1)];
-                }
-                let p = (-ipiv[k]) as usize - 1;
-                let mut pk = M::eye(n);
-                pk.a.swap(k + 1 + (k + 1) * n, p + (k + 1) * n);
-                pk.a.swap(k + 1 + p * n, p + p * n);
-                factor = factor.mul(&pk).mul(&lk);
+                swap(&mut factor, k + 1, (-ipiv[k]) as usize - 1);
+                axpy(&mut factor, k, k + 2..n);
+                axpy(&mut factor, k + 1, k + 2..n);
                 k += 2;
             }
         }
@@ -772,6 +775,34 @@ fn symmetric<T: S>(n: usize, rng: &mut Rng) -> M {
     s
 }
 
+fn sytrf_case<T: S>(h: H, r: &str, form: Form, n: usize, upper: bool) {
+    let batch = form.batch();
+    let lda = n + 1;
+    let ms = mats::<T>(batch, n, n, 17, |rg| symmetric::<T>(n, rg));
+    let a = dev_mats::<T>(&ms, lda);
+    let ipiv = dev_ints::<i32>(n, batch, 0);
+    let info = dev_info::<i32>(batch);
+    let name = form.name::<T, i32>(r);
+    let uplo = if upper { 121u32 } else { 122 };
+    let (ni, la, bi) = (n as i32, lda as i32, batch as i32);
+    let st = match form {
+        Form::Plain => rs!(name, (H, u32, i32, *mut T, i32, *mut i32, *mut i32);
+            h, uplo, ni, a.ptr(), la, ipiv.ptr(), info.ptr()),
+        Form::Batched => rs!(name, (H, u32, i32, *const *mut T, i32, *mut i32, i64, *mut i32, i32);
+            h, uplo, ni, a.array(), la, ipiv.ptr(), ipiv.stride, info.ptr(), bi),
+        Form::Strided => rs!(name, (H, u32, i32, *mut T, i32, i64, *mut i32, i64, *mut i32, i32);
+            h, uplo, ni, a.ptr(), la, a.stride, ipiv.ptr(), ipiv.stride, info.ptr(), bi),
+    };
+    assert_eq!(st, 0);
+    for b in 0..batch {
+        assert_eq!(get_ints(&info, b, 1)[0], 0);
+        let f = get_mat::<T>(&a, b, n, n, lda);
+        let p = get_ints(&ipiv, b, n);
+        let prod = sytrf_product(&f, &p, upper);
+        close(&prod, &ms[b], tol::<T>(n) * 50.0, &format!("{name} n {n} upper {upper}"));
+    }
+}
+
 #[test]
 fn sytrf_and_sytf2_factor_symmetric_indefinite_matrices() {
     let (_g, h) = setup!();
@@ -780,31 +811,7 @@ fn sytrf_and_sytf2_factor_symmetric_indefinite_matrices() {
             for n in [1, 6, 20] {
                 for upper in [true, false] {
                     for r in ["sytrf", "sytf2"] {
-                        let batch = form.batch();
-                        let lda = n + 1;
-                        let ms = mats::<T>(batch, n, n, 17, |rg| symmetric::<T>(n, rg));
-                        let a = dev_mats::<T>(&ms, lda);
-                        let ipiv = dev_ints::<i32>(n, batch, 0);
-                        let info = dev_info::<i32>(batch);
-                        let name = form.name::<T, i32>(r);
-                        let uplo = if upper { 121u32 } else { 122 };
-                        let (ni, la, bi) = (n as i32, lda as i32, batch as i32);
-                        let st = match form {
-                            Form::Plain => rs!(name, (H, u32, i32, *mut T, i32, *mut i32, *mut i32);
-                                h, uplo, ni, a.ptr(), la, ipiv.ptr(), info.ptr()),
-                            Form::Batched => rs!(name, (H, u32, i32, *const *mut T, i32, *mut i32, i64, *mut i32, i32);
-                                h, uplo, ni, a.array(), la, ipiv.ptr(), ipiv.stride, info.ptr(), bi),
-                            Form::Strided => rs!(name, (H, u32, i32, *mut T, i32, i64, *mut i32, i64, *mut i32, i32);
-                                h, uplo, ni, a.ptr(), la, a.stride, ipiv.ptr(), ipiv.stride, info.ptr(), bi),
-                        };
-                        assert_eq!(st, 0);
-                        for b in 0..batch {
-                            assert_eq!(get_ints(&info, b, 1)[0], 0);
-                            let f = get_mat::<T>(&a, b, n, n, lda);
-                            let p = get_ints(&ipiv, b, n);
-                            let prod = sytrf_product(&f, &p, upper);
-                            close(&prod, &ms[b], tol::<T>(n) * 50.0, &format!("{name} n {n} upper {upper}"));
-                        }
+                        sytrf_case::<T>(h, r, form, n, upper);
                     }
                 }
             }
@@ -1060,4 +1067,183 @@ fn interleaved_block_tridiagonal_routines_use_strided_elements() {
         }
     }
     each_type!(one, h);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// rocSOLVER's blocked algorithms: both sides of their switch points (rocSOLVER's include/ideal_sizes.hpp)
+
+#[test]
+fn getri_switches_to_trtri_and_blocked_updates_past_the_small_sizes() {
+    let (_g, h) = setup!();
+    // the small kernel up to GETRI_TINY_SIZE 43 (batches: 35) and, after trtri, 64; then blocks
+    fn all<T: S>(h: H) {
+        for form in FORMS {
+            for n in [35, 36, 43, 44, 64, 65, 150] {
+                for (r, pivot, out) in [
+                    ("getri", true, false),
+                    ("getri_npvt", false, false),
+                    ("getri_outofplace", true, true),
+                    ("getri_npvt_outofplace", false, true),
+                ] {
+                    getri_case::<T>(h, r, form, n, pivot, out, false);
+                }
+            }
+            getri_case::<T>(h, "getri", form, 100, true, false, true);
+            getri_case::<T>(h, "getri_npvt", form, 100, false, false, true);
+            getri_case::<T>(h, "getri_outofplace", form, 100, true, true, true);
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn trtri_takes_rocsolvers_block_sizes() {
+    let (_g, h) = setup!();
+    // batches: rocBLAS's trtri up to 32, blocks of 16 to 245, of 32 to 1009; one problem: rocBLAS's trtri
+    fn all<T: S>(h: H) {
+        for form in FORMS {
+            for n in [32, 33, 100] {
+                for (upper, unit) in [(true, false), (false, false), (true, true), (false, true)] {
+                    trtri_case::<T>(h, form, n, upper, unit, false);
+                }
+            }
+            trtri_case::<T>(h, form, 100, true, false, true);
+            trtri_case::<T>(h, form, 100, false, false, true);
+        }
+        for form in [Form::Batched, Form::Strided] {
+            trtri_case::<T>(h, form, 246, true, false, false);
+            trtri_case::<T>(h, form, 246, false, true, false);
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn potri_and_lauum_multiply_by_level_3_calls_at_any_size() {
+    let (_g, h) = setup!();
+    fn all<T: S>(h: H) {
+        for form in FORMS {
+            for n in [33, 100] {
+                for upper in [true, false] {
+                    potri_case::<T>(h, form, n, upper);
+                }
+            }
+        }
+        for upper in [true, false] {
+            lauum_case::<T>(h, 100, upper);
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn sytrf_takes_lasyf_panels_while_128_columns_remain() {
+    let (_g, h) = setup!();
+    fn all<T: S>(h: H) {
+        for form in FORMS {
+            for n in [127, 128, 129, 200] {
+                for upper in [true, false] {
+                    sytrf_case::<T>(h, "sytrf", form, n, upper);
+                }
+            }
+        }
+    }
+    each_type!(all, h);
+}
+
+#[test]
+fn geblttr_solves_with_large_blocks() {
+    let (_g, h) = setup!();
+    fn all<T: S>(h: H) {
+        // the blocks' getrf: unblocked (40 columns), then panels of 32 / 16 (200: rocSOLVER's batched block sizes)
+        for form in FORMS {
+            blt_case::<T>(h, form, 40, 3, 5);
+            blt_case::<T>(h, form, 200, 2, 3);
+        }
+    }
+    each_type!(all, h);
+}
+
+/// A matrix of LU factors (unit L below the diagonal, U on and above it, diagonally dominant) and the product
+/// L U applied to the columns `cols` of x (x n x n).
+fn lu_apply(f: &M, x: &M, cols: &[usize]) -> M {
+    let n = f.r;
+    let mut out = M::zeros(n, cols.len());
+    for (k, &c) in cols.iter().enumerate() {
+        let mut u = vec![Z::default(); n];
+        for i in 0..n {
+            for j in i..n {
+                u[i] = u[i] + f[(i, j)] * x[(j, c)];
+            }
+        }
+        for i in 0..n {
+            let mut s = u[i];
+            for j in 0..i {
+                s = s + f[(i, j)] * u[j];
+            }
+            out[(i, k)] = s;
+        }
+    }
+    out
+}
+
+/// Seconds of `f`'s second call (the first loads the libraries), its work synchronized, and its result.
+fn timed<R>(mut f: impl FnMut() -> R) -> (f64, R) {
+    f();
+    sync();
+    let t = std::time::Instant::now();
+    let r = f();
+    sync();
+    (t.elapsed().as_secs_f64(), r)
+}
+
+#[test]
+fn large_inverses_run_on_the_whole_gpu() {
+    let (_g, h) = setup!();
+    let n = 2048;
+    let mut rng = Rng(21);
+    let mut f = M::random::<f64>(n, n, &mut rng);
+    // well conditioned factors: small off-diagonal parts
+    for j in 0..n {
+        for i in 0..n {
+            f[(i, j)] = if i == j { Z::r(f[(i, j)].re + 4.0) } else { Z::r(f[(i, j)].re / (n as f64).sqrt()) };
+        }
+    }
+    let info = dev_info::<i32>(1);
+    let ni = n as i32;
+    // each call on a fresh copy (they work in place); the copy is in the time
+    let (secs, work) = timed(|| {
+        let w = dev_mats::<f64>(std::slice::from_ref(&f), n);
+        let st = rs!("rocsolver_dgetri_npvt", (H, i32, *mut f64, i32, *mut i32); h, ni, w.ptr(), ni, info.ptr());
+        assert_eq!(st, 0);
+        w
+    });
+    let inv = get_mat::<f64>(&work, 0, n, n, n);
+    let cols = [0, 1, 777, n - 1];
+    let mut e = M::zeros(n, cols.len());
+    for (k, &c) in cols.iter().enumerate() {
+        e[(c, k)] = Z::r(1.0);
+    }
+    close(&lu_apply(&f, &inv, &cols), &e, 1e-9, "getri_npvt 2048");
+    eprintln!("getri_npvt 2048 (double): {secs:.3} s");
+    if std::env::var_os("ZLOCM_TEST_MEMCHECK").is_none() {
+        assert!(secs < 1.0, "getri_npvt 2048 took {secs} s");
+    }
+    for (name, upper) in [("trtri", true), ("potri", true), ("potri", false)] {
+        let (secs, _w) = timed(|| {
+            let w = dev_mats::<f64>(std::slice::from_ref(&f), n);
+            let uplo = if upper { 121u32 } else { 122 };
+            let st = if name == "trtri" {
+                rs!("rocsolver_dtrtri", (H, u32, u32, i32, *mut f64, i32, *mut i32); h, uplo, 131, ni, w.ptr(), ni, info.ptr())
+            } else {
+                rs!("rocsolver_dpotri", (H, u32, i32, *mut f64, i32, *mut i32); h, uplo, ni, w.ptr(), ni, info.ptr())
+            };
+            assert_eq!(st, 0);
+            w
+        });
+        eprintln!("{name} 2048 (double, upper {upper}): {secs:.3} s");
+        if std::env::var_os("ZLOCM_TEST_MEMCHECK").is_none() {
+            assert!(secs < 1.0, "{name} 2048 took {secs} s");
+        }
+    }
 }

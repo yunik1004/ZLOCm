@@ -8,17 +8,31 @@
 
 mod activation;
 mod adam;
+pub mod asm_select;
 mod backend;
 mod batchnorm;
+mod bn_fused;
+pub mod bn_select;
+mod check_numerics;
+pub mod ck_select;
 mod conv;
 mod ctc;
 mod cudnn;
+mod cxx;
+pub mod cxx_api;
+mod db;
 mod dropout;
 mod entry;
+mod env;
+mod errors;
 mod find;
 mod fusion;
+mod fusion_db;
 mod handle;
+mod hipblaslt;
 mod kernels;
+mod log;
+mod logcmd;
 mod loss;
 mod lrn;
 mod memvfs;
@@ -29,6 +43,7 @@ mod misc;
 mod msgpack;
 mod newop;
 mod norm;
+mod numerics;
 mod object;
 mod ops;
 mod ops_find;
@@ -36,8 +51,11 @@ mod optensor;
 mod pooling;
 mod reduce;
 mod rnn;
+mod rocblas;
 mod seqtensor;
 mod softmax;
+mod solvers;
+mod stdhash;
 mod tensor;
 
 pub use conv::{
@@ -328,5 +346,96 @@ zlocm_hip_macros::dnn_entry_points!(
         miopenHiddenGetConvolutionFindMode,
         miopenHiddenSetConvolutionFindMode,
         miopen_sqlite3_memvfs_init,
+        // MIOpen's C++ functions and data MIOpenDriver takes (cxx_api.rs).
+        _ZN6miopen5debug12LoggingQuietE,
+        _ZN6miopen5debug18FindEnforceDisableE,
+        _ZN6miopen5debug15IsWarmupOngoingE,
+        _ZN6miopen5debug27AlwaysEnableConvDirectNaiveE,
+        MIOPEN_COMPILE_PARALLEL_LEVEL,
+        MIOPEN_DEBUG_AMD_MP_BD_WINOGRAD_EXPEREMENTAL_FP16_TRANSFORM,
+        MIOPEN_DEBUG_AMD_MP_BD_WINOGRAD_F2X3,
+        MIOPEN_DEBUG_AMD_MP_BD_WINOGRAD_F3X3,
+        MIOPEN_DEBUG_AMD_MP_BD_WINOGRAD_F4X3,
+        MIOPEN_DEBUG_AMD_MP_BD_WINOGRAD_F5X3,
+        MIOPEN_DEBUG_AMD_MP_BD_WINOGRAD_F6X3,
+        MIOPEN_DEBUG_AMD_WINOGRAD_MPASS_F3X4,
+        MIOPEN_DEBUG_AMD_WINOGRAD_MPASS_F3X5,
+        MIOPEN_DEBUG_AMD_WINOGRAD_MPASS_F3X6,
+        MIOPEN_DEBUG_AMD_WINOGRAD_RXS_FWD_BWD,
+        MIOPEN_DEBUG_AMD_WINOGRAD_RXS_WRW,
+        MIOPEN_DEBUG_CHECK_SUB_BUFFER_OOB_MEMORY_ACCESS,
+        MIOPEN_DEBUG_CONV_CK_IGEMM_FWD_V6R1_DLOPS_NCHW,
+        MIOPEN_DEBUG_CONV_DIRECT,
+        MIOPEN_DEBUG_CONV_DIRECT_ASM_WRW1X1_PERF_VALS,
+        MIOPEN_DEBUG_CONV_DIRECT_ASM_WRW3X3,
+        MIOPEN_DEBUG_CONV_DIRECT_OCL_FWD1X1,
+        MIOPEN_DEBUG_CONV_FFT,
+        MIOPEN_DEBUG_CONV_GEMM,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_FWD_V4R4_XDLOPS_ADD_VECTOR_LOAD_GEMMN_TUNE_PARAM,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_FWD_V4R5_XDLOPS_ADD_VECTOR_LOAD_GEMMN_TUNE_PARAM,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_HIP_BWD_V1R1,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_HIP_BWD_V1R1_XDLOPS,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_HIP_BWD_V4R1,
+        MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_HIP_BWD_V4R1_XDLOPS,
+        MIOPEN_DEBUG_CONVOLUTION_ATTRIB_FP16_ALT_IMPL,
+        MIOPEN_DEBUG_CONV_WINOGRAD,
+        MIOPEN_DEBUG_FIND_ONLY_SOLVER,
+        MIOPEN_DEBUG_TUNING_ITERATIONS_MAX,
+        MIOPEN_DEBUG_WORKAROUND_ISSUE_2492,
+        MIOPEN_ENABLE_LOGGING_CMD,
+        MIOPEN_ENABLE_LOGGING_ELAPSED_TIME,
+        MIOPEN_FIND_ENFORCE,
+        MIOPEN_FIND_MODE,
+        MIOPEN_LOG_LEVEL,
+        MIOPEN_USER_DB_PATH,
+        sqlite3_api,
+        _Z34miopenGet4dTensorDescriptorLengthsP22miopenTensorDescriptorPiS1_S1_S1_,
+        _Z34miopenGet4dTensorDescriptorStridesP22miopenTensorDescriptorPiS1_S1_S1_,
+        _Z34miopenGet5dTensorDescriptorLengthsP22miopenTensorDescriptorPiS1_S1_S1_S1_,
+        _Z34miopenGet5dTensorDescriptorStridesP22miopenTensorDescriptorPiS1_S1_S1_S1_,
+        _Z39miopenGetNdTensorDescriptorVectorLengthP22miopenTensorDescriptorPm,
+        _ZN6miopen13LoggingPrefixB5cxx11Ev,
+        _ZN6miopen15HIPErrorMessageEiRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE,
+        _ZN6miopen16TensorDescriptorC1E16miopenDataType_t,
+        _ZN6miopen16TensorDescriptorC1E16miopenDataType_t20miopenTensorLayout_tRKSt6vectorIiSaIiEE,
+        _ZN6miopen16TensorDescriptorC1E16miopenDataType_t20miopenTensorLayout_tRKSt6vectorImSaImEE,
+        _ZN6miopen16TensorDescriptorC1E16miopenDataType_t20miopenTensorLayout_tRKSt6vectorImSaImEES7_,
+        _ZN6miopen16TensorDescriptorC1E16miopenDataType_tRKSt6vectorImSaImEES6_,
+        _ZN6miopen16TensorDescriptorC1Ev,
+        _ZN6miopen17PoolingDescriptor12SetIndexTypeE17miopenIndexType_t,
+        _ZN6miopen17PoolingDescriptorC1E19miopenPoolingMode_t19miopenPaddingMode_tPKiS4_S4_i,
+        _ZN6miopen21LoggingLevelToCStringENS_12LoggingLevelE,
+        _ZN6miopen22CallGemmStridedBatchedERKNS_6HandleENS_14GemmDescriptorEPKvmS5_mPvmNS_13GemmBackend_tE,
+        _ZN6miopen23ConvolutionAlgoToStringB5cxx11E21miopenConvAlgorithm_t,
+        _ZN6miopen24DeriveBNTensorDescriptorERNS_16TensorDescriptorERKS0_21miopenBatchNormMode_t,
+        _ZN6miopen26LoggingLevelToCustomStringB5cxx11ENS_12LoggingLevelEPKc,
+        _ZN6miopen31BuildReshaped4DTensorDescriptorERKNS_16TensorDescriptorE,
+        _ZN6miopen3env22getEnvironmentVariableB5cxx11ESt17basic_string_viewIcSt11char_traitsIcEE,
+        _ZN6miopen6solver2IdC1Em,
+        _ZN6miopen6solver2IdC1EPKc,
+        _ZN6miopen7sysinfo17GetSystemHostnameB5cxx11Ev,
+        _ZN6miopen8CallGemmERKNS_6HandleENS_14GemmDescriptorEPKvmS5_mPvmNS_13GemmBackend_tE,
+        _ZN6miopen9IsLoggingENS_12LoggingLevelEb,
+        _ZNK6miopen16TensorDescriptor10GetLengthsEv,
+        _ZNK6miopen16TensorDescriptor10GetNumDimsEv,
+        _ZNK6miopen16TensorDescriptor10GetStridesEv,
+        _ZNK6miopen16TensorDescriptor11GetLayout_tEv,
+        _ZNK6miopen16TensorDescriptor13GetLayoutEnumEv,
+        _ZNK6miopen16TensorDescriptor13GetLayout_strB5cxx11Ev,
+        _ZNK6miopen16TensorDescriptor14GetElementSizeEv,
+        _ZNK6miopen16TensorDescriptor15GetElementSpaceEv,
+        _ZNK6miopen16TensorDescriptor15GetVectorLengthEv,
+        _ZNK6miopen16TensorDescriptor7GetTypeEv,
+        _ZNK6miopen16TensorDescriptor8GetIndexESt16initializer_listIiE,
+        _ZNK6miopen21ConvolutionDescriptor11GetConvPadsEv,
+        _ZNK6miopen21ConvolutionDescriptor13GetGroupCountEv,
+        _ZNK6miopen21ConvolutionDescriptor14GetConvStridesEv,
+        _ZNK6miopen21ConvolutionDescriptor16GetConvDilationsEv,
+        _ZNK6miopen21ConvolutionDescriptor19GetSpatialDimensionEv,
+        _ZNK6miopen6Handle18GetImage3dMaxWidthEv,
+        _ZNK6miopen6Handle6FinishEv,
+        _ZNK6miopen6solver2Id8ToStringB5cxx11Ev,
     ]
 );

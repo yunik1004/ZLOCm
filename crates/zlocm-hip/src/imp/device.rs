@@ -1,7 +1,10 @@
-//! Devices: what a device is comes from the architecture profile (name, gcnArchName, wave size, CUs, LDS);
-//! what it has comes from the CUDA device (memory, clocks, PCI location).
+//! Devices: what AMD kernel code depends on (gcnArchName, wave size, major and minor) comes from the kernel
+//! architecture's profile; everything else comes from the CUDA device (name, multiprocessors, shared memory,
+//! limits, memory, clocks, PCI location), unless `ZLOCM_ARCH` is set, which makes devices report that
+//! architecture's whole profile (name, CUs, LDS, registers and thread limits of an AMD Instinct device).
 
 use super::ctx::{self, cu, tri};
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_uint};
 use zlocm_cuda::attr;
 use zlocm_hip_sys::*;
@@ -50,7 +53,23 @@ fn write_str(dst: *mut c_char, len: c_int, s: &str) -> hipError_t {
 
 pub unsafe fn hipDeviceGetName(name: *mut c_char, len: c_int, device: hipDevice_t) -> hipError_t {
     tri!(ctx::check_device(device));
+    if ctx::native() {
+        let d = tri!(ctx::initialized());
+        if name.is_null() || len <= 0 {
+            return hipErrorInvalidValue;
+        }
+        cu!((d.cuDeviceGetName)(name, len, device));
+        return hipSuccess;
+    }
     write_str(name, len, ctx::profile().device.marketing_name)
+}
+
+/// The CUDA device's name.
+fn cuda_name(d: &zlocm_cuda::Driver, device: c_int) -> Result<String, hipError_t> {
+    let mut buf = [0 as c_char; 256];
+    ctx::check(unsafe { (d.cuDeviceGetName)(buf.as_mut_ptr(), buf.len() as c_int, device) })?;
+    // SAFETY: CUDA writes a terminated string into the buffer.
+    Ok(unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
 }
 
 pub unsafe fn hipDeviceTotalMem(bytes: *mut usize, device: hipDevice_t) -> hipError_t {
@@ -60,6 +79,7 @@ pub unsafe fn hipDeviceTotalMem(bytes: *mut usize, device: hipDevice_t) -> hipEr
 }
 
 pub fn hipDeviceSynchronize() -> hipError_t {
+    tri!(super::capture::during_capture());
     let d = tri!(ctx::bind());
     cu!((d.cuCtxSynchronize)());
     hipSuccess
@@ -89,9 +109,15 @@ pub unsafe fn hipDeviceGetUuid(uuid: *mut hipUUID, device: hipDevice_t) -> hipEr
     hipSuccess
 }
 
+/// HIP's range, as CLR's: low (1) to high (-1); either pointer may be null.
 pub unsafe fn hipDeviceGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> hipError_t {
-    let d = tri!(ctx::bind());
-    cu!((d.cuCtxGetStreamPriorityRange)(least, greatest));
+    tri!(ctx::bind());
+    if !least.is_null() {
+        unsafe { least.write(1) };
+    }
+    if !greatest.is_null() {
+        unsafe { greatest.write(-1) };
+    }
     hipSuccess
 }
 
@@ -101,8 +127,41 @@ pub unsafe fn hipDeviceCanAccessPeer(canAccessPeer: *mut c_int, deviceId: c_int,
     hipSuccess
 }
 
-/// `hipDeviceProp_t` of a device.
+/// The stand-ins for the HDP flush registers of each device (`hdpMemFlushCntl`, `hdpRegFlushCntl`).
+static HDP_FLUSH: [std::sync::atomic::AtomicU32; 128] = [const { std::sync::atomic::AtomicU32::new(0) }; 128];
+
+/// The CUs of a device before any global CU mask (CLR's `maxPhysicalComputeUnits_`): the GPU's SMs, or the
+/// profile's CUs.
+pub(crate) fn physical_compute_units(device: c_int) -> Result<c_int, hipError_t> {
+    if ctx::native() {
+        ctx::attribute(device, attr::MULTIPROCESSOR_COUNT)
+    } else {
+        Ok(ctx::profile().device.compute_units.unwrap_or(256) as c_int)
+    }
+}
+
+thread_local! {
+    static PROPERTIES: RefCell<Vec<(c_int, hipDeviceProp_tR0600)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The device's static properties and the CUs left by the current global mask.
 pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
+    let cached = PROPERTIES.with_borrow(|all| all.iter().find(|(id, _)| *id == device).map(|(_, props)| *props));
+    let mut props = match cached {
+        Some(props) => props,
+        None => {
+            let props = query_properties(device)?;
+            PROPERTIES.with_borrow_mut(|all| all.push((device, props)));
+            props
+        }
+    };
+    // CLR reports the CUs ROC_GLOBAL_CU_MASK leaves (`imp::cumask`).
+    props.multiProcessorCount = super::cumask::reported_cus(props.multiProcessorCount as usize) as c_int;
+    Ok(props)
+}
+
+/// Reads the device's static properties from the profile and the CUDA device.
+fn query_properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     ctx::check_device(device)?;
     let d = ctx::initialized()?;
     let profile = ctx::profile();
@@ -114,7 +173,9 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
             *d = b as c_char;
         }
     };
-    copy(&mut p.name, profile.device.marketing_name);
+    let native = ctx::native();
+    let name = if native { cuda_name(d, device)? } else { profile.device.marketing_name.into() };
+    copy(&mut p.name, &name);
     copy(&mut p.gcnArchName, profile.device.gcn_arch_name);
     unsafe {
         (d.cuDeviceTotalMem_v2)(&mut p.totalGlobalMem, device);
@@ -123,20 +184,32 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     // Architecture: what kernels compiled for it may assume.
     p.warpSize = profile.wave_size as c_int;
     // LDS: the architecture's, though a GPU's blocks may have less (a workgroup needing more has its LDS in
-    // global memory).
+    // global memory). Kernels compiled for the architecture are sized to it, and programs check them against it.
     p.sharedMemPerBlock = profile.lds_per_workgroup as usize;
     p.sharedMemPerBlockOptin = p.sharedMemPerBlock;
     p.maxSharedMemoryPerMultiProcessor = p.sharedMemPerBlock;
     p.sharedMemPerMultiprocessor = p.sharedMemPerBlock;
-    p.multiProcessorCount = profile.device.compute_units.unwrap_or(256) as c_int;
-    p.maxThreadsPerBlock = 1024;
-    p.maxThreadsDim = [1024, 1024, 1024];
-    p.maxGridSize = [i32::MAX, 65536, 65536];
-    p.maxThreadsPerMultiProcessor = 2048;
-    // As AMD's runtime counts them: a wave a block; registers of a SIMD's VGPRs times 4 SIMDs times the lanes.
-    p.maxBlocksPerMultiProcessor = p.maxThreadsPerMultiProcessor / p.warpSize;
-    p.regsPerBlock = (profile.vgprs * 4 * profile.wave_size) as c_int;
-    p.regsPerMultiprocessor = p.regsPerBlock;
+    if native {
+        // The GPU's own limits.
+        p.multiProcessorCount = physical_compute_units(device)?;
+        p.maxThreadsPerBlock = a(attr::MAX_THREADS_PER_BLOCK)?;
+        p.maxThreadsDim = [a(attr::MAX_BLOCK_DIM_X)?, a(attr::MAX_BLOCK_DIM_Y)?, a(attr::MAX_BLOCK_DIM_Z)?];
+        p.maxGridSize = [a(attr::MAX_GRID_DIM_X)?, a(attr::MAX_GRID_DIM_Y)?, a(attr::MAX_GRID_DIM_Z)?];
+        p.maxThreadsPerMultiProcessor = a(attr::MAX_THREADS_PER_MULTIPROCESSOR)?;
+        p.maxBlocksPerMultiProcessor = a(attr::MAX_BLOCKS_PER_MULTIPROCESSOR)?;
+        p.regsPerBlock = a(attr::MAX_REGISTERS_PER_BLOCK)?;
+        p.regsPerMultiprocessor = a(attr::MAX_REGISTERS_PER_MULTIPROCESSOR)?;
+    } else {
+        p.multiProcessorCount = physical_compute_units(device)?;
+        p.maxThreadsPerBlock = 1024;
+        p.maxThreadsDim = [1024, 1024, 1024];
+        p.maxGridSize = [i32::MAX, 65536, 65536];
+        p.maxThreadsPerMultiProcessor = 2048;
+        // As AMD's runtime counts them: a wave a block; registers of a SIMD's VGPRs times 4 SIMDs times the lanes.
+        p.maxBlocksPerMultiProcessor = p.maxThreadsPerMultiProcessor / p.warpSize;
+        p.regsPerBlock = (profile.vgprs * 4 * profile.wave_size) as c_int;
+        p.regsPerMultiprocessor = p.regsPerBlock;
+    }
     let (major, minor) = arch_version(profile.name);
     (p.major, p.minor) = (major, minor);
     p.arch.set_hasGlobalInt32Atomics(1);
@@ -154,7 +227,7 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     p.arch.set_has3dGrid(1);
     // The GPU underneath.
     p.clockRate = a(attr::CLOCK_RATE)?;
-    // AMD's runtime reports a 1 GHz instruction timestamp.
+    // AMD's runtime reports a 1 GHz instruction timestamp (CLR's timeStampFrequency_); s_memtime counts at it.
     p.clockInstructionRate = 1_000_000;
     p.memoryClockRate = a(attr::MEMORY_CLOCK_RATE)?;
     p.memoryBusWidth = a(attr::GLOBAL_MEMORY_BUS_WIDTH)?;
@@ -176,6 +249,10 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     p.streamPrioritiesSupported = 1;
     p.hostRegisterSupported = 1;
     p.memoryPoolsSupported = 1;
+    // HDP flush registers: AMD's host data path needs a write to one after the host writes device memory through
+    // the BAR; NVIDIA's needs none, so they are words of zlocm's own that writes to change nothing.
+    let hdp = &HDP_FLUSH[2 * (device as usize % 64)..];
+    (p.hdpMemFlushCntl, p.hdpRegFlushCntl) = (hdp[0].as_ptr(), hdp[1].as_ptr());
     p.cooperativeLaunch = 1;
     p.cooperativeMultiDeviceLaunch = 1;
     p.cooperativeMultiDeviceUnmatchedFunc = 1;
@@ -198,8 +275,9 @@ pub fn properties(device: c_int) -> Result<hipDeviceProp_tR0600, hipError_t> {
     p.pageableMemoryAccessUsesHostPageTables = a(attr::PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES)?;
     p.canUseHostPointerForRegisteredMem = a(attr::CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)?;
     p.memoryPoolSupportedHandleTypes = a(attr::MEMPOOL_SUPPORTED_HANDLE_TYPES)? as c_uint;
-    // Texture and surface limits stay 0: these devices have no image instructions. Preemption, persisting L2,
-    // access-policy windows, reserved shared memory and the precision ratio are 0 as AMD's runtime reports them.
+    // Texture and surface limits stay 0: the kernel architectures have no image instructions. Preemption,
+    // persisting L2, access-policy windows, the precision ratio and (with a profile) reserved shared memory are 0
+    // as AMD's runtime reports them.
     Ok(p)
 }
 
@@ -248,12 +326,20 @@ pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t,
         hipDeviceAttributeWallClockRate => 100_000,
         hipDeviceAttributeMemoryClockRate => p.memoryClockRate,
         hipDeviceAttributeMemoryBusWidth => p.memoryBusWidth,
-        hipDeviceAttributeMultiprocessorCount | hipDeviceAttributePhysicalMultiProcessorCount => p.multiProcessorCount,
+        hipDeviceAttributeMultiprocessorCount => p.multiProcessorCount,
+        hipDeviceAttributePhysicalMultiProcessorCount => tri!(physical_compute_units(deviceId)),
         hipDeviceAttributeComputeMode => p.computeMode,
         hipDeviceAttributeComputePreemptionSupported => p.computePreemptionSupported,
         hipDeviceAttributeL2CacheSize => p.l2CacheSize,
         hipDeviceAttributeLocalL1CacheSupported => p.localL1CacheSupported,
         hipDeviceAttributeLuidDeviceNodeMask => p.luidDeviceNodeMask as c_int,
+        // As CLR's: the register's address, written over `pi` and the int after it.
+        hipDeviceAttributeHdpMemFlushCntl | hipDeviceAttributeHdpRegFlushCntl => {
+            let at = if attr == hipDeviceAttributeHdpMemFlushCntl { p.hdpMemFlushCntl } else { p.hdpRegFlushCntl };
+            // SAFETY: CLR's contract: `pi` has room for a pointer.
+            unsafe { std::ptr::from_mut(pi).cast::<*mut c_uint>().write_unaligned(at) };
+            return hipSuccess;
+        }
         hipDeviceAttributeMaxThreadsPerMultiProcessor => p.maxThreadsPerMultiProcessor,
         hipDeviceAttributeComputeCapabilityMajor => p.major,
         hipDeviceAttributeComputeCapabilityMinor => p.minor,
@@ -262,6 +348,8 @@ pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t,
         hipDeviceAttributeConcurrentKernels => p.concurrentKernels,
         hipDeviceAttributePciDeviceId => p.pciDeviceID,
         hipDeviceAttributePciDomainID => p.pciDomainID,
+        // The real GPU's chip is not an AMD one: 0, as for a profile that does not know its chip.
+        hipDeviceAttributePciChipId if ctx::native() => 0,
         hipDeviceAttributePciChipId => device.pci_chip_id.unwrap_or(0) as c_int,
         hipDeviceAttributePersistingL2CacheMaxSize => p.persistingL2CacheMaxSize,
         hipDeviceAttributeMaxRegistersPerMultiprocessor => p.regsPerMultiprocessor,
@@ -316,6 +404,7 @@ pub fn hipDeviceGetAttribute(pi: Option<&mut c_int>, attr: hipDeviceAttribute_t,
             tri!(ctx::attribute(deviceId, attr::VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED))
         }
         hipDeviceAttributeAccessPolicyMaxWindowSize => p.accessPolicyMaxWindowSize,
+        hipDeviceAttributeNumberOfXccs if ctx::native() => 1,
         hipDeviceAttributeNumberOfXccs => device.xccs.unwrap_or(1) as c_int,
         hipDeviceAttributeMaxAvailableVgprsPerThread => ctx::profile().vgprs as c_int,
         hipDeviceAttributeHostNumaId => ctx::attribute(deviceId, attr::HOST_NUMA_ID).unwrap_or(-1),
@@ -356,8 +445,10 @@ pub fn hipDeviceGetP2PAttribute(
     hipSuccess
 }
 
-/// The link between two devices: hop count 1 and link type `HSA_AMD_LINK_INFO_TYPE_PCIE` (0) for any two distinct
-/// devices that can reach each other.
+/// The link between two distinct devices, as CLR's (hip_peer.cpp, `roc::Device::findLinkInfo`) reads it from HSA:
+/// with a link, one hop (ROCr reports at most one) of type `HSA_AMD_LINK_INFO_TYPE_XGMI` (4) when the devices are
+/// joined by NVLink (the only peer link with native atomics), else `HSA_AMD_LINK_INFO_TYPE_PCIE` (2); without one
+/// (no peer access), no hop and type -1.
 pub fn hipExtGetLinkTypeAndHopCount(
     device1: c_int,
     device2: c_int,
@@ -366,17 +457,26 @@ pub fn hipExtGetLinkTypeAndHopCount(
 ) -> hipError_t {
     let Some(linktype) = linktype else { return hipErrorInvalidValue };
     let Some(hopcount) = hopcount else { return hipErrorInvalidValue };
-    tri!(ctx::check_device(device1));
-    tri!(ctx::check_device(device2));
+    if device1 == device2 || device1 < 0 || device2 < 0 {
+        return hipErrorInvalidValue;
+    }
+    if device1 >= ctx::device_count() || device2 >= ctx::device_count() {
+        return hipErrorInvalidDevice;
+    }
     let mut can = 0;
     let r = unsafe { hipDeviceCanAccessPeer(&mut can, device1, device2) };
     if r != hipSuccess {
         return r;
     }
-    if device1 == device2 || can == 0 {
-        return hipErrorInvalidValue;
+    if can == 0 {
+        (*linktype, *hopcount) = (u32::MAX, 0);
+        return hipSuccess;
     }
-    *linktype = 0;
+    let d = tri!(ctx::initialized());
+    let mut atomics = 0;
+    // CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED.
+    cu!((d.cuDeviceGetP2PAttribute)(&mut atomics, 3, device1, device2));
+    *linktype = if atomics != 0 { 4 } else { 2 };
     *hopcount = 1;
     hipSuccess
 }
@@ -391,47 +491,95 @@ pub unsafe fn hipDeviceGetByPCIBusId(device: Option<&mut c_int>, pciBusId: *cons
     hipSuccess
 }
 
-/// Limit numbers (stack size, printf FIFO, malloc heap) are CUDA's. The stack size is ROCm's (`stack::limit`): the
-/// private segment of kernels with a dynamic stack.
+/// Limits as CLR's `hipDeviceSetLimit`: the stack size (ROCm's, `stack::limit`: the private segment of kernels
+/// with a dynamic stack), device malloc's initial heap (`hostcall::set_initial_heap`) and the scratch use-once
+/// threshold (`scratch_limit`); any other is `hipErrorUnsupportedLimit` (the printf FIFO too: HIP's printf is a
+/// hostcall).
 pub fn hipDeviceSetLimit(limit: hipLimit_t, value: usize) -> hipError_t {
-    let d = tri!(ctx::bind());
-    if limit == hipLimitStackSize {
-        tri!(crate::stack::limit(value as u64));
-        return hipSuccess;
+    if limit >= hipLimitRange {
+        return hipErrorInvalidValue;
     }
-    cu!((d.cuCtxSetLimit)(limit as c_int, value));
+    tri!(ctx::bind());
+    let device = ctx::current();
+    match limit {
+        hipLimitStackSize => tri!(crate::stack::limit(value as u64)),
+        hipLimitMallocHeapSize => tri!(crate::hostcall::set_initial_heap(device, value)),
+        hipExtLimitScratchCurrent => {
+            if value as u64 > scratch_max() {
+                return hipErrorInvalidValue;
+            }
+            SCRATCH.lock().unwrap().retain(|(d, _)| *d != device);
+            SCRATCH.lock().unwrap().push((device, value as u64));
+        }
+        _ => return hipErrorUnsupportedLimit,
+    }
     hipSuccess
 }
 
+/// As CLR's `hipDeviceGetLimit`: the stack size, the initial malloc heap, and the scratch limits ROCr gives a
+/// device of the profile's XCCs (4 GiB of scratch aperture each; a use-once threshold of 3 GiB each unless set).
 pub fn hipDeviceGetLimit(pValue: Option<&mut usize>, limit: hipLimit_t) -> hipError_t {
     let Some(pValue) = pValue else { return hipErrorInvalidValue };
-    let d = tri!(ctx::bind());
-    if limit == hipLimitStackSize {
-        *pValue = crate::stack::get(ctx::current()) as usize;
-        return hipSuccess;
+    if limit >= hipLimitRange {
+        return hipErrorInvalidValue;
     }
-    cu!((d.cuCtxGetLimit)(pValue, limit as c_int));
+    tri!(ctx::bind());
+    let device = ctx::current();
+    *pValue = match limit {
+        hipLimitStackSize => crate::stack::get(device) as usize,
+        hipLimitMallocHeapSize => crate::hostcall::initial_heap(device),
+        hipExtLimitScratchMin => 0,
+        hipExtLimitScratchMax => scratch_max() as usize,
+        hipExtLimitScratchCurrent => scratch_current(device) as usize,
+        _ => return hipErrorUnsupportedLimit,
+    };
     hipSuccess
 }
 
-/// Cache preferences are CUDA's numbers.
+/// Scratch use-once thresholds set, by device.
+static SCRATCH: std::sync::Mutex<Vec<(c_int, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn xccs() -> u64 {
+    ctx::profile().device.xccs.unwrap_or(1) as u64
+}
+
+/// ROCr's `MaxScratchDevice`: a 4 GiB scratch aperture per XCC.
+fn scratch_max() -> u64 {
+    xccs() << 32
+}
+
+/// ROCr's `scratch_limit_async_threshold_`: 3 GiB per XCC unless set.
+fn scratch_current(device: c_int) -> u64 {
+    SCRATCH.lock().unwrap().iter().find(|(d, _)| *d == device).map_or(3 * (xccs() << 30), |&(_, v)| v)
+}
+
+/// As CLR's: one of HIP's four cache configurations, which changes nothing (hip_runtime_api.h: AMD devices have no
+/// reconfigurable cache), refused during a capture CLR refuses it in (`capture::refused`).
 pub fn hipDeviceSetCacheConfig(cacheConfig: hipFuncCache_t) -> hipError_t {
-    let d = tri!(ctx::bind());
-    cu!((d.cuCtxSetCacheConfig)(cacheConfig as c_int));
+    tri!(ctx::bind());
+    if cacheConfig > hipFuncCachePreferEqual {
+        return hipErrorInvalidValue;
+    }
+    tri!(super::capture::refused());
     hipSuccess
 }
 
+/// As CLR's: `hipFuncCachePreferNone`, whatever was set.
 pub fn hipDeviceGetCacheConfig(cacheConfig: Option<&mut hipFuncCache_t>) -> hipError_t {
     let Some(cacheConfig) = cacheConfig else { return hipErrorInvalidValue };
-    let d = tri!(ctx::bind());
-    cu!((d.cuCtxGetCacheConfig)(std::ptr::from_mut(cacheConfig).cast()));
+    tri!(ctx::bind());
+    *cacheConfig = hipFuncCachePreferNone;
     hipSuccess
 }
 
-/// Shared memory banks are 4 bytes wide on every NVIDIA GPU zlocm supports; other widths are accepted and ignored,
-/// as CUDA 12 does.
-pub fn hipDeviceSetSharedMemConfig(_config: hipSharedMemConfig) -> hipError_t {
+/// As CLR's: one of HIP's three bank sizes, which changes nothing (banks are 4 bytes wide, as
+/// `hipDeviceGetSharedMemConfig` says), refused during a capture CLR refuses it in (`capture::refused`).
+pub fn hipDeviceSetSharedMemConfig(config: hipSharedMemConfig) -> hipError_t {
     tri!(ctx::bind());
+    if config > hipSharedMemBankSizeEightByte {
+        return hipErrorInvalidValue;
+    }
+    tri!(super::capture::refused());
     hipSuccess
 }
 
@@ -442,36 +590,106 @@ pub fn hipDeviceGetSharedMemConfig(pConfig: Option<&mut hipSharedMemConfig>) -> 
 }
 
 /// Scheduling flags have CUDA's bits; they set the current device's primary context flags.
+/// Each device's scheduling flags as `hipGetDeviceFlags` reports them (CLR's `hip::Device::flags_`, spin-waiting
+/// until set).
+static DEVICE_FLAGS: [std::sync::atomic::AtomicU32; 64] =
+    [const { std::sync::atomic::AtomicU32::new(hipDeviceScheduleSpin) }; 64];
+
+/// Sets the flags `hipGetDeviceFlags` reports for `device` (CLR's `hip::Device::setFlags`).
+pub(crate) fn set_device_flags(device: c_int, flags: c_uint) {
+    DEVICE_FLAGS[device as usize % 64].store(flags, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// As CLR's: one scheduling flag (or auto), besides only map-host and local-memory resize; the scheduling flag is
+/// kept (and `hipGetDeviceFlags` reports it) and given to CUDA's primary context, whose flags have the same bits.
 pub fn hipSetDeviceFlags(flags: c_uint) -> hipError_t {
     let d = tri!(ctx::initialized());
-    cu!((d.cuDevicePrimaryCtxSetFlags_v2)(ctx::current(), flags));
+    if ctx::device_count() == 0 {
+        return hipErrorNoDevice;
+    }
+    let schedule = flags & hipDeviceScheduleMask;
+    let exclusive = hipDeviceScheduleSpin | hipDeviceScheduleYield | hipDeviceScheduleBlockingSync;
+    if !matches!(
+        schedule & exclusive,
+        hipDeviceScheduleSpin | hipDeviceScheduleYield | hipDeviceScheduleBlockingSync | 0
+    ) || flags & !(hipDeviceScheduleMask | hipDeviceMapHost | hipDeviceLmemResizeToMax) != 0
+    {
+        return hipErrorInvalidValue;
+    }
+    let device = ctx::current();
+    // CUDA maps host memory by default and its local memory resize flag is deprecated.
+    // SAFETY: device and schedule were checked above.
+    unsafe { (d.cuDevicePrimaryCtxSetFlags_v2)(device, schedule) };
+    DEVICE_FLAGS[device as usize % 64].store(schedule, std::sync::atomic::Ordering::Relaxed);
     hipSuccess
 }
 
 pub fn hipGetDeviceFlags(flags: Option<&mut c_uint>) -> hipError_t {
     let Some(flags) = flags else { return hipErrorInvalidValue };
-    let d = tri!(ctx::bind());
-    cu!((d.cuCtxGetFlags)(flags));
+    tri!(ctx::bind());
+    *flags = DEVICE_FLAGS[ctx::current() as usize % 64].load(std::sync::atomic::Ordering::Relaxed);
     hipSuccess
 }
 
-/// The device closest to the wanted properties: the current one when every device is the same architecture, as
-/// under zlocm, where all devices pretend to be one profile.
+/// The device closest to the wanted properties: the current one, as every device under zlocm runs kernels of one
+/// architecture.
+/// The properties `hipChooseDevice` compares, in CLR's order (`ihipChooseDevice`, hip_device_runtime.cpp): major,
+/// minor, totalGlobalMem, sharedMemPerBlock, maxThreadsPerBlock, totalConstMem, multiProcessorCount,
+/// maxThreadsPerMultiProcessor, memoryClockRate, memoryBusWidth, l2CacheSize, regsPerBlock,
+/// maxSharedMemoryPerMultiProcessor, warpSize.
+pub type Chosen = [i128; 14];
+
+/// As CLR's `ihipChooseDevice`: among the devices with every property `want` gives (not 0) at least as large, the
+/// first that matches the most of them; device 0 when none does. A device whose properties cannot be read is
+/// compared as all 0, as CLR's zeroed properties are.
+pub fn choose_device(want: &Chosen, props: impl Fn(c_int) -> Option<Chosen>) -> Result<c_int, hipError_t> {
+    ctx::initialized()?;
+    let (mut device, mut best) = (0, 0);
+    for i in 0..ctx::device_count() {
+        let have = props(i).unwrap_or([0; 14]);
+        let asked = want.iter().filter(|&&w| w != 0).count();
+        let matched = want.iter().zip(&have).filter(|&(&w, &h)| w != 0 && h >= w).count();
+        if asked == matched {
+            if matched > best {
+                device = i;
+            }
+            best = best.max(matched);
+        }
+    }
+    Ok(device)
+}
+
+/// The properties of `p` `hipChooseDevice` compares.
+pub fn chosen(p: &hipDeviceProp_tR0600) -> Chosen {
+    [
+        p.major as i128,
+        p.minor as i128,
+        p.totalGlobalMem as i128,
+        p.sharedMemPerBlock as i128,
+        p.maxThreadsPerBlock as i128,
+        p.totalConstMem as i128,
+        p.multiProcessorCount as i128,
+        p.maxThreadsPerMultiProcessor as i128,
+        p.memoryClockRate as i128,
+        p.memoryBusWidth as i128,
+        p.l2CacheSize as i128,
+        p.regsPerBlock as i128,
+        p.maxSharedMemoryPerMultiProcessor as i128,
+        p.warpSize as i128,
+    ]
+}
+
 pub unsafe fn hipChooseDeviceR0600(device: Option<&mut c_int>, prop: *const hipDeviceProp_tR0600) -> hipError_t {
     let Some(device) = device else { return hipErrorInvalidValue };
     if prop.is_null() {
         return hipErrorInvalidValue;
     }
-    tri!(ctx::initialized());
-    *device = ctx::current();
-    hipSuccess
-}
-
-/// Waits for the current device's work. The primary context stays (zlocm keeps one per device for the life of
-/// the process), so allocations are not freed.
-pub fn hipDeviceReset() -> hipError_t {
-    let d = tri!(ctx::bind());
-    cu!((d.cuCtxSynchronize)());
+    // SAFETY: the caller's properties.
+    let want = chosen(unsafe { &*prop });
+    *device = tri!(choose_device(&want, |i| {
+        let mut p: hipDeviceProp_tR0600 = unsafe { std::mem::zeroed() };
+        (hipGetDevicePropertiesR0600(Some(&mut p), i) == hipSuccess).then(|| chosen(&p))
+    }));
     hipSuccess
 }
 
@@ -490,16 +708,13 @@ pub unsafe fn hipSetValidDevices(device_arr: *mut c_int, len: c_int) -> hipError
     hipSuccess
 }
 
-/// Graph memory attribute numbers are CUDA's.
+/// The device's graph memory pool is zlocm's, as CLR's (`imp::graphmem`).
 pub unsafe fn hipDeviceGetGraphMemAttribute(
     device: c_int,
     a: hipGraphMemAttributeType,
     value: *mut std::ffi::c_void,
 ) -> hipError_t {
-    tri!(ctx::check_device(device));
-    let d = tri!(ctx::bind());
-    cu!((d.cuDeviceGetGraphMemAttribute)(device, a as c_int, value));
-    hipSuccess
+    unsafe { super::graphmem::get_attribute(device, a, value) }
 }
 
 pub unsafe fn hipDeviceSetGraphMemAttribute(
@@ -507,17 +722,11 @@ pub unsafe fn hipDeviceSetGraphMemAttribute(
     a: hipGraphMemAttributeType,
     value: *mut std::ffi::c_void,
 ) -> hipError_t {
-    tri!(ctx::check_device(device));
-    let d = tri!(ctx::bind());
-    cu!((d.cuDeviceSetGraphMemAttribute)(device, a as c_int, value));
-    hipSuccess
+    unsafe { super::graphmem::set_attribute(device, a, value) }
 }
 
 pub fn hipDeviceGraphMemTrim(device: c_int) -> hipError_t {
-    tri!(ctx::check_device(device));
-    let d = tri!(ctx::bind());
-    cu!((d.cuDeviceGraphMemTrim)(device));
-    hipSuccess
+    super::graphmem::trim(device)
 }
 
 pub fn hipProfilerStart() -> hipError_t {
@@ -534,15 +743,24 @@ pub fn hipProfilerStop() -> hipError_t {
 
 pub unsafe fn hipDrvGetErrorName(hipError: hipError_t, errorString: Option<&mut *const c_char>) -> hipError_t {
     let Some(errorString) = errorString else { return hipErrorInvalidValue };
+    // As CLR's: "hipErrorUnknown" stored for a code it does not know.
     match super::errors::error_name(hipError) {
         Some(n) => {
             *errorString = n.as_ptr();
             hipSuccess
         }
-        None => hipErrorInvalidValue,
+        None => {
+            *errorString = c"hipErrorUnknown".as_ptr();
+            hipErrorInvalidValue
+        }
     }
 }
 
+/// As CLR's: the description, and `hipErrorInvalidValue` for a code it does not know (after storing "unknown
+/// error").
 pub unsafe fn hipDrvGetErrorString(hipError: hipError_t, errorString: Option<&mut *const c_char>) -> hipError_t {
-    unsafe { hipDrvGetErrorName(hipError, errorString) }
+    let Some(errorString) = errorString else { return hipErrorInvalidValue };
+    let s = super::errors::error_string(hipError);
+    *errorString = s.as_ptr();
+    if hipError == hipErrorUnknown || s != c"unknown error" { hipSuccess } else { hipErrorInvalidValue }
 }

@@ -21,7 +21,7 @@ zlocm_hip_macros::rocsparse_entry_points!(
 
 use rocsparse_hyb_partition_::*;
 
-/// The bytes of the work buffers of `hyb2csr` and `check_matrix_hyb` (neither uses it).
+/// The bytes of `check_matrix_hyb`'s buffer (its status) and of the part of `hyb2csr`'s that rocSPARSE's scan uses.
 const WORK: usize = 256;
 
 /// The row offsets of an `m`-row CSR matrix with `base`, on the host.
@@ -142,8 +142,10 @@ unsafe fn hyb2csr_buffer_size(
     if !empty {
         ptr!(ptr);
     }
+    // The COO part's row offsets, then 256 bytes (rocSPARSE's scan's buffer).
+    let coo = if hyb.coo_nnz > 0 { (4 * hyb.m as usize / 256 + 1) * 256 } else { 0 };
     // SAFETY: checked above, the API's contract.
-    unsafe { put(buffer_size, if empty { 0 } else { WORK }) }
+    unsafe { put(buffer_size, if empty { 0 } else { coo + WORK }) }
 }
 
 /// Converts `hyb` to CSR: each row's ELL entries, then its COO entries.
@@ -174,27 +176,18 @@ unsafe fn hyb2csr<T: Scalar>(
     let (cr, cc, cv) =
         (HybMat::ptr::<i32>(&hyb.coo_row_ind), HybMat::ptr::<i32>(&hyb.coo_col_ind), HybMat::ptr::<T>(&hyb.coo_val));
     let coo_nnz = hyb.coo_nnz as i64;
-    let (ell_counts, coo_counts) =
-        (DevMem::zeroed(h.stream, 4 * m as usize)?, DevMem::zeroed(h.stream, 4 * m as usize)?);
-    let (ecnt, ccnt) = (ell_counts.as_ptr::<i32>(), coo_counts.as_ptr::<i32>());
-    // SAFETY: the parts hold what `hyb` says; the counts `m` values.
+    // The COO part's row offsets in the buffer (by a search of its sorted rows), each row's count in `ptr`, scanned.
+    let cp = if coo_nnz > 0 { temp_buffer.cast::<i32>() } else { std::ptr::null_mut() };
+    let one = zlocm_kernels::Shape { grid: (1, 1, 1), block: (1024, 1, 1), shared: 0 };
+    let i32t = rocsparse_indextype_::rocsparse_indextype_i32 as i64;
+    // SAFETY: the parts hold what `hyb` says; the buffer `m + 1` offsets (`hyb2csr_buffer_size`); `ptr` `m + 1`.
     unsafe {
-        if width > 0 {
-            h.launch(&kernels::hyb, "hyb_ell_count", m as u64, &args![m, n, width, ec, ecnt, base])?;
-        }
         if coo_nnz > 0 {
-            h.launch(&kernels::hyb, "hyb_coo_count", coo_nnz as u64, &args![coo_nnz, cr, ccnt, base])?;
+            h.launch(&kernels::hyb, "hyb_coo_ptr", m as u64 + 1, &args![m, coo_nnz, cr, cp, base])?;
         }
+        h.launch(&kernels::hyb, "hyb_row_nnz", m as u64, &args![m, n, width, ec, cp, ptr, base])?;
+        h.launch_shape(&kernels::sconv, "scan_idx", one, &args![m + 1, ptr, i32t])?;
     }
-    let (ell, coo) = (download(h.stream, ecnt, m as usize)?, download(h.stream, ccnt, m as usize)?);
-    let (mut csr_ptr, mut coo_ptr) = (vec![base as i32], vec![0i32]);
-    for (e, c) in ell.iter().zip(&coo) {
-        csr_ptr.push(csr_ptr.last().unwrap() + e + c);
-        coo_ptr.push(coo_ptr.last().unwrap() + c);
-    }
-    upload(h.stream, ptr, &csr_ptr)?;
-    let coo_ptr = if coo_nnz > 0 { Some(DevMem::from_slice(h.stream, &coo_ptr)?) } else { None };
-    let cp = HybMat::ptr::<i32>(&coo_ptr);
     // SAFETY: the CSR arrays hold the matrix's entries, the API's contract; the parts what `hyb` says.
     unsafe {
         h.launch(
@@ -333,8 +326,9 @@ unsafe fn check_matrix_hyb(
     arr(m * width, ec)?;
     ensure!(mtype == rocsparse_matrix_type_::rocsparse_matrix_type_general, INVALID_VALUE);
     let sorted = storage == rocsparse_storage_mode_::rocsparse_storage_mode_sorted;
-    let status = DevMem::zeroed(h.stream, 4)?;
-    let sp = status.as_ptr::<u32>();
+    // The status in the buffer, as rocSPARSE keeps it.
+    let sp = temp_buffer.cast::<u32>();
+    memset(h.stream, sp.cast(), 0, 4)?;
     if m * width > 0 {
         // SAFETY: the ELL part holds `m * width` slots; `sp` one value.
         unsafe {

@@ -1,8 +1,13 @@
-//! zlocm-dnn (`mha`): MIOpen's multi-head attention descriptor, and its forward and backward problems run through
-//! the crate's hidden test hooks (`mha_workspace_c`, `mha_run_c`; the find-2.0 API calls the same code), against a
-//! CPU reference of MIOpen's kernels: float and fp8, row lengths within one wavefront, one block and past it, bias,
-//! causal mask, dropout with MIOpen's random numbers (rocRAND's XORWOW, checked against rocRAND's own draws), the
-//! fp8 backward with MIOpen's quantization, and the backward against finite differences of the forward. Returns early, passing, without a CUDA device or cuDNN.
+//! zlocm-dnn (`mha`): MIOpen's multi-head attention descriptor, and its forward and backward problems run through the
+//! crate's hidden test hooks (`mha_workspace_c`, `mha_run_c`; the find-2.0 API calls the same code), bit for bit
+//! against a CPU port of the kernels (AMD's expf, MIOpen's fused operations, MIOpen's 64-lane reductions) whose GEMM
+//! steps are rocBLAS's results for MIOpen's `mha_common.hpp` calls (the oracle), and within tolerances against an f64
+//! reference of MIOpen's semantics: float (fp8 refused, as MIOpen 7.2.4's rocBLAS-5 build refuses it), row lengths
+//! within one wavefront, one block and past it, the bias added to the scores and the causal mask applied in every
+//! path of both directions (where MIOpen 7.2.4's kernels subtract the bias, leave it out of SoftMaxCommon's
+//! exponentials and the backward, and ignore the mask), dropout with MIOpen's random numbers (rocRAND's XORWOW,
+//! checked against rocRAND's own draws), the backward (on MIOpen's pool streams) against finite differences of the
+//! forward, and MIOpen's workspace sizes. Returns early, passing, without a CUDA device or cuDNN.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -10,6 +15,10 @@ mod cuda;
 mod dnn;
 #[path = "common/num.rs"]
 mod num;
+#[path = "common/ocml.rs"]
+mod ocml;
+#[path = "common/rocblas_ref.rs"]
+mod rocblas_ref;
 
 use dnn::*;
 use std::collections::HashMap;
@@ -97,9 +106,9 @@ impl Xorwow {
     }
 }
 
-/// MIOpen's `prng::uniform_distribution` (rocRAND's): (0, 1].
+/// MIOpen's `prng::uniform_distribution` (rocRAND's): (0, 1], its product and sum fused as hiprtc compiles it.
 fn uniform(v: u32) -> f32 {
-    2.3283064e-10f32 + (v as f32) * 2.3283064e-10f32
+    (v as f32).mul_add(2.3283064e-10f32, 2.3283064e-10f32)
 }
 
 /// MIOpen's MHA generators, from rocRAND itself: `(seed, idx, offset, draws)`, the first draws of
@@ -179,89 +188,6 @@ fn drops(rows: usize, s: usize, p: f32, seed: u64, offset: u64) -> Vec<bool> {
     out
 }
 
-/// fp8 (E4M3) or bf8 (E5M2) FNUZ to float.
-fn f8(x: u8, bf8: bool) -> f32 {
-    let (wm, bias) = if bf8 { (2, 16) } else { (3, 8) };
-    if x == 0 {
-        return 0.0;
-    }
-    if x == 0x80 {
-        return f32::NAN;
-    }
-    let sign = if x & 0x80 != 0 { -1.0 } else { 1.0 };
-    let e = ((x & 0x7f) >> wm) as i32;
-    let m = (x & ((1 << wm) - 1)) as f32 / (1 << wm) as f32;
-    sign * if e == 0 { m * 2f32.powi(1 - bias) } else { (1.0 + m) * 2f32.powi(e - bias) }
-}
-
-/// MIOpen's float to 8-bit float conversion as its kernels' `static_cast` does it (`hip_f8_impl.hpp`'s
-/// `cast_to_f8<wm, we, float, negative_zero_nan = true, clip = true>`, round to nearest even): E4M3 FNUZ (`bf8`
-/// false) or E5M2 FNUZ, saturating at the largest finite value, infinities and NaN to 0x80.
-fn to_f8(v: f32, bf8: bool) -> u8 {
-    let (wm, we): (i32, i32) = if bf8 { (2, 5) } else { (3, 4) };
-    let mfmt = 23;
-    let x = v.to_bits();
-    let mut mantissa = x & 0x7f_ffff;
-    let exponent = ((x >> 23) & 0xff) as i32;
-    let sign = x >> 31;
-    if x & 0x7f80_0000 == 0x7f80_0000 {
-        return 0x80;
-    }
-    if x == 0 {
-        return 0;
-    }
-    let f8_bias = (1 << (we - 1)) - 1 + 1;
-    let f8_denormal_act_exponent = 1 - f8_bias;
-    let (act_exponent, exponent_diff) = if exponent == 0 {
-        let act = exponent - 127 + 1;
-        (act, f8_denormal_act_exponent - act)
-    } else {
-        let act = exponent - 127;
-        mantissa += 1 << mfmt;
-        (act, if act <= f8_denormal_act_exponent { f8_denormal_act_exponent - act } else { 0 })
-    };
-    let midpoint = exponent_diff <= wm && {
-        let sh = mfmt - wm + exponent_diff;
-        mantissa & ((1u32 << sh) - 1) == 1u32 << (sh - 1)
-    };
-    if exponent_diff > 0 {
-        mantissa = if exponent_diff < 32 { mantissa >> exponent_diff } else { 0 };
-    } else if exponent_diff == -1 {
-        mantissa <<= 1;
-    }
-    let implicit_one = mantissa & (1 << mfmt) != 0;
-    let mut f8_exponent = act_exponent + exponent_diff + f8_bias - if implicit_one { 0 } else { 1 };
-    let drop_mask = (1u32 << (mfmt - wm)) - 1;
-    let odd = mantissa & (1 << (mfmt - wm)) != 0;
-    mantissa = mantissa.wrapping_add(
-        (if midpoint { if odd { mantissa } else { mantissa.wrapping_sub(1) } } else { mantissa }) & drop_mask,
-    );
-    if f8_exponent == 0 {
-        if mantissa & (1 << mfmt) != 0 {
-            f8_exponent = 1;
-        }
-    } else if mantissa & (1 << (mfmt + 1)) != 0 {
-        mantissa >>= 1;
-        f8_exponent += 1;
-    }
-    mantissa >>= mfmt - wm;
-    let max_exp = (1 << we) - 1;
-    if f8_exponent > max_exp {
-        mantissa = (1 << wm) - 1;
-        f8_exponent = max_exp;
-    }
-    if f8_exponent == 0 && mantissa == 0 {
-        return 0;
-    }
-    mantissa &= (1 << wm) - 1;
-    ((sign << 7) | ((f8_exponent as u32) << wm) | mantissa) as u8
-}
-
-/// `v` rounded to the 8-bit float as MIOpen's kernels store it.
-fn q8(v: f32, bf8: bool) -> f32 {
-    f8(to_f8(v, bf8), bf8)
-}
-
 /// The forward's inputs: [N, H, S, D] Q, K, V (as float), the bias, the scales.
 struct Problem {
     n: usize,
@@ -294,6 +220,16 @@ impl Problem {
         self.n * self.h * self.s
     }
 
+    /// The last score row position `i` sees: `i` under the causal mask, else the row's last.
+    fn last(&self, i: usize) -> usize {
+        if self.causal { i } else { self.s - 1 }
+    }
+
+    /// The bias of score `i` (row-major [N H S, S]), 0 without one.
+    fn bias_at(&self, i: usize) -> f64 {
+        self.bias.as_ref().map_or(0.0, |b| b[i] as f64)
+    }
+
     /// MIOpen's forward in f64, the softmax output rounded by `round` (the element type's).
     fn forward(&self, round: &dyn Fn(f32) -> f32) -> Forward {
         let (s, d) = (self.s, self.d);
@@ -304,16 +240,11 @@ impl Problem {
             let base = b * s * d;
             for i in 0..s {
                 let row = b * s + i;
-                let last = if self.causal { i } else { s - 1 };
-                let vals: Vec<f64> = (0..=last)
+                let vals: Vec<f64> = (0..=self.last(i))
                     .map(|j| {
                         let qk: f64 =
                             (0..d).map(|x| self.q[base + i * d + x] as f64 * self.k[base + j * d + x] as f64).sum();
-                        let mut v = qk * self.scale as f64 * dq as f64 * dk as f64;
-                        if let Some(bias) = &self.bias {
-                            v -= bias[row * s + j] as f64;
-                        }
-                        v
+                        qk * self.scale as f64 * dq as f64 * dk as f64 + self.bias_at(row * s + j)
                     })
                     .collect();
                 let mx = vals.iter().cloned().fold(f64::MIN, f64::max);
@@ -357,10 +288,10 @@ fn backward(p: &Problem, o: &[f32], d_o: &[f32], m: &[f32], z: &[f32]) -> (Vec<f
             let dot: f64 = (0..d).map(|x| d_o[row * d + x] as f64 * o[row * d + x] as f64).sum::<f64>() * keep;
             for j in 0..s {
                 let qk: f64 = (0..d).map(|x| p.q[base + i * d + x] as f64 * p.k[base + j * d + x] as f64).sum();
-                let pr = if drop[row * s + j] || (p.causal && j > i) {
+                let pr = if drop[row * s + j] || j > p.last(i) {
                     0.0
                 } else {
-                    (qk * p.scale as f64 - m[row] as f64).exp() * z[row] as f64 / keep
+                    (qk * p.scale as f64 + p.bias_at(row * s + j) - m[row] as f64).exp() * z[row] as f64 / keep
                 };
                 let dov: f64 = (0..d).map(|x| d_o[row * d + x] as f64 * p.v[base + j * d + x] as f64).sum();
                 let g = (dov * keep - dot) * p.scale as f64 * pr;
@@ -375,6 +306,203 @@ fn backward(p: &Problem, o: &[f32], d_o: &[f32], m: &[f32], z: &[f32]) -> (Vec<f
     }
     let f = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect();
     (f(dq), f(dk), f(dv), amax)
+}
+
+// --- CPU port of the kernels ----------------------------------------------------------------------------------------
+
+/// `block_reduce` (MIOpen's reductionBlock) of the threads' values `v` (a multiple of 64): over each 64-lane
+/// wavefront `op(partner, own)` with the lane xor 1, 2, 4, 8, 16, 32 (lane 0's view: pairs, then pairs of pairs),
+/// then the same over the wavefronts' results.
+fn block_reduce(v: &[f32], max: bool) -> f32 {
+    let comb = |a: f32, b: f32| if max { a.max(b) } else { a + b };
+    let tree = |l: &[f32]| {
+        let mut l = l.to_vec();
+        let mut x = 1;
+        while x < l.len() {
+            l = (0..l.len()).map(|i| comb(l[i ^ x], l[i])).collect();
+            x *= 2;
+        }
+        l[0]
+    };
+    let waves: Vec<f32> = v.chunks(64).map(tree).collect();
+    tree(&waves)
+}
+
+/// Each thread's fold over the elements `lane, lane + threads, ...` of `0..n`: `first` of its first element (`init`
+/// when it has none), then `f` of the others.
+fn partials(
+    threads: usize,
+    n: usize,
+    init: f32,
+    first: impl Fn(usize) -> f32,
+    f: impl Fn(f32, usize) -> f32,
+) -> Vec<f32> {
+    (0..threads).map(|l| if l < n { (l + threads..n).step_by(threads).fold(first(l), &f) } else { init }).collect()
+}
+
+/// The GEMM C[z] = alpha * op(A[z]) op(B[z]) (op(A)[i][p] = A[i lda + p], or A[p lda + i] transposed; op(B)[p][j]
+/// = B[p ldb + j], or B[j ldb + p]): rocBLAS's result for MIOpen's call (`mha_common.hpp`:
+/// `rocblas_gemm_strided_batched_ex`, B and A swapped, beta 0, atomics off).
+#[allow(clippy::too_many_arguments)]
+fn gemm(
+    a: &[f32],
+    ta: bool,
+    b: &[f32],
+    tb: bool,
+    (m, n, k): (usize, usize, usize),
+    (lda, ldb, ldc): (usize, usize, usize),
+    (sa, sb, sc): (usize, usize, usize),
+    alpha: f32,
+    batch: usize,
+) -> Vec<f32> {
+    let rb = rocblas_ref::Rb::new();
+    let (pa, pb, pc) = (dev(a), dev(b), zeros::<f32>(batch * sc));
+    let g = rocblas_ref::Rm {
+        dtype: miopenDataType_t::miopenFloat,
+        trans: (ta, tb),
+        mnk: (m, n, k),
+        ld: (lda, ldb, ldc),
+        ab: (alpha, 0.0),
+        flags: 0,
+    };
+    rb.atomics(0);
+    rb.gemm_sb(g, batch, (sa, sb, sc), pa, pb, pc);
+    let c = peek::<f32>(pc, batch * sc);
+    for p in [pa, pb, pc] {
+        free(p);
+    }
+    c
+}
+
+/// `mha_scale_reduce`: the stored `x * (a * b) * scale` and the maximum |x * (a * b)|.
+fn scale_reduce(x: &[f32], a: f32, b: f32, scale: f32) -> (Vec<u32>, f32) {
+    let descaler = a * b;
+    let mut amax = 0f32;
+    let out = x
+        .iter()
+        .map(|&v| {
+            let r = v * descaler;
+            amax = amax.max(r.abs());
+            (r * scale).to_bits()
+        })
+        .collect();
+    (out, amax)
+}
+
+/// What the forward kernels store: O (codes), M, ZInv, AmaxS, AmaxO.
+struct PortForward {
+    o: Vec<u32>,
+    m: Vec<f32>,
+    z: Vec<f32>,
+    amax_s: f32,
+    amax_o: f32,
+}
+
+/// The backward kernels' dQ, dK, dV (codes) and AmaxDS, AmaxDQ, AmaxDK, AmaxDV.
+type PortBackward = ([Vec<u32>; 3], [f32; 4]);
+
+impl Problem {
+    /// The forward as zlocm's kernels run it (crates/zlocm-dnn/src/mha.rs `run`).
+    fn port_forward(&self) -> PortForward {
+        let (s, d, nh, rows) = (self.s, self.d, self.n * self.h, self.rows());
+        let (q, k, v) = (&self.q, &self.k, &self.v);
+        let [dq, dk, dv, ds, ss, so] = self.sc;
+        let qxk = gemm(q, false, k, true, (s, s, d), (d, d, s), (s * d, s * d, s * s), self.scale, nh);
+        let drop = drops(rows, s, self.dropout, self.seed, self.offset);
+        let th = threads(s);
+        let descaler = dq * dk;
+        let scaler = ss / (1.0 - self.dropout);
+        let mut f = PortForward { o: vec![], m: vec![], z: vec![], amax_s: 0.0, amax_o: 0.0 };
+        let mut sm = vec![0f32; rows * s];
+        for row in 0..rows {
+            let line = &qxk[row * s..][..s];
+            let bias = self.bias.as_ref().map(|b| &b[row * s..][..s]);
+            let last = self.last(row % s);
+            // The product and the bias addition each rounded; masked scores the lowest float.
+            let score = |j: usize| {
+                let v = line[j] * descaler;
+                if j > last { -f32::MAX } else { bias.map_or(v, |b| v + b[j]) }
+            };
+            let mx = if s <= th {
+                // SoftMaxWarp and SoftMaxBlock: a score a thread.
+                block_reduce(&partials(th, s, -f32::MAX, score, |_, _| unreachable!()), true)
+            } else {
+                // SoftMaxCommon: each thread's scores folded in order.
+                block_reduce(&partials(th, s, -f32::MAX, score, |a, j| score(j).max(a)), true)
+            };
+            // Without a bias SoftMaxCommon fuses the product into the exponential's argument.
+            let fused = s > th && bias.is_none();
+            let e = |j: usize| match () {
+                _ if j > last => 0.0,
+                _ if fused => ocml::expf(line[j].mul_add(descaler, -mx)),
+                _ => ocml::expf(score(j) - mx),
+            };
+            let zinv = 1.0 / block_reduce(&partials(th, s, 0.0, e, |a, j| e(j) + a), false);
+            for j in 0..s {
+                let p = e(j) * zinv;
+                f.amax_s = f.amax_s.max(p);
+                sm[row * s + j] = if drop[row * s + j] { 0.0 } else { p * scaler };
+            }
+            f.m.push(mx);
+            f.z.push(zinv);
+        }
+        let sv = gemm(&sm, false, v, false, (s, d, s), (s, d, d), (s * s, s * d, s * d), 1.0, nh);
+        (f.o, f.amax_o) = scale_reduce(&sv, ds, dv, so);
+        f
+    }
+
+    /// The backward as zlocm's kernels run it (crates/zlocm-dnn/src/mha.rs `run`).
+    #[allow(clippy::too_many_arguments)]
+    fn port_backward(&self, o: &[f32], d_o: &[f32], m: &[f32], z: &[f32], c: BwdScales) -> PortBackward {
+        let (s, d, nh, rows) = (self.s, self.d, self.n * self.h, self.rows());
+        let (q, k, v) = (&self.q, &self.k, &self.v);
+        let (sd, ss) = (s * d, s * s);
+        // mha_row_dot.
+        let scaler = (c.d_o * c.o) * (1.0 - self.dropout);
+        let th = threads(d);
+        let dot: Vec<f32> = (0..rows)
+            .map(|row| {
+                let r = row * d;
+                let first = |j: usize| (d_o[r + j] * o[r + j]) * scaler;
+                block_reduce(&partials(th, d, 0.0, first, |a, j| (d_o[r + j] * o[r + j]).mul_add(scaler, a)), false)
+            })
+            .collect();
+        let qxk = gemm(q, false, k, true, (s, s, d), (d, d, s), (sd, sd, ss), self.scale, nh);
+        let doxv = gemm(d_o, false, v, true, (s, s, d), (d, d, s), (sd, sd, ss), 1.0, nh);
+        // mha_bwd_attention.
+        let drop = drops(rows, s, self.dropout, self.seed, self.offset);
+        let keep = 1.0 - self.dropout;
+        let inv_keep = 1.0 / keep;
+        let (dqk, ddv) = (c.q * c.k, (c.d_o * c.v) * keep);
+        let (mut sc, mut ds, mut amax_ds) = (vec![0f32; rows * s], vec![0f32; rows * s], 0f32);
+        for row in 0..rows {
+            for j in 0..s {
+                let i = row * s + j;
+                let arg = match &self.bias {
+                    Some(b) => (qxk[i] * dqk + b[i]) - m[row],
+                    None => qxk[i].mul_add(dqk, -m[row]),
+                };
+                let masked = drop[i] || j > self.last(row % s);
+                let p = if masked { 0.0 } else { (ocml::expf(arg) * z[row]) * inv_keep };
+                sc[i] = p * c.scale_s;
+                let g = (doxv[i].mul_add(ddv, -dot[row]) * self.scale) * p;
+                ds[i] = g * c.scale_ds;
+                amax_ds = amax_ds.max(g.abs());
+            }
+        }
+        let dsxk = gemm(&ds, false, k, false, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh);
+        let dsxq = gemm(&ds, true, q, false, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh);
+        let (dq, amax_dq) = scale_reduce(&dsxk, c.ds, c.k, c.scale_dq);
+        let (dk, amax_dk) = scale_reduce(&dsxq, c.ds, c.q, c.scale_dk);
+        let sxdo = gemm(&sc, true, d_o, false, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh);
+        let (dv, amax_dv) = scale_reduce(&sxdo, c.s, c.d_o, c.scale_dv);
+        ([dq, dk, dv], [amax_ds, amax_dq, amax_dk, amax_dv])
+    }
+}
+
+/// A float tensor's bits.
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
 }
 
 // --- running it ---------------------------------------------------------------------------------------------------
@@ -424,22 +552,12 @@ impl Run {
     }
 }
 
-/// The element type's tensors' data: float, or fp8 bytes.
-fn elems(v: &[f32], fp8: bool) -> (*mut c_void, miopenDataType_t::Type) {
-    if fp8 {
-        (dev(&v.iter().map(|&x| to_f8(x, false)).collect::<Vec<u8>>()), miopenDataType_t::miopenFloat8_fnuz)
-    } else {
-        (dev(v), miopenDataType_t::miopenFloat)
-    }
-}
-
-fn forward_run(p: &Problem, fp8: bool, mask: &u32) -> Run {
+fn forward_run(p: &Problem, mask: &u32) -> Run {
     let shape = [p.n, p.h, p.s, p.d];
     let stats = [p.n, p.h, p.s, 1];
     let mut r = Run::new();
     for (id, v) in [(miopenTensorMhaQ, &p.q), (miopenTensorMhaK, &p.k), (miopenTensorMhaV, &p.v)] {
-        let (b, t) = elems(v, fp8);
-        r.add(id, t, &shape, b);
+        r.f32(id, &shape, v);
     }
     let ids = [
         miopenTensorMhaDescaleQ,
@@ -456,8 +574,7 @@ fn forward_run(p: &Problem, fp8: bool, mask: &u32) -> Run {
     for (id, v) in [(miopenTensorMhaDropoutSeed, p.seed), (miopenTensorMhaDropoutOffset, p.offset)] {
         r.add(id, miopenDataType_t::miopenInt64, &[1, 1, 1, 1], dev(&[v]));
     }
-    let (o, t) = elems(&vec![0.0; p.rows() * p.d], fp8);
-    r.add(miopenTensorMhaO, t, &shape, o);
+    r.f32(miopenTensorMhaO, &shape, &vec![0.0; p.rows() * p.d]);
     r.scalar(miopenTensorMhaAmaxO, 0.0);
     r.scalar(miopenTensorMhaAmaxS, 0.0);
     r.f32(miopenTensorMhaM, &stats, &vec![0.0; p.rows()]);
@@ -496,19 +613,27 @@ fn mha_desc(scale: f32) -> miopenMhaDescriptor_t {
     d
 }
 
-fn check_forward(h: miopenHandle_t, p: &Problem) -> Forward {
+/// Runs the forward, checks it against the port (bits) and the reference, and returns the device's O.
+fn check_forward(h: miopenHandle_t, p: &Problem) -> Vec<f32> {
     let mask = if p.causal { miopenMhaMask_t::miopenMhaMaskCausal } else { miopenMhaMask_t::miopenMhaMaskNone };
-    let r = forward_run(p, false, &mask);
+    let r = forward_run(p, &mask);
     r.run(h, mha_desc(p.scale), false);
     let want = p.forward(&|x| x);
     let (rows, d) = (p.rows(), p.d);
+    let port = p.port_forward();
+    assert_eq!(bits(&r.get(miopenTensorMhaO, rows * d)), port.o, "O");
+    assert_eq!(bits(&r.get(miopenTensorMhaM, rows)), bits(&port.m), "M");
+    assert_eq!(bits(&r.get(miopenTensorMhaZInv, rows)), bits(&port.z), "ZInv");
+    assert_eq!(bits(&r.get(miopenTensorMhaAmaxS, 1)), bits(&[port.amax_s]), "AmaxS");
+    assert_eq!(bits(&r.get(miopenTensorMhaAmaxO, 1)), bits(&[port.amax_o]), "AmaxO");
     close(&r.get(miopenTensorMhaO, rows * d), &want.o, 1e-4);
     close(&r.get(miopenTensorMhaM, rows), &want.m, 1e-4);
     close(&r.get(miopenTensorMhaZInv, rows), &want.z, 1e-4);
     close(&r.get(miopenTensorMhaAmaxS, 1), &[want.amax_s], 1e-5);
     close(&r.get(miopenTensorMhaAmaxO, 1), &[want.amax_o], 1e-4);
+    let o = r.get(miopenTensorMhaO, rows * d);
     r.free();
-    want
+    o
 }
 
 #[test]
@@ -526,7 +651,9 @@ fn descriptor() {
     assert_eq!(unsafe { miopenCreateMhaDescriptor(null_mut()) }, 3);
 }
 
-/// Rows within a wavefront, one block, and past it (several scores a thread); bias; causal.
+/// Rows within a wavefront, one block, and past it (several scores a thread); the bias added and the causal mask
+/// applied in each (MIOpen 7.2.4's kernels subtract the bias, leave it out of SoftMaxCommon's Z and P, and ignore
+/// the mask).
 #[test]
 fn forward_f32() {
     let Some(h) = handle() else { return };
@@ -537,9 +664,37 @@ fn forward_f32() {
     p.bias = Some(data(2 * 2 * 70 * 70, 10));
     p.sc = [0.5, 2.0, 1.5, 0.75, 1.25, 0.5];
     check_forward(h, &p);
+    // A bias past one block (SoftMaxCommon) and within one wavefront, with and without the causal mask.
+    for (s, d, causal) in [(300, 4, false), (40, 3, false), (300, 4, true), (40, 3, true)] {
+        let mut q = problem(1, 2, s, d, 21);
+        q.bias = Some(data(2 * s * s, 22));
+        q.sc = [0.5, 2.0, 1.5, 0.75, 1.25, 0.5];
+        q.causal = causal;
+        check_forward(h, &q);
+    }
     p.causal = true;
     p.bias = None;
     check_forward(h, &p);
+    // The bias's sign and the mask's rows: a bias of +40 on score 0 makes P[i][0] all but 1, and row 0 of a causal
+    // problem sees score 0 alone, so P (V the identity) is the one-hot row.
+    let mut q = problem(1, 1, 4, 4, 5);
+    q.v = (0..16).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect();
+    q.bias = Some((0..16).map(|i| if i % 4 == 0 { 40.0 } else { 0.0 }).collect());
+    let o = check_forward(h, &q);
+    for i in 0..4 {
+        assert!(o[i * 4] > 0.999, "bias added: row {i} {:?}", &o[i * 4..][..4]);
+    }
+    (q.bias, q.causal) = (None, true);
+    let o = check_forward(h, &q);
+    assert_eq!(&o[..4], &[1.0, 0.0, 0.0, 0.0], "causal row 0");
+    // Past one block the bias moves Z and P too: a row whose bias is +40 on score 0 alone.
+    let mut q = problem(1, 1, 300, 2, 6);
+    q.v = (0..600).map(|i| if i % 2 == 0 { (i / 2 == 0) as u8 as f32 } else { 0.0 }).collect();
+    q.bias = Some((0..300 * 300).map(|i| if i % 300 == 0 { 40.0 } else { 0.0 }).collect());
+    let o = check_forward(h, &q);
+    for i in (0..300).step_by(37) {
+        assert!(o[i * 2] > 0.999, "SoftMaxCommon bias: row {i} {}", o[i * 2]);
+    }
     ok(unsafe { miopenDestroy(h) });
 }
 
@@ -565,7 +720,7 @@ fn forward_dropout() {
     ok(unsafe { miopenDestroy(h) });
 }
 
-/// The CPU generator against rocRAND's own draws (`ROCRAND`), and the 8-bit conversion against every code.
+/// The CPU generator against rocRAND's own draws (`ROCRAND`).
 #[test]
 fn reference_generators() {
     for &(seed, idx, offset, want) in ROCRAND {
@@ -573,18 +728,6 @@ fn reference_generators() {
         let got: [u32; 4] = std::array::from_fn(|_| g.next());
         assert_eq!(got, want, "seed {seed:#x} idx {idx} offset {offset:#x}");
     }
-    for bf8 in [false, true] {
-        for b in (0..=255u8).filter(|&b| b != 0x80) {
-            assert_eq!(to_f8(f8(b, bf8), bf8), b, "code {b:#x}");
-        }
-        let max = if bf8 { 57344.0 } else { 240.0 };
-        assert_eq!(q8(1e9, bf8), max);
-        assert_eq!(q8(-1e9, bf8), -max);
-        assert_eq!(to_f8(f32::INFINITY, bf8), 0x80);
-    }
-    // Ties to even: 1 + 1/16 lies between 1 and 1 + 1/8 in E4M3.
-    assert_eq!(q8(1.0625, false), 1.0);
-    assert_eq!(q8(1.1875, false), 1.25);
 }
 
 /// The GPU's dropout decisions against rocRAND's draws directly: with Q = K = 0 every score's probability is
@@ -603,7 +746,7 @@ fn dropout_rocrand() {
         p.k = p.q.clone();
         p.v = (0..2 * s * s).map(|i| if i % s == (i / s) % s { 1.0 } else { 0.0 }).collect();
         (p.dropout, p.seed, p.offset) = (p_drop, seed, offset);
-        let r = forward_run(&p, false, &0);
+        let r = forward_run(&p, &0);
         r.run(h, mha_desc(1.0), false);
         let o = r.get(miopenTensorMhaO, p.rows() * s);
         let kept = 1.0 / s as f32 / (1.0 - p_drop);
@@ -624,31 +767,6 @@ fn dropout_rocrand() {
         }
         r.free();
     }
-    ok(unsafe { miopenDestroy(h) });
-}
-
-/// fp8 tensors: inputs and output in E4M3 FNUZ, the softmax output rounded to it too.
-#[test]
-fn forward_fp8() {
-    let Some(h) = handle() else { return };
-    let mut p = problem(2, 2, 40, 8, 3);
-    for v in [&mut p.q, &mut p.k, &mut p.v] {
-        for x in v.iter_mut() {
-            *x = f8(to_f8(*x * 4.0, false), false);
-        }
-    }
-    p.sc = [0.25, 0.25, 0.25, 1.0 / 128.0, 128.0, 16.0];
-    let r = forward_run(&p, true, &0);
-    r.run(h, mha_desc(p.scale), false);
-    let want = p.forward(&|x| f8(to_f8(x, false), false));
-    let got: Vec<f32> = peek::<u8>(r.bufs[&miopenTensorMhaO], p.rows() * p.d).iter().map(|&b| f8(b, false)).collect();
-    // One fp8 step (1/8 relative) for the output rounding, half one for the inputs' products.
-    let want_o: Vec<f32> = want.o.iter().map(|&x| f8(to_f8(x, false), false)).collect();
-    close(&got, &want_o, 0.2);
-    close(&r.get(miopenTensorMhaM, p.rows()), &want.m, 1e-4);
-    close(&r.get(miopenTensorMhaAmaxS, 1), &[want.amax_s], 1e-5);
-    close(&r.get(miopenTensorMhaAmaxO, 1), &[want.amax_o], 0.05);
-    r.free();
     ok(unsafe { miopenDestroy(h) });
 }
 
@@ -689,6 +807,9 @@ fn backward_run(p: &Problem, f: &Forward, d_o: &[f32], causal: &u32) -> Run {
     for id in [miopenTensorMhaAmaxDQ, miopenTensorMhaAmaxDK, miopenTensorMhaAmaxDV, miopenTensorMhaAmaxDS] {
         r.scalar(id, 0.0);
     }
+    if let Some(b) = &p.bias {
+        r.f32(miopenTensorMhaBias, &[p.n, p.h, p.s, p.s], b);
+    }
     r.args.push((miopenTensorMhaMask, null_mut(), (causal as *const u32).cast_mut().cast()));
     r
 }
@@ -697,12 +818,22 @@ fn backward_run(p: &Problem, f: &Forward, d_o: &[f32], causal: &u32) -> Run {
 #[test]
 fn backward_f32() {
     let Some(h) = handle() else { return };
-    for (s, d, dropout, causal) in
-        [(6, 3, 0.0, false), (70, 5, 0.0, true), (20, 4, 0.0, false), (64, 8, 0.5, false), (300, 3, 0.2, true)]
-    {
+    let cases = [
+        (6, 3, 0.0, false, false),
+        (70, 5, 0.0, true, false),
+        (20, 4, 0.0, false, false),
+        (64, 8, 0.5, false, false),
+        (300, 3, 0.2, true, false),
+        (12, 3, 0.0, true, false),
+        (12, 3, 0.0, false, true),
+        (10, 4, 0.0, true, true),
+        (300, 3, 0.2, false, true),
+    ];
+    for (s, d, dropout, causal, bias) in cases {
         let mut p = problem(1, 2, s, d, (s + d) as u32);
         p.dropout = dropout;
         p.causal = causal;
+        p.bias = bias.then(|| data(2 * s * s, 31).iter().map(|x| x * 3.0).collect());
         let f = p.forward(&|x| x);
         let d_o = data(p.rows() * d, 99);
         let mask = u32::from(causal);
@@ -710,6 +841,29 @@ fn backward_f32() {
         r.run(h, mha_desc(p.scale), true);
         let (dq, dk, dv, amax) = backward(&p, &f.o, &d_o, &f.m, &f.z);
         let n = p.rows() * d;
+        let one = BwdScales {
+            k: 1.0,
+            q: 1.0,
+            v: 1.0,
+            s: 1.0,
+            o: 1.0,
+            d_o: 1.0,
+            ds: 1.0,
+            scale_s: 1.0,
+            scale_ds: 1.0,
+            scale_dq: 1.0,
+            scale_dk: 1.0,
+            scale_dv: 1.0,
+        };
+        let (grads, amaxes) = p.port_backward(&f.o, &d_o, &f.m, &f.z, one);
+        let ids = [miopenTensorMhaDQ, miopenTensorMhaDK, miopenTensorMhaDV];
+        for (id, want) in ids.into_iter().zip(&grads) {
+            assert_eq!(&bits(&r.get(id, n)), want, "gradient {id} s {s} d {d}");
+        }
+        let ids = [miopenTensorMhaAmaxDS, miopenTensorMhaAmaxDQ, miopenTensorMhaAmaxDK, miopenTensorMhaAmaxDV];
+        for (id, want) in ids.into_iter().zip(amaxes) {
+            assert_eq!(r.get(id, 1)[0].to_bits(), want.to_bits(), "amax {id} s {s} d {d}");
+        }
         close(&r.get(miopenTensorMhaDQ, n), &dq, 1e-3);
         close(&r.get(miopenTensorMhaDK, n), &dk, 1e-3);
         close(&r.get(miopenTensorMhaDV, n), &dv, 1e-3);
@@ -724,6 +878,7 @@ fn backward_f32() {
             for (which, got) in [(0, &dq), (1, &dk), (2, &dv)] {
                 for i in (0..n).step_by(7) {
                     let mut q = problem(1, 2, s, d, (s + d) as u32);
+                    (q.bias, q.causal) = (p.bias.clone(), causal);
                     let e = 1e-3;
                     let v = |q: &mut Problem| match which {
                         0 => &mut q.q[i] as *mut f32,
@@ -766,175 +921,40 @@ struct BwdScales {
     scale_dv: f32,
 }
 
-/// MIOpen's fp8 backward (MhaBackward with K, Q, V, O and the gradients E4M3 FNUZ, dO E5M2 FNUZ or float) in f64
-/// over the 8-bit inputs' values, quantizing where its kernels store 8-bit floats: dS = (dO V^T * descale dO *
-/// descale V * (1 - p) - rowsum(dO * O) * descale dO * descale O * (1 - p)) * scale * P stored as E4M3 after
-/// `* scale dS` (amax dS of the unscaled); dQ = dS8 K and dK = dS8^T Q descaled by descale dS and descale K (Q),
-/// stored as E4M3 after their scales; dV = (P * scale S, kept in float)^T dO descaled by descale S and descale dO.
-/// Returns dQ, dK, dV before their final rounding, and the amaxes of dS, dQ, dK, dV.
-fn backward_fp8(p: &Problem, o: &[f32], d_o: &[f32], m: &[f32], z: &[f32], c: BwdScales) -> [Vec<f64>; 4] {
-    let (s, d) = (p.s, p.d);
-    let drop = drops(p.rows(), s, p.dropout, p.seed, p.offset);
-    let keep = 1.0 - p.dropout as f64;
-    let n = p.rows() * d;
-    let (mut dsxk, mut dsxq, mut sxdo) = (vec![0f64; n], vec![0f64; n], vec![0f64; n]);
-    let mut amax_ds = 0f64;
-    for b in 0..p.n * p.h {
-        let base = b * s * d;
-        for i in 0..s {
-            let row = b * s + i;
-            let dot = (0..d).map(|x| d_o[row * d + x] as f64 * o[row * d + x] as f64).sum::<f64>()
-                * (c.d_o as f64 * c.o as f64 * keep);
-            for j in 0..s {
-                let qk = (0..d).map(|x| p.q[base + i * d + x] as f64 * p.k[base + j * d + x] as f64).sum::<f64>()
-                    * p.scale as f64;
-                let pr = if drop[row * s + j] || (p.causal && j > i) {
-                    0.0
-                } else {
-                    (qk * c.q as f64 * c.k as f64 - m[row] as f64).exp() * z[row] as f64 / keep
-                };
-                let dov: f64 = (0..d).map(|x| d_o[row * d + x] as f64 * p.v[base + j * d + x] as f64).sum();
-                let g = (dov * (c.d_o as f64 * c.v as f64 * keep) - dot) * p.scale as f64 * pr;
-                amax_ds = amax_ds.max(g.abs());
-                let ds8 = q8((g * c.scale_ds as f64) as f32, false) as f64;
-                let sf = (pr * c.scale_s as f64) as f32 as f64;
-                for x in 0..d {
-                    dsxk[row * d + x] += ds8 * p.k[base + j * d + x] as f64;
-                    dsxq[base + j * d + x] += ds8 * p.q[base + i * d + x] as f64;
-                    sxdo[base + j * d + x] += sf * d_o[row * d + x] as f64;
-                }
-            }
-        }
-    }
-    let descaled =
-        |v: Vec<f64>, a: f32, b: f32| -> Vec<f64> { v.into_iter().map(|x| x * a as f64 * b as f64).collect() };
-    let dq = descaled(dsxk, c.ds, c.k);
-    let dk = descaled(dsxq, c.ds, c.q);
-    let dv = descaled(sxdo, c.s, c.d_o);
-    let amax = |v: &[f64]| v.iter().fold(0f64, |a, x| a.max(x.abs()));
-    let amaxes = vec![amax_ds, amax(&dq), amax(&dk), amax(&dv)];
-    [dq, dk, dv, amaxes]
-}
-
-/// 8-bit results against the reference's values before their rounding: each the rounding of the reference, or
-/// (the GPU's float sums ordering differently, an 8-bit dS on a rounding boundary flipping) one code from it; most
-/// exactly it.
-#[track_caller]
-fn close_f8(got: &[u8], want: &[f64], scale: f32, what: &str) {
-    let mut exact = 0;
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        let w8 = to_f8((w * scale as f64) as f32, false);
-        if g == w8 {
-            exact += 1;
-            continue;
-        }
-        let near = |a: u8, b: u8| (a & 0x80) == (b & 0x80) && (a & 0x7f).abs_diff(b & 0x7f) <= 1;
-        assert!(near(g, w8) || (g & 0x7f == 0 && w8 & 0x7f <= 1), "{what}[{i}]: got {g:#04x}, want {w8:#04x} ({w})");
-    }
-    assert!(exact * 100 >= got.len() * 90, "{what}: {exact} of {} exact", got.len());
-}
-
-/// fp8 backward (E4M3 K, Q, V, O and gradients; dO E5M2 or float) against MIOpen's quantization, with descales
-/// and scales of every tensor, saturating dQ, dropout and a causal mask.
+/// fp8 problems have no solver: MIOpen 7.2.4's take E4M3 FNUZ K (and E5M2 FNUZ dO) only with `USE_ROCBLAS_EX3`,
+/// which its rocBLAS-5 build leaves false (`miopenStatusUnsupportedOp`).
 #[test]
-fn backward_fp8_quantized() {
+fn fp8_refused() {
     let Some(h) = handle() else { return };
     let e4 = miopenDataType_t::miopenFloat8_fnuz;
-    for (s, d, dropout, causal, bf8_do) in
-        [(20, 8, 0.0, false, true), (70, 16, 0.3, true, true), (300, 4, 0.2, false, false), (8, 32, 0.0, true, true)]
-    {
-        let mut p = problem(1, 2, s, d, (s * d) as u32 + 5);
-        (p.dropout, p.causal) = (dropout, causal);
-        for v in [&mut p.q, &mut p.k, &mut p.v] {
-            for x in v.iter_mut() {
-                *x = q8(*x * 8.0, false);
-            }
+    let p = problem(1, 1, 8, 4, 2);
+    let mut fwd = forward_run(&p, &0);
+    for a in fwd.args.iter_mut() {
+        if [miopenTensorMhaQ, miopenTensorMhaK, miopenTensorMhaV, miopenTensorMhaO].contains(&a.0) {
+            a.1 = tensor(e4, &[1, 1, 8, 4]);
         }
-        let mut c = BwdScales {
-            k: 0.125,
-            q: 0.125,
-            v: 0.25,
-            s: 1.0 / 64.0,
-            o: 0.5,
-            d_o: 0.25,
-            ds: 1.0 / 32.0,
-            scale_s: 64.0,
-            scale_ds: 32.0,
-            scale_dq: 8.0,
-            scale_dk: 4.0,
-            scale_dv: 2.0,
-        };
-        p.sc = [c.q, c.k, c.v, c.s, c.scale_s, 1.0];
-        let f = p.forward(&|x| x);
-        let o: Vec<f32> = data(p.rows() * d, 41).iter().map(|&x| q8(x * 4.0, false)).collect();
-        let d_o: Vec<f32> =
-            data(p.rows() * d, 42).iter().map(|&x| if bf8_do { q8(x * 8.0, true) } else { x * 8.0 }).collect();
-        let [dq, dk, dv, amax] = backward_fp8(&p, &o, &d_o, &f.m, &f.z, c);
-        if s == 70 {
-            // dQ's largest values past E4M3's largest (240): those saturate.
-            c.scale_dq = 300.0 / amax[1] as f32;
-        }
-
-        let shape = [p.n, p.h, p.s, p.d];
-        let stats = [p.n, p.h, p.s, 1];
-        let bytes = |v: &[f32], bf8: bool| dev(&v.iter().map(|&x| to_f8(x, bf8)).collect::<Vec<u8>>());
-        let mut r = Run::new();
-        r.add(miopenTensorMhaQ, e4, &shape, bytes(&p.q, false));
-        r.add(miopenTensorMhaK, e4, &shape, bytes(&p.k, false));
-        r.add(miopenTensorMhaV, e4, &shape, bytes(&p.v, false));
-        r.add(miopenTensorMhaO, e4, &shape, bytes(&o, false));
-        if bf8_do {
-            r.add(miopenTensorMhaDO, miopenDataType_t::miopenBFloat8_fnuz, &shape, bytes(&d_o, true));
-        } else {
-            r.f32(miopenTensorMhaDO, &shape, &d_o);
-        }
-        r.f32(miopenTensorMhaM, &stats, &f.m);
-        r.f32(miopenTensorMhaZInv, &stats, &f.z);
-        for (id, v) in [
-            (miopenTensorMhaDescaleK, c.k),
-            (miopenTensorMhaDescaleQ, c.q),
-            (miopenTensorMhaDescaleV, c.v),
-            (miopenTensorMhaDescaleS, c.s),
-            (miopenTensorMhaDescaleO, c.o),
-            (miopenTensorMhaDescaleDO, c.d_o),
-            (miopenTensorMhaDescaleDS, c.ds),
-            (miopenTensorMhaScaleS, c.scale_s),
-            (miopenTensorMhaScaleDS, c.scale_ds),
-            (miopenTensorMhaScaleDQ, c.scale_dq),
-            (miopenTensorMhaScaleDK, c.scale_dk),
-            (miopenTensorMhaScaleDV, c.scale_dv),
-            (miopenTensorMhaDropoutProbability, p.dropout),
-        ] {
-            r.scalar(id, v);
-        }
-        for (id, v) in [(miopenTensorMhaDropoutSeed, p.seed), (miopenTensorMhaDropoutOffset, p.offset)] {
-            r.add(id, miopenDataType_t::miopenInt64, &[1, 1, 1, 1], dev(&[v]));
-        }
-        for id in [miopenTensorMhaDQ, miopenTensorMhaDK, miopenTensorMhaDV] {
-            r.add(id, e4, &shape, zeros::<u8>(p.rows() * d));
-        }
-        for id in [miopenTensorMhaAmaxDQ, miopenTensorMhaAmaxDK, miopenTensorMhaAmaxDV, miopenTensorMhaAmaxDS] {
-            r.scalar(id, -1.0);
-        }
-        let mask = u32::from(causal);
-        r.args.push((miopenTensorMhaMask, null_mut(), (&mask as *const u32).cast_mut().cast()));
-        r.run(h, mha_desc(p.scale), true);
-
-        let n = p.rows() * d;
-        let got = |id| peek::<u8>(r.bufs[&id], n);
-        close_f8(&got(miopenTensorMhaDQ), &dq, c.scale_dq, "dQ");
-        close_f8(&got(miopenTensorMhaDK), &dk, c.scale_dk, "dK");
-        close_f8(&got(miopenTensorMhaDV), &dv, c.scale_dv, "dV");
-        let ids = [miopenTensorMhaAmaxDS, miopenTensorMhaAmaxDQ, miopenTensorMhaAmaxDK, miopenTensorMhaAmaxDV];
-        for (id, &want) in ids.into_iter().zip(&amax) {
-            let got = r.get(id, 1)[0];
-            assert!((got as f64 - want).abs() <= 2e-2 * want, "amax {id}: got {got}, want {want}");
-        }
-        if s == 70 {
-            assert!(got(miopenTensorMhaDQ).iter().any(|&b| b & 0x7f == 0x7f), "no dQ saturates");
-        }
-        r.free();
     }
+    assert_eq!(mha_workspace_c(false, &fwd.args), Err(8));
+    fwd.free();
+    let f = p.forward(&|x| x);
+    let d_o = data(p.rows() * p.d, 3);
+    let bwd = backward_run(&p, &f, &d_o, &0);
+    let mut fp8 = bwd.args.clone();
+    for a in fp8.iter_mut() {
+        if [miopenTensorMhaQ, miopenTensorMhaK, miopenTensorMhaV, miopenTensorMhaO].contains(&a.0)
+            || [miopenTensorMhaDQ, miopenTensorMhaDK, miopenTensorMhaDV].contains(&a.0)
+        {
+            a.1 = tensor(e4, &[1, 1, 8, 4]);
+        }
+    }
+    assert_eq!(mha_workspace_c(true, &fp8), Err(8));
+    // Float tensors with a bf8 dO.
+    let mut bf8 = bwd.args.clone();
+    for a in bf8.iter_mut().filter(|a| a.0 == miopenTensorMhaDO) {
+        a.1 = tensor(miopenDataType_t::miopenBFloat8_fnuz, &[1, 1, 8, 4]);
+    }
+    assert_eq!(mha_workspace_c(true, &bf8), Err(8));
+    bwd.free();
     ok(unsafe { miopenDestroy(h) });
 }
 
@@ -943,7 +963,7 @@ fn backward_fp8_quantized() {
 fn refusals() {
     let Some(h) = handle() else { return };
     let p = problem(1, 1, 4, 4, 1);
-    let r = forward_run(&p, false, &0);
+    let r = forward_run(&p, &0);
     // Missing the output: miopenStatusInvalidValue.
     let missing: Vec<_> = r.args.iter().copied().filter(|a| a.0 != miopenTensorMhaO).collect();
     assert_eq!(mha_workspace_c(false, &missing), Err(2));
@@ -957,15 +977,59 @@ fn refusals() {
     let mut bad = r.args.clone();
     bad[0].1 = f32_tensor(&[1, 1, 4, 5]);
     assert_eq!(mha_workspace_c(false, &bad), Err(3));
-    // A short workspace, an unknown mask.
+    // MIOpen's workspace (SplitBufferToWorkspace): float [N H S, max(S, D)] and the scores [N H S, S], each padded
+    // to 256 bytes; backward six parts.
     let ws = mha_workspace_c(false, &r.args).unwrap();
+    assert_eq!(ws, 512);
+    // A short workspace; a mask value other than causal masks nothing.
     let buf = zeros::<u8>(ws);
     assert_eq!(mha_run_c(h, mha_desc(1.0), false, &r.args, buf, ws - 1), 3);
     let odd = 7u32;
     let mut masked = r.args.clone();
     masked.last_mut().unwrap().2 = (&odd as *const u32).cast_mut().cast();
-    assert_eq!(mha_run_c(h, mha_desc(1.0), false, &masked, buf, ws), 3);
+    assert_eq!(mha_run_c(h, mha_desc(1.0), false, &masked, buf, ws), 0);
     free(buf);
     r.free();
+    ok(unsafe { miopenDestroy(h) });
+}
+
+/// The backward's pool streams wait for the root stream's earlier work (zlocm's fix; MIOpen's start without): dO
+/// set by `miopenSetTensor` on the handle's stream just before the call, which the pool stream's `dO V^T` reads.
+#[test]
+fn backward_after_root_work() {
+    let Some(h) = handle() else { return };
+    let mut p = problem(1, 2, 256, 64, 5);
+    p.dropout = 0.0;
+    let f = p.forward(&|x| x);
+    let n = p.rows() * p.d;
+    let d_o = vec![0.375f32; n];
+    let mask = 0u32;
+    for _ in 0..3 {
+        let r = backward_run(&p, &f, &vec![0.0; n], &mask);
+        let v = 0.375f32;
+        let (dod, dop) = r.args.iter().find(|a| a.0 == miopenTensorMhaDO).map(|a| (a.1, a.2)).unwrap();
+        ok(unsafe { miopenSetTensor(h, dod, dop, (&v as *const f32).cast()) });
+        r.run(h, mha_desc(p.scale), true);
+        let one = BwdScales {
+            k: 1.0,
+            q: 1.0,
+            v: 1.0,
+            s: 1.0,
+            o: 1.0,
+            d_o: 1.0,
+            ds: 1.0,
+            scale_s: 1.0,
+            scale_ds: 1.0,
+            scale_dq: 1.0,
+            scale_dk: 1.0,
+            scale_dv: 1.0,
+        };
+        let (grads, _) = p.port_backward(&f.o, &d_o, &f.m, &f.z, one);
+        let ids = [miopenTensorMhaDQ, miopenTensorMhaDK, miopenTensorMhaDV];
+        for (id, want) in ids.into_iter().zip(&grads) {
+            assert_eq!(&bits(&r.get(id, n)), want, "gradient {id}");
+        }
+        r.free();
+    }
     ok(unsafe { miopenDestroy(h) });
 }

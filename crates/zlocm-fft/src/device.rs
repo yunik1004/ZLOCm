@@ -3,7 +3,7 @@
 
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
-use zlocm_cuda::{CUDA_SUCCESS, CUcontext, CUdeviceptr, CUresult, CUstream, driver, memory_type, pointer_attr};
+use zlocm_cuda::{CUDA_SUCCESS, CUdeviceptr, CUresult, CUstream, driver, memory_type, pointer_attr};
 
 /// A CUDA driver failure (`CUresult`), or no driver.
 pub type Result<T> = std::result::Result<T, CUresult>;
@@ -30,27 +30,19 @@ fn hip_symbol(name: &[u8]) -> Option<usize> {
     const RTLD_NOLOAD: std::ffi::c_int = 4;
     // SAFETY: opens a library the process has loaded (running no initializer), or the process itself; only an
     // address is taken, and neither is closed while it may be called (the handles are leaked).
-    unsafe {
-        let lib =
-            Library::open(Some("libamdhip64.so.7"), RTLD_LAZY | RTLD_NOLOAD).or_else(|_| Ok::<_, ()>(Library::this()));
-        let lib = lib.ok()?;
+    let find = |lib: Library| unsafe {
         let f = lib.get::<*mut c_void>(name).ok().map(|f| *f as usize);
         std::mem::forget(lib);
         f.filter(|&f| f != 0)
-    }
+    };
+    // SAFETY: as above.
+    let loaded = unsafe { Library::open(Some("libamdhip64.so.7"), RTLD_LAZY | RTLD_NOLOAD) };
+    loaded.ok().and_then(find).or_else(|| find(Library::this()))
 }
 
-/// `hipGetDevice` of the HIP runtime the process has, if any.
-fn hip_get_device() -> Option<unsafe extern "C" fn(*mut c_int) -> c_int> {
-    static F: OnceLock<Option<usize>> = OnceLock::new();
-    let f = *F.get_or_init(|| hip_symbol(b"hipGetDevice\0"));
-    // SAFETY: the address of hipGetDevice, which stays loaded.
-    f.map(|f| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_int) -> c_int>(f) })
-}
-
-/// libamdhip64's `zlocmLaunchWithFunction` (zlocm-hip's `callback.rs`), through its `hipGetProcAddress`: launches a
-/// kernel of a code object of zlocm's own that calls a device function of the program's.
-pub fn launch_with_function() -> Option<unsafe extern "C" fn(*const LaunchRequest) -> c_int> {
+/// libamdhip64's `zlocmCalling` (zlocm-hip's `callback.rs`): names the device functions of the program's the module
+/// kernels the thread launches call (ROCm's rocFFT's kernels with callbacks), until called with none.
+pub fn calling() -> Option<unsafe extern "C" fn(*const u64, usize) -> c_int> {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     let f = *F.get_or_init(|| {
         type GetProc = unsafe extern "C" fn(*const std::ffi::c_char, *mut *mut c_void, c_int, u64, *mut c_int) -> c_int;
@@ -59,84 +51,20 @@ pub fn launch_with_function() -> Option<unsafe extern "C" fn(*const LaunchReques
         let get = unsafe { std::mem::transmute::<usize, GetProc>(get) };
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name; the status pointer may be null.
-        let r = unsafe { get(c"zlocmLaunchWithFunction".as_ptr(), &mut f, 70_200_000, 0, std::ptr::null_mut()) };
+        let r = unsafe { get(c"zlocmCalling".as_ptr(), &mut f, 70_200_000, 0, std::ptr::null_mut()) };
         (r == 0 && !f.is_null()).then_some(f as usize)
     });
-    // SAFETY: the address of zlocmLaunchWithFunction, of that signature, in a library that stays loaded.
-    f.map(|f| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const LaunchRequest) -> c_int>(f) })
+    // SAFETY: the address of zlocmCalling, of that signature, in a library that stays loaded.
+    f.map(|f| unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const u64, usize) -> c_int>(f) })
 }
 
-/// zlocm-hip's `callback::Request`.
-#[repr(C)]
-pub struct LaunchRequest {
-    pub code: *const u8,
-    pub code_bytes: usize,
-    pub kernel: *const std::ffi::c_char,
-    pub function: u64,
-    pub args: *const u8,
-    pub args_bytes: usize,
-    pub grid: u32,
-    pub block: u32,
-    pub stream: CUstream,
-}
-
-/// The current device: HIP's when libamdhip64 is loaded (it makes its device's context current lazily), else the
-/// current context's, else 0.
+/// The thread's device: HIP's current device (`zlocm_kernels::device::current`).
 pub fn current() -> c_int {
-    if let Some(f) = hip_get_device() {
-        let mut dev = 0;
-        // SAFETY: writes the device.
-        if unsafe { f(&mut dev) } == 0 {
-            return dev;
-        }
-    }
-    let Ok(d) = d() else { return 0 };
-    let (mut ctx, mut dev) = (std::ptr::null_mut(), 0);
-    // SAFETY: writes the current context (null when there is none), then its device.
-    unsafe {
-        if (d.cuCtxGetCurrent)(&mut ctx) != CUDA_SUCCESS
-            || ctx.is_null()
-            || (d.cuCtxGetDevice)(&mut dev) != CUDA_SUCCESS
-        {
-            return 0;
-        }
-    }
-    dev
+    zlocm_kernels::device::current()
 }
 
-/// The primary context of `device`, retained for the life of the process.
-fn primary(device: c_int) -> Result<CUcontext> {
-    let d = d()?;
-    let mut ctx = std::ptr::null_mut();
-    // SAFETY: writes the context; retaining again only counts up, and it is never released.
-    check(unsafe { (d.cuDevicePrimaryCtxRetain)(&mut ctx, device) })?;
-    Ok(ctx)
-}
-
-/// `device`'s primary context made current until dropped, the previous one current again then.
-pub struct Scope(CUcontext);
-
-impl Scope {
-    pub fn enter(device: c_int) -> Result<Self> {
-        let d = d()?;
-        let mut previous = std::ptr::null_mut();
-        // SAFETY: writes the current context.
-        check(unsafe { (d.cuCtxGetCurrent)(&mut previous) })?;
-        let ctx = primary(device)?;
-        // SAFETY: a context retained for the process.
-        check(unsafe { (d.cuCtxSetCurrent)(ctx) })?;
-        Ok(Self(previous))
-    }
-}
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        if let Ok(d) = d() {
-            // SAFETY: the context current before, still alive (primary contexts are never released).
-            unsafe { (d.cuCtxSetCurrent)(self.0) };
-        }
-    }
-}
+/// `device`'s primary context made current until dropped, the thread's context before current again then.
+pub use zlocm_kernels::device::Scope;
 
 /// `bytes` of device memory in the current context (null for 0 bytes).
 pub fn alloc(bytes: usize) -> Result<CUdeviceptr> {
@@ -157,28 +85,6 @@ pub fn free(p: CUdeviceptr) {
     {
         // SAFETY: an allocation of `alloc`, freed once.
         unsafe { (d.cuMemFree_v2)(p) };
-    }
-}
-
-/// `bytes` of device memory ordered on `stream`.
-pub fn alloc_async(bytes: usize, stream: CUstream) -> Result<CUdeviceptr> {
-    if bytes == 0 {
-        return Ok(0);
-    }
-    let d = d()?;
-    let mut p = 0;
-    // SAFETY: writes the allocation.
-    check(unsafe { (d.cuMemAllocAsync)(&mut p, bytes, stream) })?;
-    Ok(p)
-}
-
-/// Frees memory of `alloc_async` once `stream`'s work before reaches it.
-pub fn free_async(p: CUdeviceptr, stream: CUstream) {
-    if p != 0
-        && let Ok(d) = d()
-    {
-        // SAFETY: an allocation of `alloc_async`, freed once.
-        unsafe { (d.cuMemFreeAsync)(p, stream) };
     }
 }
 

@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_rocblas"
-# Linked by tools/build-math.sh into librocblas.so.5, exporting exactly exports-rocblas.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into librocblas.so.5, exporting exactly exports-rocblas.txt.
 
 [dependencies]
 zlocm-rocblas-sys = { path = "../zlocm-rocblas-sys" }
@@ -18,6 +17,13 @@ zlocm-entry = { path = "../zlocm-entry" }
 zlocm-cuda = { path = "../zlocm-cuda" }
 zlocm-kernels = { path = "../zlocm-kernels" }
 libloading = "0.8"
+
+[dev-dependencies]
+# The tests run ROCm's librocblas (fetched by zlocm-cli) on zlocm's HIP runtime, linked in (build.rs exports its
+# symbols).
+zlocm-hip = { path = "../zlocm-hip" }
+zlocm-cli = { path = "../zlocm-cli" }
+zlocm-rtc = { path = "../zlocm-rtc" }
 
 [build-dependencies]
 zlocm-kernels-build = { path = "../zlocm-kernels-build" }
@@ -34,3 +40,27 @@ path = "../../tests/integration/rocblas_blas.rs"
 [[test]]
 name = "rocblas"
 path = "../../tests/integration/rocblas.rs"
+
+[[test]]
+name = "rocblas_capture"
+path = "../../tests/integration/rocblas_capture.rs"
+
+[[test]]
+name = "rocblas_internal"
+path = "../../tests/integration/rocblas_internal.rs"
+
+[[test]]
+name = "rocblas_epilogue"
+path = "../../tests/integration/rocblas_epilogue.rs"
+
+[[test]]
+name = "rocblas_strided"
+path = "../../tests/integration/rocblas_strided.rs"
+
+[[test]]
+name = "rocblas_query"
+path = "../../tests/integration/rocblas_query.rs"
+
+[[test]]
+name = "rocblas_trsm"
+path = "../../tests/integration/rocblas_trsm.rs"

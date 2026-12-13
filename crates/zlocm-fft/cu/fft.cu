@@ -46,8 +46,23 @@ __device__ void store(unsigned long long base, int precision, long long i, doubl
     }
 }
 
-// Copies every element of `length` from `src` to `dst`, multiplied by `scale`. A complex source copied to a real
-// destination keeps the real part; a real source copied to a complex destination has imaginary part 0.
+// `v` rounded to `precision` times `scale` rounded to it, in that precision: as rocFFT's kernels scale a result
+// in the transform's precision (`scale_factor` as `real_type_t`), a half product of halves rounded once.
+__device__ double scaled(double v, double scale, int precision) {
+    switch (precision) {
+    case 0:
+        return (double)__half2float(
+            __float2half_rn(__half2float(__float2half_rn((float)v)) * __half2float(__float2half_rn((float)scale))));
+    case 1:
+        return (double)((float)v * (float)scale);
+    default:
+        return v * scale;
+    }
+}
+
+// Copies every element of `length` from `src` to `dst`, multiplied by `scale` in the destination's precision. A
+// complex source copied to a real destination keeps the real part; a real source copied to a complex destination has
+// imaginary part 0.
 extern "C" __global__ void strided_copy(Copy c) {
     unsigned long long n = c.length[0] * c.length[1] * c.length[2] * c.length[3];
     for (unsigned long long e = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x; e < n;
@@ -73,8 +88,10 @@ extern "C" __global__ void strided_copy(Copy c) {
             re = load(c.src.ptr[0], c.src.precision, s);
             im = load(c.src.ptr[1], c.src.precision, s);
         }
-        re *= c.scale;
-        im *= c.scale;
+        if (c.scale != 1.0) {
+            re = scaled(re, c.scale, c.dst.precision);
+            im = scaled(im, c.scale, c.dst.precision);
+        }
         switch (c.dst.kind) {
         case 0:
             store(c.dst.ptr[0], c.dst.precision, d, re);

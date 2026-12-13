@@ -1,449 +1,259 @@
-//! Execution plans as bytes (`MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION`). As MIOpen's, the bytes are the
-//! MessagePack form of a JSON object of three members: `header` (`magic_number`, `version`), `engine_cfg` and
-//! `intermediate_ids`. zlocm writes its own magic number: its engines are cuDNN's and its own, not MIOpen's
-//! executors. It reads both: MIOpen's plans by `crate::miopen_ser`, whose executors run without a graph, and
-//! zlocm's, whose `engine_cfg` is
-//! `{"engine": {"kind": "cudnn" | "zlocm", "global_index": i}, "knobs": [], "descriptors": [..], "ops": [..]}`:
-//! the graph as the descriptors that make it, each `[type, [[attribute, attribute type, [values]], ..]]` with
-//! descriptors given by their position in the list (earlier ones only), and `ops` the positions of the graph's
-//! operations. Reading the bytes makes those descriptors again through the attribute and finalize rules of
-//! `desc`, so data that does not describe a valid graph is refused as a program's descriptors would be.
+//! Execution plans as bytes (`MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION`), in MIOpen 7.2.4's format both ways:
+//! the MessagePack of `nlohmann::json` (`ExecutionPlan::getJsonRepresentation`,
+//! `projects/miopen/src/graphapi/execution_plan.cpp:32-39`) of an object of `header` (`magic_number`
+//! 0xA4C9C1597ED9E1AC, `version` 1), `engine_cfg` (the engine: `executor`, `global_index`, `sm_count`,
+//! `engine.cpp:154-163`) and `intermediate_ids` (`execution_plan.hpp:113-150`), members in key order as nlohmann's
+//! `std::map` keeps them. The executor is one of MIOpen's two: `GraphExecutorFind20` (`name`, `solution` as the
+//! base64 of `miopenSaveSolution`'s bytes, `id_to_argument_map` as `[id, argument]` pairs, `engine.cpp:47-73`) or
+//! `ConvBiasResAddActivForwardExecutor` (its tensors as `TensorDescriptor` JSON with `id` and `is_virtual`, its
+//! `Convolution`, group count and alphas, `conv_bias_res_add_activ_forward_executor.cpp:116-131`). A plan read is
+//! written back as MIOpen writes the plan it read: each member as its type holds it.
 
-use super::desc::{self, Desc, Set};
-use super::graph::{Engine, Fp, Graph, Op, Plan, Seed, Tensor};
-use crate::conv::algo::Dir;
+use super::graph::{Conv, Tensor};
 use crate::entry::R;
-use crate::miopen_ser::{self, Executor};
+use crate::find::{self, Solution};
+use crate::miopen_ser::{PLAN_MAGIC, PLAN_VERSION};
 use crate::msgpack::{MALFORMED, Reader, Value};
-use crate::object;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::c_void;
 use std::rc::Rc;
-use zlocm_dnn_sys::miopenBackendAttributeName_t::*;
-use zlocm_dnn_sys::miopenBackendAttributeType_t::*;
-use zlocm_dnn_sys::miopenBackendDescriptorType_t::*;
+use zlocm_dnn_sys::miopenConvolutionMode_t::*;
+use zlocm_dnn_sys::miopenDataType_t::*;
 use zlocm_dnn_sys::miopenStatus_t::*;
 
-/// The header zlocm's plans carry ("zlocmPLN"), and their format's version.
-const MAGIC: u64 = 0x7a6c_6f63_6d50_4c4e;
-const VERSION: u64 = 1;
-
-/// An attribute value of a descriptor to make: an integer (also an enumeration value or a boolean), a float, or
-/// the position of an earlier descriptor.
-enum V {
-    I(i64),
-    F(f64),
-    B(bool),
-    D(usize),
-}
-
-/// A descriptor to make: its type and attributes in the order they are set.
-struct Rec {
-    ty: u32,
-    attrs: Vec<(u32, u32, Vec<V>)>,
-}
-
-impl Rec {
-    fn new(ty: u32) -> Self {
-        Self { ty, attrs: Vec::new() }
-    }
-
-    fn set(&mut self, name: u32, ty: u32, v: Vec<V>) -> &mut Self {
-        self.attrs.push((name, ty, v));
-        self
-    }
-
-    fn int(&mut self, name: u32, ty: u32, v: i64) -> &mut Self {
-        self.set(name, ty, vec![V::I(v)])
-    }
-
-    fn ints(&mut self, name: u32, v: &[i64]) -> &mut Self {
-        self.set(name, MIOPEN_TYPE_INT64, v.iter().map(|&x| V::I(x)).collect())
-    }
-
-    fn desc(&mut self, name: u32, d: usize) -> &mut Self {
-        self.set(name, MIOPEN_TYPE_BACKEND_DESCRIPTOR, vec![V::D(d)])
-    }
-
-    fn fp(&mut self, name: u32, v: Fp) -> &mut Self {
-        match v {
-            Fp::F32(x) => self.set(name, MIOPEN_TYPE_FLOAT, vec![V::F(x.into())]),
-            Fp::F64(x) => self.set(name, MIOPEN_TYPE_DOUBLE, vec![V::F(x)]),
-        }
-    }
-
-    fn value(&self) -> Value {
-        let attrs = self
-            .attrs
-            .iter()
-            .map(|(name, ty, v)| {
-                let v = v
-                    .iter()
-                    .map(|x| match *x {
-                        V::I(i) => Value::Int(i.into()),
-                        V::F(f) => Value::Float(f),
-                        V::B(b) => Value::Bool(b),
-                        V::D(d) => Value::Int(d as i128),
-                    })
-                    .collect();
-                Value::Array(vec![Value::Int((*name).into()), Value::Int((*ty).into()), Value::Array(v)])
-            })
-            .collect();
-        Value::Array(vec![Value::Int(self.ty.into()), Value::Array(attrs)])
-    }
-}
-
-/// The descriptors that make `g`, and the positions of its operations among them.
-fn records(g: &Graph) -> (Vec<Rec>, Vec<usize>) {
-    let mut recs = Vec::new();
-    let mut at = BTreeMap::new();
-    for t in g.tensors.values() {
-        let mut r = Rec::new(MIOPEN_BACKEND_TENSOR_DESCRIPTOR);
-        r.int(MIOPEN_ATTR_TENSOR_UNIQUE_ID, MIOPEN_TYPE_INT64, t.id)
-            .int(MIOPEN_ATTR_TENSOR_DATA_TYPE, MIOPEN_TYPE_DATA_TYPE, t.dtype.into())
-            .ints(MIOPEN_ATTR_TENSOR_DIMENSIONS, &t.dims)
-            .ints(MIOPEN_ATTR_TENSOR_STRIDES, &t.strides)
-            .set(MIOPEN_ATTR_TENSOR_IS_VIRTUAL, MIOPEN_TYPE_BOOLEAN, vec![V::B(t.virt)]);
-        at.insert(t.id, recs.len());
-        recs.push(r);
-    }
-    let t = |x: &Rc<Tensor>| at[&x.id];
-    let mut ops = Vec::new();
-    for op in &g.ops {
-        let mut r;
-        match &**op {
-            Op::Conv { dir, conv, x, w, y, alpha, beta } => {
-                let mut c = Rec::new(MIOPEN_BACKEND_CONVOLUTION_DESCRIPTOR);
-                c.int(MIOPEN_ATTR_CONVOLUTION_COMP_TYPE, MIOPEN_TYPE_DATA_TYPE, conv.comp.into())
-                    .int(MIOPEN_ATTR_CONVOLUTION_CONV_MODE, MIOPEN_TYPE_CONVOLUTION_MODE, conv.mode.into())
-                    .int(MIOPEN_ATTR_CONVOLUTION_SPATIAL_DIMS, MIOPEN_TYPE_INT64, conv.spatial)
-                    .ints(MIOPEN_ATTR_CONVOLUTION_DILATIONS, &conv.dilations)
-                    .ints(MIOPEN_ATTR_CONVOLUTION_FILTER_STRIDES, &conv.strides)
-                    .ints(MIOPEN_ATTR_CONVOLUTION_PRE_PADDINGS, &conv.pre)
-                    .ints(MIOPEN_ATTR_CONVOLUTION_POST_PADDINGS, &conv.post);
-                recs.push(c);
-                let (ty, [n_conv, n_x, n_w, n_y, n_alpha, n_beta]) = conv_names(*dir);
-                r = Rec::new(ty);
-                r.desc(n_conv, recs.len() - 1)
-                    .desc(n_x, t(x))
-                    .desc(n_w, t(w))
-                    .desc(n_y, t(y))
-                    .fp(n_alpha, Fp::F64(*alpha))
-                    .fp(n_beta, Fp::F64(*beta));
-            }
-            Op::Pointwise { pw, x, b, t: tt, y, dx, dy, alpha1, alpha2, alpha2_set } => {
-                let mut p = Rec::new(MIOPEN_BACKEND_POINTWISE_DESCRIPTOR);
-                p.int(MIOPEN_ATTR_POINTWISE_MODE, MIOPEN_TYPE_POINTWISE_MODE, pw.mode.into())
-                    .int(MIOPEN_ATTR_POINTWISE_MATH_PREC, MIOPEN_TYPE_DATA_TYPE, pw.prec.into())
-                    .int(MIOPEN_ATTR_POINTWISE_NAN_PROPAGATION, MIOPEN_TYPE_NAN_PROPOGATION, pw.nan.into())
-                    .fp(MIOPEN_ATTR_POINTWISE_RELU_LOWER_CLIP, pw.relu_lower)
-                    .fp(MIOPEN_ATTR_POINTWISE_RELU_UPPER_CLIP, pw.relu_upper)
-                    .fp(MIOPEN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE, pw.relu_slope)
-                    .fp(MIOPEN_ATTR_POINTWISE_ELU_ALPHA, pw.elu_alpha)
-                    .fp(MIOPEN_ATTR_POINTWISE_SOFTPLUS_BETA, pw.softplus_beta)
-                    .fp(MIOPEN_ATTR_POINTWISE_SWISH_BETA, pw.swish_beta)
-                    .int(MIOPEN_ATTR_POINTWISE_AXIS, MIOPEN_TYPE_INT64, pw.axis);
-                recs.push(p);
-                r = Rec::new(MIOPEN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR);
-                r.desc(MIOPEN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR, recs.len() - 1);
-                let named = [
-                    (MIOPEN_ATTR_OPERATION_POINTWISE_XDESC, x),
-                    (MIOPEN_ATTR_OPERATION_POINTWISE_BDESC, b),
-                    (MIOPEN_ATTR_OPERATION_POINTWISE_YDESC, y),
-                    (MIOPEN_ATTR_OPERATION_POINTWISE_TDESC, tt),
-                    (MIOPEN_ATTR_OPERATION_POINTWISE_DXDESC, dx),
-                    (MIOPEN_ATTR_OPERATION_POINTWISE_DYDESC, dy),
-                ];
-                for (name, x) in named {
-                    if let Some(x) = x {
-                        r.desc(name, t(x));
-                    }
-                }
-                r.fp(MIOPEN_ATTR_OPERATION_POINTWISE_ALPHA1, Fp::F32(alpha1.value() as f32));
-                if *alpha2_set {
-                    r.fp(MIOPEN_ATTR_OPERATION_POINTWISE_ALPHA2, Fp::F32(alpha2.value() as f32));
-                }
-            }
-            Op::Matmul { comp, a, b, c, transposed_b: _, batch, overrides } => {
-                let mut m = Rec::new(MIOPEN_BACKEND_MATMUL_DESCRIPTOR);
-                m.int(MIOPEN_ATTR_MATMUL_COMP_TYPE, MIOPEN_TYPE_DATA_TYPE, (*comp).into());
-                recs.push(m);
-                r = Rec::new(MIOPEN_BACKEND_OPERATION_MATMUL_DESCRIPTOR);
-                r.desc(MIOPEN_ATTR_OPERATION_MATMUL_ADESC, t(a))
-                    .desc(MIOPEN_ATTR_OPERATION_MATMUL_BDESC, t(b))
-                    .desc(MIOPEN_ATTR_OPERATION_MATMUL_CDESC, t(c))
-                    .desc(MIOPEN_ATTR_OPERATION_MATMUL_DESC, recs.len() - 1)
-                    .int(MIOPEN_ATTR_OPERATION_MATMUL_IRREGULARLY_STRIDED_BATCH_COUNT, MIOPEN_TYPE_INT64, *batch);
-                let names = [
-                    MIOPEN_ATTR_OPERATION_MATMUL_GEMM_M_OVERRIDE_DESC,
-                    MIOPEN_ATTR_OPERATION_MATMUL_GEMM_N_OVERRIDE_DESC,
-                    MIOPEN_ATTR_OPERATION_MATMUL_GEMM_K_OVERRIDE_DESC,
-                ];
-                for (name, o) in names.into_iter().zip(overrides) {
-                    if let Some(o) = o {
-                        r.desc(name, t(o));
-                    }
-                }
-            }
-            Op::Reduction { op, comp, x, y } => {
-                let mut d = Rec::new(MIOPEN_BACKEND_REDUCTION_DESCRIPTOR);
-                d.int(MIOPEN_ATTR_REDUCTION_OPERATOR, MIOPEN_TYPE_REDUCTION_OPERATOR_TYPE, (*op).into()).int(
-                    MIOPEN_ATTR_REDUCTION_COMP_TYPE,
-                    MIOPEN_TYPE_DATA_TYPE,
-                    (*comp).into(),
-                );
-                recs.push(d);
-                r = Rec::new(MIOPEN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR);
-                r.desc(MIOPEN_ATTR_OPERATION_REDUCTION_DESC, recs.len() - 1)
-                    .desc(MIOPEN_ATTR_OPERATION_REDUCTION_XDESC, t(x))
-                    .desc(MIOPEN_ATTR_OPERATION_REDUCTION_YDESC, t(y));
-            }
-            Op::Rng { rng, y, seed, offset } => {
-                let mut d = Rec::new(MIOPEN_BACKEND_RNG_DESCRIPTOR);
-                d.int(MIOPEN_ATTR_RNG_DISTRIBUTION, MIOPEN_TYPE_RNG_DISTRIBUTION, rng.dist.into())
-                    .fp(MIOPEN_ATTR_RNG_NORMAL_DIST_MEAN, Fp::F64(rng.mean))
-                    .fp(MIOPEN_ATTR_RNG_UNIFORM_DIST_MINIMUM, Fp::F64(rng.min))
-                    .fp(MIOPEN_ATTR_RNG_UNIFORM_DIST_MAXIMUM, Fp::F64(rng.max));
-                // Those two are refused out of range, as their defaults are: given only when set.
-                if rng.stdev > 0.0 {
-                    d.fp(MIOPEN_ATTR_RNG_NORMAL_DIST_STANDARD_DEVIATION, Fp::F64(rng.stdev));
-                }
-                if (0.0..=1.0).contains(&rng.prob) {
-                    d.fp(MIOPEN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY, Fp::F64(rng.prob));
-                }
-                recs.push(d);
-                r = Rec::new(MIOPEN_BACKEND_OPERATION_RNG_DESCRIPTOR);
-                r.desc(MIOPEN_ATTR_OPERATION_RNG_DESC, recs.len() - 1)
-                    .desc(MIOPEN_ATTR_OPERATION_RNG_YDESC, t(y))
-                    .desc(MIOPEN_ATTR_OPERATION_RNG_OFFSET_DESC, t(offset));
-                match seed {
-                    Seed::Value(v) => r.int(MIOPEN_ATTR_OPERATION_RNG_SEED, MIOPEN_TYPE_INT64, *v),
-                    Seed::Tensor(s) => r.desc(MIOPEN_ATTR_OPERATION_RNG_SEED, t(s)),
-                };
-            }
-            Op::Reshape { x, y, transpose: _ } => {
-                r = Rec::new(MIOPEN_BACKEND_OPERATION_RESHAPE_DESCRIPTOR);
-                r.desc(MIOPEN_ATTR_OPERATION_RESHAPE_XDESC, t(x)).desc(MIOPEN_ATTR_OPERATION_RESHAPE_YDESC, t(y));
+/// `base64Encode` (`projects/miopen/src/base64.cpp`): the standard alphabet, padded with `=`.
+pub fn base64_encode(b: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let v =
+            (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(CHARS[(v >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
             }
         }
-        ops.push(recs.len());
-        recs.push(r);
     }
-    (recs, ops)
+    s
 }
 
-/// A convolution operation's descriptor type and attributes: convolution, x, w, y, alpha, beta (`x`, `w`, `y` in
-/// cuDNN's roles, as `Op::Conv`).
-fn conv_names(dir: Dir) -> (u32, [u32; 6]) {
-    match dir {
-        Dir::Fwd => (
-            MIOPEN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR,
-            [
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_FORWARD_X,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_FORWARD_W,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA,
-            ],
-        ),
-        Dir::BwdData => (
-            MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR,
-            [
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA,
-            ],
-        ),
-        Dir::BwdFilter => (
-            MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR,
-            [
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA,
-                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA,
-            ],
-        ),
-    }
+/// `GraphExecutorFind20::getJson`: the solution and each graph tensor id's argument; a solution that does not save
+/// (one MIOpen loaded with kernels) is `miopenStatusUnknownError`, its "Solution failed to be serialized".
+pub fn find20_json(s: &Solution, args: &BTreeMap<i64, u32>) -> R<Value> {
+    let pairs = args.iter().map(|(&id, &a)| Value::Array(vec![Value::Int(id.into()), Value::Int(a.into())])).collect();
+    let bytes = find::save(s).map_err(|_| miopenStatusUnknownError)?;
+    Ok(Value::map(vec![
+        ("name", Value::str("GraphExecutorFind20")),
+        ("solution", Value::Str(base64_encode(&bytes))),
+        ("id_to_argument_map", Value::Array(pairs)),
+    ]))
 }
 
-/// The bytes of `plan` with the intermediate ids `intermediates`.
-pub fn encode(plan: &Plan, intermediates: &[i64]) -> Vec<u8> {
-    let (recs, ops) = records(&plan.graph);
-    let engine = match plan.engine {
-        Engine::Cudnn(i) => Value::map(vec![("kind", Value::str("cudnn")), ("global_index", Value::Int(i.into()))]),
-        Engine::Zlocm => Value::map(vec![("kind", Value::str("zlocm")), ("global_index", Value::Int(0))]),
-    };
-    let cfg = Value::map(vec![
-        ("engine", engine),
-        ("knobs", Value::Array(Vec::new())),
-        ("descriptors", Value::Array(recs.iter().map(Rec::value).collect())),
-        ("ops", Value::Array(ops.into_iter().map(|i| Value::Int(i as i128)).collect())),
+/// The operands of `ConvBiasResAddActivForwardExecutor`.
+pub struct ConvExecutor {
+    pub x: Rc<Tensor>,
+    pub w: Rc<Tensor>,
+    pub conv: Rc<Conv>,
+    pub groups: i32,
+    pub z: Rc<Tensor>,
+    pub bias: Rc<Tensor>,
+    pub y: Rc<Tensor>,
+    pub alpha1: f32,
+    pub alpha2: f32,
+    pub activation_alpha: f32,
+}
+
+fn ints<T: Copy + Into<i128>>(v: &[T]) -> Value {
+    Value::Array(v.iter().map(|&x| Value::Int(x.into())).collect())
+}
+
+/// A graph tensor's JSON (`graphapi::Tensor`'s `to_json`, `graphapi/tensor.cpp:307-312`, over
+/// `TensorDescriptor`'s, `tensor.cpp:946-954`): packed when its elements fill its span.
+fn tensor_json(t: &Tensor) -> Value {
+    let packed = t.elements() == t.space();
+    Value::map(vec![
+        ("lengths", ints(&t.dims)),
+        ("strides", ints(&t.strides)),
+        ("packed", Value::Bool(packed)),
+        ("type", Value::Int(t.dtype.into())),
+        ("id", Value::Int(t.id.into())),
+        ("is_virtual", Value::Bool(t.virt)),
+    ])
+}
+
+/// `Convolution`'s computation type names (`graphapi/convolution.cpp:1029-1039`).
+const COMP_TYPES: [(u32, &str); 9] = [
+    (miopenHalf, "miopenHalf"),
+    (miopenFloat, "miopenFloat"),
+    (miopenInt32, "miopenInt32"),
+    (miopenInt8, "miopenInt8"),
+    (miopenBFloat16, "miopenBFloat16"),
+    (miopenDouble, "miopenDouble"),
+    (miopenFloat8_fnuz, "miopenFloat8"),
+    (miopenBFloat8_fnuz, "miopenBFloat8"),
+    (miopenInt64, "miopenInt64"),
+];
+
+/// `Convolution`'s mode names (`graphapi/convolution.cpp:1041-1046`).
+const MODES: [(u32, &str); 4] = [
+    (miopenConvolution, "miopenConvolution"),
+    (miopenTranspose, "miopenTranspose"),
+    (miopenGroupConv, "miopenGroupConv"),
+    (miopenDepthwise, "miopenDepthwise"),
+];
+
+/// A graph convolution's JSON (`graphapi/convolution.cpp:1027-1060`); a computation type or mode without a name is
+/// MIOpen's map `at` failing.
+fn conv_json(c: &Conv) -> R<Value> {
+    let name = |table: &[(u32, &'static str)], v: u32| table.iter().find(|e| e.0 == v).map(|e| e.1).ok_or(MALFORMED);
+    Ok(Value::map(vec![
+        ("spatial_dims", Value::Int(c.spatial.into())),
+        ("dilations", ints(&c.dilations)),
+        ("filter_dtrides", ints(&c.strides)),
+        ("pre_paddings", ints(&c.pre)),
+        ("post_paddings", ints(&c.post)),
+        ("comp_type", Value::str(name(&COMP_TYPES, c.comp)?)),
+        ("mode", Value::str(name(&MODES, c.mode)?)),
+    ]))
+}
+
+/// `ConvBiasResAddActivForwardExecutor::getJson`.
+pub fn conv_executor_json(e: &ConvExecutor) -> R<Value> {
+    Ok(Value::map(vec![
+        ("name", Value::str("ConvBiasResAddActivForwardExecutor")),
+        ("x_tensor", tensor_json(&e.x)),
+        ("w_tensor", tensor_json(&e.w)),
+        ("convolution", conv_json(&e.conv)?),
+        ("group_count", Value::Int(e.groups.into())),
+        ("z_tensor", tensor_json(&e.z)),
+        ("bias_tensor", tensor_json(&e.bias)),
+        ("y_tensor", tensor_json(&e.y)),
+        ("alpha1", Value::Float(e.alpha1.into())),
+        ("alpha2", Value::Float(e.alpha2.into())),
+        ("activation_alpha", Value::Float(e.activation_alpha.into())),
+    ]))
+}
+
+/// The bytes of a plan whose engine has the executor JSON `executor`, the global index `index` and the SM count
+/// `sm`, with the intermediate ids `intermediates`.
+pub fn encode(executor: &Value, index: i64, sm: i32, intermediates: &[i64]) -> Vec<u8> {
+    let engine = Value::map(vec![
+        ("executor", executor.clone()),
+        ("global_index", Value::Int(index.into())),
+        ("sm_count", Value::Int(sm.into())),
     ]);
-    let header = Value::map(vec![("magic_number", Value::Int(MAGIC.into())), ("version", Value::Int(VERSION.into()))]);
-    let plan = Value::map(vec![
-        ("header", header),
-        ("engine_cfg", cfg),
-        ("intermediate_ids", Value::Array(intermediates.iter().map(|&i| Value::Int(i.into())).collect())),
-    ]);
+    let header =
+        Value::map(vec![("magic_number", Value::Int(PLAN_MAGIC.into())), ("version", Value::Int(PLAN_VERSION.into()))]);
+    let plan = Value::map(vec![("header", header), ("engine_cfg", engine), ("intermediate_ids", ints(intermediates))]);
     let mut out = Vec::new();
-    plan.write(&mut out);
+    plan.write_json(&mut out);
     out
 }
 
-/// A plan read from bytes: zlocm's, its graph's operations and engine, or MIOpen's, its executor and the bytes.
-pub enum Restored {
-    Graph { ops: Vec<Rc<Op>>, engine: Engine },
-    Miopen(Rc<Executor>, Vec<u8>),
+/// A plan read from bytes: its engine's executor JSON as read, the JSON MIOpen would write for it again (an error for
+/// a find 2.0 solution that does not save again), global index and SM count, and the intermediate ids.
+pub struct Read {
+    pub executor: Value,
+    pub repr: R<Value>,
+    pub index: i64,
+    pub sm: i32,
+    pub intermediates: Vec<i64>,
 }
 
-/// The plan of the bytes `b` (one MessagePack value, then nothing or the terminating zero `Get` writes) and its
-/// intermediate ids: zlocm's, or MIOpen 7.2.4's own (`crate::miopen_ser`). Statuses as MIOpen's:
-/// `miopenStatusUnknownError` for what is not MessagePack or lacks a member, `miopenStatusInvalidValue` without a
-/// header or with another magic number, `miopenStatusVersionMismatch` for another version, and the statuses of
-/// setting and finalizing descriptors for a graph that is not valid.
-pub fn decode(b: &[u8]) -> R<(Restored, Vec<i64>)> {
+/// The plan of the bytes `b` (one MessagePack value, then nothing or the terminating zero `Get` writes). Statuses as
+/// MIOpen's: `miopenStatusUnknownError` for what is not MessagePack or lacks a member or has one of another type
+/// (nlohmann's exceptions), `miopenStatusInvalidValue` without a header or with another magic number,
+/// `miopenStatusVersionMismatch` for another version, `miopenStatusInternalError` for a find 2.0 solution that does
+/// not load.
+pub fn decode(b: &[u8]) -> R<Read> {
     let mut r = Reader { b, at: 0 };
     let v = r.value(0)?;
-    let rest = &b[r.at..];
-    if !matches!(rest, [] | [0]) {
+    if !matches!(&b[r.at..], [] | [0]) {
         return Err(MALFORMED);
     }
     let header = v.member("header").ok_or(miopenStatusInvalidValue)?;
-    let (magic, version) = (header.at("magic_number")?.int()?, header.at("version")?.int()?);
-    let miopen = magic == miopen_ser::PLAN_MAGIC.into();
-    if !miopen && magic != MAGIC.into() {
+    let (magic, version) = (header.at("magic_number")?.as_::<u64>()?, header.at("version")?.as_::<u64>()?);
+    if magic != PLAN_MAGIC {
         return Err(miopenStatusInvalidValue);
     }
-    if version != if miopen { miopen_ser::PLAN_VERSION } else { VERSION }.into() {
+    if version != PLAN_VERSION {
         return Err(miopenStatusVersionMismatch);
     }
     let cfg = v.at("engine_cfg")?;
+    let executor = cfg.at("executor")?.clone();
+    let repr = canonical(&executor)?;
+    let index = cfg.at("global_index")?.as_()?;
+    let sm = cfg.at("sm_count")?.as_()?;
     let intermediates = v.at("intermediate_ids")?.array()?.iter().map(Value::as_::<i64>).collect::<R<_>>()?;
-    if miopen {
-        let exec = miopen_ser::engine(cfg)?;
-        return Ok((Restored::Miopen(Rc::new(exec), b[..r.at].to_vec()), intermediates));
-    }
-    let e = cfg.at("engine")?;
-    let engine = match e.at("kind")? {
-        Value::Str(k) if k == "cudnn" => Engine::Cudnn(e.at("global_index")?.as_()?),
-        Value::Str(k) if k == "zlocm" => Engine::Zlocm,
-        _ => return Err(MALFORMED),
-    };
-    cfg.at("knobs")?.array()?;
-    let made = Made(RefCell::new(Vec::new()));
-    for rec in cfg.at("descriptors")?.array()? {
-        made.make(rec)?;
-    }
-    let ops = cfg
-        .at("ops")?
-        .array()?
-        .iter()
-        .map(|i| {
-            let d = *made.0.borrow().get(i.as_::<usize>()?).ok_or(MALFORMED)?;
-            desc::op_of(&desc::state(d)?.body).ok_or(miopenStatusBadParm)
-        })
-        .collect::<R<_>>()?;
-    Ok((Restored::Graph { ops, engine }, intermediates))
+    Ok(Read { executor, repr, index, sm, intermediates })
 }
 
-/// The descriptor types a plan's graph is made of.
-const GRAPH_TYPES: [u32; 14] = [
-    MIOPEN_BACKEND_TENSOR_DESCRIPTOR,
-    MIOPEN_BACKEND_CONVOLUTION_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR,
-    MIOPEN_BACKEND_POINTWISE_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR,
-    MIOPEN_BACKEND_MATMUL_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_MATMUL_DESCRIPTOR,
-    MIOPEN_BACKEND_REDUCTION_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR,
-    MIOPEN_BACKEND_RNG_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_RNG_DESCRIPTOR,
-    MIOPEN_BACKEND_OPERATION_RESHAPE_DESCRIPTOR,
-];
-
-/// The descriptors made while reading a plan, destroyed with it (the operations keep what they need).
-struct Made(RefCell<Vec<desc::D>>);
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        for &d in self.0.get_mut().iter() {
-            let _ = object::destroy::<Desc, _>(d);
-        }
-    }
-}
-
-impl Made {
-    /// Makes the descriptor `rec` describes, sets its attributes and finalizes it.
-    fn make(&self, rec: &Value) -> R {
-        let [ty, attrs] = rec.array()? else { return Err(MALFORMED) };
-        let ty: u32 = ty.as_()?;
-        if !GRAPH_TYPES.contains(&ty) {
-            return Err(MALFORMED);
-        }
-        let mut d = std::ptr::null_mut();
-        object::create(Some(&mut d), Desc::new(ty, false)?)?;
-        self.0.borrow_mut().push(d);
-        let desc = object::get::<Desc, _>(d)?;
-        for a in attrs.array()? {
-            let [name, aty, vals] = a.array()? else { return Err(MALFORMED) };
-            let (name, aty): (u32, u32) = (name.as_()?, aty.as_()?);
-            let vals = vals.array()?;
-            let mut bytes = Vec::new();
-            for v in vals {
-                self.element(aty, v, &mut bytes)?;
+/// The executor JSON MIOpen writes for the one it reads from `e` (`Engine`'s `from_json`, `engine.cpp:165-185`, then
+/// `getJson`); the inner result is what writing gives, the outer what reading does.
+fn canonical(e: &Value) -> R<R<Value>> {
+    match e.at("name")?.string()? {
+        "GraphExecutorFind20" => {
+            let solution = crate::miopen_ser::base64(e.at("solution")?.string()?)
+                .and_then(|b| find::load(&b).ok())
+                .ok_or(miopenStatusInternalError)?;
+            let mut args = BTreeMap::new();
+            for pair in e.at("id_to_argument_map")?.array()? {
+                let [id, arg] = pair.array()? else { return Err(MALFORMED) };
+                args.insert(id.as_()?, arg.as_()?);
             }
-            // Room for one element of any type, so that the pointer is valid when there are none.
-            bytes.resize(bytes.len().max(8), 0);
-            let mut words = vec![0u64; bytes.len().div_ceil(8)];
-            // SAFETY: `words` holds at least `bytes.len()` bytes; u64 has no invalid bit patterns.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len()) };
-            let set = Set { ty: aty, n: vals.len() as i64, p: words.as_mut_ptr().cast::<c_void>() };
-            desc.state.borrow_mut().set(name, &set)?;
+            Ok(find20_json(&solution, &args))
         }
-        desc.state.borrow_mut().finalize()
-    }
-
-    /// Appends the element `v` of the attribute type `ty` as the API takes it.
-    fn element(&self, ty: u32, v: &Value, out: &mut Vec<u8>) -> R {
-        match ty {
-            MIOPEN_TYPE_INT64 => out.extend(v.as_::<i64>()?.to_ne_bytes()),
-            MIOPEN_TYPE_INT32 => out.extend(v.as_::<i32>()?.to_ne_bytes()),
-            MIOPEN_TYPE_DATA_TYPE
-            | MIOPEN_TYPE_CONVOLUTION_MODE
-            | MIOPEN_TYPE_POINTWISE_MODE
-            | MIOPEN_TYPE_NAN_PROPOGATION
-            | MIOPEN_TYPE_REDUCTION_OPERATOR_TYPE
-            | MIOPEN_TYPE_RNG_DISTRIBUTION => out.extend(v.as_::<u32>()?.to_ne_bytes()),
-            MIOPEN_TYPE_BOOLEAN => match v {
-                Value::Bool(b) => out.push(u8::from(*b)),
-                _ => return Err(MALFORMED),
-            },
-            MIOPEN_TYPE_FLOAT | MIOPEN_TYPE_DOUBLE => {
-                let Value::Float(f) = v else { return Err(MALFORMED) };
-                if ty == MIOPEN_TYPE_FLOAT {
-                    out.extend((*f as f32).to_ne_bytes());
-                } else {
-                    out.extend(f.to_ne_bytes());
-                }
-            }
-            MIOPEN_TYPE_BACKEND_DESCRIPTOR => {
-                // An earlier descriptor: the one being made is the last.
-                let made = self.0.borrow();
-                let d = *made[..made.len() - 1].get(v.as_::<usize>()?).ok_or(MALFORMED)?;
-                out.extend((d as usize).to_ne_bytes());
-            }
-            _ => return Err(MALFORMED),
+        "ConvBiasResAddActivForwardExecutor" => {
+            let tensor = |name: &str| -> R<Value> {
+                let t = e.at(name)?;
+                let f = |k: &str| -> R<Value> {
+                    let v: Vec<u64> = t.at(k)?.array()?.iter().map(Value::as_).collect::<R<_>>()?;
+                    Ok(Value::Array(v.into_iter().map(|x| Value::Int(x.into())).collect()))
+                };
+                Ok(Value::map(vec![
+                    ("lengths", f("lengths")?),
+                    ("strides", f("strides")?),
+                    ("packed", Value::Bool(t.at("packed")?.boolean()?)),
+                    ("type", Value::Int(t.at("type")?.as_::<i32>()?.into())),
+                    ("id", Value::Int(t.at("id")?.as_::<i64>()?.into())),
+                    ("is_virtual", Value::Bool(t.at("is_virtual")?.boolean()?)),
+                ]))
+            };
+            let c = e.at("convolution")?;
+            let i64s = |k: &str| -> R<Value> {
+                let v: Vec<i64> = c.at(k)?.array()?.iter().map(Value::as_).collect::<R<_>>()?;
+                Ok(ints(&v))
+            };
+            let named = |k: &str, table: &[(u32, &str)]| -> R<Value> {
+                let s = c.at(k)?.string()?;
+                table.iter().find(|e| e.1 == s).map(|_| Value::str(s)).ok_or(MALFORMED)
+            };
+            let conv = Value::map(vec![
+                ("spatial_dims", Value::Int(c.at("spatial_dims")?.as_::<i64>()?.into())),
+                ("dilations", i64s("dilations")?),
+                ("filter_dtrides", i64s("filter_dtrides")?),
+                ("pre_paddings", i64s("pre_paddings")?),
+                ("post_paddings", i64s("post_paddings")?),
+                ("comp_type", named("comp_type", &COMP_TYPES)?),
+                ("mode", named("mode", &MODES)?),
+            ]);
+            let f32_of = |k: &str| -> R<Value> { Ok(Value::Float(f64::from(e.at(k)?.float()? as f32))) };
+            Ok(Ok(Value::map(vec![
+                ("name", Value::str("ConvBiasResAddActivForwardExecutor")),
+                ("x_tensor", tensor("x_tensor")?),
+                ("w_tensor", tensor("w_tensor")?),
+                ("convolution", conv),
+                ("group_count", Value::Int(e.at("group_count")?.as_::<i32>()?.into())),
+                ("z_tensor", tensor("z_tensor")?),
+                ("bias_tensor", tensor("bias_tensor")?),
+                ("y_tensor", tensor("y_tensor")?),
+                ("alpha1", f32_of("alpha1")?),
+                ("alpha2", f32_of("alpha2")?),
+                ("activation_alpha", f32_of("activation_alpha")?),
+            ])))
         }
-        Ok(())
+        // `name2Maker.at`: std::out_of_range.
+        _ => Err(MALFORMED),
     }
 }

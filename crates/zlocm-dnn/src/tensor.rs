@@ -2,6 +2,7 @@
 //! cast type, as MIOpen's `TensorDescriptor` holds them (strides computed from the layout when not given; a
 //! vectorized layout such as `NCHWc4` divides C by its vector length).
 
+use crate::cxx::CxxTensor;
 use crate::entry::{BAD_PARM, R, Status, check, deref, status};
 use crate::object::{self, Kind};
 use std::ffi::c_int;
@@ -23,6 +24,26 @@ pub struct TensorDesc {
 
 impl Kind for TensorDesc {
     const TAG: u64 = 0x7a6c_6f63_6d74_656e;
+    const HEAD: usize = size_of::<CxxTensor>();
+    fn head_init(head: *mut u8) {
+        // SAFETY: `object` gives the head's memory, which stays where it is.
+        unsafe { CxxTensor::init(head.cast()) }
+    }
+    fn head_push(&self, head: *mut u8) {
+        // SAFETY: a head `head_init` made.
+        unsafe { (*head.cast::<CxxTensor>()).set(self) }
+    }
+    fn head_drop(head: *mut u8) {
+        // SAFETY: a head `head_init` made.
+        unsafe { CxxTensor::drop_at(head.cast()) }
+    }
+    fn from_head(head: *const u8) -> Option<Self> {
+        // SAFETY: a program's `TensorDescriptor` (the C API's contract: the handle is MIOpen's object).
+        Some(unsafe { (*head.cast::<CxxTensor>()).desc() })
+    }
+    fn same(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 /// The bytes of one element of the MIOpen data type `t`.
@@ -118,6 +139,135 @@ impl TensorDesc {
         type_size(self.dtype) * self.space()
     }
 
+    /// Whether the elements fill the space they span, in any order (MIOpen's `IsPacked`,
+    /// `projects/miopen/src/tensor.cpp:422`).
+    pub fn is_packed(&self) -> bool {
+        self.elements() == self.space()
+    }
+
+    /// MIOpen's `GetLayout` of 4 and 5 dimensions (`projects/miopen/src/tensor.cpp:615`): the dimension letters of
+    /// NCHW or NCDHW ordered by stride, then length, descending, ties in their order; none for other ranks.
+    fn stride_order(&self) -> Option<String> {
+        let storage = match self.lens.len() {
+            4 => "NCHW",
+            5 => "NCDHW",
+            _ => return None,
+        };
+        let mut order: Vec<usize> = (0..self.lens.len()).collect();
+        order.sort_by(|&a, &b| (self.strides[b], self.lens[b]).cmp(&(self.strides[a], self.lens[a])));
+        Some(order.iter().map(|&i| &storage[i..=i]).collect())
+    }
+
+    /// Whether MIOpen's `GetLayout_str` (`projects/miopen/src/tensor.cpp:604-620`) names NHWC or NDHWC: the layout
+    /// the descriptor was made with, else the strides' order (`stride_order`).
+    pub fn layout_is_nhwc(&self) -> bool {
+        match self.layout {
+            Some(l) => l == miopenTensorNHWC || l == miopenTensorNDHWC,
+            None => matches!(self.stride_order().as_deref(), Some("NHWC" | "NDHWC")),
+        }
+    }
+
+    /// MIOpen's `GetLayoutEnum` (`projects/miopen/src/tensor.cpp:543-584`): the layout the descriptor was made with,
+    /// else, for 4 and 5 dimensions, the layout its strides order the dimensions in (`GetLayout`: by stride, then
+    /// length, descending; ties keep their order), else the first of NCHW, NHWC, NCDHW, NDHWC and CHWN whose
+    /// dimensions of length other than 1 have non-increasing strides (`IsPossibleLayout`); none for other ranks.
+    pub fn layout_enum(&self) -> Option<u32> {
+        if self.layout.is_some() {
+            return self.layout;
+        }
+        let storage = match self.lens.len() {
+            4 => "NCHW",
+            5 => "NCDHW",
+            _ => return None,
+        };
+        let name = self.stride_order()?;
+        let known = [
+            ("NCHW", miopenTensorNCHW),
+            ("NHWC", miopenTensorNHWC),
+            ("NCDHW", miopenTensorNCDHW),
+            ("NDHWC", miopenTensorNDHWC),
+            ("CHWN", miopenTensorCHWN),
+        ];
+        if let Some(&(_, l)) = known.iter().find(|(s, _)| *s == name) {
+            return Some(l);
+        }
+        let possible = |layout: &str| {
+            layout.len() == storage.len() && {
+                let strides: Vec<usize> = layout
+                    .chars()
+                    .map(|c| storage.find(c).unwrap_or(0))
+                    .filter(|&p| self.lens[p] != 1)
+                    .map(|p| self.strides[p])
+                    .collect();
+                strides.windows(2).all(|w| w[0] >= w[1])
+            }
+        };
+        known.iter().find(|(s, _)| possible(s)).map(|&(_, l)| l)
+    }
+
+    /// MIOpen's `GetFlattenedTensorDescriptor` (`projects/miopen/src/tensor.cpp:964-1005`): a packed tensor as one
+    /// dimension, else its dimensions of length 1 dropped and each next one merged into the one before when that one
+    /// spans it. A vectorized tensor stays as it is.
+    pub fn flattened(&self) -> R<Self> {
+        if self.vector != 1 {
+            return Ok(self.clone());
+        }
+        if self.is_packed() {
+            return Self::make(self.dtype, None, vec![self.elements()], Some(vec![1]));
+        }
+        let mut dims = self.lens.iter().zip(&self.strides).filter(|(l, _)| **l != 1).map(|(&l, &s)| (l, s));
+        let Some((mut flat_len, mut prev_stride)) = dims.next() else { return Ok(self.clone()) };
+        let (mut lens, mut strides) = (vec![], vec![]);
+        for (len, stride) in dims {
+            if stride != 0 && len == prev_stride / stride {
+                flat_len *= len;
+            } else {
+                lens.push(flat_len);
+                strides.push(prev_stride);
+                flat_len = len;
+            }
+            prev_stride = stride;
+        }
+        lens.push(flat_len);
+        strides.push(prev_stride);
+        Self::make(self.dtype, None, lens, Some(strides))
+    }
+
+    /// MIOpen's `GetConsistentFlattenedTensorDescriptors` (`projects/miopen/src/include/miopen/tensor_ops.hpp`):
+    /// tensors of the lengths of `ts[0]`, all packed with the same strides (or of no length other than 1), as one
+    /// dimension each; otherwise with the dimensions of length 1 dropped and each next dimension merged into the
+    /// one before when it spans it in every tensor. The lengths stay alike; each tensor keeps its own strides.
+    pub fn consistent_flattened(ts: &[&Self]) -> R<Vec<Self>> {
+        let lens = &ts[0].lens;
+        let dims: Vec<usize> = (0..lens.len()).filter(|&d| lens[d] != 1).collect();
+        let packed = ts.iter().all(|t| t.is_packed()) && ts.iter().all(|t| t.strides == ts[0].strides);
+        if packed || dims.is_empty() {
+            let n = ts[0].elements();
+            return ts.iter().map(|t| Self::make(t.dtype, None, vec![n], Some(vec![1]))).collect();
+        }
+        let (mut flat_lens, mut flat_strides) = (vec![], vec![vec![]; ts.len()]);
+        let mut flat_len = lens[dims[0]];
+        for w in dims.windows(2) {
+            let (prev, d) = (w[0], w[1]);
+            let full = ts.iter().all(|t| t.strides[d] != 0 && lens[d] == t.strides[prev] / t.strides[d]);
+            if full {
+                flat_len *= lens[d];
+            } else {
+                flat_lens.push(flat_len);
+                for (s, t) in flat_strides.iter_mut().zip(ts) {
+                    s.push(t.strides[prev]);
+                }
+                flat_len = lens[d];
+            }
+        }
+        let last = dims[dims.len() - 1];
+        flat_lens.push(flat_len);
+        for (s, t) in flat_strides.iter_mut().zip(ts) {
+            s.push(t.strides[last]);
+        }
+        ts.iter().zip(flat_strides).map(|(t, s)| Self::make(t.dtype, None, flat_lens.clone(), Some(s))).collect()
+    }
+
     /// Whether the strides are the packed ones of the lengths, innermost last.
     pub fn is_contiguous(&self) -> bool {
         self.vector == 1
@@ -190,8 +340,8 @@ pub fn tensor<'a>(d: miopenTensorDescriptor_t) -> R<&'a TensorDesc> {
 }
 
 /// The tensor descriptor `d`, to change.
-pub fn tensor_mut<'a>(d: miopenTensorDescriptor_t) -> R<&'a mut TensorDesc> {
-    object::get_mut::<TensorDesc, _>(d)
+pub fn tensor_mut<'a>(d: miopenTensorDescriptor_t) -> R<object::Mut<'a, TensorDesc>> {
+    object::update::<TensorDesc, _>(d)
 }
 
 /// `n` values from the C array `p`; `miopenStatusBadParm` for a null array or a negative count.
@@ -330,7 +480,7 @@ pub unsafe fn miopenSetTensorDescriptorV2(
 }
 
 pub unsafe fn miopenSetTensorCastType(d: miopenTensorDescriptor_t, cast: miopenDataType_t::Type) -> Status {
-    status(tensor_mut(d).map(|t| t.cast = Some(cast)))
+    status(tensor_mut(d).map(|mut t| t.cast = Some(cast)))
 }
 
 /// Not declared by MIOpen 3.5's header; its C++ signature takes the output by reference: the cast type, or the data
@@ -344,6 +494,10 @@ pub unsafe extern "C" fn miopenGetTensorCastType(
     cast: *mut miopenDataType_t::Type,
 ) -> Status {
     crate::entry::call("miopenGetTensorCastType", || {
+        if crate::log::calls() {
+            let pretty = "miopenStatus_t miopenGetTensorCastType(miopenTensorDescriptor_t, miopenDataType_t &)";
+            crate::log::call(pretty, &[("tensorDesc", &d)]);
+        }
         status((|| {
             let t = tensor(d)?;
             // SAFETY: a reference to the output, as a pointer.

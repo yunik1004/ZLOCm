@@ -68,10 +68,12 @@ pub unsafe fn hipArrayCreate(
     pHandle: Option<&mut hipArray_t>,
     pAllocateArray: *const HIP_ARRAY_DESCRIPTOR,
 ) -> hipError_t {
-    let Some(pHandle) = pHandle else { return hipErrorInvalidValue };
+    // As CLR's: a null descriptor first, then the capture check.
     if pAllocateArray.is_null() {
         return hipErrorInvalidValue;
     }
+    let _capture = tri!(super::capture::supported());
+    let Some(pHandle) = pHandle else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuArrayCreate_v2)(std::ptr::from_mut(pHandle).cast(), pAllocateArray.cast()));
     hipSuccess
@@ -81,6 +83,7 @@ pub unsafe fn hipArray3DCreate(
     array: Option<&mut hipArray_t>,
     pAllocateArray: *const HIP_ARRAY3D_DESCRIPTOR,
 ) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let Some(array) = array else { return hipErrorInvalidValue };
     if pAllocateArray.is_null() {
         return hipErrorInvalidValue;
@@ -91,12 +94,14 @@ pub unsafe fn hipArray3DCreate(
 }
 
 pub unsafe fn hipArrayDestroy(array: hipArray_t) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let d = tri!(ctx::bind());
     cu!((d.cuArrayDestroy)(array.cast()));
     hipSuccess
 }
 
 pub unsafe fn hipFreeArray(array: hipArray_t) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     unsafe { hipArrayDestroy(array) }
 }
 
@@ -104,6 +109,7 @@ pub unsafe fn hipArrayGetDescriptor(
     pArrayDescriptor: Option<&mut HIP_ARRAY_DESCRIPTOR>,
     array: hipArray_t,
 ) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let Some(pArrayDescriptor) = pArrayDescriptor else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
     cu!((d.cuArrayGetDescriptor_v2)(std::ptr::from_mut(pArrayDescriptor).cast(), array.cast()));
@@ -114,6 +120,7 @@ pub unsafe fn hipArray3DGetDescriptor(
     pArrayDescriptor: Option<&mut HIP_ARRAY3D_DESCRIPTOR>,
     array: hipArray_t,
 ) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let Some(pArrayDescriptor) = pArrayDescriptor else { return hipErrorInvalidValue };
     *pArrayDescriptor = tri!(descriptor(array));
     hipSuccess
@@ -125,6 +132,7 @@ pub unsafe fn hipArrayGetInfo(
     flags: *mut c_uint,
     array: hipArray_t,
 ) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let a = tri!(descriptor(array));
     unsafe {
         if !desc.is_null() {
@@ -175,9 +183,11 @@ pub unsafe fn hipMallocArray(
     height: usize,
     flags: c_uint,
 ) -> hipError_t {
-    let Some(desc) = desc else { return hipErrorInvalidValue };
+    // As CLR's: null arguments first, then the capture check.
+    let (Some(array), Some(desc)) = (array, desc) else { return hipErrorInvalidValue };
+    let _capture = tri!(super::capture::supported());
     let a = tri!(array_3d(desc, hipExtent { width, height, depth: 0 }, flags));
-    unsafe { hipArray3DCreate(array, &a) }
+    unsafe { hipArray3DCreate(Some(array), &a) }
 }
 
 pub unsafe fn hipMalloc3DArray(
@@ -186,9 +196,11 @@ pub unsafe fn hipMalloc3DArray(
     extent: hipExtent,
     flags: c_uint,
 ) -> hipError_t {
-    let Some(desc) = desc else { return hipErrorInvalidValue };
+    // As CLR's: null arguments first, then the capture check.
+    let (Some(array), Some(desc)) = (array, desc) else { return hipErrorInvalidValue };
+    let _capture = tri!(super::capture::supported());
     let a = tri!(array_3d(desc, extent, flags));
-    unsafe { hipArray3DCreate(array, &a) }
+    unsafe { hipArray3DCreate(Some(array), &a) }
 }
 
 pub unsafe fn hipMipmappedArrayCreate(
@@ -196,6 +208,7 @@ pub unsafe fn hipMipmappedArrayCreate(
     pMipmappedArrayDesc: Option<&mut HIP_ARRAY3D_DESCRIPTOR>,
     numMipmapLevels: c_uint,
 ) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let Some(pHandle) = pHandle else { return hipErrorInvalidValue };
     let Some(pMipmappedArrayDesc) = pMipmappedArrayDesc else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
@@ -214,18 +227,22 @@ pub unsafe fn hipMallocMipmappedArray(
     numLevels: c_uint,
     flags: c_uint,
 ) -> hipError_t {
-    let Some(desc) = desc else { return hipErrorInvalidValue };
+    // As CLR's: null arguments first, then the capture check.
+    let (Some(mipmappedArray), Some(desc)) = (mipmappedArray, desc) else { return hipErrorInvalidValue };
+    let _capture = tri!(super::capture::supported());
     let mut a = tri!(array_3d(desc, extent, flags));
-    unsafe { hipMipmappedArrayCreate(mipmappedArray, Some(&mut a), numLevels) }
+    unsafe { hipMipmappedArrayCreate(Some(mipmappedArray), Some(&mut a), numLevels) }
 }
 
 pub unsafe fn hipMipmappedArrayDestroy(hMipmappedArray: hipMipmappedArray_t) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     let d = tri!(ctx::bind());
     cu!((d.cuMipmappedArrayDestroy)(hMipmappedArray.cast()));
     hipSuccess
 }
 
 pub unsafe fn hipFreeMipmappedArray(mipmappedArray: hipMipmappedArray_t) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     unsafe { hipMipmappedArrayDestroy(mipmappedArray) }
 }
 
@@ -245,6 +262,7 @@ pub unsafe fn hipGetMipmappedArrayLevel(
     mipmappedArray: hipMipmappedArray_const_t,
     level: c_uint,
 ) -> hipError_t {
+    let _capture = tri!(super::capture::supported());
     unsafe { hipMipmappedArrayGetLevel(levelArray, mipmappedArray.cast_mut(), level) }
 }
 
@@ -261,8 +279,18 @@ fn array_end(a: hipArray_const_t, x: usize, y: usize) -> End {
 fn run(c: &Memcpy2D, stream: Option<zlocm_cuda::CUstream>) -> hipError_t {
     let d = tri!(ctx::bind());
     match stream {
-        Some(s) => cu!((d.cuMemcpy2DAsync_v2)(c, s)),
-        None => cu!((d.cuMemcpy2D_v2)(c)),
+        Some(s) => {
+            let r = crate::tracer::copy_2d(s, c, || ctx::hip(unsafe { (d.cuMemcpy2DAsync_v2)(c, s) }));
+            if r != hipSuccess {
+                return r;
+            }
+        }
+        None => {
+            let r = crate::tracer::copy_2d(std::ptr::null_mut(), c, || ctx::hip(unsafe { (d.cuMemcpy2D_v2)(c) }));
+            if r != hipSuccess {
+                return r;
+            }
+        }
     }
     hipSuccess
 }
@@ -277,6 +305,7 @@ pub unsafe fn hipMemcpy2DToArray(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     run(&copy_2d(mem_end(src, spitch), array_end(dst, wOffset, hOffset), width, height), None)
 }
 
@@ -304,6 +333,7 @@ pub unsafe fn hipMemcpy2DFromArray(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     run(&copy_2d(array_end(src, wOffset, hOffset), mem_end(dst, dpitch), width, height), None)
 }
 
@@ -336,6 +366,7 @@ pub unsafe fn hipMemcpy2DToArray_spt(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     on_per_thread(&copy_2d(mem_end(src, spitch), array_end(dst, wOffset, hOffset), width, height))
 }
 
@@ -363,6 +394,7 @@ pub unsafe fn hipMemcpy2DFromArray_spt(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     on_per_thread(&copy_2d(array_end(src, wOffset, hOffset), mem_end(dst, dpitch), width, height))
 }
 
@@ -391,6 +423,7 @@ pub unsafe fn hipMemcpy2DArrayToArray(
     height: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     run(&copy_2d(array_end(src, wOffsetSrc, hOffsetSrc), array_end(dst, wOffsetDst, hOffsetDst), width, height), None)
 }
 
@@ -438,6 +471,7 @@ pub unsafe fn hipMemcpyToArray(
     count: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     copy_linear(dst, wOffset, hOffset, src, count, true, None)
 }
 
@@ -449,6 +483,7 @@ pub unsafe fn hipMemcpyFromArray(
     count: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     copy_linear(srcArray, wOffset, hOffset, dst, count, false, None)
 }
 
@@ -460,6 +495,7 @@ pub unsafe fn hipMemcpyFromArray_spt(
     count: usize,
     _kind: hipMemcpyKind,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     sync_per_thread(|s| copy_linear(src, wOffsetSrc, hOffset, dst, count, false, Some(s)))
 }
 
@@ -470,9 +506,15 @@ pub unsafe fn hipMemcpyAtoA(
     srcOffset: usize,
     ByteCount: usize,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyAtoA_v2)(dstArray.cast(), dstOffset, srcArray.cast(), srcOffset, ByteCount));
-    hipSuccess
+    crate::tracer::op(
+        std::ptr::null_mut(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::COPY_IMAGE,
+        crate::tracer::Detail::None,
+        || ctx::hip(unsafe { (d.cuMemcpyAtoA_v2)(dstArray.cast(), dstOffset, srcArray.cast(), srcOffset, ByteCount) }),
+    )
 }
 
 pub unsafe fn hipMemcpyAtoD(
@@ -482,8 +524,17 @@ pub unsafe fn hipMemcpyAtoD(
     ByteCount: usize,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyAtoD_v2)(super::conv::dptr(dstDevice), srcArray.cast(), srcOffset, ByteCount));
-    hipSuccess
+    crate::tracer::op(
+        std::ptr::null_mut(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::COPY_IMAGE_TO_BUFFER,
+        crate::tracer::Detail::None,
+        || {
+            ctx::hip(unsafe {
+                (d.cuMemcpyAtoD_v2)(super::conv::dptr(dstDevice), srcArray.cast(), srcOffset, ByteCount)
+            })
+        },
+    )
 }
 
 pub unsafe fn hipMemcpyDtoA(
@@ -492,15 +543,31 @@ pub unsafe fn hipMemcpyDtoA(
     srcDevice: hipDeviceptr_t,
     ByteCount: usize,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyDtoA_v2)(dstArray.cast(), dstOffset, super::conv::dptr(srcDevice), ByteCount));
-    hipSuccess
+    crate::tracer::op(
+        std::ptr::null_mut(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::COPY_BUFFER_TO_IMAGE,
+        crate::tracer::Detail::None,
+        || {
+            ctx::hip(unsafe {
+                (d.cuMemcpyDtoA_v2)(dstArray.cast(), dstOffset, super::conv::dptr(srcDevice), ByteCount)
+            })
+        },
+    )
 }
 
 pub unsafe fn hipMemcpyAtoH(dst: *mut c_void, srcArray: hipArray_t, srcOffset: usize, count: usize) -> hipError_t {
+    tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyAtoH_v2)(dst, srcArray.cast(), srcOffset, count));
-    hipSuccess
+    crate::tracer::op(
+        std::ptr::null_mut(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::READ_IMAGE,
+        crate::tracer::Detail::None,
+        || ctx::hip(unsafe { (d.cuMemcpyAtoH_v2)(dst, srcArray.cast(), srcOffset, count) }),
+    )
 }
 
 pub unsafe fn hipMemcpyAtoHAsync(
@@ -511,8 +578,13 @@ pub unsafe fn hipMemcpyAtoHAsync(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyAtoHAsync_v2)(dstHost, srcArray.cast(), srcOffset, ByteCount, stream.cast()));
-    hipSuccess
+    crate::tracer::op(
+        stream.cast(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::READ_IMAGE,
+        crate::tracer::Detail::None,
+        || ctx::hip(unsafe { (d.cuMemcpyAtoHAsync_v2)(dstHost, srcArray.cast(), srcOffset, ByteCount, stream.cast()) }),
+    )
 }
 
 pub unsafe fn hipMemcpyHtoA(
@@ -521,9 +593,15 @@ pub unsafe fn hipMemcpyHtoA(
     srcHost: *const c_void,
     count: usize,
 ) -> hipError_t {
+    tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyHtoA_v2)(dstArray.cast(), dstOffset, srcHost, count));
-    hipSuccess
+    crate::tracer::op(
+        std::ptr::null_mut(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::WRITE_IMAGE,
+        crate::tracer::Detail::None,
+        || ctx::hip(unsafe { (d.cuMemcpyHtoA_v2)(dstArray.cast(), dstOffset, srcHost, count) }),
+    )
 }
 
 pub unsafe fn hipMemcpyHtoAAsync(
@@ -534,8 +612,13 @@ pub unsafe fn hipMemcpyHtoAAsync(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuMemcpyHtoAAsync_v2)(dstArray.cast(), dstOffset, srcHost, ByteCount, stream.cast()));
-    hipSuccess
+    crate::tracer::op(
+        stream.cast(),
+        crate::tracer::OpId::Copy,
+        || crate::tracer::kind::WRITE_IMAGE,
+        crate::tracer::Detail::None,
+        || ctx::hip(unsafe { (d.cuMemcpyHtoAAsync_v2)(dstArray.cast(), dstOffset, srcHost, ByteCount, stream.cast()) }),
+    )
 }
 
 /// `hipArrayMapInfo` is `CUarrayMapInfo`: sparse array mappings pass through.
@@ -649,9 +732,11 @@ pub unsafe fn hipMemcpy3DBatchAsync(
         };
         let e = &op.extent;
         let c = copy_3d(s, t, e.width * element, e.height.max(1), e.depth.max(1));
-        let r = unsafe { (d.cuMemcpy3DAsync_v2)(&c, stream.cast()) };
-        if r != 0 {
-            return fail(ctx::hip(r));
+        let r = crate::tracer::copy_3d(stream.cast(), &c, || {
+            ctx::hip(unsafe { (d.cuMemcpy3DAsync_v2)(&c, stream.cast()) })
+        });
+        if r != hipSuccess {
+            return fail(r);
         }
     }
     hipSuccess
@@ -684,5 +769,10 @@ pub unsafe fn hipTexObjectDestroy(t: hipTextureObject_t) -> hipError_t {
 
 /// No surface object can exist (creating one is not supported): destroying none succeeds.
 pub unsafe fn hipDestroySurfaceObject(s: hipSurfaceObject_t) -> hipError_t {
-    if s.is_null() { hipSuccess } else { hipErrorInvalidValue }
+    if s.is_null() {
+        return hipSuccess;
+    }
+    // As CLR's: refused during a capture CLR refuses it in, before the object is looked at.
+    tri!(super::capture::refused());
+    hipErrorInvalidValue
 }

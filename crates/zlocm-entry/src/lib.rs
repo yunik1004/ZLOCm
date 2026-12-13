@@ -134,7 +134,7 @@ pub fn open_first(paths: impl IntoIterator<Item = String>) -> Result<libloading:
 }
 
 /// An NVIDIA library by its soname (`libcudnn.so.9`): from each directory of `ZLOCM_NVIDIA_LIBS` (colon-separated;
-/// `tools/run.sh` mounts the host's libraries in one), then by name from the loader's path, then from the CUDA
+/// zlocm-run mounts the host's libraries in one), then by name from the loader's path, then from the CUDA
 /// toolkit (`/usr/local/cuda/lib64`).
 pub fn open_nvidia(soname: &str) -> Result<libloading::Library, String> {
     let dirs = std::env::var("ZLOCM_NVIDIA_LIBS").unwrap_or_default();
@@ -168,6 +168,58 @@ pub fn own_path() -> Option<String> {
         }
         CStr::from_ptr(info.fname).to_str().ok().map(str::to_string)
     }
+}
+
+/// ROCm 7.2.4's own library `file`, which a zlocm library runs beside itself (zlocm-cli's build puts ROCm's
+/// libraries in `target/zlocm/rocm`, and `cargo zlocm-run` mounts that directory at /zlocm/rocm): the path the
+/// environment variable `var` names, else `rocm/FILE` beside the zlocm library holding this code as built (links
+/// resolved: `cargo zlocm-install` links to the build), else /zlocm/rocm/FILE; the first that is a file.
+pub fn rocm_path(var: &str, file: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Some(p) = std::env::var_os(var).filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p)).filter(|p| p.is_file());
+    }
+    let built = own_path().and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| Some(p.parent()?.join("rocm")));
+    built.into_iter().chain([PathBuf::from("/zlocm/rocm")]).map(|d| d.join(file)).find(|p| p.is_file())
+}
+
+/// Opens ROCm's library at `path` with `RTLD_DEEPBIND`, so that its calls to functions it defines itself (which
+/// zlocm's libraries define too, under the same names) stay its own; never unloaded. First each of `deps`, a
+/// library it or one of its dependencies needs, unless the process has one of that soname: from `path`'s directory
+/// if there, else beside the zlocm library holding this code (zlocm's own libamdhip64, rather than another HIP the
+/// loader's path may find), else by soname, with `RTLD_DEEPBIND` too.
+pub fn open_rocm(path: &std::path::Path, deps: &[&str]) -> Result<&'static libloading::os::unix::Library, String> {
+    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+    const RTLD_DEEPBIND: c_int = 8;
+    const RTLD_NOLOAD: c_int = 4;
+    let flags = RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND;
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    for dep in deps {
+        // SAFETY: only asks whether a library of that soname is loaded.
+        if let Ok(l) = unsafe { Library::open(Some(dep), RTLD_NOW | RTLD_NOLOAD) } {
+            std::mem::forget(l);
+            continue;
+        }
+        let own = own_path().and_then(|p| Some(std::path::Path::new(&p).parent()?.join(dep)));
+        let name = [Some(dir.join(dep)), own]
+            .into_iter()
+            .flatten()
+            .find(|p| p.is_file())
+            .map_or_else(|| dep.into(), std::path::PathBuf::into_os_string);
+        // SAFETY: ROCm's library; its initializers run once and it stays loaded.
+        let l = unsafe { Library::open(Some(&name), flags) }.map_err(|e| format!("{}: {e}", name.display()))?;
+        std::mem::forget(l);
+    }
+    // SAFETY: as above.
+    let lib = unsafe { Library::open(Some(path), flags) }.map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Box::leak(Box::new(lib)))
+}
+
+/// Whether `ZLOCM_TENSILE` asks for exact mode: the GEMMs of librocblas and libhipblaslt run on ROCm's own libraries
+/// and Tensile's kernels (translated), as on AMD's GPU, rather than on cuBLAS.
+pub fn tensile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLOCM_TENSILE").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 #[cfg(test)]

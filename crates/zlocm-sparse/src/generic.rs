@@ -1,247 +1,1029 @@
-//! The generic API where hipSPARSE and cuSPARSE 12 differ: COO matrices in array-of-structures form (one array of
-//! row, column pairs), which cuSPARSE 12 dropped, setting only the batch count of a sparse matrix, and `SpSM_solve`'s
-//! buffer argument.
-//!
-//! A COO array-of-structures matrix is a cuSPARSE COO matrix over two index arrays of zlocm's; every function that
-//! computes with a sparse matrix (`Refresh`) splits the pairs into them before and joins them back after, on the
-//! handle's stream, so it sees the matrix as it is and its results land where hipSPARSE puts them.
-#![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
+//! The generic API functions hipSPARSE writes on rocSPARSE's (`amd_detail/generic/`): SpMV on rocSPARSE's staged
+//! `v2_spmv`, SpGEMM (and its reuse variant) through the external buffers it lays out itself, SpSV/SpSM with the
+//! buffer their analysis kept, and dense-to-sparse conversion.
+#![allow(non_snake_case, unused_variables, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use crate::nv::{self, Ctx, Status, check, ensure};
-use std::collections::HashMap;
-use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use zlocm_cuda::CUdeviceptr;
-use zlocm_sparse_sys::hipsparseFormat_t::*;
+use crate::auxiliary::{SpMat, const_spmat, spmat, spmv_state};
+use crate::rocsparse::*;
+use crate::util::*;
+use std::ffi::c_void;
+use zlocm_rocsparse_sys::rocsparse_matrix_type_::*;
+use zlocm_rocsparse_sys::rocsparse_operation_::*;
+use zlocm_rocsparse_sys::rocsparse_spgemm_stage_::*;
+use zlocm_rocsparse_sys::rocsparse_spmv_alg_::*;
+use zlocm_rocsparse_sys::rocsparse_spmv_input_::*;
+use zlocm_rocsparse_sys::rocsparse_v2_spmv_stage_::*;
+use zlocm_sparse_sys::hipDataType::*;
 use zlocm_sparse_sys::hipsparseIndexType_t::*;
 use zlocm_sparse_sys::hipsparseStatus_t::*;
 use zlocm_sparse_sys::*;
 
-/// What zlocm keeps of a sparse-matrix descriptor beside cuSPARSE: its array-of-structures indices, and the batch
-/// strides last set (for `hipsparseSpMatSetStridedBatch`).
+/// What `hipsparseSpMV*` shares: the matrix's descriptor and its converted arguments.
+struct SpMvArgs {
+    mat: *const SpMat,
+    datatype: rocsparse_datatype,
+    operation: rocsparse_operation,
+    alg: rocsparse_spmv_alg,
+}
+
+/// The null checks of `hipsparseSpMV*` (`HIPSPARSE_STATUS_INVALID_VALUE` for a null argument) and the conversions.
+fn spmv_args(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    vecX: hipsparseConstDnVecDescr_t,
+    beta: *const c_void,
+    vecY: hipsparseDnVecDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpMVAlg_t::Type,
+) -> Result<SpMvArgs, Status> {
+    if handle.is_null() || alpha.is_null() || matA.is_null() || vecX.is_null() || beta.is_null() || vecY.is_null() {
+        return Err(HIPSPARSE_STATUS_INVALID_VALUE);
+    }
+    Ok(SpMvArgs { mat: matA.cast(), datatype: dtype(computeType), operation: op(opA), alg: spmv_alg(alg) })
+}
+
+/// The algorithm `hipsparseSpMV_bufferSize` and `_preprocess` give rocSPARSE: LRB falls back to row split for a
+/// symmetric matrix or a transposed operation, adaptive for a transposed operation.
+unsafe fn fallback(a: &SpMvArgs) -> Result<rocsparse_spmv_alg, Status> {
+    let mut alg = a.alg;
+    if alg == rocsparse_spmv_alg_csr_lrb {
+        let mut matrix_type: rocsparse_matrix_type = 0;
+        let s = st(unsafe {
+            rocsparse_spmat_get_attribute(
+                const_spmat(a.mat),
+                rocsparse_spmat_attribute_::rocsparse_spmat_matrix_type,
+                (&raw mut matrix_type).cast(),
+                size_of::<rocsparse_matrix_type>(),
+            )
+        });
+        if s != HIPSPARSE_STATUS_SUCCESS {
+            return Err(s);
+        }
+        if matrix_type == rocsparse_matrix_type_symmetric || a.operation != rocsparse_operation_none {
+            alg = rocsparse_spmv_alg_csr_rowsplit;
+        }
+    } else if alg == rocsparse_spmv_alg_csr_adaptive && a.operation != rocsparse_operation_none {
+        alg = rocsparse_spmv_alg_csr_rowsplit;
+    }
+    Ok(alg)
+}
+
+/// Sets the algorithm, operation and both datatypes of a new SpMV descriptor.
+unsafe fn set_inputs(
+    handle: hipsparseHandle_t,
+    d: rocsparse_spmv_descr,
+    a: &SpMvArgs,
+    alg: rocsparse_spmv_alg,
+) -> Status {
+    let h = handle.cast();
+    let set = |input, p: *const c_void, n| unsafe { rocsparse_spmv_set_input(h, d, input, p, n, nul()) };
+    roc!(set(rocsparse_spmv_input_alg, (&raw const alg).cast(), size_of_val(&alg)));
+    roc!(set(rocsparse_spmv_input_operation, (&raw const a.operation).cast(), size_of_val(&a.operation)));
+    roc!(set(rocsparse_spmv_input_scalar_datatype, (&raw const a.datatype).cast(), size_of_val(&a.datatype)));
+    roc!(set(rocsparse_spmv_input_compute_datatype, (&raw const a.datatype).cast(), size_of_val(&a.datatype)));
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// The analysis-stage buffer size, after making the matrix a fresh SpMV descriptor.
+pub unsafe fn hipsparseSpMV_bufferSize(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    vecX: hipsparseConstDnVecDescr_t,
+    beta: *const c_void,
+    vecY: hipsparseDnVecDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpMVAlg_t::Type,
+    pBufferSizeInBytes: *mut usize,
+) -> Status {
+    let a = or_ret!(spmv_args(handle, opA, alpha, matA, vecX, beta, vecY, computeType, alg));
+    if pBufferSizeInBytes.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let alg = or_ret!(unsafe { fallback(&a) });
+    // SAFETY: a descriptor hipSPARSE made, used by this thread.
+    let s = unsafe { spmv_state(a.mat) };
+    if !s.descr.is_null() {
+        roc!(rocsparse_destroy_spmv_descr(s.descr));
+        s.descr = std::ptr::null_mut();
+    }
+    let mut d = std::ptr::null_mut();
+    roc!(rocsparse_create_spmv_descr(&mut d));
+    s.descr = d;
+    hs!(set_inputs(handle, d, &a, alg));
+    roc!(rocsparse_v2_spmv_buffer_size(
+        handle.cast(),
+        d,
+        const_spmat(a.mat),
+        vecX.cast(),
+        vecY.cast(),
+        rocsparse_v2_spmv_stage_analysis,
+        pBufferSizeInBytes,
+        nul(),
+    ));
+    s.buffer_size_analysis = unsafe { *pBufferSizeInBytes };
+    s.buffer_size_called = true;
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// The analysis stage in the caller's buffer.
+pub unsafe fn hipsparseSpMV_preprocess(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    vecX: hipsparseConstDnVecDescr_t,
+    beta: *const c_void,
+    vecY: hipsparseDnVecDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpMVAlg_t::Type,
+    externalBuffer: *mut c_void,
+) -> Status {
+    let a = or_ret!(spmv_args(handle, opA, alpha, matA, vecX, beta, vecY, computeType, alg));
+    let alg = or_ret!(unsafe { fallback(&a) });
+    // SAFETY: as in hipsparseSpMV_bufferSize.
+    let s = unsafe { spmv_state(a.mat) };
+    if s.descr.is_null() {
+        let mut d = std::ptr::null_mut();
+        roc!(rocsparse_create_spmv_descr(&mut d));
+        s.descr = d;
+        hs!(set_inputs(handle, d, &a, alg));
+    }
+    roc!(rocsparse_v2_spmv(
+        handle.cast(),
+        s.descr,
+        alpha,
+        const_spmat(a.mat),
+        vecX.cast(),
+        beta,
+        vecY.cast(),
+        rocsparse_v2_spmv_stage_analysis,
+        s.buffer_size_analysis,
+        externalBuffer,
+        nul(),
+    ));
+    s.analysis_called = true;
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// The compute stage, in a buffer the matrix's SpMV state allocates on the first call (stream-ordered); the analysis
+/// runs first when the caller did not, in the caller's buffer if hipsparseSpMV_bufferSize sized one.
+pub unsafe fn hipsparseSpMV(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    vecX: hipsparseConstDnVecDescr_t,
+    beta: *const c_void,
+    vecY: hipsparseDnVecDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpMVAlg_t::Type,
+    externalBuffer: *mut c_void,
+) -> Status {
+    let a = or_ret!(spmv_args(handle, opA, alpha, matA, vecX, beta, vecY, computeType, alg));
+    let h = handle.cast();
+    let (m, x, y) = (unsafe { const_spmat(a.mat) }, vecX.cast(), vecY.cast());
+    // SAFETY: as in hipsparseSpMV_bufferSize.
+    let s = unsafe { spmv_state(a.mat) };
+    if s.descr.is_null() {
+        let mut d = std::ptr::null_mut();
+        roc!(rocsparse_create_spmv_descr(&mut d));
+        s.descr = d;
+        let mut alg = a.alg;
+        if alg == rocsparse_spmv_alg_csr_lrb {
+            alg = or_ret!(unsafe { fallback(&a) });
+        } else if alg == rocsparse_spmv_alg_csr_adaptive
+            && (a.operation != rocsparse_operation_none || !s.analysis_called)
+        {
+            // Adaptive needs the analysis, which an SpMV without hipsparseSpMV_preprocess has not run.
+            alg = rocsparse_spmv_alg_csr_rowsplit;
+        }
+        hs!(set_inputs(handle, d, &a, alg));
+    }
+    let d = s.descr;
+    if !s.analysis_called && !s.implicit_analysis_called {
+        if !s.buffer_size_called {
+            let mut size = 0;
+            roc!(rocsparse_v2_spmv_buffer_size(h, d, m, x, y, rocsparse_v2_spmv_stage_analysis, &mut size, nul()));
+            let stream = or_ret!(get_stream(handle));
+            s.buffer = or_ret!(malloc_async(size, stream));
+            roc!(rocsparse_v2_spmv(
+                h,
+                d,
+                alpha,
+                m,
+                x,
+                beta,
+                y,
+                rocsparse_v2_spmv_stage_analysis,
+                size,
+                s.buffer,
+                nul()
+            ));
+            hip!(free_async(s.buffer, stream));
+            s.buffer = std::ptr::null_mut();
+        } else {
+            roc!(rocsparse_v2_spmv(
+                h,
+                d,
+                alpha,
+                m,
+                x,
+                beta,
+                y,
+                rocsparse_v2_spmv_stage_analysis,
+                s.buffer_size_analysis,
+                externalBuffer,
+                nul()
+            ));
+        }
+        s.implicit_analysis_called = true;
+    }
+    if !s.compute_subsequent {
+        let mut size = 0;
+        roc!(rocsparse_v2_spmv_buffer_size(h, d, m, x, y, rocsparse_v2_spmv_stage_compute, &mut size, nul()));
+        s.buffer_size_compute = size;
+        let stream = or_ret!(get_stream(handle));
+        s.buffer = or_ret!(malloc_async(size, stream));
+        s.compute_subsequent = true;
+    }
+    roc!(rocsparse_v2_spmv(
+        h,
+        d,
+        alpha,
+        m,
+        x,
+        beta,
+        y,
+        rocsparse_v2_spmv_stage_compute,
+        s.buffer_size_compute,
+        s.buffer,
+        nul()
+    ));
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// `hipsparseSpGEMMDescr`: the sizes and the caller's buffers of each SpGEMM stage.
 #[derive(Default)]
-struct Extra {
-    aos: Option<Aos>,
-    coo_stride: i64,
-    csr_strides: (i64, i64),
+pub struct SpGemm {
+    size: [usize; 5],
+    buffer: [usize; 5],
 }
 
-/// The pairs of a COO array-of-structures matrix (`ind`, the caller's), and the row and column arrays cuSPARSE's
-/// descriptor holds (zlocm's).
-struct Aos {
-    ind: *mut c_void,
-    rows: CUdeviceptr,
-    cols: CUdeviceptr,
-    nnz: u64,
-    wide: i32,
-}
-
-// SAFETY: device addresses, used under the registry's lock.
-unsafe impl Send for Aos {}
-
-impl Drop for Aos {
-    fn drop(&mut self) {
-        nv::free(self.rows);
-        nv::free(self.cols);
+impl SpGemm {
+    fn buf(&self, i: usize) -> *mut u8 {
+        self.buffer[i - 1] as *mut u8
     }
 }
 
-/// The descriptors with something kept, by address; and how many hold array-of-structures indices.
-static EXTRAS: Mutex<Option<HashMap<usize, Extra>>> = Mutex::new(None);
-static AOS_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-fn extras() -> MutexGuard<'static, Option<HashMap<usize, Extra>>> {
-    EXTRAS.lock().unwrap_or_else(|e| e.into_inner())
+pub unsafe fn hipsparseSpGEMM_createDescr(descr: *mut hipsparseSpGEMMDescr_t) -> Status {
+    unsafe { *descr = Box::into_raw(Box::<SpGemm>::default()).cast() };
+    HIPSPARSE_STATUS_SUCCESS
 }
 
-/// The array-of-structures matrices among the descriptors of a call, split before it and joined after.
-pub struct Refresh {
-    ctx: Option<Ctx>,
-    mats: Vec<(*mut c_void, CUdeviceptr, CUdeviceptr, u64, i32)>,
+pub unsafe fn hipsparseSpGEMM_destroyDescr(descr: hipsparseSpGEMMDescr_t) -> Status {
+    if !descr.is_null() {
+        // SAFETY: made by hipsparseSpGEMM_createDescr, not used again.
+        drop(unsafe { Box::from_raw(descr.cast::<SpGemm>()) });
+    }
+    HIPSPARSE_STATUS_SUCCESS
 }
 
-impl Refresh {
-    /// Splits the indices of each of `mats` that is an array-of-structures matrix, on `handle`'s stream.
-    ///
-    /// # Safety
-    /// `mats` are sparse-matrix descriptors or null; their arrays are device memory of their size.
-    pub unsafe fn new(handle: hipsparseHandle_t, mats: &[*const c_void]) -> Result<Self, Status> {
-        let mut r = Self { ctx: None, mats: Vec::new() };
-        if AOS_COUNT.load(Ordering::Relaxed) == 0 {
-            return Ok(r);
-        }
-        if let Some(map) = extras().as_ref() {
-            for m in mats {
-                if let Some(Extra { aos: Some(a), .. }) = map.get(&(*m as usize)) {
-                    r.mats.push((a.ind, a.rows, a.cols, a.nnz, a.wide));
-                }
-            }
-        }
-        if r.mats.is_empty() {
-            return Ok(r);
-        }
-        let ctx = Ctx::new(handle)?;
-        for &(ind, rows, cols, nnz, wide) in &r.mats {
-            // SAFETY: the caller's matrix and zlocm's arrays of its size.
-            unsafe { ctx.launch("aos_split", nnz, &zlocm_kernels::args![nnz, ind, rows, cols, wide])? };
-        }
-        r.ctx = Some(ctx);
-        Ok(r)
+/// `getIndexTypeSize`.
+fn index_size(t: hipsparseIndexType_t::Type) -> Result<usize, Status> {
+    match t {
+        HIPSPARSE_INDEX_16U => Ok(2),
+        HIPSPARSE_INDEX_32I => Ok(4),
+        HIPSPARSE_INDEX_64I => Ok(8),
+        _ => Err(HIPSPARSE_STATUS_INVALID_VALUE),
     }
 }
 
-impl Drop for Refresh {
-    fn drop(&mut self) {
-        if let Some(ctx) = &self.ctx {
-            for &(ind, rows, cols, nnz, wide) in &self.mats {
-                // SAFETY: as in `new`.
-                let _ = unsafe { ctx.launch("aos_join", nnz, &zlocm_kernels::args![nnz, ind, rows, cols, wide]) };
-            }
-        }
+/// `getDataTypeSize`.
+fn data_size(t: hipDataType::Type) -> Result<usize, Status> {
+    match t {
+        HIP_R_32F => Ok(4),
+        HIP_R_64F => Ok(8),
+        HIP_C_32F => Ok(8),
+        HIP_C_64F => Ok(16),
+        _ => Err(HIPSPARSE_STATUS_INVALID_VALUE),
     }
 }
 
-pub unsafe fn hipsparseCreateCooAoS(
-    spMatDescr: *mut hipsparseSpMatDescr_t,
+/// What `hipsparseCsrGet` gives of C, with the sizes of its types.
+struct CsrC {
     rows: i64,
-    cols: i64,
     nnz: i64,
-    cooInd: *mut c_void,
-    cooValues: *mut c_void,
-    cooIdxType: hipsparseIndexType_t::Type,
-    idxBase: hipsparseIndexBase_t::Type,
-    valueType: hipDataType::Type,
-) -> Status {
-    or_return!(ensure(!spMatDescr.is_null() && nnz >= 0));
-    let bytes = match cooIdxType {
-        HIPSPARSE_INDEX_32I => 4,
-        HIPSPARSE_INDEX_64I => 8,
-        _ => return HIPSPARSE_STATUS_INVALID_VALUE,
-    };
-    let create = cu_fn!("cusparseCreateCoo": unsafe extern "C" fn(
-        *mut hipsparseSpMatDescr_t, i64, i64, i64, *mut c_void, *mut c_void, *mut c_void, u32, u32, u32) -> u32);
-    let n = nnz as usize * bytes;
-    let rows_ = or_return!(nv::alloc(n));
-    // One value owns both arrays, freeing them on any failure below.
-    let mut aos = Aos { ind: cooInd, rows: rows_, cols: 0, nnz: nnz as u64, wide: (bytes == 8) as i32 };
-    aos.cols = or_return!(nv::alloc(n));
-    let (r, c) = (aos.rows as *mut c_void, aos.cols as *mut c_void);
-    // SAFETY: the caller's arguments, with zlocm's index arrays.
-    or_return!(check(unsafe { create(spMatDescr, rows, cols, nnz, r, c, cooValues, cooIdxType, idxBase, valueType) }));
-    // SAFETY: written by the call.
-    let key = unsafe { *spMatDescr } as usize;
-    extras().get_or_insert_with(HashMap::new).insert(key, Extra { aos: Some(aos), ..Default::default() });
-    AOS_COUNT.fetch_add(1, Ordering::Relaxed);
-    HIPSPARSE_STATUS_SUCCESS
+    row_ptr: *mut c_void,
+    col_ind: *mut c_void,
+    val: *mut c_void,
+    col_type: hipsparseIndexType_t::Type,
+    val_type: hipDataType::Type,
+    row_size: usize,
 }
 
-pub unsafe fn hipsparseCooAoSGet(
-    spMatDescr: hipsparseSpMatDescr_t,
-    rows: *mut i64,
-    cols: *mut i64,
-    nnz: *mut i64,
-    cooInd: *mut *mut c_void,
-    cooValues: *mut *mut c_void,
-    idxType: *mut hipsparseIndexType_t::Type,
-    idxBase: *mut hipsparseIndexBase_t::Type,
-    valueType: *mut hipDataType::Type,
-) -> Status {
-    let ind = match extras().as_ref().and_then(|m| m.get(&(spMatDescr as usize))) {
-        Some(Extra { aos: Some(a), .. }) => a.ind,
-        _ => return HIPSPARSE_STATUS_INVALID_VALUE,
+unsafe fn csr_c(matC: hipsparseSpMatDescr_t) -> Result<CsrC, Status> {
+    let (mut rows, mut cols, mut nnz) = (0, 0, 0);
+    let (mut row_ptr, mut col_ind, mut val) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut row_type, mut col_type, mut idx_base, mut val_type) = (0, 0, 0, 0);
+    let s = unsafe {
+        crate::auxiliary::hipsparseCsrGet(
+            matC,
+            &mut rows,
+            &mut cols,
+            &mut nnz,
+            &mut row_ptr,
+            &mut col_ind,
+            &mut val,
+            &mut row_type,
+            &mut col_type,
+            &mut idx_base,
+            &mut val_type,
+        )
     };
-    let get = cu_fn!("cusparseCooGet": unsafe extern "C" fn(hipsparseSpMatDescr_t, *mut i64, *mut i64,
-        *mut i64, *mut *mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32, *mut u32, *mut u32) -> u32);
-    let (mut r, mut c) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: the caller's descriptor and outputs.
-    or_return!(check(unsafe {
-        get(spMatDescr, rows, cols, nnz, &mut r, &mut c, cooValues, idxType, idxBase, valueType)
-    }));
-    or_return!(ensure(!cooInd.is_null()));
-    // SAFETY: the caller's output.
-    unsafe { *cooInd = ind };
-    HIPSPARSE_STATUS_SUCCESS
-}
-
-pub unsafe fn hipsparseSpMatGetFormat(
-    spMatDescr: hipsparseConstSpMatDescr_t,
-    format: *mut hipsparseFormat_t::Type,
-) -> Status {
-    let get = cu_fn!("cusparseSpMatGetFormat": unsafe extern "C" fn(
-        hipsparseConstSpMatDescr_t, *mut u32) -> u32);
-    // SAFETY: the caller's descriptor and output.
-    or_return!(check(unsafe { get(spMatDescr, format) }));
-    if let Some(Extra { aos: Some(_), .. }) = extras().as_ref().and_then(|m| m.get(&(spMatDescr as usize))) {
-        // SAFETY: written by the call.
-        unsafe { *format = HIPSPARSE_FORMAT_COO_AOS };
+    if s != HIPSPARSE_STATUS_SUCCESS {
+        return Err(s);
     }
-    HIPSPARSE_STATUS_SUCCESS
+    let row_size = index_size(row_type)?;
+    Ok(CsrC { rows, nnz, row_ptr, col_ind, val, col_type, val_type, row_size })
 }
 
-pub unsafe fn hipsparseDestroySpMat(spMatDescr: hipsparseConstSpMatDescr_t) -> Status {
-    let destroy = cu_fn!("cusparseDestroySpMat": unsafe extern "C" fn(hipsparseConstSpMatDescr_t) -> u32);
-    if let Some(e) = extras().as_mut().and_then(|m| m.remove(&(spMatDescr as usize)))
-        && e.aos.is_some()
+impl CsrC {
+    /// `((size(rowPtr type) * (rows + 1) - 1) / 256 + 1) * 256`.
+    fn row_bytes(&self) -> usize {
+        align256(self.row_size.wrapping_mul((self.rows + 1) as usize))
+    }
+    fn col_bytes(&self) -> Result<usize, Status> {
+        Ok(align256(index_size(self.col_type)?.wrapping_mul(self.nnz as usize)))
+    }
+    fn val_bytes(&self) -> Result<usize, Status> {
+        Ok(align256(data_size(self.val_type)?.wrapping_mul(self.nnz as usize)))
+    }
+}
+
+/// `rocsparse_spgemm` on C's own descriptor, `nullptr` for beta and D.
+unsafe fn spgemm(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    matC: hipsparseSpMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    stage: rocsparse_spgemm_stage,
+    size: *mut usize,
+    buffer: *mut c_void,
+) -> Status {
+    let c = unsafe { spmat(matC.cast()) };
+    st(unsafe {
+        rocsparse_spgemm(
+            handle.cast(),
+            op(opA),
+            op(opB),
+            alpha,
+            const_spmat(matA.cast()),
+            const_spmat(matB.cast()),
+            nul(),
+            c,
+            c,
+            dtype(computeType),
+            spgemm_alg(alg),
+            stage,
+            size,
+            buffer,
+        )
+    })
+}
+
+/// Sizes buffer 1 (C's row pointers, then rocSPARSE's buffer), or computes C's row pointers into it.
+pub unsafe fn hipsparseSpGEMM_workEstimation(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    beta: *const c_void,
+    matC: hipsparseSpMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+    bufferSize1: *mut usize,
+    externalBuffer1: *mut c_void,
+) -> Status {
+    if handle.is_null()
+        || alpha.is_null()
+        || beta.is_null()
+        || matA.is_null()
+        || matB.is_null()
+        || matC.is_null()
+        || bufferSize1.is_null()
+        || spgemmDescr.is_null()
     {
-        AOS_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return HIPSPARSE_STATUS_INVALID_VALUE;
     }
-    // SAFETY: the caller's descriptor.
-    unsafe { destroy(spMatDescr) }
-}
-
-pub unsafe fn hipsparseCooSetStridedBatch(
-    spMatDescr: hipsparseSpMatDescr_t,
-    batchCount: c_int,
-    batchStride: i64,
-) -> Status {
-    let set = cu_fn!("cusparseCooSetStridedBatch": unsafe extern "C" fn(
-        hipsparseSpMatDescr_t, c_int, i64) -> u32);
-    // SAFETY: the caller's descriptor.
-    or_return!(check(unsafe { set(spMatDescr, batchCount, batchStride) }));
-    extras().get_or_insert_with(HashMap::new).entry(spMatDescr as usize).or_default().coo_stride = batchStride;
+    // SAFETY: made by hipsparseSpGEMM_createDescr.
+    let g = unsafe { &mut *spgemmDescr.cast::<SpGemm>() };
+    let c = or_ret!(unsafe { csr_c(matC) });
+    let off1 = c.row_bytes();
+    if externalBuffer1.is_null() {
+        hs!(spgemm(
+            handle,
+            opA,
+            opB,
+            alpha,
+            matA,
+            matB,
+            matC,
+            computeType,
+            alg,
+            rocsparse_spgemm_stage_buffer_size,
+            bufferSize1,
+            nul()
+        ));
+        unsafe { *bufferSize1 = (*bufferSize1).wrapping_add(off1) };
+        g.size[0] = unsafe { *bufferSize1 };
+    } else {
+        g.buffer[0] = externalBuffer1 as usize;
+        hs!(crate::thin::hipsparseCsrSetPointers(matC, g.buf(1).cast(), c.col_ind, c.val));
+        let mut size = g.size[0].wrapping_sub(off1);
+        hs!(spgemm(
+            handle,
+            opA,
+            opB,
+            alpha,
+            matA,
+            matB,
+            matC,
+            computeType,
+            alg,
+            rocsparse_spgemm_stage_nnz,
+            &mut size,
+            g.buf(1).wrapping_add(off1).cast()
+        ));
+    }
     HIPSPARSE_STATUS_SUCCESS
 }
 
-pub unsafe fn hipsparseCsrSetStridedBatch(
-    spMatDescr: hipsparseSpMatDescr_t,
-    batchCount: c_int,
-    offsetsBatchStride: i64,
-    columnsValuesBatchStride: i64,
+/// Sizes buffer 2 (C's column indices and values, the Axpby indices and its one), or computes C into buffers 1 and 2.
+pub unsafe fn hipsparseSpGEMM_compute(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    beta: *const c_void,
+    matC: hipsparseSpMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+    bufferSize2: *mut usize,
+    externalBuffer2: *mut c_void,
 ) -> Status {
-    let set = cu_fn!("cusparseCsrSetStridedBatch": unsafe extern "C" fn(
-        hipsparseSpMatDescr_t, c_int, i64, i64) -> u32);
-    // SAFETY: the caller's descriptor.
-    or_return!(check(unsafe { set(spMatDescr, batchCount, offsetsBatchStride, columnsValuesBatchStride) }));
-    extras().get_or_insert_with(HashMap::new).entry(spMatDescr as usize).or_default().csr_strides =
-        (offsetsBatchStride, columnsValuesBatchStride);
+    if handle.is_null()
+        || alpha.is_null()
+        || beta.is_null()
+        || matA.is_null()
+        || matB.is_null()
+        || matC.is_null()
+        || bufferSize2.is_null()
+    {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let c = or_ret!(unsafe { csr_c(matC) });
+    let col = or_ret!(c.col_bytes());
+    let val = or_ret!(c.val_bytes());
+    let compute = or_ret!(data_size(computeType));
+    // SAFETY: made by hipsparseSpGEMM_createDescr (ROCm's hipSPARSE does not check it here either).
+    let g = unsafe { &mut *spgemmDescr.cast::<SpGemm>() };
+    if externalBuffer2.is_null() {
+        let size = col.wrapping_add(val).wrapping_add(col).wrapping_add(align256(compute));
+        unsafe { *bufferSize2 = size };
+        g.size[1] = size;
+    } else {
+        g.buffer[1] = externalBuffer2 as usize;
+        let off1 = c.row_bytes();
+        hs!(crate::thin::hipsparseCsrSetPointers(
+            matC,
+            g.buf(1).cast(),
+            g.buf(2).cast(),
+            g.buf(2).wrapping_add(col).cast()
+        ));
+        let mut size = g.size[0].wrapping_sub(off1);
+        hs!(spgemm(
+            handle,
+            opA,
+            opB,
+            alpha,
+            matA,
+            matB,
+            matC,
+            computeType,
+            alg,
+            rocsparse_spgemm_stage_compute,
+            &mut size,
+            g.buf(1).wrapping_add(off1).cast()
+        ));
+    }
     HIPSPARSE_STATUS_SUCCESS
 }
 
-/// The batch count alone, as rocSPARSE sets it: with the strides last set for the matrix (zero, every batch the same
-/// matrix, until set).
-pub unsafe fn hipsparseSpMatSetStridedBatch(spMatDescr: hipsparseSpMatDescr_t, batchCount: c_int) -> Status {
-    or_return!(ensure(!spMatDescr.is_null() && batchCount > 0));
-    let mut format = 0;
-    // SAFETY: the caller's descriptor.
-    or_return!(check(unsafe { hipsparseSpMatGetFormat(spMatDescr, &mut format) }));
-    let (coo, csr) = extras()
-        .as_ref()
-        .and_then(|m| m.get(&(spMatDescr as usize)))
-        .map_or((0, (0, 0)), |e| (e.coo_stride, e.csr_strides));
-    // SAFETY: the caller's descriptor.
+/// The value 1 of `computeType` for Axpby: on the host, or copied to `device_one` in device pointer mode.
+struct One {
+    s: f32,
+    d: f64,
+    c: [f32; 2],
+    z: [f64; 2],
+}
+
+static ONE: One = One { s: 1.0, d: 1.0, c: [1.0, 0.0], z: [1.0, 0.0] };
+
+unsafe fn one(
+    handle: hipsparseHandle_t,
+    computeType: hipDataType::Type,
+    device_one: *mut c_void,
+) -> Result<*const c_void, Status> {
+    let mode = pointer_mode(handle)?;
+    let stream = get_stream(handle)?;
+    let host: (*const c_void, usize) = match computeType {
+        HIP_R_32F => ((&raw const ONE.s).cast(), 4),
+        HIP_R_64F => ((&raw const ONE.d).cast(), 8),
+        HIP_C_32F => ((&raw const ONE.c).cast(), 8),
+        HIP_C_64F => ((&raw const ONE.z).cast(), 16),
+        _ => return Ok(std::ptr::null()),
+    };
+    if mode == rocsparse_pointer_mode_::rocsparse_pointer_mode_host {
+        return Ok(host.0);
+    }
+    // SAFETY: the caller's buffer holds the value.
+    unsafe { memcpy_async(device_one, host.0, host.1, stream) }?;
+    Ok(device_one)
+}
+
+/// Writes the identity permutation of C's `nnz` entries to `indices` (C's column index type).
+unsafe fn identity(handle: hipsparseHandle_t, c: &CsrC, indices: *mut c_void) -> Status {
+    let itype = match c.col_type {
+        HIPSPARSE_INDEX_32I => rocsparse_indextype_::rocsparse_indextype_i32,
+        HIPSPARSE_INDEX_64I => rocsparse_indextype_::rocsparse_indextype_i64,
+        _ => return HIPSPARSE_STATUS_NOT_SUPPORTED,
+    };
+    roc!(rocsparse_set_identity_permutation(handle.cast(), c.nnz, indices, itype));
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// C's values = `one` * `from` + beta * C's values (`hipsparseAxpby` of an identity-indexed sparse vector).
+unsafe fn axpby(
+    handle: hipsparseHandle_t,
+    c: &CsrC,
+    one: *const c_void,
+    beta: *const c_void,
+    indices: *mut c_void,
+    from: *mut c_void,
+) -> Status {
+    use crate::thin::*;
+    let mut x = std::ptr::null();
+    hs!(hipsparseCreateConstSpVec(
+        &mut x,
+        c.nnz,
+        c.nnz,
+        indices,
+        from,
+        c.col_type,
+        hipsparseIndexBase_t::HIPSPARSE_INDEX_BASE_ZERO,
+        c.val_type
+    ));
+    let mut y = std::ptr::null_mut();
+    hs!(hipsparseCreateDnVec(&mut y, c.nnz, c.val, c.val_type));
+    hs!(hipsparseAxpby(handle, one, x, beta, y));
+    hs!(hipsparseDestroySpVec(x));
+    hs!(hipsparseDestroyDnVec(y));
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// Copies C's row pointers and column indices out of buffers 1 and 2 and adds beta times C's values to the product's.
+pub unsafe fn hipsparseSpGEMM_copy(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    beta: *const c_void,
+    matC: hipsparseSpMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+) -> Status {
+    let _ = (opA, opB, alg);
+    if handle.is_null()
+        || alpha.is_null()
+        || beta.is_null()
+        || matA.is_null()
+        || matB.is_null()
+        || matC.is_null()
+        || spgemmDescr.is_null()
+    {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let c = or_ret!(unsafe { csr_c(matC) });
+    let col = or_ret!(c.col_bytes());
+    let val = or_ret!(c.val_bytes());
+    // SAFETY: made by hipsparseSpGEMM_createDescr.
+    let g = unsafe { &*spgemmDescr.cast::<SpGemm>() };
+    let values = g.buf(2).wrapping_add(col);
+    let indices = values.wrapping_add(val);
+    let device_one = indices.wrapping_add(col);
+    let one = or_ret!(unsafe { one(handle, computeType, device_one.cast()) });
+    let stream = or_ret!(get_stream(handle));
+    hs!(identity(handle, &c, indices.cast()));
+    let row_bytes = c.row_size.wrapping_mul((c.rows + 1) as usize);
+    hip!(unsafe { memcpy_async(c.row_ptr, g.buf(1).cast(), row_bytes, stream) });
+    let col_bytes = or_ret!(index_size(c.col_type)).wrapping_mul(c.nnz as usize);
+    hip!(unsafe { memcpy_async(c.col_ind, g.buf(2).cast(), col_bytes, stream) });
+    hs!(axpby(handle, &c, one, beta, indices.cast(), values.cast()));
+    hs!(crate::thin::hipsparseCsrSetPointers(matC, c.row_ptr, c.col_ind, c.val));
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// `hipsparseSpGEMM_workEstimation` with C's value type as the compute type and placeholder scalars.
+pub unsafe fn hipsparseSpGEMMreuse_workEstimation(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    matC: hipsparseSpMatDescr_t,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+    bufferSize1: *mut usize,
+    externalBuffer1: *mut c_void,
+) -> Status {
+    let placeholder = DUMMY.cast::<c_void>();
+    let c = or_ret!(unsafe { csr_c(matC) });
     unsafe {
-        match format {
-            HIPSPARSE_FORMAT_COO | HIPSPARSE_FORMAT_COO_AOS => hipsparseCooSetStridedBatch(spMatDescr, batchCount, coo),
-            HIPSPARSE_FORMAT_CSR | HIPSPARSE_FORMAT_CSC => {
-                hipsparseCsrSetStridedBatch(spMatDescr, batchCount, csr.0, csr.1)
-            }
-            _ => HIPSPARSE_STATUS_NOT_SUPPORTED,
-        }
+        hipsparseSpGEMM_workEstimation(
+            handle,
+            opA,
+            opB,
+            placeholder,
+            matA,
+            matB,
+            placeholder,
+            matC,
+            c.val_type,
+            alg,
+            spgemmDescr,
+            bufferSize1,
+            externalBuffer1,
+        )
     }
 }
 
-/// cuSPARSE's `SpSM_solve` has no buffer: the analysis's buffer, which the caller keeps, serves.
+/// Sizes buffers 2-4, or moves buffer 1 into buffer 4 and runs the symbolic stage into buffers 3 and 4.
+pub unsafe fn hipsparseSpGEMMreuse_nnz(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    matC: hipsparseSpMatDescr_t,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+    bufferSize2: *mut usize,
+    externalBuffer2: *mut c_void,
+    bufferSize3: *mut usize,
+    externalBuffer3: *mut c_void,
+    bufferSize4: *mut usize,
+    externalBuffer4: *mut c_void,
+) -> Status {
+    if handle.is_null()
+        || matA.is_null()
+        || matB.is_null()
+        || matC.is_null()
+        || spgemmDescr.is_null()
+        || bufferSize2.is_null()
+        || bufferSize3.is_null()
+        || bufferSize4.is_null()
+    {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let all_null = externalBuffer2.is_null() && externalBuffer3.is_null() && externalBuffer4.is_null();
+    let any_null = externalBuffer2.is_null() || externalBuffer3.is_null() || externalBuffer4.is_null();
+    if any_null && !all_null {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let alpha = DUMMY.cast::<c_void>();
+    let c = or_ret!(unsafe { csr_c(matC) });
+    let col = or_ret!(c.col_bytes());
+    let val = or_ret!(c.val_bytes());
+    // SAFETY: made by hipsparseSpGEMM_createDescr.
+    let g = unsafe { &mut *spgemmDescr.cast::<SpGemm>() };
+    if all_null {
+        unsafe {
+            *bufferSize2 = 4;
+            *bufferSize3 = 4usize.wrapping_add(col).wrapping_add(val);
+            *bufferSize4 = g.size[0];
+            g.size[1] = *bufferSize2;
+            g.size[2] = *bufferSize3;
+            g.size[3] = *bufferSize4;
+        }
+    } else {
+        let stream = or_ret!(get_stream(handle));
+        g.buffer[1] = externalBuffer2 as usize;
+        g.buffer[2] = externalBuffer3 as usize;
+        g.buffer[3] = externalBuffer4 as usize;
+        let off4 = c.row_bytes();
+        hip!(unsafe { memcpy_async(g.buf(4).cast(), g.buf(1).cast(), *bufferSize4, stream) });
+        hs!(crate::thin::hipsparseCsrSetPointers(
+            matC,
+            g.buf(4).cast(),
+            g.buf(3).cast(),
+            g.buf(3).wrapping_add(col).cast()
+        ));
+        let mut size = g.size[3].wrapping_sub(off4);
+        hs!(spgemm(
+            handle,
+            opA,
+            opB,
+            alpha,
+            matA,
+            matB,
+            matC,
+            c.val_type,
+            alg,
+            rocsparse_spgemm_stage_symbolic,
+            &mut size,
+            g.buf(4).wrapping_add(off4).cast()
+        ));
+    }
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// Sizes buffer 5 (values, Axpby indices, its one), or copies C's structure out of buffers 3 and 4.
+pub unsafe fn hipsparseSpGEMMreuse_copy(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    matC: hipsparseSpMatDescr_t,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+    bufferSize5: *mut usize,
+    externalBuffer5: *mut c_void,
+) -> Status {
+    let _ = (opA, opB, alg);
+    if handle.is_null()
+        || matA.is_null()
+        || matB.is_null()
+        || matC.is_null()
+        || bufferSize5.is_null()
+        || spgemmDescr.is_null()
+    {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let c = or_ret!(unsafe { csr_c(matC) });
+    let col = or_ret!(c.col_bytes());
+    let val = or_ret!(c.val_bytes());
+    // SAFETY: made by hipsparseSpGEMM_createDescr.
+    let g = unsafe { &mut *spgemmDescr.cast::<SpGemm>() };
+    if externalBuffer5.is_null() {
+        let size = val.wrapping_add(col).wrapping_add(align256(16));
+        unsafe { *bufferSize5 = size };
+        g.size[4] = size;
+    } else {
+        g.buffer[4] = externalBuffer5 as usize;
+        let stream = or_ret!(get_stream(handle));
+        let row_bytes = c.row_size.wrapping_mul((c.rows + 1) as usize);
+        hip!(unsafe { memcpy_async(c.row_ptr, g.buf(4).cast(), row_bytes, stream) });
+        let col_bytes = or_ret!(index_size(c.col_type)).wrapping_mul(c.nnz as usize);
+        hip!(unsafe { memcpy_async(c.col_ind, g.buf(3).cast(), col_bytes, stream) });
+        hs!(crate::thin::hipsparseCsrSetPointers(matC, c.row_ptr, c.col_ind, c.val));
+    }
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// The numeric stage into buffer 5's values, then C's values = those + beta times C's.
+pub unsafe fn hipsparseSpGEMMreuse_compute(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstSpMatDescr_t,
+    beta: *const c_void,
+    matC: hipsparseSpMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpGEMMAlg_t::Type,
+    spgemmDescr: hipsparseSpGEMMDescr_t,
+) -> Status {
+    if handle.is_null() || alpha.is_null() || beta.is_null() || spgemmDescr.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let c = or_ret!(unsafe { csr_c(matC) });
+    let col = or_ret!(c.col_bytes());
+    let val = or_ret!(c.val_bytes());
+    // SAFETY: made by hipsparseSpGEMM_createDescr.
+    let g = unsafe { &*spgemmDescr.cast::<SpGemm>() };
+    let off4 = c.row_bytes();
+    let values = g.buf(5);
+    let indices = values.wrapping_add(val);
+    let device_one = indices.wrapping_add(col);
+    hs!(crate::thin::hipsparseCsrSetPointers(matC, c.row_ptr, c.col_ind, values.cast()));
+    let mut size = g.size[3].wrapping_sub(off4);
+    hs!(spgemm(
+        handle,
+        opA,
+        opB,
+        alpha,
+        matA,
+        matB,
+        matC,
+        computeType,
+        alg,
+        rocsparse_spgemm_stage_numeric,
+        &mut size,
+        g.buf(4).wrapping_add(off4).cast()
+    ));
+    let one = or_ret!(unsafe { one(handle, computeType, device_one.cast()) });
+    hs!(identity(handle, &c, indices.cast()));
+    hs!(axpby(handle, &c, one, beta, indices.cast(), values.cast()));
+    hs!(crate::thin::hipsparseCsrSetPointers(matC, c.row_ptr, c.col_ind, c.val));
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// `hipsparseSpSVDescr` / `hipsparseSpSMDescr`: the buffer the analysis ran in, which the solve uses.
+#[derive(Default)]
+pub struct SpTrsv {
+    buffer: usize,
+}
+
+pub unsafe fn hipsparseSpSV_createDescr(descr: *mut hipsparseSpSVDescr_t) -> Status {
+    unsafe { *descr = Box::into_raw(Box::<SpTrsv>::default()).cast() };
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+pub unsafe fn hipsparseSpSV_destroyDescr(descr: hipsparseSpSVDescr_t) -> Status {
+    if !descr.is_null() {
+        // SAFETY: made by hipsparseSpSV_createDescr, not used again.
+        drop(unsafe { Box::from_raw(descr.cast::<SpTrsv>()) });
+    }
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+pub unsafe fn hipsparseSpSV_analysis(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    x: hipsparseConstDnVecDescr_t,
+    y: hipsparseDnVecDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpSVAlg_t::Type,
+    spsvDescr: hipsparseSpSVDescr_t,
+    externalBuffer: *mut c_void,
+) -> Status {
+    if spsvDescr.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    roc!(rocsparse_spsv(
+        handle.cast(),
+        op(opA),
+        alpha,
+        const_spmat(matA.cast()),
+        x.cast(),
+        y.cast(),
+        dtype(computeType),
+        spsv_alg(alg),
+        rocsparse_spsv_stage_::rocsparse_spsv_stage_preprocess,
+        nul(),
+        externalBuffer
+    ));
+    unsafe { (*spsvDescr.cast::<SpTrsv>()).buffer = externalBuffer as usize };
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+pub unsafe fn hipsparseSpSV_solve(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    x: hipsparseConstDnVecDescr_t,
+    y: hipsparseDnVecDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpSVAlg_t::Type,
+    spsvDescr: hipsparseSpSVDescr_t,
+) -> Status {
+    if spsvDescr.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let buffer = unsafe { (*spsvDescr.cast::<SpTrsv>()).buffer } as *mut c_void;
+    st(unsafe {
+        rocsparse_spsv(
+            handle.cast(),
+            op(opA),
+            alpha,
+            const_spmat(matA.cast()),
+            x.cast(),
+            y.cast(),
+            dtype(computeType),
+            spsv_alg(alg),
+            rocsparse_spsv_stage_::rocsparse_spsv_stage_compute,
+            nul(),
+            buffer,
+        )
+    })
+}
+
+pub unsafe fn hipsparseSpSM_createDescr(descr: *mut hipsparseSpSMDescr_t) -> Status {
+    unsafe { *descr = Box::into_raw(Box::<SpTrsv>::default()).cast() };
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+pub unsafe fn hipsparseSpSM_destroyDescr(descr: hipsparseSpSMDescr_t) -> Status {
+    if !descr.is_null() {
+        // SAFETY: made by hipsparseSpSM_createDescr, not used again.
+        drop(unsafe { Box::from_raw(descr.cast::<SpTrsv>()) });
+    }
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// rocSPARSE's buffer size, at least 4 bytes.
+pub unsafe fn hipsparseSpSM_bufferSize(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstDnMatDescr_t,
+    matC: hipsparseDnMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpSMAlg_t::Type,
+    spsmDescr: hipsparseSpSMDescr_t,
+    pBufferSizeInBytes: *mut usize,
+) -> Status {
+    if spsmDescr.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    roc!(rocsparse_spsm(
+        handle.cast(),
+        op(opA),
+        op(opB),
+        alpha,
+        const_spmat(matA.cast()),
+        matB.cast(),
+        matC.cast(),
+        dtype(computeType),
+        spsm_alg(alg),
+        rocsparse_spsm_stage_::rocsparse_spsm_stage_buffer_size,
+        pBufferSizeInBytes,
+        nul()
+    ));
+    unsafe { *pBufferSizeInBytes = (*pBufferSizeInBytes).max(size_of::<i32>()) };
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+pub unsafe fn hipsparseSpSM_analysis(
+    handle: hipsparseHandle_t,
+    opA: hipsparseOperation_t::Type,
+    opB: hipsparseOperation_t::Type,
+    alpha: *const c_void,
+    matA: hipsparseConstSpMatDescr_t,
+    matB: hipsparseConstDnMatDescr_t,
+    matC: hipsparseDnMatDescr_t,
+    computeType: hipDataType::Type,
+    alg: hipsparseSpSMAlg_t::Type,
+    spsmDescr: hipsparseSpSMDescr_t,
+    externalBuffer: *mut c_void,
+) -> Status {
+    if spsmDescr.is_null() || externalBuffer.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    roc!(rocsparse_spsm(
+        handle.cast(),
+        op(opA),
+        op(opB),
+        alpha,
+        const_spmat(matA.cast()),
+        matB.cast(),
+        matC.cast(),
+        dtype(computeType),
+        spsm_alg(alg),
+        rocsparse_spsm_stage_::rocsparse_spsm_stage_preprocess,
+        nul(),
+        externalBuffer
+    ));
+    unsafe { (*spsmDescr.cast::<SpTrsv>()).buffer = externalBuffer as usize };
+    HIPSPARSE_STATUS_SUCCESS
+}
+
+/// The solve in the buffer the analysis ran in (`externalBuffer` is not used, as in ROCm's hipSPARSE).
 pub unsafe fn hipsparseSpSM_solve(
     handle: hipsparseHandle_t,
     opA: hipsparseOperation_t::Type,
@@ -253,13 +1035,42 @@ pub unsafe fn hipsparseSpSM_solve(
     computeType: hipDataType::Type,
     alg: hipsparseSpSMAlg_t::Type,
     spsmDescr: hipsparseSpSMDescr_t,
-    _externalBuffer: *mut c_void,
+    externalBuffer: *mut c_void,
 ) -> Status {
-    let solve = cu_fn!("cusparseSpSM_solve": unsafe extern "C" fn(hipsparseHandle_t, u32, u32,
-        *const c_void, hipsparseConstSpMatDescr_t, hipsparseConstDnMatDescr_t, hipsparseDnMatDescr_t, u32, u32,
-        hipsparseSpSMDescr_t) -> u32);
-    // SAFETY: the caller's matrix.
-    let _refresh = or_return!(unsafe { Refresh::new(handle, &[matA as *const c_void]) });
-    // SAFETY: the caller's arguments.
-    unsafe { solve(handle, opA, opB, alpha, matA, matB, matC, computeType, alg, spsmDescr) }
+    let _ = externalBuffer;
+    if spsmDescr.is_null() {
+        return HIPSPARSE_STATUS_INVALID_VALUE;
+    }
+    let buffer = unsafe { (*spsmDescr.cast::<SpTrsv>()).buffer } as *mut c_void;
+    st(unsafe {
+        rocsparse_spsm(
+            handle.cast(),
+            op(opA),
+            op(opB),
+            alpha,
+            const_spmat(matA.cast()),
+            matB.cast(),
+            matC.cast(),
+            dtype(computeType),
+            spsm_alg(alg),
+            rocsparse_spsm_stage_::rocsparse_spsm_stage_compute,
+            nul(),
+            buffer,
+        )
+    })
+}
+
+/// The conversion; rocSPARSE's buffer size argument is given only with a buffer.
+pub unsafe fn hipsparseDenseToSparse_convert(
+    handle: hipsparseHandle_t,
+    matA: hipsparseConstDnMatDescr_t,
+    matB: hipsparseSpMatDescr_t,
+    alg: hipsparseDenseToSparseAlg_t::Type,
+    externalBuffer: *mut c_void,
+) -> Status {
+    let mut size = 4usize;
+    let size = if externalBuffer.is_null() { std::ptr::null_mut() } else { &raw mut size };
+    st(unsafe {
+        rocsparse_dense_to_sparse(handle.cast(), matA.cast(), spmat(matB.cast()), dn2sp_alg(alg), size, externalBuffer)
+    })
 }

@@ -7,24 +7,30 @@
 //! the dropout seed and offset 1-element 64-bit integers. Forward:
 //!
 //! - `QxK = scale * Q K^T` per (n, h);
-//! - per row, `v = QxK * descaleQ * descaleK - bias`, `M = max v`, `ZInv = 1 / sum exp(v - M)`,
-//!   `P = exp(v - M) * ZInv`, `AmaxS = max P`, `S = dropped ? 0 : P * scaleS / (1 - p)` (as the element type);
+//! - per row, `v = QxK * descaleQ * descaleK + bias` (`-inf` past the row's own position under the causal mask),
+//!   `M = max v`, `ZInv = 1 / sum exp(v - M)`, `P = exp(v - M) * ZInv`, `AmaxS = max P`, `S = dropped ? 0 : P * scaleS / (1 - p)` (as the element type);
 //! - `O = S V * descaleS * descaleV * scaleO` (as the element type), `AmaxO = max |S V * descaleS * descaleV|`.
 //!
-//! Backward recomputes P from QxK, M and ZInv with the forward's dropout, then
+//! Backward recomputes P from QxK, M and ZInv with the forward's dropout (and the bias and mask, when given), then
 //! `dS = (dO V^T * descaleDO * descaleV * (1 - p) - rowsum(dO * O) * descaleDO * descaleO * (1 - p)) * scale * P`,
 //! `dQ = dS K`, `dK = dS^T Q`, `dV = (P * scaleS)^T dO`, each descaled, scaled and its amax taken as MIOpen does.
-//! Element types: float, or fp8 FNUZ (E4M3) with dO float or bf8 FNUZ (E5M2), as MIOpen's solvers take them.
+//! Element type: float. MIOpen's solvers take fp8 FNUZ only with `USE_ROCBLAS_EX3`, which ROCm 7.2.4's build (rocBLAS
+//! 5) leaves false, so 8-bit problems have no solution, as there. The GEMMs are MIOpen's `mha_common.hpp` `gemm` on
+//! rocBLAS; the backward runs on MIOpen's two pool streams as `MhaBackward`'s invoker does (`handle.rs`).
 //!
 //! Dropout reproduces MIOpen's random numbers (rocRAND's XORWOW as MIOpen seeds it, with MIOpen's thread layout for
-//! the row length), so the same seed and offset drop the same scores. The bias is subtracted, as MIOpen's kernels do
-//! (its CPU reference adds it). A causal mask (`miopenTensorMhaMask` pointing at `miopenMhaMaskCausal`) excludes the
-//! scores past each query's own position, forward and backward; MIOpen's naive solvers ignore the mask.
+//! the row length), so the same seed and offset drop the same scores; the skip-ahead matrices live in the kernels'
+//! module (filled once per context), so the workspace is MIOpen's (`SplitBufferToWorkspace` of
+//! `projects/miopen/src/solver/mha/`). The bias and the mask (`miopenTensorMhaMask`, a host `miopenMhaMask_t`:
+//! causal masks the scores past the row's own position, any other value none) are applied in every path of both
+//! directions; MIOpen 7.2.4's kernels differ (`docs/ARCHITECTURE.md`, MIOpen). MIOpen 7.2.4 has no other attention
+//! solvers, so half and bfloat16 problems have no solution there either.
 
 use crate::entry::{R, Status, call, check as ensure, deref, status};
 use crate::handle::{Handle, handle};
 use crate::kernels::launch;
 use crate::object::{self, Kind};
+use crate::rocblas;
 use crate::tensor::{TensorDesc, tensor, type_size};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -34,7 +40,7 @@ use zlocm_dnn_sys::miopenTensorArgumentId_t::*;
 use zlocm_dnn_sys::*;
 use zlocm_kernels::{Kernels, Shape, args};
 
-static MHA: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/mha.fatbin")));
+pub(crate) static MHA: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/mha.fatbin")));
 
 /// A MIOpen MHA descriptor: the scale of `Q K^T`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,15 +161,6 @@ fn scalars(backward: bool) -> impl Iterator<Item = u32> {
     })
 }
 
-/// The kernels' code of an element type: 0 float, 1 fp8 FNUZ, 2 bf8 FNUZ.
-fn code(t: u32) -> i32 {
-    match t {
-        miopenFloat8_fnuz => 1,
-        miopenBFloat8_fnuz => 2,
-        _ => 0,
-    }
-}
-
 /// N, H, S, D of a problem whose descriptors `check` accepted.
 fn dims(descs: &HashMap<u32, &TensorDesc>) -> (usize, usize, usize, usize) {
     let l = &descs[&miopenTensorMhaK].lens;
@@ -175,7 +172,7 @@ fn dims(descs: &HashMap<u32, &TensorDesc>) -> (usize, usize, usize, usize) {
 /// not make one attention problem (K, Q, V, O and the gradients [N, H, S, D], M and ZInv [N, H, S, 1], the bias
 /// [N, H, S, S], the scalars at least 1 element); `miopenStatusUnsupportedOp` when no solver applies (MIOpen then
 /// finds no solution): a tensor not packed in [N, H, S, D] order, M, ZInv or the bias not float, K, Q, V, O (and
-/// the gradients) not all float or all fp8 FNUZ, dO not float or bf8 FNUZ, S or D past 32 bits.
+/// the gradients) or dO not float, S or D past 32 bits.
 pub fn check(backward: bool, descs: &HashMap<u32, &TensorDesc>) -> R {
     for id in required(backward) {
         if !descs.contains_key(id) {
@@ -207,7 +204,7 @@ pub fn check(backward: bool, descs: &HashMap<u32, &TensorDesc>) -> R {
     for id in [miopenTensorMhaM, miopenTensorMhaZInv] {
         ensure(descs[&id].lens == [n, h, s, 1] && descs[&id].vector == 1, "M and ZInv must be [N, H, S, 1]")?;
     }
-    let bias = descs.get(&miopenTensorMhaBias).filter(|_| !backward);
+    let bias = descs.get(&miopenTensorMhaBias);
     if let Some(b) = bias {
         ensure(b.lens == [n, h, s, s] && b.vector == 1, "the MHA bias must be [N, H, S, S]")?;
     }
@@ -222,9 +219,10 @@ pub fn check(backward: bool, descs: &HashMap<u32, &TensorDesc>) -> R {
         && row_major.iter().all(|id| descs[id].is_contiguous())
         && bias.is_none_or(|b| b.is_contiguous() && b.dtype == miopenFloat)
         && [miopenTensorMhaM, miopenTensorMhaZInv].iter().all(|id| descs[id].dtype == miopenFloat)
-        && matches!(k.dtype, miopenFloat | miopenFloat8_fnuz)
+        // fp8 FNUZ K (and bf8 FNUZ dO) only with `USE_ROCBLAS_EX3`, false in ROCm 7.2.4's build.
+        && k.dtype == miopenFloat
         && big.iter().filter(|&&id| id != miopenTensorMhaDO).all(|id| descs[id].dtype == k.dtype)
-        && (!backward || matches!(descs[&miopenTensorMhaDO].dtype, miopenFloat | miopenBFloat8_fnuz))
+        && (!backward || descs[&miopenTensorMhaDO].dtype == miopenFloat)
         && scalars(backward).all(|id| match id {
             miopenTensorMhaDropoutSeed | miopenTensorMhaDropoutOffset => type_size(descs[&id].dtype) == 8,
             _ => descs[&id].dtype == miopenFloat,
@@ -238,27 +236,16 @@ pub fn check(backward: bool, descs: &HashMap<u32, &TensorDesc>) -> R {
     Ok(())
 }
 
-/// Bytes of the random-number skip-ahead matrix (160 rows of 5 words).
-const JUMP: usize = 160 * 5 * 4;
-
-/// Offsets and total of the workspace's parts, each 256-byte aligned: forward, a float [N H S, max(S, D)] and the
-/// softmax output [N H S, S] of the element type; backward, float QxK, dOxV/dS [N H S, S], dOxO/SxdO
-/// [N H S, max(S, D)], dSxK and dSxQ [N H S, D], and dS of the element type when not float. The skip-ahead matrix
-/// last.
-fn parts(backward: bool, n: usize, h: usize, s: usize, d: usize, t: u32) -> (Vec<usize>, usize) {
+/// Offsets and total of the workspace's float parts, each 256-byte aligned (MIOpen's `MultiBufferWorkspaceTraits`
+/// for float problems): forward, [N H S, max(S, D)] and the softmax output [N H S, S]; backward, QxK, dOxV/dS
+/// [N H S, S], dOxO/SxdO [N H S, max(S, D)], dSxK and dSxQ [N H S, D], and an empty dS part (float dS lives in
+/// dOxV).
+fn parts(backward: bool, n: usize, h: usize, s: usize, d: usize) -> (Vec<usize>, usize) {
     let rows = n * h * s;
     let sizes = if backward {
-        vec![
-            rows * s * 4,
-            rows * s * 4,
-            rows * s.max(d) * 4,
-            rows * d * 4,
-            rows * d * 4,
-            if t == miopenFloat { 0 } else { rows * s * type_size(t) },
-            JUMP,
-        ]
+        vec![rows * s * 4, rows * s * 4, rows * s.max(d) * 4, rows * d * 4, rows * d * 4, 0]
     } else {
-        vec![rows * s.max(d) * 4, rows * s * type_size(t), JUMP]
+        vec![rows * s.max(d) * 4, rows * s * 4]
     };
     let mut offsets = Vec::with_capacity(sizes.len());
     let mut at = 0;
@@ -269,10 +256,10 @@ fn parts(backward: bool, n: usize, h: usize, s: usize, d: usize, t: u32) -> (Vec
     (offsets, at)
 }
 
-/// The workspace bytes a problem `check` accepted takes (MIOpen's parts plus the dropout skip-ahead matrix).
+/// The workspace bytes a problem `check` accepted takes (MIOpen's `GetWorkspaceSize`).
 pub fn workspace(backward: bool, descs: &HashMap<u32, &TensorDesc>) -> usize {
     let (n, h, s, d) = dims(descs);
-    parts(backward, n, h, s, d, descs[&miopenTensorMhaK].dtype).1
+    parts(backward, n, h, s, d).1
 }
 
 /// MIOpen's block size for rows of `x` elements: the next power of two above 1, within 64 and 256 (one AMD
@@ -286,12 +273,13 @@ fn per_row(rows: usize, threads: u32) -> Shape {
     Shape { grid: (rows.clamp(1, 1 << 20) as u32, 1, 1), block: (threads, 1, 1), shared: 0 }
 }
 
-/// Batched `C[z] = alpha * op(A[z]) op(B[z])` into float (see `mha_gemm`).
+/// Batched row-major float `C[z] = alpha * op(A[z]) op(B[z])`: MIOpen's `mha_common.hpp` `gemm` on rocBLAS with the
+/// handle's current rocBLAS handle (deterministic, as every MIOpen call site passes).
 #[allow(clippy::too_many_arguments)]
 fn gemm(
     h: &Handle,
-    (a, ta, trans_a): (u64, i32, bool),
-    (b, tb, trans_b): (u64, i32, bool),
+    (a, trans_a): (u64, bool),
+    (b, trans_b): (u64, bool),
     c: u64,
     (m, n, k): (usize, usize, usize),
     (lda, ldb, ldc): (usize, usize, usize),
@@ -299,30 +287,51 @@ fn gemm(
     alpha: f32,
     batch: usize,
 ) -> R {
-    let shape = Shape {
-        grid: (n.div_ceil(16) as u32, m.div_ceil(16) as u32, batch.clamp(1, 65535) as u32),
-        block: (16, 16, 1),
-        shared: 0,
-    };
-    let (m, n, k, lda, ldb, ldc) = (m as i32, n as i32, k as i32, lda as i32, ldb as i32, ldc as i32);
-    let (sa, sb, sc, batch) = (sa as i64, sb as i64, sc as i64, batch as i64);
-    let (trans_a, trans_b) = (i32::from(trans_a), i32::from(trans_b));
-    // SAFETY: the buffers hold the batches of the shapes given (the caller's checked descriptors and workspace).
-    unsafe {
-        launch(
-            &MHA,
-            h,
-            "mha_gemm",
-            shape,
-            &args![a, ta, b, tb, c, m, n, k, lda, ldb, ldc, sa, sb, sc, trans_a, trans_b, alpha, batch],
-        )
+    let f = miopenFloat;
+    let t = (trans_a, trans_b);
+    rocblas::mha_gemm(h, t, (m, n, k), (lda, ldb, ldc), batch, (sa, sb, sc), alpha, (f, a), (f, b), c, true)
+}
+
+/// Contexts whose kernel module holds the skip-ahead matrices.
+static POWERS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Fills the kernels' skip-ahead matrices in the current context (at handle creation), waiting for them.
+pub fn prepare(h: &Handle) -> R {
+    rng_powers(h)
+}
+
+/// Fills the kernels' skip-ahead matrices in the current context once, waiting for them the first time.
+fn rng_powers(h: &Handle) -> R {
+    let d = zlocm_cuda::driver().map_err(|_| miopenStatusNotInitialized)?;
+    let mut ctx = std::ptr::null_mut();
+    // SAFETY: writes the current context.
+    if unsafe { (d.cuCtxGetCurrent)(&mut ctx) } != 0 {
+        return Err(miopenStatusInternalError);
     }
+    let mut done = POWERS.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(&(ctx as usize)) {
+        return Ok(());
+    }
+    let one = Shape { grid: (1, 1, 1), block: (160, 1, 1), shared: 0 };
+    // SAFETY: the kernel writes its module's matrices only.
+    unsafe { launch(&MHA, h, "mha_rng_powers", one, &[])? };
+    // SAFETY: the handle's stream.
+    if unsafe { (d.cuStreamSynchronize)(h.stream) } != 0 {
+        return Err(miopenStatusInternalError);
+    }
+    done.push(ctx as usize);
+    Ok(())
 }
 
 /// Runs a problem `check` accepts with the buffers of `args` (every tensor the direction needs, a device pointer
 /// each, and optionally the bias and the mask), and `ws_size` bytes of workspace at `ws` (at least `workspace`):
-/// `miopenStatusInvalidValue` for a missing buffer, `miopenStatusBadParm` for a short workspace or an unknown mask.
-pub fn run(h: &Handle, desc: &MhaDesc, backward: bool, args: &Args, ws: *mut c_void, ws_size: usize) -> R {
+/// `miopenStatusInvalidValue` for a missing buffer, `miopenStatusBadParm` for a short workspace. The backward reserves two pool streams and runs as MIOpen's invoker: the row dot and two amax
+/// zeroings on the root stream, `Q K^T` on pool stream 1 and `dO V^T` on pool stream 2 (each with an amax zeroing),
+/// the attention step and `dS K`, `dS^T Q` on the root stream after both, the dQ and dK scalings on pool streams 1
+/// and 2 after their GEMMs, `S^T dO` and the dV scaling on the root stream, which then waits for the pool streams;
+/// each dependency an event made, recorded, waited on and destroyed in the call, as MIOpen's. Unlike MIOpen's
+/// (a deliberate deviation), the pool streams first wait for the root stream's earlier work.
+pub fn run(h: &mut Handle, desc: &MhaDesc, backward: bool, args: &Args, ws: *mut c_void, ws_size: usize) -> R {
     let descs: HashMap<u32, &TensorDesc> = args.iter().filter_map(|(&id, (d, _))| d.map(|d| (id, d))).collect();
     check(backward, &descs)?;
     let buf = |id: u32| -> R<u64> {
@@ -334,53 +343,33 @@ pub fn run(h: &Handle, desc: &MhaDesc, backward: bool, args: &Args, ws: *mut c_v
     for &id in required(backward) {
         buf(id)?;
     }
-    let causal = match args.get(&miopenTensorMhaMask) {
-        Some((_, p)) if !p.is_null() => {
-            // SAFETY: MIOpen's contract: the mask argument points at a host miopenMhaMask_t.
-            match unsafe { *(*p as *const u32) } {
-                miopenMhaMask_t::miopenMhaMaskNone => 0i32,
-                miopenMhaMask_t::miopenMhaMaskCausal => 1,
-                _ => return Err(miopenStatusBadParm),
-            }
-        }
-        _ => 0,
-    };
     let (n, hh, s, d) = dims(&descs);
-    let t = descs[&miopenTensorMhaK].dtype;
-    let (off, total) = parts(backward, n, hh, s, d, t);
+    let (off, total) = parts(backward, n, hh, s, d);
     ensure(!ws.is_null() && ws_size >= total, "MHA workspace too small")?;
     let part = |i: usize| ws as u64 + off[i] as u64;
     let rows = n * hh * s;
     let nh = n * hh;
     let (seq, rows64, dd) = (s as u32, rows as u64, d as u32);
-    let tk = code(t);
-    let jump = part(off.len() - 1);
-    // SAFETY: one block of 160 threads writes the matrix into its workspace part.
-    unsafe {
-        let offset = buf(miopenTensorMhaDropoutOffset)?;
-        launch(
-            &MHA,
-            h,
-            "mha_rng_jump",
-            Shape { grid: (1, 1, 1), block: (160, 1, 1), shared: 0 },
-            &args![offset, jump],
-        )?;
-    }
-    let (sd, ss, sdd) = (s * d, s * s, s * d);
+    rng_powers(h)?;
+    let (sd, ss) = (s * d, s * s);
+    let (q, k, v) = (buf(miopenTensorMhaQ)?, buf(miopenTensorMhaK)?, buf(miopenTensorMhaV)?);
+    // As MIOpen's `solution.cpp` reads them, in either direction: the bias buffer whenever the argument is given,
+    // with or without a descriptor ([N, H, S, S] float when there is one, `check`), and the mask from the host
+    // `miopenMhaMask_t` its pointer holds.
+    let bias = args.get(&miopenTensorMhaBias).map_or(0, |(_, p)| *p as u64);
+    let causal = match args.get(&miopenTensorMhaMask) {
+        // SAFETY: the mask argument's pointer is the caller's host `miopenMhaMask_t`.
+        Some((_, p)) if !p.is_null() => u32::from(unsafe { *p.cast::<u32>() } == miopenMhaMask_t::miopenMhaMaskCausal),
+        _ => 0,
+    };
     if !backward {
         let (f32ws, sws) = (part(0), part(1));
         h.zero(buf(miopenTensorMhaAmaxS)?, 4)?;
         h.zero(buf(miopenTensorMhaAmaxO)?, 4)?;
-        let (q, k, v) = (buf(miopenTensorMhaQ)?, buf(miopenTensorMhaK)?, buf(miopenTensorMhaV)?);
-        gemm(h, (q, tk, false), (k, tk, true), f32ws, (s, s, d), (d, d, s), (sd, sd, ss), desc.scale, nh)?;
-        let bias = match args.get(&miopenTensorMhaBias) {
-            Some((_, p)) => *p as u64,
-            None => 0,
-        };
+        gemm(h, (q, false), (k, true), f32ws, (s, s, d), (d, d, s), (sd, sd, ss), desc.scale, nh)?;
         let a = args![
             f32ws,
             sws,
-            tk,
             buf(miopenTensorMhaM)?,
             buf(miopenTensorMhaZInv)?,
             bias,
@@ -391,33 +380,30 @@ pub fn run(h: &Handle, desc: &MhaDesc, backward: bool, args: &Args, ws: *mut c_v
             buf(miopenTensorMhaDropoutSeed)?,
             buf(miopenTensorMhaDropoutOffset)?,
             buf(miopenTensorMhaDropoutProbability)?,
-            jump,
+            causal,
             seq,
-            rows64,
-            causal
+            rows64
         ];
         // SAFETY: the scores [rows, S] in the workspace, the checked tensors' buffers.
         unsafe { launch(&MHA, h, "mha_softmax", per_row(rows, threads(s)), &a)? };
-        gemm(h, (sws, tk, false), (v, tk, false), f32ws, (s, d, s), (s, d, d), (ss, sdd, sdd), 1.0, nh)?;
+        gemm(h, (sws, false), (v, false), f32ws, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh)?;
         scale_reduce(
             h,
             f32ws,
-            (buf(miopenTensorMhaO)?, tk),
+            buf(miopenTensorMhaO)?,
             buf(miopenTensorMhaAmaxO)?,
             (buf(miopenTensorMhaDescaleS)?, buf(miopenTensorMhaDescaleV)?, buf(miopenTensorMhaScaleO)?),
             rows * d,
         )
     } else {
-        let tdo = code(descs[&miopenTensorMhaDO].dtype);
         let (qxk, doxv, doxo, dsxk, dsxq) = (part(0), part(1), part(2), part(3), part(4));
-        let (ds, tds) = if t == miopenFloat { (doxv, 0) } else { (part(5), tk) };
-        let (q, k, v) = (buf(miopenTensorMhaQ)?, buf(miopenTensorMhaK)?, buf(miopenTensorMhaV)?);
+        let ds = doxv;
         let (o, dout) = (buf(miopenTensorMhaO)?, buf(miopenTensorMhaDO)?);
+        let amax = |id| buf(id);
+        h.reserve_extra_streams(2)?;
         let a = args![
             dout,
-            tdo,
             o,
-            tk,
             doxo,
             buf(miopenTensorMhaDescaleDO)?,
             buf(miopenTensorMhaDescaleO)?,
@@ -427,76 +413,83 @@ pub fn run(h: &Handle, desc: &MhaDesc, backward: bool, args: &Args, ws: *mut c_v
         ];
         // SAFETY: dO and O [rows, D], dOxO [rows] in the workspace.
         unsafe { launch(&MHA, h, "mha_row_dot", per_row(rows, threads(d)), &a)? };
-        for id in [miopenTensorMhaAmaxDS, miopenTensorMhaAmaxDV, miopenTensorMhaAmaxDQ, miopenTensorMhaAmaxDK] {
-            h.zero(buf(id)?, 4)?;
-        }
-        gemm(h, (q, tk, false), (k, tk, true), qxk, (s, s, d), (d, d, s), (sd, sd, ss), desc.scale, nh)?;
-        gemm(h, (dout, tdo, false), (v, tk, true), doxv, (s, s, d), (d, d, s), (sd, sd, ss), 1.0, nh)?;
-        let a = args![
-            qxk,
-            doxv,
-            ds,
-            tds,
-            buf(miopenTensorMhaM)?,
-            buf(miopenTensorMhaZInv)?,
-            doxo,
-            buf(miopenTensorMhaAmaxDS)?,
-            buf(miopenTensorMhaDescaleQ)?,
-            buf(miopenTensorMhaDescaleK)?,
-            buf(miopenTensorMhaDescaleDO)?,
-            buf(miopenTensorMhaDescaleV)?,
-            buf(miopenTensorMhaScaleS)?,
-            buf(miopenTensorMhaScaleDS)?,
-            buf(miopenTensorMhaDropoutSeed)?,
-            buf(miopenTensorMhaDropoutOffset)?,
-            buf(miopenTensorMhaDropoutProbability)?,
-            jump,
-            desc.scale,
-            seq,
-            rows64,
-            causal
-        ];
-        // SAFETY: the [rows, S] workspace parts and the checked tensors' buffers.
-        unsafe { launch(&MHA, h, "mha_bwd_attention", per_row(rows, threads(s)), &a)? };
-        gemm(h, (ds, tds, false), (k, tk, false), dsxk, (s, d, s), (s, d, d), (ss, sdd, sdd), 1.0, nh)?;
-        gemm(h, (ds, tds, true), (q, tk, false), dsxq, (s, d, s), (s, d, d), (ss, sdd, sdd), 1.0, nh)?;
-        let descale_ds = buf(miopenTensorMhaDescaleDS)?;
-        scale_reduce(
-            h,
-            dsxk,
-            (buf(miopenTensorMhaDQ)?, tk),
-            buf(miopenTensorMhaAmaxDQ)?,
-            (descale_ds, buf(miopenTensorMhaDescaleK)?, buf(miopenTensorMhaScaleDQ)?),
-            rows * d,
-        )?;
-        scale_reduce(
-            h,
-            dsxq,
-            (buf(miopenTensorMhaDK)?, tk),
-            buf(miopenTensorMhaAmaxDK)?,
-            (descale_ds, buf(miopenTensorMhaDescaleQ)?, buf(miopenTensorMhaScaleDK)?),
-            rows * d,
-        )?;
-        gemm(h, (qxk, 0, true), (dout, tdo, false), doxo, (s, d, s), (s, d, d), (ss, sdd, sdd), 1.0, nh)?;
-        scale_reduce(
-            h,
-            doxo,
-            (buf(miopenTensorMhaDV)?, tk),
-            buf(miopenTensorMhaAmaxDV)?,
-            (buf(miopenTensorMhaDescaleS)?, buf(miopenTensorMhaDescaleDO)?, buf(miopenTensorMhaScaleDV)?),
-            rows * d,
-        )
+        h.zero(amax(miopenTensorMhaAmaxDS)?, 4)?;
+        h.zero(amax(miopenTensorMhaAmaxDV)?, 4)?;
+        let r = (|| {
+            // MIOpen's pool streams start without waiting for the root stream (its earlier work on the tensors, the
+            // row dot into the workspace); zlocm makes each wait for it first.
+            let (start1, start2) = (h.record_event()?, h.record_event()?);
+            h.set_stream_from_pool(1);
+            h.wait_event(start1)?;
+            gemm(h, (q, false), (k, true), qxk, (s, s, d), (d, d, s), (sd, sd, ss), desc.scale, nh)?;
+            let event_qxk = h.record_event()?;
+            h.zero(amax(miopenTensorMhaAmaxDQ)?, 4)?;
+            h.set_stream_from_pool(2);
+            h.wait_event(start2)?;
+            gemm(h, (dout, false), (v, true), doxv, (s, s, d), (d, d, s), (sd, sd, ss), 1.0, nh)?;
+            let event_doxv = h.record_event()?;
+            h.zero(amax(miopenTensorMhaAmaxDK)?, 4)?;
+            h.set_stream_from_pool(0);
+            h.wait_event(event_qxk)?;
+            h.wait_event(event_doxv)?;
+            let a = args![
+                qxk,
+                doxv,
+                ds,
+                buf(miopenTensorMhaM)?,
+                buf(miopenTensorMhaZInv)?,
+                doxo,
+                amax(miopenTensorMhaAmaxDS)?,
+                buf(miopenTensorMhaDescaleQ)?,
+                buf(miopenTensorMhaDescaleK)?,
+                buf(miopenTensorMhaDescaleDO)?,
+                buf(miopenTensorMhaDescaleV)?,
+                buf(miopenTensorMhaScaleS)?,
+                buf(miopenTensorMhaScaleDS)?,
+                buf(miopenTensorMhaDropoutSeed)?,
+                buf(miopenTensorMhaDropoutOffset)?,
+                buf(miopenTensorMhaDropoutProbability)?,
+                bias,
+                causal,
+                desc.scale,
+                seq,
+                rows64
+            ];
+            // SAFETY: the [rows, S] workspace parts and the checked tensors' buffers.
+            unsafe { launch(&MHA, h, "mha_bwd_attention", per_row(rows, threads(s)), &a)? };
+            gemm(h, (ds, false), (k, false), dsxk, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh)?;
+            let event_bwd1 = h.record_event()?;
+            gemm(h, (ds, true), (q, false), dsxq, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh)?;
+            let event_bwd2 = h.record_event()?;
+            let descale_ds = buf(miopenTensorMhaDescaleDS)?;
+            h.set_stream_from_pool(1);
+            h.wait_event(event_bwd1)?;
+            let scales = (descale_ds, buf(miopenTensorMhaDescaleK)?, buf(miopenTensorMhaScaleDQ)?);
+            scale_reduce(h, dsxk, buf(miopenTensorMhaDQ)?, amax(miopenTensorMhaAmaxDQ)?, scales, rows * d)?;
+            let event_bwd3 = h.record_event()?;
+            h.set_stream_from_pool(2);
+            h.wait_event(event_bwd2)?;
+            let scales = (descale_ds, buf(miopenTensorMhaDescaleQ)?, buf(miopenTensorMhaScaleDK)?);
+            scale_reduce(h, dsxq, buf(miopenTensorMhaDK)?, amax(miopenTensorMhaAmaxDK)?, scales, rows * d)?;
+            let event_bwd4 = h.record_event()?;
+            h.set_stream_from_pool(0);
+            gemm(h, (qxk, true), (dout, false), doxo, (s, d, s), (s, d, d), (ss, sd, sd), 1.0, nh)?;
+            let scales = (buf(miopenTensorMhaDescaleS)?, buf(miopenTensorMhaDescaleDO)?, buf(miopenTensorMhaScaleDV)?);
+            scale_reduce(h, doxo, buf(miopenTensorMhaDV)?, amax(miopenTensorMhaAmaxDV)?, scales, rows * d)?;
+            h.wait_event(event_bwd3)?;
+            h.wait_event(event_bwd4)
+        })();
+        h.set_stream_from_pool(0);
+        r
     }
 }
 
-/// `out = in * da * db * scale` over `n` floats, `amax = max |in * da * db|` (zeroed before).
-fn scale_reduce(h: &Handle, input: u64, (out, t): (u64, i32), amax: u64, (da, db, sc): (u64, u64, u64), n: usize) -> R {
-    h.zero(amax, 4)?;
+/// MIOpen's `ScaleReduce`: `out = in * da * db * scale` over `n` floats, the maximum `|in * da * db|` into `amax`
+/// (zeroed by the caller, as MIOpen's invokers do).
+fn scale_reduce(h: &Handle, input: u64, out: u64, amax: u64, (da, db, sc): (u64, u64, u64), n: usize) -> R {
     let n = n as u64;
-    // SAFETY: `n` floats at `input`, `n` elements of type `t` at `out`, 1-element floats.
-    unsafe {
-        launch(&MHA, h, "mha_scale_reduce", crate::kernels::linear(n), &args![input, out, t, amax, da, db, sc, n])
-    }
+    // SAFETY: `n` floats at `input` and `out`, 1-element floats.
+    unsafe { launch(&MHA, h, "mha_scale_reduce", crate::kernels::linear(n), &args![input, out, amax, da, db, sc, n]) }
 }
 
 /// The tensors of a problem in C form: (argument id, descriptor or null, buffer).

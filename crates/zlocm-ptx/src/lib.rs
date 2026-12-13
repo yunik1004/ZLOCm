@@ -25,6 +25,10 @@ pub const ENTRY: &str = "zlocm_kernel";
 
 /// Size of the dispatch packet parameter.
 pub const PACKET_BYTES: usize = 64;
+/// The module constant (a weak `.const .u64`, one for all the parts of a module) holding the factor from SM clocks
+/// to the 1 GHz counter AMD's runtime reports `s_memtime` running at (`clockInstructionRate`), as a 32.32 fixed-point
+/// number (1.0 until the loader sets it): `s_memtime` reads `%clock64` times it.
+pub const CLOCK_SCALE: &str = "zlocm_clock_scale";
 
 /// Bytes of PTX functions past which a module is also given in parts (`Module::parts`): 4 MB, or
 /// `ZLOCM_SPLIT_BYTES` (tests set 0, to have every kernel with functions in parts).
@@ -52,6 +56,8 @@ pub struct Module {
     pub group_segment_bytes: u32,
     /// Bytes of the kernarg parameter.
     pub kernarg_bytes: u32,
+    /// Whether the module declares the constant that scales NVIDIA clock ticks to AMD clock ticks.
+    pub uses_clock: bool,
     /// Whether LDS is in global memory, for kernels needing more than a block can have on the GPU: the entry takes a
     /// fourth parameter, `ldspool`, the address of a pool of LDS slots (`LdsPool`), and the launch gives it
     /// `LDS_SHARED_BYTES` of shared memory. Each workgroup takes a free slot at its start and gives it back when its
@@ -96,8 +102,8 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T> {
 
 /// Generic-address apertures zlocm gives LDS and scratch (`src_shared_base`, `src_private_base`): above any
 /// CUDA virtual address, so a FLAT access tells them apart by the high dword.
-pub(crate) const SHARED_APERTURE: u64 = 0x0001_0000_0000_0000;
-pub(crate) const PRIVATE_APERTURE: u64 = 0x0002_0000_0000_0000;
+pub const SHARED_APERTURE: u64 = 0x0001_0000_0000_0000;
+pub const PRIVATE_APERTURE: u64 = 0x0002_0000_0000_0000;
 
 /// 2/pi in binary, as `v_trig_preop_f64` reads it (the table LLVM folds the instruction with).
 pub(crate) const TWO_BY_PI: [u32; 37] = [
@@ -162,7 +168,7 @@ fn translate_cut(
     image: &Image,
     profile: &Profile,
     sm: u32,
-    run_lines: usize,
+    run_lines: Option<usize>,
     global_lds: bool,
 ) -> Result<Module> {
     let family = profile.family;
@@ -214,7 +220,8 @@ fn translate_cut(
         uses_named_barriers: units.iter().flat_map(|u| &u.insts).any(gfx12::is_named_barrier),
         ..Shared::default()
     };
-    let plan = gfx9::scalar::Plan::new(units.iter().flat_map(|u| &u.insts), family, d.compute_pgm_rsrc1);
+    let plan =
+        gfx9::scalar::Plan::new(units.iter().flat_map(|u| &u.insts), family, d.compute_pgm_rsrc1, d.compute_pgm_rsrc2);
     // The code of unit k, after the trace formats of the units before it (`each`).
     let emit = |k: usize, u: &Unit, traces: Vec<String>| -> Result<Em> {
         let mut em = Em::new(wave as usize / 32);
@@ -223,6 +230,14 @@ fn translate_cut(
         em.func = k > 0;
         em.jumps = u.jumps.clone();
         em.calls = u.calls.clone();
+        let own = image.delta(u64::from(u.entry));
+        em.call_deltas = u
+            .calls
+            .values()
+            .flatten()
+            .map(|&c| (c, image.delta(u64::from(c)).wrapping_sub(own)))
+            .filter(|&(_, d)| d != 0)
+            .collect();
         em.local_calls = u.local_calls.clone();
         em.dead = u.dead.clone();
         em.indirect = u.indirect.iter().copied().collect();
@@ -305,12 +320,14 @@ fn translate_cut(
         shared.trace_values = shared.trace_values.max(em.trace_values);
         shared.uses_trap_print |= em.uses_trap_print;
         shared.uses_two_by_pi |= em.uses_two_by_pi;
+        shared.uses_clock |= em.uses_clock;
         shared.uses_unaligned |= em.uses_unaligned;
         shared.uses_scratch |= em.uses_scratch;
         // What this function's own module (`Module::parts`) declares.
         units_shared.push(Shared {
             uses_trap_print: em.uses_trap_print,
             uses_two_by_pi: em.uses_two_by_pi,
+            uses_clock: em.uses_clock,
             uses_unaligned: em.uses_unaligned,
             helpers: em.helpers.clone(),
             ..Shared::default()
@@ -345,7 +362,15 @@ fn translate_cut(
             match line.trim_start().strip_prefix("//@") {
                 Some(m) if m.starts_with("call ") => {
                     let t: u32 = m[5..].parse().unwrap();
-                    body.push_str(&call_sequence(&format!("zlocm_f{t}"), &layout(index[&t]), em.halves, false, false));
+                    let delta = em.call_deltas.get(&t).copied().unwrap_or(0);
+                    body.push_str(&call_sequence(
+                        &format!("zlocm_f{t}"),
+                        &layout(index[&t]),
+                        em.halves,
+                        false,
+                        false,
+                        delta,
+                    ));
                 }
                 Some("cut" | "begin") => {
                     body.push_str(line);
@@ -359,8 +384,9 @@ fn translate_cut(
                 }
             }
         }
-        // Long regions as functions of their own, defined before their caller.
-        let (body, pieces) = split::split(&body, units[k].entry, em, run_lines);
+        // Smaller pieces keep CUDA's optimizer from spending minutes on large straight-line MFMA loops.
+        let lines = run_lines.unwrap_or(if body.len() > 4 << 20 { 2048 } else { 16_000 });
+        let (body, pieces) = split::split(&body, units[k].entry, em, lines);
         em.body = body;
         let em = std::mem::replace(em, Em::new(em.halves));
         let vregs = vgprs(&closure[k]);
@@ -440,6 +466,7 @@ fn translate_cut(
         threads_per_wave: 32,
         group_segment_bytes: kernel.group_segment_fixed_size.max(d.group_segment_fixed_size),
         kernarg_bytes,
+        uses_clock: shared.uses_clock,
         global_lds,
     })
 }
@@ -643,8 +670,9 @@ fn move_state(regs: &[Reg], param: &str, load: bool) -> String {
 /// A call of the function `callee` (`zlocm_f<address>`, or a piece), whose state is `regs`: the state goes in and
 /// comes back, with the code base and the private segments of the `halves` lanes (generic addresses; with one, it
 /// is passed for both). With `exit`, the callee (a piece) returns the exit it took after its state, into `%zxc`;
-/// with `entry`, `%zxc` says where it starts, passed after the state.
-fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: bool) -> String {
+/// with `entry`, `%zxc` says where it starts, passed after the state. The callee's code base is this code's plus
+/// `delta` (`Em::call_deltas`).
+fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: bool, delta: i64) -> String {
     // Names apart from the calling function's own parameters (zi, zo, zc, zp0, zp1), which PTX does not let a
     // block's shadow.
     let bytes = state_bytes(regs.len());
@@ -657,7 +685,11 @@ fn call_sequence(callee: &str, regs: &[Reg], halves: usize, exit: bool, entry: b
     if entry {
         let _ = writeln!(o, "\tst.param.b32 [ci+{bytes}], %zxc;");
     }
-    o.push_str("\tst.param.b64 [cc], %codebase;\n");
+    if delta == 0 {
+        o.push_str("\tst.param.b64 [cc], %codebase;\n");
+    } else {
+        let _ = writeln!(o, "\tadd.s64 %zpg, %codebase, {delta};\n\tst.param.b64 [cc], %zpg;");
+    }
     let _ = write!(
         o,
         "\tcvta.local.u64 %zpg, %priv0;\n\tst.param.b64 [cp0], %zpg;\n\tcvta.local.u64 %zpg, %priv{};\n\tst.param.b64 [cp1], %zpg;\n",
@@ -712,8 +744,8 @@ fn computed(insts: &[&Inst], image: &Image) -> BTreeSet<u32> {
     out
 }
 
-/// The functions whose address the image holds in memory: function symbols that `R_AMDGPU_RELATIVE64` relocations
-/// point at.
+/// The functions whose address the image holds in memory: function symbols that relocations (`Image::relative`) point
+/// at.
 fn address_taken(image: &Image) -> Vec<u32> {
     let functions: BTreeSet<u64> = image.functions.iter().copied().collect();
     let targets: BTreeSet<u32> = image
@@ -728,7 +760,11 @@ fn address_taken(image: &Image) -> Vec<u32> {
 
 /// Whether the code-object address `t` is in the image's code.
 fn in_code(image: &Image, t: u32) -> bool {
-    image.segments.iter().any(|(a, d)| *a <= t as u64 && (t as u64) < a + d.len() as u64)
+    let t = t as u64;
+    match image.executable.is_empty() {
+        true => image.segments.iter().any(|(a, d)| *a <= t && t < a + d.len() as u64),
+        false => image.executable.iter().any(|&(a, e)| a <= t && t < e),
+    }
 }
 
 /// The end of the sequence after the `s_getpc_b64` at `insts[getpc]` that writes `s[pair:pair+1]`: the first
@@ -894,6 +930,19 @@ fn unit(image: &Image, entry: u32, kernel: Option<&Kernel>, family: Family) -> R
         }
         if !unknown.is_empty() {
             indirect.extend(computed(&insts, image));
+            // Or one the image holds in memory: a jump table of relocated addresses into the kernel's own code.
+            if let Some(k) = kernel {
+                let own = k.entry..k.entry + k.code.len() as u64;
+                indirect.extend(
+                    image
+                        .relative
+                        .iter()
+                        .filter(|&&(_, addend)| addend % 4 == 0 && own.contains(&(addend as u64)))
+                        .filter_map(|&(_, addend)| u32::try_from(addend).ok())
+                        .filter(|&t| !indirect.contains(&t) && reachable(image, t, family).is_ok())
+                        .collect::<Vec<_>>(),
+                );
+            }
             new.extend(indirect.iter().filter(|t| !code.contains_key(t)));
         }
         if new.is_empty() {
@@ -919,6 +968,7 @@ struct Shared {
     trace_values: usize,
     uses_trap_print: bool,
     uses_two_by_pi: bool,
+    uses_clock: bool,
     /// The kernel has named barriers, whose state is `gfx12::NAMED`.
     uses_named_barriers: bool,
     uses_unaligned: bool,
@@ -939,6 +989,9 @@ impl Shared {
         let _ = writeln!(o, ".extern .shared .align 16 .b8 lds[];\n");
         if self.uses_named_barriers {
             let _ = writeln!(o, ".shared .align 4 .u32 zlocm_nbar[{}];\n", gfx12::NAMED_WORDS);
+        }
+        if self.uses_clock {
+            let _ = writeln!(o, ".weak .const .align 8 .u64 {CLOCK_SCALE} = {};\n", 1u64 << 32);
         }
         if self.uses_two_by_pi {
             let words: Vec<String> = TWO_BY_PI.iter().map(|w| format!("{w:#x}")).collect();
@@ -994,6 +1047,23 @@ fn decode_one(code: &[u8], at: u32, family: Family) -> std::result::Result<Inst,
     match family {
         Family::Gfx9 => zlocm_isa::gfx9::decode(code, at),
         Family::Gfx12 => zlocm_isa::gfx12::decode(code, at).map(gfx12::lower),
+    }
+}
+
+/// The `v_illegal` standing for an undecodable instruction at `at`.
+fn illegal(at: u32) -> Inst {
+    Inst {
+        offset: at,
+        len: 4,
+        format: zlocm_isa::gfx9::Format::Sopp,
+        op: 0,
+        name: "v_illegal",
+        dst: Operand::None,
+        sdst: Operand::None,
+        src: [Operand::None; 3],
+        imm: 0,
+        mods: Default::default(),
+        dual: None,
     }
 }
 
@@ -1065,6 +1135,13 @@ fn reachable(image: &Image, addr: u32, family: Family) -> Result<Vec<Inst>> {
                 Ok(i) => i,
                 // Padding at the end of the code after a path that does not return (s_trap): not reached.
                 Err(zlocm_isa::gfx9::Error::Truncated { .. }) if !found.is_empty() => break,
+                // An encoding the architecture (or this decoder) does not have: the hardware raises an illegal
+                // instruction exception there, whose trap aborts the dispatch; translated as `v_illegal`, so that
+                // only a kernel that reaches it fails.
+                Err(zlocm_isa::gfx9::Error::Unknown { .. }) => {
+                    found.insert(at, illegal(at));
+                    break;
+                }
                 Err(e) => return Err(Error::Decode(e)),
             };
             if gfx9::is_branch(&i) {
@@ -1075,7 +1152,8 @@ fn reachable(image: &Image, addr: u32, family: Family) -> Result<Vec<Inst>> {
             let stop = matches!(
                 i.name,
                 "s_endpgm" | "s_setpc_b64" | "s_branch" | "s_trap" | "s_rfe_b64" | "s_rfe_restore_b64" | "s_add_pc_i64"
-            ) || i.name == "v_illegal";
+            ) && !gfx9::debugtrap(&i)
+                || i.name == "v_illegal";
             found.insert(at, i);
             if stop {
                 break;
@@ -1326,6 +1404,9 @@ pub(crate) struct Em {
     pub jumps: std::collections::BTreeMap<u32, u32>,
     /// Callee of each `s_swappc_b64` (by its address).
     pub calls: std::collections::BTreeMap<u32, Vec<u32>>,
+    /// The callees whose code runs at a distance from this code's code base (`Image::displaced`): theirs less this
+    /// code's. A call through a pointer compares its full address there, and the callee gets its own code base.
+    pub call_deltas: std::collections::BTreeMap<u32, i64>,
     /// Target of each `s_call_b64` (by its address) to a subroutine of the kernel.
     pub local_calls: std::collections::BTreeMap<u32, u32>,
     /// Calls and jumps the code never reaches (`Unit::dead`): traps.
@@ -1345,6 +1426,7 @@ pub(crate) struct Em {
     /// printf formats of the ZLOCM_TRACE points, and the most values one prints.
     traces: Vec<String>,
     trace_values: usize,
+    pub uses_clock: bool,
     pub uses_two_by_pi: bool,
     /// CUDA threads in the largest workgroup the kernel allows.
     pub max_threads: u32,
@@ -1455,6 +1537,7 @@ impl Em {
             pending: Vec::new(),
             jumps: Default::default(),
             calls: Default::default(),
+            call_deltas: Default::default(),
             local_calls: Default::default(),
             dead: Default::default(),
             indirect: Vec::new(),
@@ -1467,6 +1550,7 @@ impl Em {
             traces: Vec::new(),
             trace_values: 0,
             uses_two_by_pi: false,
+            uses_clock: false,
             max_threads: 1024,
             vgprs: 256,
             gpr_idx: None,
@@ -1631,6 +1715,14 @@ impl Em {
         // lanes inside the workgroup.
         self.lane_values();
         self.line("ld.param.u16 %bx, [packet+4]; ld.param.u16 %by, [packet+6]; ld.param.u16 %bz, [packet+8]");
+        // A grid size that is not a multiple of the workgroup size leaves a partial last workgroup in that
+        // dimension, as AMD's dispatch does: what remains of the grid (the hardware packs its work-items into
+        // waves by its own size).
+        for (b, at, id) in [("%bx", 12, "x"), ("%by", 16, "y"), ("%bz", 20, "z")] {
+            let (g, u) = (self.t(), self.t());
+            self.line(format!("ld.param.u32 {g}, [packet+{at}]; mov.u32 {u}, %ctaid.{id}; mul.lo.u32 {u}, {u}, {b}"));
+            self.line(format!("sub.u32 {g}, {g}, {u}; min.u32 {b}, {b}, {g}"));
+        }
         self.line("mul.lo.u32 %bsize, %bx, %by; mul.lo.u32 %bsize, %bsize, %bz");
         for h in 0..self.halves {
             let (i, q, x, y, z, p) = (self.t(), self.t(), self.t(), self.t(), self.t(), self.p());
@@ -1687,6 +1779,13 @@ impl Em {
             self.take_lds_slot();
         }
         self.lds_values();
+        // Waves past a partial workgroup's work-items do not exist on AMD: they end here (after the workgroup's
+        // LDS slot is taken, which all its threads wait for).
+        let (first, within) = (self.t(), self.p());
+        self.line(format!("mul.lo.u32 {first}, %wave, {}; setp.lt.u32 {within}, {first}, %bsize", 32 * self.halves));
+        self.line(format!("@{within} bra ZWAVE"));
+        self.end_program();
+        let _ = writeln!(self.body, "ZWAVE:");
         Ok(())
     }
 

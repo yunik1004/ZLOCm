@@ -5,7 +5,7 @@
 use crate::core::*;
 use crate::descr::*;
 use crate::gemm::{GEMM_KEY, GemmFlags};
-use crate::generic::{BUFFER, Sc, valid_dt, valid_op};
+use crate::generic::{Sc, valid_dt, valid_op};
 use crate::product::{self, Ix, Src, Terms};
 use std::ffi::c_void;
 use zlocm_rocsparse_sys::rocsparse_datatype_::*;
@@ -69,13 +69,23 @@ impl<T: Scalar> CastImag for T {
     }
 }
 
-/// A scalar given as data type `dt` for a kernel computing in `T`.
-fn scal<T: Scalar>(h: &Handle, p: *const c_void, dt: rocsparse_datatype) -> Result<Scal<T>> {
+/// A scalar given as data type `dt` for a kernel computing in `T`. A device scalar of another type is converted on
+/// the device into the handle's scratch slot `slot` (0 or 1), as rocSPARSE converts into its handle's scalars.
+fn scal<T: Scalar>(h: &Handle, p: *const c_void, dt: rocsparse_datatype, slot: usize) -> Result<Scal<T>> {
     if dt == T::DATATYPE {
         return h.scal(p.cast::<T>());
     }
-    Ok(Scal::value(from_parts(Sc::of(h, p, dt)?.host(h)?)))
+    let sc = Sc::of(h, p, dt)?;
+    if h.device_scalars() {
+        let dst = h.scratch.as_ptr::<u8>().wrapping_add(SLOTS + 16 * slot);
+        sc.cast_to(h, T::DATATYPE, dst.cast())?;
+        return h.scal(dst.cast::<T>().cast_const());
+    }
+    Ok(Scal::value(from_parts(sc.host(h)?)))
 }
+
+/// The offset in the handle's scratch memory of the two converted scalars.
+const SLOTS: usize = 128;
 
 // --- spgemm ---
 
@@ -94,7 +104,7 @@ unsafe fn spgemm(
     alg: rocsparse_spgemm_alg,
     stage: rocsparse_spgemm_stage,
     buffer_size: *mut usize,
-    _temp_buffer: *mut c_void,
+    temp_buffer: *mut c_void,
 ) -> Result {
     use rocsparse_spgemm_stage_::*;
     // SAFETY: the API's contract.
@@ -127,7 +137,7 @@ unsafe fn spgemm(
     let ix = Ix::of(a.row_type, a.col_type)?;
     let split = matches!(stage, rocsparse_spgemm_stage_symbolic | rocsparse_spgemm_stage_numeric);
     ensure!(a.format == rocsparse_format_csr || (a.format == rocsparse_format_bsr && !split), NOT_IMPLEMENTED);
-    let args: GemmArgs = (&*h, stage, alpha, &*a, &*b, beta, &*d, c, ix, buffer_size);
+    let args: GemmArgs = (&*h, stage, alpha, &*a, &*b, beta, &*d, c, ix, buffer_size, temp_buffer);
     // rocSPARSE's spgemm computes in the four float and complex types and in half and brain float, not in the
     // integer types.
     match compute_type {
@@ -142,15 +152,32 @@ unsafe fn spgemm(
 }
 
 /// spgemm's arguments past the checks.
-type GemmArgs<'a> =
-    (&'a Handle, u32, *const c_void, &'a SpMat, &'a SpMat, *const c_void, &'a SpMat, &'a mut SpMat, Ix, *mut usize);
+type GemmArgs<'a> = (
+    &'a Handle,
+    u32,
+    *const c_void,
+    &'a SpMat,
+    &'a SpMat,
+    *const c_void,
+    &'a SpMat,
+    &'a mut SpMat,
+    Ix,
+    *mut usize,
+    *mut c_void,
+);
 
 /// spgemm with values stored as `S` (scalars too), the kernels' value type letter `tag`.
 fn spgemm_t<S: Copy + Default>(args: GemmArgs, tag: &str) -> Result {
     use rocsparse_spgemm_stage_::*;
-    let (h, stage, alpha, a, b, beta, d, c, ix, buffer_size) = args;
+    let (h, stage, alpha, a, b, beta, d, c, ix, buffer_size, temp) = args;
     let none = Scal { p: std::ptr::null(), v: S::default() };
     let (m, n, k) = (a.rows, b.cols, a.cols);
+    let terms = |f: GemmFlags| Terms {
+        a: if f.mul { src(a) } else { Src::NONE },
+        b: if f.mul { src(b) } else { Src::NONE },
+        d1: if f.add { src(d) } else { Src::NONE },
+        d2: Src::NONE,
+    };
     if stage == rocsparse_spgemm_stage_buffer_size {
         let f = GemmFlags {
             mul: !alpha.is_null() && k != 0 && a.nnz != 0 && b.nnz != 0,
@@ -158,7 +185,7 @@ fn spgemm_t<S: Copy + Default>(args: GemmArgs, tag: &str) -> Result {
         };
         c.info.set(GEMM_KEY, f);
         let size = if f.mul || f.add {
-            BUFFER
+            product::buffer_bytes(m, if f.mul { a.nnz } else { 0 })
         } else {
             ensure!(!(alpha.is_null() && beta.is_null()), INVALID_POINTER);
             0
@@ -168,19 +195,18 @@ fn spgemm_t<S: Copy + Default>(args: GemmArgs, tag: &str) -> Result {
         return Ok(());
     }
     let f = c.info.slot::<GemmFlags>(GEMM_KEY).map(|f| *f).ok_or(INVALID_POINTER)?;
-    let t = Terms {
-        a: if f.mul { src(a) } else { Src::NONE },
-        b: if f.mul { src(b) } else { Src::NONE },
-        d1: if f.add { src(d) } else { Src::NONE },
-        d2: Src::NONE,
-    };
+    let t = terms(f);
     let empty = (!f.mul && !f.add) || m == 0 || n == 0;
     if stage == rocsparse_spgemm_stage_nnz {
-        let counts = if empty { vec![0; m.max(0) as usize] } else { product::row_counts(h, ix, m, &t)? };
-        if m > 0 || !c.row.is_null() {
-            c.nnz = product::write_offsets(h, ix, &counts, c.row, c.base)?;
-        } else {
+        if empty {
+            if m > 0 || !c.row.is_null() {
+                ptr!(c.row);
+                let zeros = vec![c.base as i64; m.max(0) as usize + 1];
+                crate::generic::upload_idx(h, c.row, c.row_type, &zeros)?;
+            }
             c.nnz = 0;
+        } else {
+            c.nnz = product::write_offsets(h, ix, m, &t, temp, c.row, c.base)?;
         }
         return Ok(());
     }
@@ -188,7 +214,7 @@ fn spgemm_t<S: Copy + Default>(args: GemmArgs, tag: &str) -> Result {
         return Ok(());
     }
     if matches!(stage, rocsparse_spgemm_stage_compute | rocsparse_spgemm_stage_symbolic) {
-        product::write_cols(h, ix, m, &t, c.row, c.col, c.base)?;
+        product::write_cols(h, ix, m, &t, temp, c.row, c.col, c.base)?;
     }
     if matches!(stage, rocsparse_spgemm_stage_compute | rocsparse_spgemm_stage_numeric) {
         let al = if f.mul { h.scal(alpha.cast::<S>())? } else { none };
@@ -206,7 +232,8 @@ fn spgemm_t<S: Copy + Default>(args: GemmArgs, tag: &str) -> Result {
 // --- spgeam ---
 
 /// `rocsparse_spgeam_descr`: the inputs `rocsparse_spgeam_set_input` sets (`u32::MAX` when unset), the last stage,
-/// and the analysis's result: C's row counts (kept for C's offsets when C was not given) and number of entries.
+/// and the analysis's result: C's row offsets from 0 in device memory (kept for C's offsets when C was not given,
+/// as rocSPARSE's descriptor keeps them) and number of entries.
 pub struct SpgeamDescr {
     stage: u32,
     alg: u32,
@@ -216,7 +243,7 @@ pub struct SpgeamDescr {
     op_b: u32,
     alpha: *const c_void,
     beta: *const c_void,
-    counts: Option<Vec<i64>>,
+    offs: Option<DevMem>,
     nnz: i64,
 }
 
@@ -231,7 +258,7 @@ unsafe fn create_spgeam_descr(descr: *mut rocsparse_spgeam_descr) -> Result {
         op_b: u32::MAX,
         alpha: std::ptr::null(),
         beta: std::ptr::null(),
-        counts: None,
+        offs: None,
         nnz: 0,
     };
     // SAFETY: checked above.
@@ -344,8 +371,11 @@ unsafe fn spgeam_buffer_size(
     ensure!(!trans(d.op_a) && !trans(d.op_b), NOT_IMPLEMENTED);
     ptr!(buffer_size);
     ensure!(a.format == rocsparse_format_csr, NOT_IMPLEMENTED);
+    // The sum's rows merge: the buffer holds their counts and offsets.
+    Ix::of(a.row_type, a.col_type)?;
+    let bytes = product::buffer_bytes(a.rows, 0);
     // SAFETY: checked above.
-    unsafe { buffer_size.write(BUFFER) };
+    unsafe { buffer_size.write(bytes) };
     Ok(())
 }
 
@@ -411,12 +441,13 @@ unsafe fn spgeam(
         ensure!(a.format == rocsparse_format_csr, NOT_IMPLEMENTED);
         let ix = Ix::of(a.row_type, a.col_type)?;
         let compute = d.compute;
-        by_type!(compute, spgeam_t(h, d, stage, a, b, c, ix))?;
+        by_type!(compute, spgeam_t(h, d, stage, a, b, c, ix, temp_buffer))?;
     }
     d.stage = stage;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spgeam_t<T: Scalar>(
     h: &Handle,
     d: &mut SpgeamDescr,
@@ -425,39 +456,46 @@ fn spgeam_t<T: Scalar>(
     b: &SpMat,
     c: Option<&mut SpMat>,
     ix: Ix,
+    temp: *mut c_void,
 ) -> Result {
     use rocsparse_spgeam_stage_::*;
     let m = a.rows;
     let t = Terms { a: Src::NONE, b: Src::NONE, d1: src(a), d2: src(b) };
+    let wide = ix.wide_offsets();
     if matches!(stage, rocsparse_spgeam_stage_analysis | rocsparse_spgeam_stage_symbolic_analysis) {
-        let counts =
-            if m > 0 && a.nnz + b.nnz > 0 { product::row_counts(h, ix, m, &t)? } else { vec![0; m.max(0) as usize] };
-        d.nnz = counts.iter().sum();
+        let offs = DevMem::new(h.stream, 8 * (m.max(0) as usize + 1))?;
+        d.nnz = if m > 0 && a.nnz + b.nnz > 0 {
+            product::offsets(h, ix, m, &t, temp, offs.as_ptr())?
+        } else {
+            memset(h.stream, offs.as_ptr(), 0, 8 * (m.max(0) as usize + 1))?;
+            0
+        };
         if let Some(c) = c {
             if !c.row.is_null() {
-                product::write_offsets(h, ix, &counts, c.row, c.base)?;
+                store_offsets(h, &crate::kernels::extra, m.max(0) + 1, offs.as_ptr(), c.base as i64, c.row, wide)?;
             }
             c.nnz = d.nnz;
         }
-        d.counts = Some(counts);
+        sync(h.stream)?;
+        d.offs = Some(offs);
         return Ok(());
     }
     let c = c.ok_or(INVALID_POINTER)?;
     if matches!(stage, rocsparse_spgeam_stage_compute | rocsparse_spgeam_stage_symbolic_compute) {
-        if let Some(counts) = &d.counts
+        if let Some(offs) = &d.offs
             && m > 0
         {
             ptr!(c.row);
-            product::write_offsets(h, ix, counts, c.row, c.base)?;
+            store_offsets(h, &crate::kernels::extra, m + 1, offs.as_ptr(), c.base as i64, c.row, wide)?;
         }
         c.nnz = d.nnz;
         if m > 0 && d.nnz > 0 {
-            product::write_cols(h, ix, m, &t, c.row, c.col, c.base)?;
+            product::write_cols(h, ix, m, &t, std::ptr::null_mut(), c.row, c.col, c.base)?;
         }
     }
     if matches!(stage, rocsparse_spgeam_stage_compute | rocsparse_spgeam_stage_numeric_compute) {
         ensure!(!d.alpha.is_null() && !d.beta.is_null(), INVALID_POINTER);
-        let (al, be) = (scal::<T>(h, d.alpha, d.scalar)?, scal::<T>(h, d.beta, d.scalar)?);
+        let (al, be) = (scal::<T>(h, d.alpha, d.scalar, 0)?, scal::<T>(h, d.beta, d.scalar, 1)?);
         if m > 0 && c.nnz > 0 {
             product::write_values(
                 h,

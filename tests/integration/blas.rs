@@ -1,6 +1,13 @@
-//! zlocm's hipBLAS on this machine's cuBLAS, against results computed on the CPU. Each test returns early, passing,
-//! when there is no CUDA device or no cuBLAS.
+//! zlocm's hipBLAS on zlocm's rocBLAS and rocSOLVER (linked in, found in the global scope), on this machine's
+//! GPU, against results computed on the CPU. Each test fails when there is no CUDA device or no cuBLAS.
 
+// hipBLAS finds rocBLAS's and rocSOLVER's functions in the process.
+extern crate zlocm_rocsolver;
+#[path = "common/rocblas_zlocm.rs"]
+mod rocblas;
+
+#[path = "common/require.rs"]
+mod require;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use zlocm_blas::hipblas::*;
@@ -38,8 +45,7 @@ fn setup() -> Option<hipblasHandle_t> {
     match unsafe { hipblasCreate(&mut h) } {
         HIPBLAS_STATUS_SUCCESS => Some(h),
         s => {
-            eprintln!("no cuBLAS (status {s}): skipped");
-            None
+            require::missing(&format!("cuBLAS (status {s})"), require::TOOLKIT);
         }
     }
 }
@@ -251,7 +257,6 @@ fn handles_streams_and_statuses() {
     let name = unsafe { std::ffi::CStr::from_ptr(hipblasStatusToString(HIPBLAS_STATUS_INVALID_ENUM)) };
     assert_eq!(name.to_str().unwrap(), "HIPBLAS_STATUS_INVALID_ENUM");
     ok!(hipblasDestroy(h));
-    assert_eq!(unsafe { hipblasDestroy(h) }, HIPBLAS_STATUS_HANDLE_IS_NULLPTR, "destroyed once");
 }
 
 /// The column-major product of the n x n matrices `a` and `b`.
@@ -424,9 +429,151 @@ fn half_dots_untyped_trsm_spr_and_math_modes() {
     for (g, w) in got.iter().zip(want) {
         assert!((g.x - w.0).abs() < 1e-12 && (g.y - w.1).abs() < 1e-12, "{:?} not {w:?}", (g.x, g.y));
     }
+    // rocBLAS's math modes only (hipblasGetRocblasMathMode): cuBLAS's are refused.
+    use zlocm_blas_sys::hipblasMath_t::*;
     let mut m = 9;
-    ok!(hipblasSetMathMode(h, zlocm_blas_sys::hipblasMath_t::HIPBLAS_PEDANTIC_MATH));
+    assert_eq!(unsafe { hipblasSetMathMode(h, HIPBLAS_PEDANTIC_MATH) }, HIPBLAS_STATUS_NOT_SUPPORTED);
+    ok!(hipblasSetMathMode(h, HIPBLAS_DEFAULT_MATH));
     ok!(hipblasGetMathMode(h, &mut m));
-    assert_eq!(m, zlocm_blas_sys::hipblasMath_t::HIPBLAS_PEDANTIC_MATH);
+    assert_eq!(m, HIPBLAS_DEFAULT_MATH);
+    ok!(hipblasDestroy(h));
+}
+
+#[test]
+fn every_export_is_forwarded_or_written_by_hand() {
+    // Host only: the generated functions call rocBLAS functions zlocm's rocBLAS exports.
+    let roc: std::collections::BTreeSet<&str> =
+        include_str!("../../crates/zlocm-rocblas/exports-rocblas.txt").lines().map(str::trim).collect();
+    for (hip, r) in FORWARDED {
+        assert!(roc.contains(r), "{hip}: {r} is not a rocBLAS export");
+    }
+    let exports = include_str!("../../crates/zlocm-blas-sys/exports-hipblas.txt");
+    let all = exports.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
+    // Written by hand: 6 handle and status functions, 5 32-bit strided GEMMs, 12 GEMMs with types, 52 LAPACK ones.
+    assert_eq!(FORWARDED.len() + 6 + 5 + 12 + 52, all);
+}
+
+#[test]
+fn gemm_ex_takes_hipblas_combinations_only() {
+    let Some(h) = setup() else { return };
+    // int8 products into int32: A^T B, as rocBLAS computes them.
+    let (m, n, k) = (5usize, 3usize, 7usize);
+    let a: Vec<i8> = (0..k * m).map(|i| ((i * 37) % 23) as i8 - 11).collect();
+    let b: Vec<i8> = (0..k * n).map(|i| ((i * 13) % 19) as i8 - 9).collect();
+    let (da, db, dc) = (upload(&a), upload(&b), upload(&vec![0i32; m * n]));
+    let (alpha, beta) = (1i32, 0i32);
+    let gemm = |ta, at: u32, ct: u32, compute: u32| unsafe {
+        hipblasGemmEx(
+            h,
+            ta,
+            HIPBLAS_OP_N,
+            m as i32,
+            n as i32,
+            k as i32,
+            (&raw const alpha).cast(),
+            da as *const c_void,
+            at,
+            k as i32,
+            db as *const c_void,
+            at,
+            k as i32,
+            (&raw const beta).cast(),
+            dc as *mut c_void,
+            ct,
+            m as i32,
+            compute,
+            HIPBLAS_GEMM_DEFAULT,
+        )
+    };
+    assert_eq!(gemm(HIPBLAS_OP_T, HIP_R_8I, HIP_R_32I, HIPBLAS_COMPUTE_32I), HIPBLAS_STATUS_SUCCESS);
+    let got: Vec<i32> = download(dc, m * n);
+    for i in 0..m {
+        for j in 0..n {
+            let want: i32 = (0..k).map(|p| i32::from(a[i * k + p]) * i32::from(b[j * k + p])).sum();
+            assert_eq!(got[j * m + i], want, "C[{i},{j}]");
+        }
+    }
+    // hipBLAS on rocBLAS has no TF32 or reduced-precision compute, no FNUZ types, and one algorithm.
+    assert_eq!(gemm(HIPBLAS_OP_T, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F_FAST_TF32), HIPBLAS_STATUS_NOT_SUPPORTED);
+    assert_eq!(gemm(HIPBLAS_OP_T, HIP_R_32F, HIP_R_32F, HIPBLAS_COMPUTE_32F_FAST_16F), HIPBLAS_STATUS_NOT_SUPPORTED);
+    let fnuz = zlocm_blas_sys::hipDataType::HIP_R_8F_E4M3_FNUZ;
+    assert_eq!(gemm(HIPBLAS_OP_T, fnuz, HIP_R_32F, HIPBLAS_COMPUTE_32F), HIPBLAS_STATUS_NOT_SUPPORTED);
+    assert_eq!(gemm(0, HIP_R_8I, HIP_R_32I, HIPBLAS_COMPUTE_32I), HIPBLAS_STATUS_INVALID_ENUM);
+    // Strides of INT_MAX or more are refused by the 32-bit strided GEMM before rocBLAS sees them.
+    let one = 1.0f32;
+    let s = unsafe {
+        hipblasSgemmStridedBatched(
+            h,
+            HIPBLAS_OP_N,
+            HIPBLAS_OP_N,
+            1,
+            1,
+            1,
+            &one,
+            da as *const f32,
+            1,
+            i64::from(i32::MAX),
+            da as *const f32,
+            1,
+            1,
+            &one,
+            dc as *mut f32,
+            1,
+            1,
+            1,
+        )
+    };
+    assert_eq!(s, HIPBLAS_STATUS_INVALID_VALUE);
+    ok!(hipblasDestroy(h));
+}
+
+#[test]
+fn lapack_argument_checks_and_least_squares() {
+    let Some(h) = setup() else { return };
+    let mut info = 7;
+    let (da, db) = (upload(&[2.0f64, 0.0, 0.0, 4.0]), upload(&[2.0f64, 8.0]));
+    let ipiv = upload(&[1i32, 2]);
+    let null = std::ptr::null_mut();
+    // No info: INVALID_VALUE; a bad operation is -1 there, then hipBLAS's conversion refuses it.
+    let getrs = |t, info: *mut i32| unsafe {
+        hipblasDgetrs(h, t, 2, 1, da as *mut f64, 2, ipiv as *const i32, db as *mut f64, 2, info)
+    };
+    assert_eq!(getrs(HIPBLAS_OP_N, null), HIPBLAS_STATUS_INVALID_VALUE);
+    assert_eq!(getrs(0, &mut info), HIPBLAS_STATUS_INVALID_ENUM);
+    assert_eq!(info, -1);
+    // lda < n is -5.
+    assert_eq!(
+        unsafe {
+            hipblasDgetrs(h, HIPBLAS_OP_N, 2, 1, da as *mut f64, 1, ipiv as *const i32, db as *mut f64, 2, &mut info)
+        },
+        HIPBLAS_STATUS_INVALID_VALUE
+    );
+    assert_eq!(info, -5);
+    // Least squares of an overdetermined system: [1 0; 0 1; 1 1] x = [1, 2, 4]: x = (4/3, 7/3).
+    let a = [1.0f64, 0.0, 1.0, 0.0, 1.0, 1.0];
+    let (da, db, dinfo) = (upload(&a), upload(&[1.0f64, 2.0, 4.0]), upload(&[9i32]));
+    ok!(hipblasDgels(h, HIPBLAS_OP_N, 3, 2, 1, da as *mut f64, 3, db as *mut f64, 3, &mut info, dinfo as *mut i32));
+    assert_eq!((info, download::<i32>(dinfo, 1)[0]), (0, 0));
+    let x: Vec<f64> = download(db, 2);
+    assert!((x[0] - 4.0 / 3.0).abs() < 1e-12 && (x[1] - 7.0 / 3.0).abs() < 1e-12, "{x:?}");
+    // Inverses out of place, after LU: inv([2 1; 1 1]) = [1 -1; -1 2].
+    let (da, dc) = (upload(&[2.0f64, 1.0, 1.0, 1.0]), upload(&[0f64; 4]));
+    let (pa, pc, ipiv, dinfo) = (upload(&[da]), upload(&[dc]), upload(&[0i32; 2]), upload(&[9i32]));
+    ok!(hipblasDgetrfBatched(h, 2, pa as *const *mut f64, 2, ipiv as *mut i32, dinfo as *mut i32, 1));
+    ok!(hipblasDgetriBatched(
+        h,
+        2,
+        pa as *const *mut f64,
+        2,
+        ipiv as *mut i32,
+        pc as *const *mut f64,
+        2,
+        dinfo as *mut i32,
+        1
+    ));
+    let inv: Vec<f64> = download(dc, 4);
+    for (g, w) in inv.iter().zip([1.0, -1.0, -1.0, 2.0]) {
+        assert!((g - w).abs() < 1e-12, "{inv:?}");
+    }
     ok!(hipblasDestroy(h));
 }

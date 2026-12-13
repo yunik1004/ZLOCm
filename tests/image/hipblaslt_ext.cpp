@@ -112,7 +112,8 @@ int main() {
         CHECK(hipEventElapsedTime(&ms, start, stop));
         EXPECT(ms >= 0);
         check(a, b, c, d, alpha, beta);
-        EXPECT(moved.getSolutionName() == "cublasLt");
+        const auto solution_name = getSolutionNameFromAlgo(handle, results[0].algo);
+        EXPECT(!solution_name.empty() && moved.getSolutionName() == solution_name);
     }
 
     // Gemm with explicit strides and a transposed A, batched.
@@ -134,6 +135,7 @@ int main() {
         pref.setMaxWorkspaceBytes(max_workspace);
         std::vector<hipblasLtMatmulHeuristicResult_t> results;
         CHECK(gemm.algoGetHeuristic(1, pref, results));
+        EXPECT(!results.empty());
         CHECK(gemm.initialize(results[0].algo, workspace));
         CHECK(gemm.run(stream));
         CHECK(hipStreamSynchronize(stream));
@@ -172,7 +174,10 @@ int main() {
         pref.setMaxWorkspaceBytes(max_workspace);
         std::vector<hipblasLtMatmulHeuristicResult_t> results;
         CHECK(grouped->algoGetHeuristic(1, pref, results));
-        CHECK(grouped->initialize(results[0].algo, workspace));
+        // The AMD library can return success with no solution for this grouped problem. zlocm's
+        // device-arguments path also runs without a selected solution.
+        if (!results.empty())
+            CHECK(grouped->initialize(results[0].algo, workspace));
 
         std::vector<UserArguments> args(2);
         CHECK(grouped->getDefaultValueForDeviceUserArguments(args.data()));
@@ -221,7 +226,7 @@ int main() {
                 && need <= max_workspace)
                 supported = int(i);
         EXPECT(supported >= 0);
-        // No size has a tuned solution in cuBLASLt; a missing argument is -1.
+        // This shape has no tuned solution in the gfx950 TensileLite library.
         EXPECT(matmulIsTuned(handle, desc, la, lb, lc, ld) == 0);
         EXPECT(matmulIsTuned(handle, desc, la, nullptr, lc, ld) == -1);
         // The benchmark client's values: none until HIPBLASLT_BENCH_PERF asks for those of a matmul.

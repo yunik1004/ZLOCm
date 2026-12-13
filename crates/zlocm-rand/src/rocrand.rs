@@ -16,20 +16,23 @@ library_entry!(crate::entry::RocRand);
 
 type Status = rocrand_status::Type;
 
-/// The generator behind a handle, `None` for null.
+/// The generator behind a handle, `None` for null; its context is current until the entry point returns.
 ///
 /// # Safety
 /// `g` is null or a handle `create` made and `rocrand_destroy_generator` has not destroyed, used by one thread at a
 /// time.
 unsafe fn generator<'a>(g: rocrand_generator) -> Option<&'a mut Generator> {
     // SAFETY: the caller's.
-    unsafe { g.cast::<Generator>().as_mut() }
+    let g = unsafe { g.cast::<Generator>().as_mut() }?;
+    // A failure to switch fails the generator's first GPU call instead.
+    let _ = g.bind();
+    Some(g)
 }
 
-fn create(out: Option<&mut rocrand_generator>, rng: rocrand_rng_type::Type, host: bool) -> Status {
+fn create(out: Option<&mut rocrand_generator>, rng: rocrand_rng_type::Type, host: bool, host_func: bool) -> Status {
     // rocRAND writes through the pointer unchecked; a null one is out of range here, as for its other outputs.
     let Some(out) = out else { return ROCRAND_STATUS_OUT_OF_RANGE };
-    match Generator::new(rng, host) {
+    match Generator::new(rng, host, host_func) {
         Ok(g) => {
             *out = Box::into_raw(g).cast();
             ROCRAND_STATUS_SUCCESS
@@ -39,18 +42,20 @@ fn create(out: Option<&mut rocrand_generator>, rng: rocrand_rng_type::Type, host
 }
 
 pub fn rocrand_create_generator(out: Option<&mut rocrand_generator>, rng: rocrand_rng_type::Type) -> Status {
-    create(out, rng, false)
+    create(out, rng, false, false)
 }
 
+/// A host generator whose launches are host functions in its stream (rocRAND's `host_system<true>`).
 pub fn rocrand_create_generator_host(out: Option<&mut rocrand_generator>, rng: rocrand_rng_type::Type) -> Status {
-    create(out, rng, true)
+    create(out, rng, true, true)
 }
 
+/// A host generator running on the calling thread (rocRAND's `host_system<false>`).
 pub fn rocrand_create_generator_host_blocking(
     out: Option<&mut rocrand_generator>,
     rng: rocrand_rng_type::Type,
 ) -> Status {
-    create(out, rng, true)
+    create(out, rng, true, false)
 }
 
 /// Destroys a generator; null is a success, as `delete` of null is.
@@ -276,11 +281,10 @@ pub fn rocrand_destroy_discrete_distribution(d: rocrand_discrete_distribution) -
     discrete::destroy(d)
 }
 
-/// The table, or `ROCRAND_STATUS_INTERNAL_ERROR` without cuRAND, whose plain direction vectors these are.
-fn table<T>(out: Option<&mut *const T>, table: Option<&'static [T]>) -> Status {
+/// Writes the table's address.
+fn table<T>(out: Option<&mut *const T>, table: &'static [T]) -> Status {
     let Some(out) = out else { return ROCRAND_STATUS_OUT_OF_RANGE };
-    let Some(t) = table else { return ROCRAND_STATUS_INTERNAL_ERROR };
-    *out = t.as_ptr();
+    *out = table.as_ptr();
     ROCRAND_STATUS_SUCCESS
 }
 
@@ -307,9 +311,9 @@ pub fn rocrand_get_direction_vectors64(
 }
 
 pub fn rocrand_get_scramble_constants32(constants: Option<&mut *const u32>) -> Status {
-    table(constants, Some(tables::constants32()))
+    table(constants, tables::constants32())
 }
 
 pub fn rocrand_get_scramble_constants64(constants: Option<&mut *const u64>) -> Status {
-    table(constants, Some(tables::constants64()))
+    table(constants, tables::constants64())
 }

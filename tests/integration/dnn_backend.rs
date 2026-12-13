@@ -1,12 +1,14 @@
-//! zlocm-dnn (`backend`): MIOpen's backend (graph) API. Graphs built, finalized, planned and executed on every
-//! engine their heuristics offer, against CPU references: forward, backward data and backward filter convolutions,
-//! a broadcast add and ReLU, MIOpen's convolution + bias + residual add + activation pattern, attention-like matrix
-//! products with reductions and a random mask, FNUZ 8-bit conversions, and MIOpen's 8-bit attention graphs (forward
-//! and backward, run as its MHA problems). Each plan is also read back from its serialized form and run again into
-//! outputs filled with NaNs, its results checked again; foreign or corrupt serialized plans are refused. Attribute
-//! rules: types and counts, required attributes, finalizing twice, getting before finalizing, descriptors in the
-//! program's memory, descriptors of the wrong type. The translation tables checked against MIOpen's and cuDNN's
-//! headers. GPU tests return early, passing, without a CUDA device or cuDNN.
+//! zlocm-dnn (`backend`): MIOpen's backend (graph) API. Graphs without a MIOpen pattern (convolutions alone, an
+//! add and ReLU, attention from basic operations, an FNUZ conversion, the convolution pattern without a bias) have no
+//! engines, as in MIOpen. MIOpen's convolution + bias + residual add + ReLU pattern and its 8-bit attention graphs
+//! (forward and backward, run as its MHA problems) are planned and executed on every engine their heuristics offer,
+//! against CPU references; each plan is also read back from its serialized form and run again into outputs filled
+//! with NaNs, its results checked again. Serialized plans are MIOpen's bytes; foreign or corrupt ones are refused
+//! with MIOpen's statuses. Attribute rules: types and counts, required attributes, finalizing twice, getting before
+//! finalizing, descriptors in the program's memory, descriptors of the wrong type. `MIOPEN_DEBUG_ATTN_NAIVE_FWD` and
+//! `_BWD` set false leave the attention graphs of their direction without engines (checked in child runs of this
+//! binary, the variables being read once per process). GPU tests return early, passing, without a CUDA device or
+//! cuDNN.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -14,6 +16,8 @@ mod cuda;
 mod dnn;
 #[path = "common/num.rs"]
 mod num;
+#[path = "common/process.rs"]
+mod process;
 
 use dnn::*;
 use std::ffi::c_void;
@@ -187,9 +191,54 @@ fn fill(p: *mut c_void, bytes: usize, byte: u8) {
     }
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Plan bytes `b` with the find 2.0 solution they hold (if any) loaded and saved again: what MIOpen writes for a plan
+/// it read from them.
+fn resaved(b: &[u8]) -> Vec<u8> {
+    let key = b"\xa8solution";
+    let Some(at) = b.windows(key.len()).position(|w| w == key) else { return b.to_vec() };
+    let mut i = at + key.len();
+    let n = match b[i] {
+        0xd9 => (b[i + 1] as usize, 2),
+        0xda => (u16::from_be_bytes([b[i + 1], b[i + 2]]) as usize, 3),
+        0xdb => (u32::from_be_bytes([b[i + 1], b[i + 2], b[i + 3], b[i + 4]]) as usize, 5),
+        t => ((t & 0x1f) as usize, 1),
+    };
+    i += n.1;
+    let text = &b[i..i + n.0];
+    let mut raw = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in text.iter().take_while(|&&c| c != b'=') {
+        acc = acc << 6 | B64.iter().position(|&x| x == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            raw.push((acc >> bits) as u8);
+        }
+    }
+    let mut sol = null_mut();
+    ok(unsafe { miopenLoadSolution(&mut sol, raw.as_ptr().cast(), raw.len()) });
+    let mut size = 0usize;
+    ok(unsafe { miopenGetSolutionSize(sol, &mut size) });
+    let mut again = vec![0u8; size];
+    ok(unsafe { miopenSaveSolution(sol, again.as_mut_ptr().cast()) });
+    ok(unsafe { miopenDestroySolution(sol) });
+    let mut enc = Vec::new();
+    for chunk in again.chunks(3) {
+        let v = chunk.iter().enumerate().fold(0u32, |a, (k, &x)| a | u32::from(x) << (16 - 8 * k));
+        for k in 0..=chunk.len() {
+            enc.push(B64[(v >> (18 - 6 * k) & 63) as usize]);
+        }
+        enc.extend(std::iter::repeat_n(b'=', 3 - chunk.len()));
+    }
+    assert_eq!(enc.len(), text.len());
+    [&b[..i], &enc[..], &b[i + text.len()..]].concat()
+}
+
 /// Plans `cfg` on `h` and runs it with the tensors `io` (id, device pointer), the outputs `outs` filled first, then
 /// `check`s the outputs; the plan's status when it fails. Then the plan read back from its serialized form, which
-/// must serialize the same, runs the same way into refilled outputs, and they are checked again.
+/// serializes as MIOpen's (`resaved`), runs the same way into refilled outputs, and they are checked again.
 fn run(h: miopenHandle_t, cfg: D, io: &[(i64, *mut c_void)], outs: &[Out], check: &mut dyn FnMut()) -> Result<(), u32> {
     let plan = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
     set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, &[h]);
@@ -207,7 +256,9 @@ fn run(h: miopenHandle_t, cfg: D, io: &[(i64, *mut c_void)], outs: &[Out], check
     let bytes = plan_bytes(plan);
     destroy(plan);
     let again = plan_from(h, &bytes).expect("the serialized plan is read back");
-    assert_eq!(plan_bytes(again), bytes);
+    // A find 2.0 executor's solution is the one read, saved again (its tensors in the order MIOpen's map gives after
+    // emplacing them as read).
+    assert_eq!(plan_bytes(again), resaved(&bytes));
     for &(p, n, b) in outs {
         fill(p, n, b);
     }
@@ -219,9 +270,16 @@ fn run(h: miopenHandle_t, cfg: D, io: &[(i64, *mut c_void)], outs: &[Out], check
 
 /// Runs the finalized plan `plan` on `h` with the tensors `io` (id, device pointer) and a workspace of its size.
 fn execute(h: miopenHandle_t, plan: D, io: &[(i64, *mut c_void)]) {
+    ok(execute_status(h, plan, io));
+}
+
+/// `execute`, giving MIOpen's status.
+fn execute_status(h: miopenHandle_t, plan: D, io: &[(i64, *mut c_void)]) -> u32 {
     let (s, _, ws) = get::<i64>(plan, MIOPEN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, MIOPEN_TYPE_INT64, 1);
     ok(s);
     let wsp = zeros::<u8>(ws[0] as usize + 1);
+    // Workspace holds no zeros a run could rely on.
+    fill(wsp, ws[0] as usize + 1, 0x3f);
     let pack = create(MIOPEN_BACKEND_VARIANT_PACK_DESCRIPTOR);
     let ids: Vec<i64> = io.iter().map(|p| p.0).collect();
     let ptrs: Vec<*mut c_void> = io.iter().map(|p| p.1).collect();
@@ -229,9 +287,32 @@ fn execute(h: miopenHandle_t, plan: D, io: &[(i64, *mut c_void)]) {
     set_ok(pack, MIOPEN_ATTR_VARIANT_PACK_DATA_POINTERS, MIOPEN_TYPE_VOID_PTR, &ptrs);
     set_ok(pack, MIOPEN_ATTR_VARIANT_PACK_WORKSPACE, MIOPEN_TYPE_VOID_PTR, &[wsp]);
     ok(finalize(pack));
-    ok(unsafe { miopenBackendExecute(h, plan, pack) });
+    let s = unsafe { miopenBackendExecute(h, plan, pack) };
     free(wsp);
     destroy(pack);
+    s
+}
+
+/// NHWC strides of NCHW dimensions.
+fn nhwc(d: &[i64]) -> Vec<i64> {
+    vec![d[1] * d[2] * d[3], 1, d[3] * d[1], d[1]]
+}
+
+/// NCHW data of dimensions `d` laid out NHWC.
+fn to_nhwc(v: &[f32], d: [usize; 4]) -> Vec<f32> {
+    let [_, c, h, w] = d;
+    let mut out = vec![0f32; v.len()];
+    for (i, &x) in v.iter().enumerate() {
+        let (b, ch, y, xx) = (i / (c * h * w), (i / (h * w)) % c, (i / w) % h, i % w);
+        out[((b * h + y) * w + xx) * c + ch] = x;
+    }
+    out
+}
+
+/// A finalized float tensor descriptor, NHWC when `nhwc_layout`, else packed NCHW.
+fn f32_l(id: i64, dims: &[i64], nhwc_layout: bool, virt: bool) -> D {
+    let strides = if nhwc_layout { nhwc(dims) } else { packed(dims) };
+    tensor_of(id, miopenFloat, dims, &strides, virt)
 }
 
 /// Runs `g` on each of its engines, and each engine's plan again as read back from its serialized form, the
@@ -305,178 +386,215 @@ fn conv_ref(
     y
 }
 
+/// The engines `g` has, by its count and its heuristics, which agree.
+fn engine_count(g: D) -> usize {
+    let (hr, cfgs) = heuristics(g);
+    destroy(hr);
+    cfgs.len()
+}
+
+/// Graphs none of MIOpen's three patterns matches have no engines (MIOpen's `findEngines` returns none,
+/// `find_engine.cpp:1038-1057`), and an engine of one cannot be made: convolutions forward, backward data and backward
+/// filter alone, a broadcast add and ReLU, attention built from basic operations unlike MIOpen's patterns, an FNUZ
+/// conversion, and the convolution + add + add + ReLU pattern where neither addition adds a bias (MIOpen's
+/// `isBiasNode`).
 #[test]
-fn conv_forward_graph() {
+fn unmatched_graphs_have_no_engines() {
     let Some(h) = handle() else { return };
-    let (n, c, hw, k, r) = (2usize, 3usize, 7usize, 4usize, 3usize);
-    let o = hw;
-    let xv = data(n * c * hw * hw, 1);
-    let wv = data(k * c * r * r, 2);
-    let want = conv_ref(&xv, &wv, n, c, hw, k, r, 1, 1);
-    let x = f32_t(1, &[n as i64, c as i64, hw as i64, hw as i64]);
-    let w = f32_t(2, &[k as i64, c as i64, r as i64, r as i64]);
-    let y = f32_t(3, &[n as i64, k as i64, o as i64, o as i64]);
+    let (n, c, hw, k, r) = (2i64, 3i64, 7i64, 4i64, 3i64);
+    let x = f32_t(1, &[n, c, hw, hw]);
+    let w = f32_t(2, &[k, c, r, r]);
+    let y = f32_t(3, &[n, k, hw, hw]);
     let conv = conv_desc(1, 1);
-    let op = conv_fwd(conv, x, w, y, 1.0, 0.0);
-    let g = graph(h, &[op]);
-    let (xp, wp, yp) = (dev(&xv), dev(&wv), zeros::<f32>(want.len()));
-    let ran = every_engine(h, g, &[(1, xp), (2, wp), (3, yp)], &[(yp, want.len() * 4, 0xff)], |i| {
-        let got: Vec<f32> = peek(yp, want.len());
-        close(&got, &want, 1e-3);
-        eprintln!("engine {i}: ok");
-    });
-    eprintln!("{ran} engines ran");
-    for p in [xp, wp, yp] {
-        free(p);
-    }
-    for d in [g, op, conv, x, w, y] {
-        destroy(d);
-    }
-    ok(unsafe { miopenDestroy(h) });
-}
-
-/// The backward convolutions of `conv_ref`'s: from `dy` and `w` the input gradient, from `dy` and `x` the filter
-/// gradient.
-#[allow(clippy::too_many_arguments)]
-fn conv_bwd_ref(
-    x: &[f32],
-    w: &[f32],
-    dy: &[f32],
-    n: usize,
-    c: usize,
-    hw: usize,
-    k: usize,
-    r: usize,
-    pad: usize,
-    stride: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let o = (hw + 2 * pad - r) / stride + 1;
-    let (mut dx, mut dw) = (vec![0f64; x.len()], vec![0f64; w.len()]);
-    for ni in 0..n {
-        for ki in 0..k {
-            for oy in 0..o {
-                for ox in 0..o {
-                    let g = f64::from(dy[((ni * k + ki) * o + oy) * o + ox]);
-                    for ci in 0..c {
-                        for ry in 0..r {
-                            for rx in 0..r {
-                                let iy = (oy * stride + ry) as isize - pad as isize;
-                                let ix = (ox * stride + rx) as isize - pad as isize;
-                                if iy < 0 || ix < 0 || iy >= hw as isize || ix >= hw as isize {
-                                    continue;
-                                }
-                                let xi = ((ni * c + ci) * hw + iy as usize) * hw + ix as usize;
-                                let wi = ((ki * c + ci) * r + ry) * r + rx;
-                                dx[xi] += g * f64::from(w[wi]);
-                                dw[wi] += g * f64::from(x[xi]);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (dx.into_iter().map(|v| v as f32).collect(), dw.into_iter().map(|v| v as f32).collect())
-}
-
-/// Backward data and backward filter convolution graphs, stride 2, on every engine.
-#[test]
-fn conv_backward_graphs() {
-    let Some(h) = handle() else { return };
-    let (n, c, hw, k, r, pad, stride) = (2usize, 3usize, 9usize, 4usize, 3usize, 1usize, 2usize);
-    let o = (hw + 2 * pad - r) / stride + 1;
-    let xv = data(n * c * hw * hw, 12);
-    let wv = data(k * c * r * r, 13);
-    let dyv = data(n * k * o * o, 14);
-    let (want_dx, want_dw) = conv_bwd_ref(&xv, &wv, &dyv, n, c, hw, k, r, pad, stride);
-    let x = f32_t(1, &[n as i64, c as i64, hw as i64, hw as i64]);
-    let w = f32_t(2, &[k as i64, c as i64, r as i64, r as i64]);
-    let dy = f32_t(3, &[n as i64, k as i64, o as i64, o as i64]);
-    let conv = conv_desc(pad as i64, stride as i64);
+    let mut descs = vec![x, w, y, conv];
+    let mut graphs = Vec::new();
+    let fwd = conv_fwd(conv, x, w, y, 1.0, 0.0);
+    graphs.push(graph(h, &[fwd]));
+    descs.push(fwd);
     let attrs = |ty, names: [u32; 6]| {
         let op = create(ty);
         set_ok(op, names[0], MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[conv]);
         set_ok(op, names[1], MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[x]);
         set_ok(op, names[2], MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[w]);
-        set_ok(op, names[3], MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[dy]);
+        set_ok(op, names[3], MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[y]);
         set_ok(op, names[4], MIOPEN_TYPE_FLOAT, &[1f32]);
         set_ok(op, names[5], MIOPEN_TYPE_FLOAT, &[0f32]);
         ok(finalize(op));
         op
     };
-    let bwd_data = attrs(
-        MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR,
-        [
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA,
-        ],
-    );
-    let bwd_filter = attrs(
-        MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR,
-        [
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA,
-            MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA,
-        ],
-    );
-    let (xp, wp, dyp) = (dev(&xv), dev(&wv), dev(&dyv));
-    let gd = graph(h, &[bwd_data]);
-    let dxp = zeros::<f32>(xv.len());
-    every_engine(h, gd, &[(1, dxp), (2, wp), (3, dyp)], &[(dxp, xv.len() * 4, 0xff)], |_| {
-        close(&peek::<f32>(dxp, xv.len()), &want_dx, 1e-3);
-    });
-    let gf = graph(h, &[bwd_filter]);
-    let dwp = zeros::<f32>(wv.len());
-    every_engine(h, gf, &[(1, xp), (2, dwp), (3, dyp)], &[(dwp, wv.len() * 4, 0xff)], |_| {
-        close(&peek::<f32>(dwp, wv.len()), &want_dw, 1e-3);
-    });
-    for p in [xp, wp, dyp, dxp, dwp] {
-        free(p);
+    for (ty, names) in [
+        (
+            MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR,
+            [
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA,
+            ],
+        ),
+        (
+            MIOPEN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR,
+            [
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA,
+                MIOPEN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA,
+            ],
+        ),
+    ] {
+        let op = attrs(ty, names);
+        graphs.push(graph(h, &[op]));
+        descs.push(op);
     }
-    for d in [gd, gf, bwd_data, bwd_filter, conv, x, w, dy] {
-        destroy(d);
-    }
-    ok(unsafe { miopenDestroy(h) });
-}
 
-#[test]
-fn pointwise_add_relu_graph() {
-    let Some(h) = handle() else { return };
+    // A broadcast add and ReLU.
     let dims = [2i64, 3, 4, 5];
-    let bdims = [1i64, 3, 1, 1];
-    let count = 2 * 3 * 4 * 5;
-    let xv = data(count, 3);
-    let bv = data(3, 4);
-    let want: Vec<f32> = (0..count).map(|i| (xv[i] + bv[(i / 20) % 3]).max(0.0)).collect();
-    let x = f32_t(10, &dims);
-    let b = f32_t(11, &bdims);
-    let t = virt_t(12, &dims);
-    let y = f32_t(13, &dims);
+    let (xa, ba, ta, ya) = (f32_t(10, &dims), f32_t(11, &[1, 3, 1, 1]), virt_t(12, &dims), f32_t(13, &dims));
     let (add, relu) = (pw_desc(MIOPEN_POINTWISE_ADD), pw_desc(MIOPEN_POINTWISE_RELU_FWD));
-    let op1 = pw_op(add, &[x, b], t);
-    let op2 = pw_op(relu, &[t], y);
-    // The operations in the reverse of their order: the graph orders them.
-    let g = graph(h, &[op2, op1]);
-    let (xp, bp, yp) = (dev(&xv), dev(&bv), zeros::<f32>(count));
-    every_engine(h, g, &[(10, xp), (11, bp), (13, yp)], &[(yp, count * 4, 0xff)], |_| {
-        close(&peek::<f32>(yp, count), &want, 1e-6);
-    });
-    for p in [xp, bp, yp] {
-        free(p);
+    let (op1, op2) = (pw_op(add, &[xa, ba], ta), pw_op(relu, &[ta], ya));
+    graphs.push(graph(h, &[op2, op1]));
+    descs.extend([xa, ba, ta, ya, add, relu, op1, op2]);
+
+    // Softmax attention from basic operations: S = Q K, M = max S, E = exp(S - M), Z = sum E, P = E / Z, O = P V.
+    let (b, sq, dd) = (2i64, 5i64, 4i64);
+    let q = f32_t(30, &[b, sq, dd]);
+    let kt = f32_t(31, &[b, dd, sq]);
+    let v = f32_t(32, &[b, sq, dd]);
+    let o = f32_t(33, &[b, sq, dd]);
+    let sm = virt_t(40, &[b, sq, sq]);
+    let mx = virt_t(41, &[b, sq, 1]);
+    let sub = virt_t(42, &[b, sq, sq]);
+    let ex = virt_t(43, &[b, sq, sq]);
+    let sum = virt_t(44, &[b, sq, 1]);
+    let inv = virt_t(45, &[b, sq, 1]);
+    let p = virt_t(46, &[b, sq, sq]);
+    let mm = create(MIOPEN_BACKEND_MATMUL_DESCRIPTOR);
+    set_ok(mm, MIOPEN_ATTR_MATMUL_COMP_TYPE, MIOPEN_TYPE_DATA_TYPE, &[miopenFloat]);
+    ok(finalize(mm));
+    let (rmax, radd) = (reduction(miopenReduceTensorOp_t::MIOPEN_REDUCE_TENSOR_MAX), reduction(0));
+    let (psub, pexp, precip, pmul) = (
+        pw_desc(MIOPEN_POINTWISE_SUB),
+        pw_desc(MIOPEN_POINTWISE_EXP),
+        pw_desc(MIOPEN_POINTWISE_RECIPROCAL),
+        pw_desc(MIOPEN_POINTWISE_MUL),
+    );
+    let ops = [
+        matmul_op(mm, q, kt, sm),
+        reduction_op(rmax, sm, mx),
+        pw_op(psub, &[sm, mx], sub),
+        pw_op(pexp, &[sub], ex),
+        reduction_op(radd, ex, sum),
+        pw_op(precip, &[sum], inv),
+        pw_op(pmul, &[inv, ex], p),
+        matmul_op(mm, p, v, o),
+    ];
+    graphs.push(graph(h, &ops));
+    descs.extend(ops);
+    descs.extend([q, kt, v, o, sm, mx, sub, ex, sum, inv, p, mm, rmax, radd, psub, pexp, precip, pmul]);
+
+    // An FNUZ conversion.
+    let x8 = tensor_of(60, miopenFloat8_fnuz, &[1, 16], &[16, 1], false);
+    let xf = f32_t(61, &[1, 16]);
+    let id = pw_desc(MIOPEN_POINTWISE_IDENTITY);
+    let op = pw_op(id, &[x8], xf);
+    graphs.push(graph(h, &[op]));
+    descs.extend([x8, xf, id, op]);
+
+    // Convolution, two full-size additions, ReLU: no bias.
+    let ydims = [n, k, hw, hw];
+    let (cy, z1, a0, z2, a1, yr) = (
+        virt_t(70, &ydims),
+        f32_t(71, &ydims),
+        virt_t(72, &ydims),
+        f32_t(73, &ydims),
+        virt_t(74, &ydims),
+        f32_t(75, &ydims),
+    );
+    let c0 = conv_fwd(conv, x, w, cy, 1.0, 0.0);
+    let (o1, o2, o3) = (pw_op(add, &[cy, z1], a0), pw_op(add, &[a0, z2], a1), pw_op(relu, &[a1], yr));
+    graphs.push(graph(h, &[c0, o1, o2, o3]));
+    descs.extend([cy, z1, a0, z2, a1, yr, c0, o1, o2, o3]);
+
+    for &g in &graphs {
+        assert_eq!(engine_count(g), 0);
+        let e = create(MIOPEN_BACKEND_ENGINE_DESCRIPTOR);
+        set_ok(e, MIOPEN_ATTR_ENGINE_OPERATION_GRAPH, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[g]);
+        set_ok(e, MIOPEN_ATTR_ENGINE_GLOBAL_INDEX, MIOPEN_TYPE_INT64, &[0i64]);
+        assert_eq!(finalize(e), miopenStatusBadParm);
+        destroy(e);
+        destroy(g);
     }
-    for d in [g, op1, op2, add, relu, x, b, t, y] {
+    descs.sort();
+    descs.dedup();
+    for d in descs {
         destroy(d);
     }
     ok(unsafe { miopenDestroy(h) });
 }
 
+/// The bytes MIOpen 7.2.4 writes for a convolution + bias + residual add + ReLU plan, built here as its JSON library
+/// builds them: `y = relu(alpha conv(x, w) + z + bias)`.
+/// x, w, z and y are NHWC when `nhwc_layout`; the bias is packed.
+fn conv_plan_bytes(
+    ids: [i64; 5],
+    dims: [[i64; 4]; 5],
+    nhwc_layout: bool,
+    alpha: f32,
+    sm: i64,
+    intermediates: &[i64],
+) -> Vec<u8> {
+    let i = |v: &[i64]| J::A(v.iter().map(|&x| J::I(x.into())).collect());
+    let tensor = |n: usize| {
+        J::O(vec![
+            ("lengths", i(&dims[n])),
+            ("strides", i(&if nhwc_layout && n != 3 { nhwc(&dims[n]) } else { packed(&dims[n]) })),
+            ("packed", J::B(true)),
+            ("type", J::I(miopenFloat.into())),
+            ("id", J::I(ids[n].into())),
+            ("is_virtual", J::B(false)),
+        ])
+    };
+    let executor = J::O(vec![
+        ("name", J::S("ConvBiasResAddActivForwardExecutor".into())),
+        ("x_tensor", tensor(0)),
+        ("w_tensor", tensor(1)),
+        (
+            "convolution",
+            J::O(vec![
+                ("spatial_dims", J::I(2)),
+                ("dilations", i(&[1, 1])),
+                ("filter_dtrides", i(&[1, 1])),
+                ("pre_paddings", i(&[1, 1])),
+                ("post_paddings", i(&[1, 1])),
+                ("comp_type", J::S("miopenFloat".into())),
+                ("mode", J::S("miopenConvolution".into())),
+            ]),
+        ),
+        ("group_count", J::I(1)),
+        ("z_tensor", tensor(2)),
+        ("bias_tensor", tensor(3)),
+        ("y_tensor", tensor(4)),
+        ("alpha1", J::F(alpha.into())),
+        ("alpha2", J::F(1.0)),
+        ("activation_alpha", J::F(1.0)),
+    ]);
+    J::O(vec![
+        ("header", J::O(vec![("magic_number", J::I(0xa4c9_c159_7ed9_e1ac)), ("version", J::I(1))])),
+        ("engine_cfg", J::O(vec![("executor", executor), ("global_index", J::I(0)), ("sm_count", J::I(sm.into()))])),
+        ("intermediate_ids", i(intermediates)),
+    ])
+    .bytes()
+}
+
+/// MIOpen's convolution + bias + residual add + ReLU pattern, the residual addition first or the bias first, NHWC
+/// and NCHW: one engine, MIOpen's executor, whose plan serializes to MIOpen's bytes. NHWC runs against a CPU
+/// reference; NCHW is refused at execution with `miopenStatusUnsupportedOp`, as in MIOpen on gfx950, where the
+/// executor's `miopenConvolutionBiasActivationForward` (`conv_bias_res_add_activ_forward_executor.cpp:92`) has only
+/// `ConvCKIgemmFwdBiasResAddActivFused`, NHWC only, for a convolution with z.
 #[test]
 fn conv_bias_resadd_relu_graph() {
     let Some(h) = handle() else { return };
@@ -490,32 +608,70 @@ fn conv_bias_resadd_relu_graph() {
     let plane = hw * hw;
     let want: Vec<f32> =
         (0..conv_y.len()).map(|i| (alpha * conv_y[i] + zv[i] + bv[(i / plane) % k]).max(0.0)).collect();
+    let want = to_nhwc(&want, [n, k, hw, hw]);
+    let xdims = [n as i64, c as i64, hw as i64, hw as i64];
+    let wdims = [k as i64, c as i64, r as i64, r as i64];
     let ydims = [n as i64, k as i64, hw as i64, hw as i64];
-    let x = f32_t(20, &[n as i64, c as i64, hw as i64, hw as i64]);
-    let w = f32_t(21, &[k as i64, c as i64, r as i64, r as i64]);
-    let cy = virt_t(22, &ydims);
-    let z = f32_t(23, &ydims);
-    let a0 = virt_t(24, &ydims);
-    let bias = f32_t(25, &[1, k as i64, 1, 1]);
-    let a1 = virt_t(26, &ydims);
-    let y = f32_t(27, &ydims);
-    let conv = conv_desc(1, 1);
-    let op0 = conv_fwd(conv, x, w, cy, alpha, 0.0);
-    let (add, relu) = (pw_desc(MIOPEN_POINTWISE_ADD), pw_desc(MIOPEN_POINTWISE_RELU_FWD));
-    let op1 = pw_op(add, &[cy, z], a0);
-    let op2 = pw_op(add, &[a0, bias], a1);
-    let op3 = pw_op(relu, &[a1], y);
-    let g = graph(h, &[op0, op1, op2, op3]);
-    let (xp, wp, zp, bp, yp) = (dev(&xv), dev(&wv), dev(&zv), dev(&bv), zeros::<f32>(want.len()));
-    let io = [(20, xp), (21, wp), (23, zp), (25, bp), (27, yp)];
-    every_engine(h, g, &io, &[(yp, want.len() * 4, 0xff)], |_| {
-        close(&peek::<f32>(yp, want.len()), &want, 1e-3);
-    });
-    for p in [xp, wp, zp, bp, yp] {
-        free(p);
+    let bdims = [1, k as i64, 1, 1];
+    let xp = dev(&to_nhwc(&xv, [n, c, hw, hw]));
+    let wp = dev(&to_nhwc(&wv, [k, c, r, r]));
+    let zp = dev(&to_nhwc(&zv, [n, k, hw, hw]));
+    let bp = dev(&bv);
+    for (nl, bias_first) in [(true, false), (true, true), (false, false)] {
+        let x = f32_l(20, &xdims, nl, false);
+        let w = f32_l(21, &wdims, nl, false);
+        let cy = f32_l(22, &ydims, nl, true);
+        let z = f32_l(23, &ydims, nl, false);
+        let a0 = f32_l(24, &ydims, nl, true);
+        let bias = f32_t(25, &bdims);
+        let a1 = f32_l(26, &ydims, nl, true);
+        let y = f32_l(27, &ydims, nl, false);
+        let conv = conv_desc(1, 1);
+        // Beta 1 into a virtual output: there is nothing to blend.
+        let op0 = conv_fwd(conv, x, w, cy, alpha, 1.0);
+        let (add, relu) = (pw_desc(MIOPEN_POINTWISE_ADD), pw_desc(MIOPEN_POINTWISE_RELU_FWD));
+        let (first, second) = if bias_first { (bias, z) } else { (z, bias) };
+        let op1 = pw_op(add, &[cy, first], a0);
+        let op2 = pw_op(add, &[second, a0], a1);
+        let op3 = pw_op(relu, &[a1], y);
+        let g = graph(h, &[op3, op1, op0, op2]);
+        let yp = zeros::<f32>(want.len());
+        let io = [(20, xp), (21, wp), (23, zp), (25, bp), (27, yp)];
+        if nl {
+            assert_eq!(
+                every_engine(h, g, &io, &[(yp, want.len() * 4, 0xff)], |_| {
+                    close(&peek::<f32>(yp, want.len()), &want, 1e-3);
+                }),
+                1
+            );
+        }
+        // The plan's bytes are MIOpen's; NCHW plans finalize and serialize but do not run.
+        let (hr, cfgs) = heuristics(g);
+        assert_eq!(cfgs.len(), 1);
+        let plan = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+        set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, &[h]);
+        set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[cfgs[0]]);
+        ok(finalize(plan));
+        let dims = [xdims, wdims, ydims, bdims, ydims];
+        let want_bytes = conv_plan_bytes([20, 21, 23, 25, 27], dims, nl, alpha, 0, &[]);
+        let bytes = plan_bytes(plan);
+        assert_eq!(bytes, [want_bytes.as_slice(), &[0]].concat());
+        if !nl {
+            assert_eq!(execute_status(h, plan, &io), miopenStatusUnsupportedOp);
+            let again = plan_from(h, &bytes).unwrap();
+            assert_eq!(plan_bytes(again), bytes);
+            assert_eq!(execute_status(h, again, &io), miopenStatusUnsupportedOp);
+            destroy(again);
+        }
+        destroy(plan);
+        destroy(hr);
+        free(yp);
+        for d in [g, op0, op1, op2, op3, add, relu, conv, x, w, cy, z, a0, bias, a1, y] {
+            destroy(d);
+        }
     }
-    for d in [g, op0, op1, op2, op3, add, relu, conv, x, w, cy, z, a0, bias, a1, y] {
-        destroy(d);
+    for p in [xp, wp, zp, bp] {
+        free(p);
     }
     ok(unsafe { miopenDestroy(h) });
 }
@@ -547,189 +703,7 @@ fn reduction(op: u32) -> D {
     r
 }
 
-/// Softmax attention as MIOpen's forward pattern builds it from basic operations: S = Q K^T (K given as [.., S, D],
-/// the transposed case), M = max S, E = exp(S - M), Z = sum E, P = E / Z (reciprocal and multiply), a Bernoulli
-/// mask of probability 1 multiplied in, O = P V.
-#[test]
-fn attention_graph() {
-    let Some(h) = handle() else { return };
-    let (b, s, d) = (2usize, 5usize, 4usize);
-    let qv = data(b * s * d, 9);
-    let kv = data(b * s * d, 10);
-    let vv = data(b * s * d, 11);
-    let mut want = vec![0f32; b * s * d];
-    for bi in 0..b {
-        for i in 0..s {
-            let sc: Vec<f64> = (0..s)
-                .map(|j| {
-                    (0..d).map(|e| f64::from(qv[(bi * s + i) * d + e]) * f64::from(kv[(bi * s + j) * d + e])).sum()
-                })
-                .collect();
-            let m = sc.iter().cloned().fold(f64::MIN, f64::max);
-            let ex: Vec<f64> = sc.iter().map(|v| (v - m).exp()).collect();
-            let z: f64 = ex.iter().sum();
-            for e in 0..d {
-                want[(bi * s + i) * d + e] =
-                    (0..s).map(|j| ex[j] / z * f64::from(vv[(bi * s + j) * d + e])).sum::<f64>() as f32;
-            }
-        }
-    }
-    let (bs, ss, ds) = (b as i64, s as i64, d as i64);
-    let q = f32_t(30, &[bs, ss, ds]);
-    let k = f32_t(31, &[bs, ss, ds]);
-    let v = f32_t(32, &[bs, ss, ds]);
-    let o = f32_t(33, &[bs, ss, ds]);
-    let sm = virt_t(40, &[bs, ss, ss]);
-    let mx = virt_t(41, &[bs, ss, 1]);
-    let sub = virt_t(42, &[bs, ss, ss]);
-    let ex = virt_t(43, &[bs, ss, ss]);
-    let sum = virt_t(44, &[bs, ss, 1]);
-    let inv = virt_t(45, &[bs, ss, 1]);
-    let p = virt_t(46, &[bs, ss, ss]);
-    let mask = virt_t(47, &[bs, ss, ss]);
-    let pm = virt_t(48, &[bs, ss, ss]);
-    let seed = tensor_of(50, miopenInt64, &[1, 1, 1], &[1, 1, 1], false);
-    let offset = tensor_of(51, miopenInt64, &[1, 1, 1], &[1, 1, 1], false);
-
-    let mm = create(MIOPEN_BACKEND_MATMUL_DESCRIPTOR);
-    set_ok(mm, MIOPEN_ATTR_MATMUL_COMP_TYPE, MIOPEN_TYPE_DATA_TYPE, &[miopenFloat]);
-    ok(finalize(mm));
-    let (rmax, radd) = (reduction(miopenReduceTensorOp_t::MIOPEN_REDUCE_TENSOR_MAX), reduction(0));
-    let (psub, pexp, precip, pmul) = (
-        pw_desc(MIOPEN_POINTWISE_SUB),
-        pw_desc(MIOPEN_POINTWISE_EXP),
-        pw_desc(MIOPEN_POINTWISE_RECIPROCAL),
-        pw_desc(MIOPEN_POINTWISE_MUL),
-    );
-    let rng = create(MIOPEN_BACKEND_RNG_DESCRIPTOR);
-    set_ok(
-        rng,
-        MIOPEN_ATTR_RNG_DISTRIBUTION,
-        MIOPEN_TYPE_RNG_DISTRIBUTION,
-        &[miopenRngDistribution_t::MIOPEN_RNG_DISTRIBUTION_BERNOULLI],
-    );
-    set_ok(rng, MIOPEN_ATTR_RNG_BERNOULLI_DIST_PROBABILITY, MIOPEN_TYPE_DOUBLE, &[1.0f64]);
-    ok(finalize(rng));
-    let rop = create(MIOPEN_BACKEND_OPERATION_RNG_DESCRIPTOR);
-    set_ok(rop, MIOPEN_ATTR_OPERATION_RNG_DESC, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[rng]);
-    set_ok(rop, MIOPEN_ATTR_OPERATION_RNG_YDESC, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[mask]);
-    set_ok(rop, MIOPEN_ATTR_OPERATION_RNG_SEED, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[seed]);
-    set_ok(rop, MIOPEN_ATTR_OPERATION_RNG_OFFSET_DESC, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[offset]);
-    ok(finalize(rop));
-
-    let ops = [
-        matmul_op(mm, q, k, sm),
-        reduction_op(rmax, sm, mx),
-        pw_op(psub, &[sm, mx], sub),
-        pw_op(pexp, &[sub], ex),
-        reduction_op(radd, ex, sum),
-        pw_op(precip, &[sum], inv),
-        pw_op(pmul, &[inv, ex], p),
-        rop,
-        pw_op(pmul, &[mask, p], pm),
-        matmul_op(mm, pm, v, o),
-    ];
-    let g = graph(h, &ops);
-    let (qp, kp, vp, op) = (dev(&qv), dev(&kv), dev(&vv), zeros::<f32>(want.len()));
-    let (sp, offp) = (dev(&[7i64]), dev(&[3i64]));
-    let io = [(30, qp), (31, kp), (32, vp), (33, op), (50, sp), (51, offp)];
-    every_engine(h, g, &io, &[(op, want.len() * 4, 0xff)], |_| {
-        close(&peek::<f32>(op, want.len()), &want, 1e-4);
-    });
-    for ptr in [qp, kp, vp, op, sp, offp] {
-        free(ptr);
-    }
-    destroy(g);
-    for d in ops {
-        if d != rop {
-            destroy(d);
-        }
-    }
-    for d in [rop, rng, mm, rmax, radd, psub, pexp, precip, pmul, q, k, v, o, sm, mx, sub, ex, sum, inv, p, mask, pm] {
-        destroy(d);
-    }
-    for d in [seed, offset] {
-        destroy(d);
-    }
-    ok(unsafe { miopenDestroy(h) });
-}
-
-/// AMD's FNUZ 8-bit floats, which cuDNN lacks, through zlocm's engine: every E4M3 FNUZ byte read as float, and the
-/// floats written back as the same bytes.
-#[test]
-fn fnuz_identity_graph() {
-    let Some(h) = handle() else { return };
-    let bytes: Vec<u8> = (0..=255u8).filter(|&b| b != 0x80).collect();
-    let n = bytes.len() as i64;
-    let want: Vec<f32> = bytes.iter().map(|&b| num::minifloat(u64::from(b), 8, 3, 8) as f32).collect();
-    let x8 = tensor_of(60, miopenFloat8_fnuz, &[1, n], &[n, 1], false);
-    let xf = f32_t(61, &[1, n]);
-    let y8 = tensor_of(62, miopenFloat8_fnuz, &[1, n], &[n, 1], false);
-    let id = pw_desc(MIOPEN_POINTWISE_IDENTITY);
-    let op1 = pw_op(id, &[x8], xf);
-    let g1 = graph(h, &[op1]);
-    let (bp, fp) = (dev(&bytes), zeros::<f32>(bytes.len()));
-    every_engine(h, g1, &[(60, bp), (61, fp)], &[(fp, bytes.len() * 4, 0xff)], |_| {
-        assert_eq!(peek::<f32>(fp, bytes.len()), want);
-    });
-    let op2 = pw_op(id, &[xf], y8);
-    let g2 = graph(h, &[op2]);
-    let yp = zeros::<u8>(bytes.len());
-    // 0x80 is FNUZ's NaN, which no float converts to.
-    every_engine(h, g2, &[(61, fp), (62, yp)], &[(yp, bytes.len(), 0x80)], |_| {
-        assert_eq!(peek::<u8>(yp, bytes.len()), bytes);
-    });
-    for p in [bp, fp, yp] {
-        free(p);
-    }
-    for d in [g1, g2, op1, op2, id, x8, xf, y8] {
-        destroy(d);
-    }
-    ok(unsafe { miopenDestroy(h) });
-}
-
-// --- MIOpen's 8-bit attention graphs ------------------------------------------------------------------------------
-
-/// The FNUZ 8-bit float `b`: E4M3 (`bf8` false) or E5M2; 0x80 is NaN.
-fn fnuz(b: u8, bf8: bool) -> f32 {
-    if b == 0x80 {
-        return f32::NAN;
-    }
-    if bf8 { num::minifloat(u64::from(b), 8, 2, 16) as f32 } else { num::minifloat(u64::from(b), 8, 3, 8) as f32 }
-}
-
-/// `v` as MIOpen's kernels convert it (`hip_f8` with clipping): to the nearest FNUZ value, ties to the even
-/// encoding, past the largest to the largest, infinities and NaN to NaN.
-fn to_fnuz(v: f32, bf8: bool) -> u8 {
-    if !v.is_finite() {
-        return 0x80;
-    }
-    let mut best = 0u8;
-    for b in (0..=255u8).filter(|&b| b != 0x80) {
-        let (e, eb) = ((fnuz(b, bf8) - v).abs(), (fnuz(best, bf8) - v).abs());
-        if e < eb || (e == eb && b % 2 == 0 && best % 2 == 1) {
-            best = b;
-        }
-    }
-    best
-}
-
-/// `v` rounded to E4M3 FNUZ.
-fn q8(v: f64) -> f64 {
-    f64::from(fnuz(to_fnuz(v as f32, false), false))
-}
-
-/// Asserts each 8-bit `got` is `want` rounded, or its neighbour (the GPU's float sums round on either side of a
-/// boundary the reference's do not), within `slack` more.
-#[track_caller]
-fn close8(got: &[u8], want: &[f64], slack: f64) {
-    assert_eq!(got.len(), want.len());
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        let step = (w.abs() / 8.0).max(2f64.powi(-10));
-        let gv = f64::from(fnuz(g, false));
-        assert!((gv - w).abs() <= step * 1.001 + slack, "element {i}: got {gv} ({g:#04x}), want {w}");
-    }
-}
+// --- MIOpen's attention graphs ------------------------------------------------------------------------------------
 
 /// A graph under construction: named tensors (ids in order of creation) and the operations' descriptors.
 struct Builder {
@@ -827,126 +801,6 @@ impl Builder {
     }
 }
 
-/// An attention problem in E4M3 FNUZ: [N, H, S, D] Q, K, V as bytes, the attention scale, the scales.
-struct Att {
-    dims: [usize; 4],
-    scale: f32,
-    q: Vec<u8>,
-    k: Vec<u8>,
-    v: Vec<u8>,
-    /// Descale Q, K, V, S; scale S, O.
-    fwd: [f32; 6],
-}
-
-/// What MIOpen's forward computes: O before rounding (scaled), M, ZInv, the amaxes of S and O.
-struct AttOut {
-    o: Vec<f64>,
-    m: Vec<f32>,
-    z: Vec<f32>,
-    amax_s: f32,
-    amax_o: f32,
-}
-
-fn dec(v: &[u8], bf8: bool) -> Vec<f64> {
-    v.iter().map(|&b| f64::from(fnuz(b, bf8))).collect()
-}
-
-impl Att {
-    fn new(dims: [usize; 4], seed: u32) -> Self {
-        let len = dims.iter().product();
-        let bytes = |s| data(len, s).iter().map(|&x| to_fnuz(x * 4.0, false)).collect();
-        Att {
-            dims,
-            scale: 1.0 / (dims[3] as f32).sqrt(),
-            q: bytes(seed),
-            k: bytes(seed + 1),
-            v: bytes(seed + 2),
-            fwd: [0.25, 0.25, 0.25, 1.0 / 128.0, 128.0, 16.0],
-        }
-    }
-
-    /// MIOpen's forward (`MhaForward`, no dropout): `QxK = scale Q K^T`; per row `x = QxK dQ dK`, `M = max x`,
-    /// `ZInv = 1 / sum exp(x - M)`, `P = exp(x - M) ZInv`, `AmaxS = max P`, `S = fp8(P sS)`; `r = S V dS dV`,
-    /// `AmaxO = max |r|`, `O = fp8(r sO)`.
-    fn forward(&self) -> AttOut {
-        let [n, h, s, d] = self.dims;
-        let (q, k, v) = (dec(&self.q, false), dec(&self.k, false), dec(&self.v, false));
-        let [dq, dk, dv, ds, ss, so] = self.fwd.map(f64::from);
-        let mut out = AttOut { o: vec![0.0; n * h * s * d], m: vec![], z: vec![], amax_s: 0.0, amax_o: 0.0 };
-        for b in 0..n * h {
-            let base = b * s * d;
-            for i in 0..s {
-                let x: Vec<f64> = (0..s)
-                    .map(|j| {
-                        let qk: f64 = (0..d).map(|e| q[base + i * d + e] * k[base + j * d + e]).sum();
-                        qk * f64::from(self.scale) * dq * dk
-                    })
-                    .collect();
-                let m = x.iter().cloned().fold(f64::MIN, f64::max);
-                let z = 1.0 / x.iter().map(|x| (x - m).exp()).sum::<f64>();
-                out.m.push(m as f32);
-                out.z.push(z as f32);
-                let p: Vec<f64> = x.iter().map(|x| (x - m).exp() * z).collect();
-                out.amax_s = out.amax_s.max(p.iter().cloned().fold(0.0, f64::max) as f32);
-                for e in 0..d {
-                    let r = (0..s).map(|j| q8(p[j] * ss) * v[base + j * d + e]).sum::<f64>() * ds * dv;
-                    out.amax_o = out.amax_o.max(r.abs() as f32);
-                    out.o[base + i * d + e] = r * so;
-                }
-            }
-        }
-        out
-    }
-}
-
-/// The scales of the backward: descale O, dO, dS; scale dS, dQ, dK, dV.
-const BWD: [f32; 7] = [1.0 / 16.0, 0.25, 1.0 / 64.0, 64.0, 16.0, 16.0, 16.0];
-
-/// MIOpen's backward (`MhaBackward`, no dropout) from O, dO (bf8), M and ZInv: dQ, dK, dV before rounding (scaled),
-/// and the amaxes of dQ, dK, dV, dS. `P = exp(QxK dQ dK - M) ZInv` with `QxK = scale Q K^T`; per row
-/// `t = sum dO O ddO dO_`, `g = (dO V^T ddO dV - t) scale P`, `AmaxDS = max |g|`, `dS = fp8(g sdS)`;
-/// `rQ = dS K ddS dK`, `rK = dS^T Q ddS dQ`, `rV = (P sS)^T dO dS ddO`, each one's amax and `fp8(r s)`.
-#[allow(clippy::type_complexity)]
-fn att_backward(a: &Att, o: &[u8], d_o: &[u8], m: &[f32], z: &[f32]) -> ([Vec<f64>; 3], [f32; 4]) {
-    let [n, h, s, d] = a.dims;
-    let (q, k, v, o, d_o) = (dec(&a.q, false), dec(&a.k, false), dec(&a.v, false), dec(o, false), dec(d_o, true));
-    let [dq_, dk_, dv_, ds_, ss, _] = a.fwd.map(f64::from);
-    let [do_, ddo, dds, sds, sdq, sdk, sdv] = BWD.map(f64::from);
-    let scale = f64::from(a.scale);
-    let mut r = [vec![0.0; q.len()], vec![0.0; q.len()], vec![0.0; q.len()]];
-    let mut amax = [0f32; 4];
-    for b in 0..n * h {
-        let base = b * s * d;
-        let mut ds8 = vec![0.0; s * s];
-        let mut ps = vec![0.0; s * s];
-        for i in 0..s {
-            let row = b * s + i;
-            let t: f64 = (0..d).map(|e| d_o[base + i * d + e] * o[base + i * d + e]).sum::<f64>() * ddo * do_;
-            for j in 0..s {
-                let qk: f64 = (0..d).map(|e| q[base + i * d + e] * k[base + j * d + e]).sum::<f64>() * scale;
-                let p = (qk * dq_ * dk_ - f64::from(m[row])).exp() * f64::from(z[row]);
-                ps[i * s + j] = p * ss;
-                let dov: f64 = (0..d).map(|e| d_o[base + i * d + e] * v[base + j * d + e]).sum();
-                let g = (dov * ddo * dv_ - t) * scale * p;
-                amax[3] = amax[3].max(g.abs() as f32);
-                ds8[i * s + j] = q8(g * sds);
-            }
-        }
-        for i in 0..s {
-            for e in 0..d {
-                let rq: f64 = (0..s).map(|j| ds8[i * s + j] * k[base + j * d + e]).sum::<f64>() * dds * dk_;
-                let rk: f64 = (0..s).map(|j| ds8[j * s + i] * q[base + j * d + e]).sum::<f64>() * dds * dq_;
-                let rv: f64 = (0..s).map(|j| ps[j * s + i] * d_o[base + j * d + e]).sum::<f64>() * ds_ * ddo;
-                for (x, (val, sc)) in [(rq, sdq), (rk, sdk), (rv, sdv)].into_iter().enumerate() {
-                    amax[x] = amax[x].max(val.abs() as f32);
-                    r[x][base + i * d + e] = val * sc;
-                }
-            }
-        }
-    }
-    (r, amax)
-}
-
 /// The scalar tensors of an attention graph, [1, 1, 1, 1]: float, or 64-bit integers for the seed and offset.
 fn scalars(g: &mut Builder, names: &[&'static str]) {
     for &n in names {
@@ -955,14 +809,14 @@ fn scalars(g: &mut Builder, names: &[&'static str]) {
     }
 }
 
-/// MIOpen's forward 8-bit attention graph (`MHA_Fwd_F8_Pattern`) of [N, H, S, D] tensors, the attention scale the
-/// identity's alpha 1.
-fn forward_graph(dims: [usize; 4], scale: f32) -> Builder {
+/// MIOpen's forward attention graph (`MHA_Fwd_F8_Pattern`, which matches the graph's shape whatever its types) of
+/// [N, H, S, D] tensors of type `t`, the attention scale the identity's alpha 1.
+fn forward_graph(dims: [usize; 4], scale: f32, t: u32) -> Builder {
     let [n, h, s, d] = dims.map(|x| x as i64);
     let (big, sq, row) = ([n, h, s, d], [n, h, s, s], [n, h, s, 1]);
     let mut g = Builder::new();
-    for t in ["Q", "K", "V", "O"] {
-        g.tensor(t, miopenFloat8_fnuz, &big, false);
+    for name in ["Q", "K", "V", "O"] {
+        g.tensor(name, t, &big, false);
     }
     for t in ["M", "Z_INV"] {
         g.tensor(t, miopenFloat, &row, false);
@@ -1002,16 +856,16 @@ fn forward_graph(dims: [usize; 4], scale: f32) -> Builder {
     g
 }
 
-/// MIOpen's backward 8-bit attention graph (`MHA_Bwd_F8_Pattern`): dO in E5M2 FNUZ, the other [N, H, S, D] tensors
-/// E4M3 FNUZ. The multiplications by descale O are given as dO's (O, descale O) and the scale as `scale`.
-fn backward_graph(dims: [usize; 4], scale: f32) -> Builder {
+/// MIOpen's backward attention graph (`MHA_Bwd_F8_Pattern`): dO of type `tdo`, the other [N, H, S, D] tensors of
+/// type `t`. The multiplications by descale O are given as dO's (O, descale O) and the scale as `scale`.
+fn backward_graph(dims: [usize; 4], scale: f32, t: u32, tdo: u32) -> Builder {
     let [n, h, s, d] = dims.map(|x| x as i64);
     let (big, sq, row, big_t) = ([n, h, s, d], [n, h, s, s], [n, h, s, 1], [n, h, d, s]);
     let mut g = Builder::new();
-    for t in ["Q", "K", "V", "O", "DQ", "DK", "DV"] {
-        g.tensor(t, miopenFloat8_fnuz, &big, false);
+    for name in ["Q", "K", "V", "O", "DQ", "DK", "DV"] {
+        g.tensor(name, t, &big, false);
     }
-    g.tensor("DO", miopenBFloat8_fnuz, &big, false);
+    g.tensor("DO", tdo, &big, false);
     for t in ["M", "ZINV"] {
         g.tensor(t, miopenFloat, &row, false);
     }
@@ -1110,180 +964,198 @@ fn memory(
     (io, by_name)
 }
 
-/// The engines of an attention graph: zlocm's alone, which runs MIOpen's MHA problem.
+/// The engines of an attention graph: its MHA problem's find 2.0 solutions, one.
 fn attention_engines(g: D) {
     let (hr, cfgs) = heuristics(g);
-    assert_eq!(cfgs.len(), 1, "MIOpen's attention graphs have their MHA problem's engine only");
+    assert_eq!(cfgs.len(), 1, "MIOpen's attention graphs have their MHA problem's solutions as engines");
     destroy(hr);
 }
 
-/// MIOpen's 8-bit attention graphs, forward then backward, against a CPU model of its MHA solvers' rounding: the
-/// forward's O and the backward's dQ, dK, dV in E4M3 FNUZ (dO E5M2), the amaxes, M and ZInv; each plan read back
-/// from its serialized form gives the same. Then a forward with dropout matches MIOpen's MHA problem run directly.
+/// MIOpen's attention graphs: in E4M3 FNUZ (dO E5M2) they have no engine, MIOpen 7.2.4's MHA solvers taking 8-bit
+/// tensors only with `USE_ROCBLAS_EX3`, false in its rocBLAS-5 build. In float, each engine (and its plan read back
+/// from its serialized form) gives what MIOpen's MHA problem run directly gives, bit for bit: the forward with
+/// dropout, then the backward from its O, M and ZInv, whose variant pack may not hold I_PROB.
 #[test]
-fn attention_fp8_graphs() {
+fn attention_graphs() {
     let Some(h) = handle() else { return };
     let dims = [2usize, 2, 24, 8];
     let [n, hh, s, d] = dims;
     let (len, rows) = (n * hh * s * d, n * hh * s);
-    let a = Att::new(dims, 41);
-    let want = a.forward();
+    let scale = 0.37f32;
+    let (g, b) = (
+        forward_graph(dims, scale, miopenFloat8_fnuz),
+        backward_graph(dims, scale, miopenFloat8_fnuz, miopenBFloat8_fnuz),
+    );
+    let (gd, bd) = (graph(h, &g.ops), graph(h, &b.ops));
+    assert_eq!((engine_count(gd), engine_count(bd)), (0, 0), "8-bit attention graphs");
+    destroy(gd);
+    destroy(bd);
+    g.destroy();
+    b.destroy();
+    let md = {
+        let mut md = null_mut();
+        ok(unsafe { miopenCreateMhaDescriptor(&mut md) });
+        ok(unsafe { miopenSetMhaDescriptor(md, scale) });
+        md
+    };
+    use miopenTensorArgumentId_t::*;
+    // The direct problem of the graph's tensors `names` (graph name, argument id) in `mem`, outputs redirected.
+    let direct = |backward: bool,
+                  names: &[(&'static str, u32)],
+                  mem: &std::collections::HashMap<&str, *mut c_void>,
+                  outs: &std::collections::HashMap<&str, *mut c_void>| {
+        let shape = |t: &str| -> (miopenDataType_t::Type, Vec<usize>) {
+            match t {
+                "Q" | "K" | "V" | "O" | "DO" | "DQ" | "DK" | "DV" => (miopenFloat, dims.to_vec()),
+                "M" | "Z_INV" | "ZINV" => (miopenFloat, vec![n, hh, s, 1]),
+                "SEED" | "OFFSET" => (miopenInt64, vec![1, 1, 1, 1]),
+                _ => (miopenFloat, vec![1, 1, 1, 1]),
+            }
+        };
+        let args: Vec<(u32, miopenTensorDescriptor_t, *mut c_void)> = names
+            .iter()
+            .map(|&(t, id)| {
+                let (ty, lens) = shape(t);
+                (id, tensor(ty, &lens), *outs.get(t).unwrap_or(&mem[t]))
+            })
+            .collect();
+        let ws = mha_workspace_c(backward, &args).expect("workspace");
+        let wsp = zeros::<u8>(ws);
+        ok(mha_run_c(h, md, backward, &args, wsp, ws));
+        free(wsp);
+        for (_, t, _) in args {
+            ok(unsafe { miopenDestroyTensorDescriptor(t) });
+        }
+    };
 
-    // Forward.
-    let g = forward_graph(dims, a.scale);
+    // Forward, with dropout.
+    let g = forward_graph(dims, scale, miopenFloat);
     let gd = graph(h, &g.ops);
     attention_engines(gd);
-    let [dq, dk, dv, ds, ss, so] = a.fwd;
-    let mut given = vec![("Q", dev(&a.q)), ("K", dev(&a.k)), ("V", dev(&a.v))];
-    for (t, v) in [("DSCL_Q", dq), ("DSCL_K", dk), ("DSCL_V", dv), ("DSCL_S", ds), ("SCL_S", ss), ("SCL_O", so)] {
+    let mut given = vec![("Q", dev(&data(len, 1))), ("K", dev(&data(len, 2))), ("V", dev(&data(len, 3)))];
+    for (t, v) in
+        [("DSCL_Q", 1.0f32), ("DSCL_K", 1.0), ("DSCL_V", 1.0), ("DSCL_S", 1.0), ("SCL_S", 1.0), ("SCL_O", 1.0)]
+    {
         given.push((t, dev(&[v])));
     }
-    given.extend([("I_PROB", dev(&[0f32])), ("SEED", dev(&[5i64])), ("OFFSET", dev(&[0i64]))]);
+    given.extend([("I_PROB", dev(&[0.25f32])), ("SEED", dev(&[0xAA_FFFF_FFFFi64])), ("OFFSET", dev(&[3i64]))]);
     let (io, mem) = memory(&g, &given, len);
-    let outs = [
-        (mem["O"], len, 0x80),
-        (mem["M"], rows * 4, 0xff),
-        (mem["Z_INV"], rows * 4, 0xff),
-        // Large finite values: the amaxes are zeroed before they are taken.
-        (mem["AMAX_S"], 4, 0x7f),
-        (mem["AMAX_O"], 4, 0x7f),
+    let fwd_names = [
+        ("Q", miopenTensorMhaQ),
+        ("K", miopenTensorMhaK),
+        ("V", miopenTensorMhaV),
+        ("DSCL_Q", miopenTensorMhaDescaleQ),
+        ("DSCL_K", miopenTensorMhaDescaleK),
+        ("DSCL_V", miopenTensorMhaDescaleV),
+        ("DSCL_S", miopenTensorMhaDescaleS),
+        ("SCL_S", miopenTensorMhaScaleS),
+        ("SCL_O", miopenTensorMhaScaleO),
+        ("I_PROB", miopenTensorMhaDropoutProbability),
+        ("SEED", miopenTensorMhaDropoutSeed),
+        ("OFFSET", miopenTensorMhaDropoutOffset),
+        ("O", miopenTensorMhaO),
+        ("AMAX_O", miopenTensorMhaAmaxO),
+        ("AMAX_S", miopenTensorMhaAmaxS),
+        ("M", miopenTensorMhaM),
+        ("Z_INV", miopenTensorMhaZInv),
     ];
+    let fwd_outs = [("O", len), ("M", rows), ("Z_INV", rows), ("AMAX_S", 1), ("AMAX_O", 1)];
+    let want: std::collections::HashMap<&str, *mut c_void> =
+        fwd_outs.iter().map(|&(t, l)| (t, zeros::<f32>(l))).collect();
+    direct(false, &fwd_names, &mem, &want);
+    let outs: Vec<Out> = fwd_outs.iter().map(|&(t, l)| (mem[t], l * 4, 0xff)).collect();
     every_engine(h, gd, &io, &outs, |_| {
-        close8(&peek::<u8>(mem["O"], len), &want.o, 0.0);
-        close(&peek::<f32>(mem["M"], rows), &want.m, 1e-5);
-        close(&peek::<f32>(mem["Z_INV"], rows), &want.z, 1e-5);
-        close(&peek::<f32>(mem["AMAX_S"], 1), &[want.amax_s], 1e-5);
-        close(&peek::<f32>(mem["AMAX_O"], 1), &[want.amax_o], 1e-4);
+        for &(t, l) in &fwd_outs {
+            assert_eq!(peek::<u32>(mem[t], l), peek::<u32>(want[t], l), "forward {t}");
+        }
     });
-    let (o, m, z) = (peek::<u8>(mem["O"], len), peek::<f32>(mem["M"], rows), peek::<f32>(mem["Z_INV"], rows));
     destroy(gd);
 
     // Backward, from the forward's O, M and ZInv.
-    let d_o: Vec<u8> = data(len, 77).iter().map(|&x| to_fnuz(x * 4.0, true)).collect();
-    let (want_d, want_amax) = att_backward(&a, &o, &d_o, &m, &z);
-    let b = backward_graph(dims, a.scale);
+    let b = backward_graph(dims, scale, miopenFloat, miopenFloat);
     let bd = graph(h, &b.ops);
     attention_engines(bd);
-    let [do_, ddo, dds, sds, sdq, sdk, sdv] = BWD;
-    let mut given = vec![("Q", mem["Q"]), ("K", mem["K"]), ("V", mem["V"]), ("O", mem["O"]), ("DO", dev(&d_o))];
-    given.extend([("M", mem["M"]), ("ZINV", mem["Z_INV"]), ("SEED", mem["SEED"]), ("OFFSET", mem["OFFSET"])]);
+    let mut given =
+        vec![("Q", mem["Q"]), ("K", mem["K"]), ("V", mem["V"]), ("O", want["O"]), ("DO", dev(&data(len, 4)))];
+    given.extend([("M", want["M"]), ("ZINV", want["Z_INV"]), ("SEED", mem["SEED"]), ("OFFSET", mem["OFFSET"])]);
     for (t, v) in [
-        ("DSCL_Q", dq),
-        ("DSCL_K", dk),
-        ("DSCL_V", dv),
-        ("DSCL_S", ds),
-        ("SCL_S", ss),
-        ("DSCL_O", do_),
-        ("DSCL_DO", ddo),
-        ("DSCL_DS", dds),
-        ("SCL_DS", sds),
-        ("SCL_DQ", sdq),
-        ("SCL_DK", sdk),
-        ("SCL_DV", sdv),
+        ("DSCL_Q", 1.0f32),
+        ("DSCL_K", 1.0),
+        ("DSCL_V", 1.0),
+        ("DSCL_S", 1.0),
+        ("SCL_S", 1.0),
+        ("DSCL_O", 1.0),
+        ("DSCL_DO", 1.0),
+        ("DSCL_DS", 1.0),
+        ("SCL_DS", 1.0),
+        ("SCL_DQ", 1.0),
+        ("SCL_DK", 1.0),
+        ("SCL_DV", 1.0),
         ("I_PROB", 1.0),
         ("PROB", 0.0),
     ] {
         given.push((t, dev(&[v])));
     }
-    let (bio, bmem) = memory(&b, &given, len);
-    let mut outs: Vec<Out> = ["DQ", "DK", "DV"].iter().map(|t| (bmem[t], len, 0x80)).collect();
-    outs.extend(["AMAX_DQ", "AMAX_DK", "AMAX_DV", "AMAX_DS"].iter().map(|t| (bmem[t], 4, 0x7f)));
-    every_engine(h, bd, &bio, &outs, |_| {
-        for (t, w) in ["DQ", "DK", "DV"].iter().zip(&want_d) {
-            let max = w.iter().fold(0f64, |m, x| m.max(x.abs()));
-            close8(&peek::<u8>(bmem[t], len), w, 0.02 * max);
-        }
-        for (t, &w) in ["AMAX_DQ", "AMAX_DK", "AMAX_DV", "AMAX_DS"].iter().zip(&want_amax) {
-            close(&peek::<f32>(bmem[t], 1), &[w], 0.02 * w.max(1e-3));
-        }
-    });
-    destroy(bd);
-
-    // Dropout: the graph drops what MIOpen's MHA problem with the same seed, offset and probability drops.
-    let gd = graph(h, &g.ops);
-    for (t, v) in [("SEED", 0xAA_FFFF_FFFFi64), ("OFFSET", 3)] {
-        fill(mem[t], 8, 0);
-        let p = dev(&[v]);
-        let d = zlocm_cuda::driver().unwrap();
-        unsafe { assert_eq!((d.cuMemcpy)(mem[t] as u64, p as u64, 8), 0) };
-        free(p);
-    }
-    let prob = 0.25f32;
-    fill(mem["I_PROB"], 4, 0);
-    let pp = dev(&[prob]);
-    unsafe { assert_eq!((zlocm_cuda::driver().unwrap().cuMemcpy)(mem["I_PROB"] as u64, pp as u64, 4), 0) };
-    free(pp);
-    let o_direct = zeros::<u8>(len);
-    let ids = [
-        (miopenTensorArgumentId_t::miopenTensorMhaQ, "Q"),
-        (miopenTensorArgumentId_t::miopenTensorMhaK, "K"),
-        (miopenTensorArgumentId_t::miopenTensorMhaV, "V"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDescaleQ, "DSCL_Q"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDescaleK, "DSCL_K"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDescaleV, "DSCL_V"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDescaleS, "DSCL_S"),
-        (miopenTensorArgumentId_t::miopenTensorMhaScaleS, "SCL_S"),
-        (miopenTensorArgumentId_t::miopenTensorMhaScaleO, "SCL_O"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDropoutProbability, "I_PROB"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDropoutSeed, "SEED"),
-        (miopenTensorArgumentId_t::miopenTensorMhaDropoutOffset, "OFFSET"),
-        (miopenTensorArgumentId_t::miopenTensorMhaO, "O"),
-        (miopenTensorArgumentId_t::miopenTensorMhaAmaxO, "AMAX_O"),
-        (miopenTensorArgumentId_t::miopenTensorMhaAmaxS, "AMAX_S"),
-        (miopenTensorArgumentId_t::miopenTensorMhaM, "M"),
-        (miopenTensorArgumentId_t::miopenTensorMhaZInv, "Z_INV"),
+    let (mut bio, bmem) = memory(&b, &given, len);
+    let bwd_names = [
+        ("Q", miopenTensorMhaQ),
+        ("K", miopenTensorMhaK),
+        ("V", miopenTensorMhaV),
+        ("O", miopenTensorMhaO),
+        ("DO", miopenTensorMhaDO),
+        ("M", miopenTensorMhaM),
+        ("ZINV", miopenTensorMhaZInv),
+        ("DSCL_Q", miopenTensorMhaDescaleQ),
+        ("DSCL_K", miopenTensorMhaDescaleK),
+        ("DSCL_V", miopenTensorMhaDescaleV),
+        ("DSCL_S", miopenTensorMhaDescaleS),
+        ("DSCL_O", miopenTensorMhaDescaleO),
+        ("DSCL_DO", miopenTensorMhaDescaleDO),
+        ("DSCL_DS", miopenTensorMhaDescaleDS),
+        ("SCL_S", miopenTensorMhaScaleS),
+        ("SCL_DS", miopenTensorMhaScaleDS),
+        ("SCL_DQ", miopenTensorMhaScaleDQ),
+        ("SCL_DK", miopenTensorMhaScaleDK),
+        ("SCL_DV", miopenTensorMhaScaleDV),
+        ("SEED", miopenTensorMhaDropoutSeed),
+        ("OFFSET", miopenTensorMhaDropoutOffset),
+        ("PROB", miopenTensorMhaDropoutProbability),
+        ("DQ", miopenTensorMhaDQ),
+        ("DK", miopenTensorMhaDK),
+        ("DV", miopenTensorMhaDV),
+        ("AMAX_DQ", miopenTensorMhaAmaxDQ),
+        ("AMAX_DK", miopenTensorMhaAmaxDK),
+        ("AMAX_DV", miopenTensorMhaAmaxDV),
+        ("AMAX_DS", miopenTensorMhaAmaxDS),
     ];
-    let shape = |t: &str| -> (miopenDataType_t::Type, Vec<usize>) {
-        match t {
-            "Q" | "K" | "V" | "O" => (miopenFloat8_fnuz, dims.to_vec()),
-            "M" | "Z_INV" => (miopenFloat, vec![n, hh, s, 1]),
-            "SEED" | "OFFSET" => (miopenInt64, vec![1, 1, 1, 1]),
-            _ => (miopenFloat, vec![1, 1, 1, 1]),
+    let bwd_outs =
+        [("DQ", len), ("DK", len), ("DV", len), ("AMAX_DQ", 1), ("AMAX_DK", 1), ("AMAX_DV", 1), ("AMAX_DS", 1)];
+    let bwant: std::collections::HashMap<&str, *mut c_void> =
+        bwd_outs.iter().map(|&(t, l)| (t, zeros::<f32>(l))).collect();
+    direct(true, &bwd_names, &bmem, &bwant);
+    // MIOpen's backward attention problem has no argument for I_PROB (`find_engine.cpp:549-950` maps PROB only): a
+    // variant pack holding it is refused.
+    let i_prob = b.tensors["I_PROB"].0;
+    let all = bio.clone();
+    bio.retain(|t| t.0 != i_prob);
+    let outs: Vec<Out> = bwd_outs.iter().map(|&(t, l)| (bmem[t], l * 4, 0xff)).collect();
+    every_engine(h, bd, &bio, &outs, |_| {
+        for &(t, l) in &bwd_outs {
+            assert_eq!(peek::<u32>(bmem[t], l), peek::<u32>(bwant[t], l), "backward {t}");
         }
-    };
-    let (m2, z2) = (zeros::<f32>(rows), zeros::<f32>(rows));
-    let (as2, ao2) = (zeros::<f32>(1), zeros::<f32>(1));
-    let args: Vec<(u32, miopenTensorDescriptor_t, *mut c_void)> = ids
-        .iter()
-        .map(|&(id, t)| {
-            let (ty, lens) = shape(t);
-            let p = match t {
-                "O" => o_direct,
-                "M" => m2,
-                "Z_INV" => z2,
-                "AMAX_S" => as2,
-                "AMAX_O" => ao2,
-                _ => mem[t],
-            };
-            (id, tensor(ty, &lens), p)
-        })
-        .collect();
-    let md = {
-        let mut md = null_mut();
-        ok(unsafe { miopenCreateMhaDescriptor(&mut md) });
-        ok(unsafe { miopenSetMhaDescriptor(md, a.scale) });
-        md
-    };
-    let ws = mha_workspace_c(false, &args).expect("workspace");
-    let wsp = zeros::<u8>(ws);
-    ok(mha_run_c(h, md, false, &args, wsp, ws));
-    let direct = peek::<u8>(o_direct, len);
-    let dropped = peek::<u8>(o_direct, len) != o;
-    assert!(dropped, "dropout changes O");
-    let outs = [(mem["O"], len, 0x80), (mem["AMAX_O"], 4, 0x7f)];
-    every_engine(h, gd, &io, &outs, |_| {
-        assert_eq!(peek::<u8>(mem["O"], len), direct);
-        assert_eq!(peek::<f32>(mem["M"], rows), peek::<f32>(m2, rows));
-        assert_eq!(peek::<f32>(mem["AMAX_O"], 1), peek::<f32>(ao2, 1));
     });
-    free(wsp);
-    for (_, t, _) in args {
-        ok(unsafe { miopenDestroyTensorDescriptor(t) });
+    let (hr, cfgs) = heuristics(bd);
+    let plan = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+    set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, &[h]);
+    set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[cfgs[0]]);
+    ok(finalize(plan));
+    assert_eq!(execute_status(h, plan, &all), miopenStatusInternalError);
+    for d in [plan, hr, bd] {
+        destroy(d);
     }
-    destroy(gd);
-    let mut ptrs: Vec<*mut c_void> = mem.values().copied().collect();
-    ptrs.extend(bmem.iter().filter(|(k, _)| !mem.contains_key(*k) || mem[*k] != bmem[*k]).map(|(_, &p)| p));
-    ptrs.extend([o_direct, m2, z2, as2, ao2]);
+
+    let mut ptrs: Vec<*mut c_void> =
+        mem.values().chain(bmem.values()).chain(want.values()).chain(bwant.values()).copied().collect();
     ptrs.sort();
     ptrs.dedup();
     for p in ptrs {
@@ -1319,110 +1191,219 @@ fn plan_from(h: miopenHandle_t, bytes: &[u8]) -> Result<D, u32> {
     Ok(plan)
 }
 
-/// A MessagePack map of string keys (fewer than 16) to encoded values.
-fn msgpack_map(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut out = vec![0x80 | members.len() as u8];
-    for (k, v) in members {
-        out.push(0xa0 | k.len() as u8);
-        out.extend(k.as_bytes());
-        out.extend(v);
+/// JSON as MIOpen's JSON library writes it in MessagePack (`nlohmann::json::to_msgpack`): object members in key
+/// order, floats as float 32 when that holds them exactly, everything in its shortest form.
+#[derive(Clone)]
+enum J {
+    I(i128),
+    F(f64),
+    S(String),
+    B(bool),
+    A(Vec<J>),
+    O(Vec<(&'static str, J)>),
+}
+
+impl J {
+    fn bytes(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        self.write(&mut o);
+        o
     }
-    out
+
+    fn len(o: &mut Vec<u8>, n: usize, fix: u8, max: usize, tags: [u8; 3]) {
+        if n < max {
+            o.push(fix | n as u8);
+        } else if n <= 0xff && tags[0] != 0 {
+            o.extend([tags[0], n as u8]);
+        } else if n <= 0xffff {
+            o.push(tags[1]);
+            o.extend((n as u16).to_be_bytes());
+        } else {
+            o.push(tags[2]);
+            o.extend((n as u32).to_be_bytes());
+        }
+    }
+
+    fn write(&self, o: &mut Vec<u8>) {
+        match self {
+            J::I(v) => {
+                let v = *v;
+                if (-32..128).contains(&v) {
+                    o.push(v as i8 as u8);
+                } else if v > 0 {
+                    let (tag, n) = match v {
+                        _ if v <= 0xff => (0xcc, 1),
+                        _ if v <= 0xffff => (0xcd, 2),
+                        _ if v <= 0xffff_ffff => (0xce, 4),
+                        _ => (0xcf, 8),
+                    };
+                    o.push(tag);
+                    o.extend(&(v as u64).to_be_bytes()[8 - n..]);
+                } else {
+                    let (tag, n) = match v {
+                        _ if v >= -0x80 => (0xd0, 1),
+                        _ if v >= -0x8000 => (0xd1, 2),
+                        _ if v >= -0x8000_0000 => (0xd2, 4),
+                        _ => (0xd3, 8),
+                    };
+                    o.push(tag);
+                    o.extend(&(v as i64).to_be_bytes()[8 - n..]);
+                }
+            }
+            J::F(v) => {
+                if f64::from(*v as f32) == *v {
+                    o.push(0xca);
+                    o.extend((*v as f32).to_be_bytes());
+                } else {
+                    o.push(0xcb);
+                    o.extend(v.to_be_bytes());
+                }
+            }
+            J::S(v) => {
+                J::len(o, v.len(), 0xa0, 32, [0xd9, 0xda, 0xdb]);
+                o.extend(v.as_bytes());
+            }
+            J::B(b) => o.push(if *b { 0xc3 } else { 0xc2 }),
+            J::A(v) => {
+                J::len(o, v.len(), 0x90, 16, [0, 0xdc, 0xdd]);
+                v.iter().for_each(|x| x.write(o));
+            }
+            J::O(m) => {
+                let mut m = m.clone();
+                m.sort_by_key(|(k, _)| *k);
+                J::len(o, m.len(), 0x80, 16, [0, 0xde, 0xdf]);
+                for (k, v) in &m {
+                    J::S((*k).into()).write(o);
+                    v.write(o);
+                }
+            }
+        }
+    }
 }
 
-fn msgpack_u64(v: u64) -> Vec<u8> {
-    let mut out = vec![0xcf];
-    out.extend(v.to_be_bytes());
-    out
-}
-
-/// Plans of a convolution graph, on a cuDNN engine and on zlocm's, through their serialized form: got from one
-/// plan, set on another with only a handle, finalized and run, they give the reference results and serialize to
-/// the same bytes. Foreign, corrupt and truncated bytes are refused with MIOpen's statuses.
+/// Plans of MIOpen's convolution + bias + residual add + ReLU graph (NHWC, which gfx950 runs) through their serialized form, which is MIOpen's:
+/// got from one plan (the engine's SM count and the intermediate ids in it), set on another, finalized (with or
+/// without a handle, as MIOpen's, the plan then having none) and run, they give the reference results and serialize
+/// to the same bytes. Foreign, corrupt and truncated bytes are refused with MIOpen's statuses.
 #[test]
 fn plan_serialization() {
     let Some(h) = handle() else { return };
     let (n, c, hw, k, r) = (2usize, 3usize, 6usize, 4usize, 3usize);
     let xv = data(n * c * hw * hw, 21);
     let wv = data(k * c * r * r, 22);
-    let want = conv_ref(&xv, &wv, n, c, hw, k, r, 1, 1);
-    let x = f32_t(1, &[n as i64, c as i64, hw as i64, hw as i64]);
-    let w = f32_t(2, &[k as i64, c as i64, r as i64, r as i64]);
-    let y = f32_t(3, &[n as i64, k as i64, hw as i64, hw as i64]);
+    let zv = data(n * k * hw * hw, 23);
+    let bv = data(k, 24);
+    let conv_y = conv_ref(&xv, &wv, n, c, hw, k, r, 1, 1);
+    let want: Vec<f32> = (0..conv_y.len()).map(|i| (conv_y[i] + zv[i] + bv[(i / (hw * hw)) % k]).max(0.0)).collect();
+    let want = to_nhwc(&want, [n, k, hw, hw]);
+    let xdims = [n as i64, c as i64, hw as i64, hw as i64];
+    let wdims = [k as i64, c as i64, r as i64, r as i64];
+    let ydims = [n as i64, k as i64, hw as i64, hw as i64];
+    let bdims = [1, k as i64, 1, 1];
+    let x = f32_l(1, &xdims, true, false);
+    let w = f32_l(2, &wdims, true, false);
+    let cy = f32_l(3, &ydims, true, true);
+    let z = f32_l(4, &ydims, true, false);
+    let a0 = f32_l(5, &ydims, true, true);
+    let bias = f32_t(6, &bdims);
+    let a1 = f32_l(7, &ydims, true, true);
+    let y = f32_l(8, &ydims, true, false);
     let conv = conv_desc(1, 1);
-    let op = conv_fwd(conv, x, w, y, 1.0, 0.0);
-    let g = graph(h, &[op]);
-    let (hr, cfgs) = heuristics(g);
-    assert!(cfgs.len() >= 2, "a cuDNN engine and zlocm's");
-    let (xp, wp) = (dev(&xv), dev(&wv));
-    // Runs a plan into a new output and checks it.
+    let (add, relu) = (pw_desc(MIOPEN_POINTWISE_ADD), pw_desc(MIOPEN_POINTWISE_RELU_FWD));
+    let ops = [
+        conv_fwd(conv, x, w, cy, 1.0, 0.0),
+        pw_op(add, &[cy, z], a0),
+        pw_op(add, &[a0, bias], a1),
+        pw_op(relu, &[a1], y),
+    ];
+    let g = graph(h, &ops);
+    // An engine of the graph with an SM count, and its configuration.
+    let e = create(MIOPEN_BACKEND_ENGINE_DESCRIPTOR);
+    set_ok(e, MIOPEN_ATTR_ENGINE_OPERATION_GRAPH, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[g]);
+    set_ok(e, MIOPEN_ATTR_ENGINE_GLOBAL_INDEX, MIOPEN_TYPE_INT64, &[0i64]);
+    set_ok(e, MIOPEN_ATTR_ENGINE_SM_COUNT_TARGET, MIOPEN_TYPE_INT32, &[84i32]);
+    ok(finalize(e));
+    let cfg = create(MIOPEN_BACKEND_ENGINECFG_DESCRIPTOR);
+    set_ok(cfg, MIOPEN_ATTR_ENGINECFG_ENGINE, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[e]);
+    ok(finalize(cfg));
+    let (xp, wp, zp, bp) = (
+        dev(&to_nhwc(&xv, [n, c, hw, hw])),
+        dev(&to_nhwc(&wv, [k, c, r, r])),
+        dev(&to_nhwc(&zv, [n, k, hw, hw])),
+        dev(&bv),
+    );
     let check_run = |plan: D| {
         let yp = zeros::<f32>(want.len());
-        execute(h, plan, &[(1, xp), (2, wp), (3, yp)]);
+        execute(h, plan, &[(1, xp), (2, wp), (4, zp), (6, bp), (8, yp)]);
         close(&peek::<f32>(yp, want.len()), &want, 1e-3);
         free(yp);
     };
-    let mut saved = Vec::new();
-    // The first engine is cuDNN's best, the last zlocm's.
-    for cfg in [cfgs[0], cfgs[cfgs.len() - 1]] {
-        let plan = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
-        set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, &[h]);
-        set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[cfg]);
-        set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS, MIOPEN_TYPE_INT64, &[3i64]);
-        assert_eq!(
-            get::<u8>(plan, MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, MIOPEN_TYPE_CHAR, 8).0,
-            miopenStatusNotInitialized
-        );
-        ok(finalize(plan));
-        let bytes = plan_bytes(plan);
-        let (s, _, ws) = get::<i64>(plan, MIOPEN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, MIOPEN_TYPE_INT64, 1);
-        ok(s);
-        destroy(plan);
-
-        // Set with and without the terminating zero.
-        for len in [bytes.len(), bytes.len() - 1] {
-            let again = plan_from(h, &bytes[..len]).unwrap();
-            let (s, _, ws2) = get::<i64>(again, MIOPEN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, MIOPEN_TYPE_INT64, 1);
-            assert_eq!((s, ws2[0]), (0, ws[0]));
-            let (s, _, ids) =
-                get::<i64>(again, MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS, MIOPEN_TYPE_INT64, 4);
-            assert_eq!((s, ids[0]), (0, 3));
-            assert_eq!(plan_bytes(again), bytes, "the plan serializes as it was read");
-            check_run(again);
-            destroy(again);
-        }
-        saved.push(bytes);
-    }
-    assert_ne!(saved[0], saved[1], "the engines differ");
-
-    // The graph's descriptors are no longer needed: the plan holds its own.
-    let bytes = saved[1].clone();
-    destroy(hr);
-    for d in [g, op, conv, x, w, y] {
-        destroy(d);
-    }
-    let again = plan_from(h, &bytes).unwrap();
-    check_run(again);
-    destroy(again);
-
-    // A serialized plan needs a handle to be finalized here; set on a finalized plan, it is refused.
     let plan = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
-    set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, MIOPEN_TYPE_CHAR, &bytes);
-    assert_eq!(finalize(plan), miopenStatusBadParm);
     set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, &[h]);
-    ok(finalize(plan));
+    set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[cfg]);
+    set_ok(plan, MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS, MIOPEN_TYPE_INT64, &[3i64, 5]);
     assert_eq!(
-        set(plan, MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, MIOPEN_TYPE_CHAR, &bytes),
+        get::<u8>(plan, MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, MIOPEN_TYPE_CHAR, 8).0,
         miopenStatusNotInitialized
     );
+    ok(finalize(plan));
+    let bytes = plan_bytes(plan);
+    let want_bytes = conv_plan_bytes([1, 2, 4, 6, 8], [xdims, wdims, ydims, bdims, ydims], true, 1.0, 84, &[3, 5]);
+    assert_eq!(bytes, [want_bytes.as_slice(), &[0]].concat(), "MIOpen's bytes");
+    check_run(plan);
     destroy(plan);
 
+    // The graph's descriptors are no longer needed: the plan holds its own.
+    for d in [cfg, e, g] {
+        destroy(d);
+    }
+    for d in ops {
+        destroy(d);
+    }
+    for d in [add, relu, conv, x, w, cy, z, a0, bias, a1, y] {
+        destroy(d);
+    }
+    // Set with and without the terminating zero, with a handle or none.
+    for (len, with_handle) in [(bytes.len(), true), (bytes.len() - 1, false)] {
+        let again = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+        if with_handle {
+            set_ok(again, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, &[h]);
+        }
+        set_ok(again, MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, MIOPEN_TYPE_CHAR, &bytes[..len]);
+        ok(finalize(again));
+        let (s, _, hd) = get::<miopenHandle_t>(again, MIOPEN_ATTR_EXECUTION_PLAN_HANDLE, MIOPEN_TYPE_HANDLE, 1);
+        assert_eq!((s, hd[0]), (0, null_mut()), "a plan read from JSON has no handle");
+        let (s, _, ws) = get::<i64>(again, MIOPEN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, MIOPEN_TYPE_INT64, 1);
+        assert_eq!((s, ws[0]), (0, 0));
+        let (s, n, ids) =
+            get::<i64>(again, MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS, MIOPEN_TYPE_INT64, 4);
+        assert_eq!((s, n, &ids[..2]), (0, 2, &[3i64, 5][..]));
+        assert_eq!(plan_bytes(again), bytes, "the plan serializes as it was read");
+        check_run(again);
+        assert_eq!(
+            set(again, MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, MIOPEN_TYPE_CHAR, &bytes),
+            miopenStatusNotInitialized
+        );
+        destroy(again);
+    }
+    // A plan whose alpha 2 is written as a double is read, and written as MIOpen writes it: as a float.
+    let key = b"\xa6alpha2\xca";
+    let at = want_bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len() - 1;
+    let mut double = want_bytes[..at].to_vec();
+    double.push(0xcb);
+    double.extend(1f64.to_be_bytes());
+    double.extend(&want_bytes[at + 5..]);
+    let p = plan_from(h, &double).unwrap();
+    assert_eq!(plan_bytes(p), [want_bytes.as_slice(), &[0]].concat());
+    destroy(p);
+
     // Refusals: the wrong type or no bytes; not MessagePack, truncated or followed by more; no header; another
-    // magic number (MIOpen's); another version; a header alone.
+    // magic number; another version; a header alone.
     let plan = create(MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
     let name = MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION;
     assert_eq!(set(plan, name, MIOPEN_TYPE_INT64, &[1i64]), miopenStatusBadParm);
     assert_eq!(set::<u8>(plan, name, MIOPEN_TYPE_CHAR, &[]), miopenStatusBadParm);
+    assert_eq!(finalize(plan), miopenStatusBadParm, "neither an engine configuration nor JSON");
     destroy(plan);
     // 0xc1 is the one tag MessagePack never uses.
     let garbage: Vec<u8> = [0xc1].into_iter().chain(num::xorshift(63, 5).into_iter().map(|v| v as u8)).collect();
@@ -1431,21 +1412,16 @@ fn plan_serialization() {
     let mut longer = bytes.clone();
     longer.extend([1, 2]);
     assert_eq!(plan_from(h, &longer), Err(miopenStatusUnknownError));
-    assert_eq!(plan_from(h, &msgpack_map(&[])), Err(miopenStatusInvalidValue));
+    assert_eq!(plan_from(h, &J::O(vec![]).bytes()), Err(miopenStatusInvalidValue));
     assert_eq!(plan_from(h, &[0x93, 1, 2, 3]), Err(miopenStatusInvalidValue));
-    let header = |magic: u64, version: u64| {
-        msgpack_map(&[(
-            "header",
-            msgpack_map(&[("magic_number", msgpack_u64(magic)), ("version", msgpack_u64(version))]),
-        )])
+    let header = |magic: u64, version: i128| {
+        J::O(vec![("header", J::O(vec![("magic_number", J::I(magic.into())), ("version", J::I(version))]))]).bytes()
     };
-    // MIOpen's magic number is read (`dnn_miopen_formats.rs`): a header alone lacks the rest.
     assert_eq!(plan_from(h, &header(0xA4C9_C159_7ED9_E1AC, 1)), Err(miopenStatusUnknownError));
-    let zlocm_magic = u64::from_be_bytes(*b"zlocmPLN");
-    assert_eq!(plan_from(h, &header(zlocm_magic, 2)), Err(miopenStatusVersionMismatch));
-    assert_eq!(plan_from(h, &header(zlocm_magic, 1)), Err(miopenStatusUnknownError));
+    assert_eq!(plan_from(h, &header(0xA4C9_C159_7ED9_E1AC, 2)), Err(miopenStatusVersionMismatch));
+    assert_eq!(plan_from(h, &header(u64::from_be_bytes(*b"zlocmPLN"), 1)), Err(miopenStatusInvalidValue));
 
-    for p in [xp, wp] {
+    for p in [xp, wp, zp, bp] {
         free(p);
     }
     ok(unsafe { miopenDestroy(h) });
@@ -1474,6 +1450,13 @@ fn attribute_rules() {
     );
     assert_eq!(set(t, MIOPEN_ATTR_CONVOLUTION_COMP_TYPE, MIOPEN_TYPE_DATA_TYPE, &[miopenFloat]), miopenStatusBadParm);
     assert_eq!(set(t, MIOPEN_ATTR_TENSOR_BYTE_ALIGNMENT, MIOPEN_TYPE_INT64, &[16i64]), miopenStatusNotImplemented);
+    // Ragged offsets: MIOpen 7.2.4 implements them neither to set nor to get (graphapi/tensor.cpp:202, :301).
+    let ragged = create(MIOPEN_BACKEND_TENSOR_DESCRIPTOR);
+    assert_eq!(
+        set(t, MIOPEN_ATTR_TENSOR_RAGGED_OFFSET_DESC, MIOPEN_TYPE_BACKEND_DESCRIPTOR, &[ragged]),
+        miopenStatusNotImplemented
+    );
+    destroy(ragged);
     assert_eq!(set(t, MIOPEN_ATTR_TENSOR_DIMENSIONS, MIOPEN_TYPE_INT64, &[2i64, 0]), miopenStatusBadParm);
     // Getting before finalizing.
     assert_eq!(get::<i64>(t, MIOPEN_ATTR_TENSOR_UNIQUE_ID, MIOPEN_TYPE_INT64, 1).0, miopenStatusNotInitialized);
@@ -1501,6 +1484,10 @@ fn attribute_rules() {
     assert_eq!((s, dt[0]), (0, miopenHalf));
     let (s, _, virt) = get::<u8>(t, MIOPEN_ATTR_TENSOR_IS_VIRTUAL, MIOPEN_TYPE_BOOLEAN, 1);
     assert_eq!((s, virt[0]), (0, 0));
+    assert_eq!(
+        get::<usize>(t, MIOPEN_ATTR_TENSOR_RAGGED_OFFSET_DESC, MIOPEN_TYPE_BACKEND_DESCRIPTOR, 1).0,
+        miopenStatusNotImplemented
+    );
     let mut count = 0i64;
     assert_eq!(
         unsafe {
@@ -1640,60 +1627,40 @@ fn initialize_in_place() {
     drop(mem);
 }
 
-/// The pairs of `src/backend/names.rs` against MIOpen's generated bindings and cuDNN's `cudnn_graph_v9.h` (found
-/// from `ZLOCM_NVIDIA_LIBS`, `.../lib` beside `.../include`): every MIOpen name exists, every cuDNN name has the
-/// value given, and the names agree past their prefixes outside the renamed tables.
+/// In a child run (`ZLOCM_DNN_ATTN_ENGINES` set): prints the engine counts of a forward and a backward attention
+/// graph.
 #[test]
-fn translation_tables_match_headers() {
-    let root = env!("CARGO_MANIFEST_DIR");
-    let names = std::fs::read_to_string(format!("{root}/src/backend/names.rs")).unwrap();
-    let miopen = std::fs::read_to_string(format!("{root}/../zlocm-dnn-sys/src/miopen.rs")).unwrap();
-    let Some(header) = std::env::var("ZLOCM_NVIDIA_LIBS")
-        .ok()
-        .and_then(|l| std::fs::read_to_string(std::path::Path::new(&l).join("../include/cudnn_graph_v9.h")).ok())
-    else {
-        eprintln!("no cudnn_graph_v9.h beside ZLOCM_NVIDIA_LIBS: skipped");
+fn attention_engine_counts() {
+    if std::env::var_os("ZLOCM_DNN_ATTN_ENGINES").is_none() {
         return;
-    };
-    // `NAME [CUDNN_DEPRECATED_ENUM] = value` anywhere in the header, NAME not part of a longer name.
-    let cudnn_value = |name: &str| -> Option<u32> {
-        header.match_indices(name).find_map(|(i, _)| {
-            let before = header[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            let rest = header[i + name.len()..].trim_start();
-            let rest = rest.strip_prefix("CUDNN_DEPRECATED_ENUM").unwrap_or(rest).trim_start();
-            let v = rest.strip_prefix('=')?.trim_start();
-            if before {
-                return None;
-            }
-            v.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-        })
-    };
-    let miopen_has = |name: &str| miopen.contains(&format!("pub const {name}: Type = "));
-    let mut pairs = 0;
-    for table in names.split("table! {").skip(1) {
-        let renamed = table.contains("/// Renamed");
-        let flat: String = table.split_whitespace().collect::<Vec<_>>().join(" ");
-        for entry in flat.split(',') {
-            let Some((m, c)) = entry.split_once("=>") else { continue };
-            let m = m.trim().rsplit(' ').next().unwrap();
-            let (c, v) = c.split_once('=').unwrap();
-            let (c, v) = (c.trim(), v.trim().parse::<u32>().unwrap());
-            assert!(miopen_has(m), "{m} is not a MIOpen value");
-            assert_eq!(cudnn_value(c), Some(v), "{c}");
-            if !renamed {
-                assert_eq!(m.strip_prefix("MIOPEN_"), c.strip_prefix("CUDNN_"), "{m} => {c}");
-            }
-            pairs += 1;
-        }
     }
-    // cuDNN values MIOpen has no counterpart of: `pub const CUDNN_X: u32 = value;`.
-    for l in names.lines() {
-        if let Some(rest) = l.trim().strip_prefix("pub const CUDNN_") {
-            let (name, v) = rest.split_once(": u32 = ").unwrap();
-            let v: u32 = v.trim_end_matches(';').parse().unwrap();
-            assert_eq!(cudnn_value(&format!("CUDNN_{name}")), Some(v), "CUDNN_{name}");
-            pairs += 1;
-        }
+    let Some(h) = handle() else { return };
+    let dims = [2usize, 2, 24, 8];
+    let (f, b) = (forward_graph(dims, 0.5, miopenFloat), backward_graph(dims, 0.5, miopenFloat, miopenFloat));
+    let (fd, bd) = (graph(h, &f.ops), graph(h, &b.ops));
+    println!("\nengines forward {} backward {}", engine_count(fd), engine_count(bd));
+    destroy(fd);
+    destroy(bd);
+}
+
+/// The attention graphs' engines under MIOpen's MHA solver switches (`mha_solver_forward.cpp:83`,
+/// `mha_solver_backward.cpp:96`).
+#[test]
+fn attention_switches() {
+    if handle().is_none() {
+        return;
     }
-    assert!(pairs > 200, "{pairs} pairs read");
+    let counts = |vars: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["attention_engine_counts", "--exact", "--nocapture"]).env("ZLOCM_DNN_ATTN_ENGINES", "1");
+        for v in ["MIOPEN_DEBUG_ATTN_NAIVE_FWD", "MIOPEN_DEBUG_ATTN_NAIVE_BWD"] {
+            cmd.env_remove(v);
+        }
+        cmd.envs(vars.iter().copied());
+        let out = process::run("attention_engine_counts", cmd);
+        out.lines().find_map(|l| l.strip_prefix("engines ").map(str::to_string)).unwrap_or_else(|| panic!("{out}"))
+    };
+    assert_eq!(counts(&[]), "forward 1 backward 1");
+    assert_eq!(counts(&[("MIOPEN_DEBUG_ATTN_NAIVE_FWD", "0")]), "forward 0 backward 1");
+    assert_eq!(counts(&[("MIOPEN_DEBUG_ATTN_NAIVE_BWD", "0")]), "forward 1 backward 0");
 }

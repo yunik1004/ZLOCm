@@ -1,6 +1,6 @@
 [package]
 name = "zlocm-bindgen"
-description = "Generates zlocm-hip-sys from a ROCm installation's headers (run inside a ROCm image: tools/bindgen.sh)"
+description = "Generates zlocm-hip-sys from a ROCm installation's headers (run inside a ROCm image by `cargo xtask bindgen`)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

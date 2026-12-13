@@ -1,33 +1,19 @@
 //! MIOpen's local response normalization over N, C, H, W tensors: `y = x * (K + alpha / area * sum(x^2))^-beta`,
 //! the sum over n channels (cross-channel, area n) or an n x n window of the channel (within-channel, area n^2),
-//! windows starting (n - 1) / 2 before the element. Cross-channel normalization with the parameters cuDNN takes
-//! runs on cuDNN's, the rest on the kernels of `ops_lrn.cu`; the backward recomputes the scale, so the workspace is
-//! filled (with the scale, as MIOpen's) but never read.
+//! windows starting (n - 1) / 2 before the element, on the kernels of `ops_lrn.cu`, which compute as MIOpen 7.2.4's:
+//! the forward saves the scale in the workspace once, the backward reads it back.
 
-use crate::cudnn::{self, CudnnStatus, Desc, call, cudnn_fns};
 use crate::entry::{R, Status, check, deref, status};
 use crate::handle::{Handle, handle};
-use crate::kernels::{TensorInfo, launch, linear, suffix};
+use crate::kernels::{launch, linear, suffix};
+use crate::numerics::Param;
 use crate::object::{self, Kind};
-use crate::ops::{LRN, addr, desc, factor, scale};
+use crate::ops::{LRN, addr, factor};
 use crate::tensor::{TensorDesc, tensor};
 use std::ffi::{c_int, c_uint, c_void};
 use zlocm_dnn_sys::miopenDataType_t::*;
 use zlocm_dnn_sys::miopenLRNMode_t::*;
 use zlocm_dnn_sys::*;
-
-cudnn_fns! {
-    pub struct Fns {
-        fn cudnnCreateLRNDescriptor(d: *mut Desc) -> CudnnStatus;
-        fn cudnnSetLRNDescriptor(d: Desc, n: c_uint, alpha: f64, beta: f64, k: f64) -> CudnnStatus;
-        fn cudnnDestroyLRNDescriptor(d: Desc) -> CudnnStatus;
-        fn cudnnLRNCrossChannelForward(h: cudnn::Handle, d: Desc, mode: u32, alpha: *const c_void, xd: Desc,
-            x: *const c_void, beta: *const c_void, yd: Desc, y: *mut c_void) -> CudnnStatus;
-        fn cudnnLRNCrossChannelBackward(h: cudnn::Handle, d: Desc, mode: u32, alpha: *const c_void, yd: Desc,
-            y: *const c_void, dyd: Desc, dy: *const c_void, xd: Desc, x: *const c_void, beta: *const c_void,
-            dxd: Desc, dx: *mut c_void) -> CudnnStatus;
-    }
-}
 
 /// A MIOpen LRN descriptor.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -43,56 +29,20 @@ impl Kind for Lrn {
     const TAG: u64 = 0x7a6c_6f63_6d6c_726e;
 }
 
-/// `struct Lrn` of `ops_lrn.cu`.
+/// `struct Lrn` of `ops_lrn.cu`: the window and its elements before and after the centre (mloNorm.cpp:55-59).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct LrnArgs {
-    cross: c_int,
     n: c_int,
-    alpha_over_area: f32,
-    beta: f32,
-    k: f32,
-}
-
-struct CudnnLrn(&'static Fns, Desc);
-
-impl Drop for CudnnLrn {
-    fn drop(&mut self) {
-        // SAFETY: a descriptor this value owns.
-        unsafe { (self.0.cudnnDestroyLRNDescriptor)(self.1) };
-    }
+    pre: c_int,
+    pad: c_int,
 }
 
 impl Lrn {
     fn args(&self) -> LrnArgs {
-        let n = self.n as f64;
-        let area = if self.mode == miopenLRNCrossChannel { n } else { n * n };
-        LrnArgs {
-            cross: c_int::from(self.mode == miopenLRNCrossChannel),
-            n: self.n as c_int,
-            alpha_over_area: (self.alpha / area) as f32,
-            beta: self.beta as f32,
-            k: self.k as f32,
-        }
-    }
-
-    /// cuDNN's descriptor, for cross-channel normalization within cuDNN's limits (n 1 to 16, K at least 1e-5,
-    /// beta at least 0.01) of half or float data.
-    fn cudnn(&self, t: u32) -> R<Option<CudnnLrn>> {
-        let ok = self.mode == miopenLRNCrossChannel
-            && (1..=16).contains(&self.n)
-            && self.k >= 1e-5
-            && self.beta >= 0.01
-            && matches!(t, miopenFloat | miopenHalf);
-        if !ok {
-            return Ok(None);
-        }
-        let f = Fns::get()?;
-        let mut d = std::ptr::null_mut();
-        call!(f.cudnnCreateLRNDescriptor(&mut d))?;
-        let l = CudnnLrn(f, d);
-        call!(f.cudnnSetLRNDescriptor(d, self.n, self.alpha, self.beta, self.k))?;
-        Ok(Some(l))
+        let n = self.n as c_int;
+        let pre = (n - 1) / 2;
+        LrnArgs { n, pre, pad: n - pre - 1 }
     }
 }
 
@@ -100,97 +50,156 @@ fn lrn<'a>(d: miopenLRNDescriptor_t) -> R<&'a Lrn> {
     object::get::<Lrn, _>(d)
 }
 
-fn check_shapes(l: &Lrn, x: &TensorDesc, y: &TensorDesc) -> R {
-    check(l.n >= 1 && l.k != 0.0, "LRN: n must be positive and K non-zero")?;
-    check(x.lens.len() == 4, "LRN: 4 dimensions")?;
-    check(x.lens == y.lens && x.dtype == y.dtype, "LRN: x and y differ")
+/// Fails with `miopenStatusUnknownError` unless `c`: a `MIOPEN_THROW` without a status, or a kernel that does not
+/// build.
+fn unknown(c: bool, what: &str) -> R {
+    check(c, what).map_err(|_| miopenStatus_t::miopenStatusUnknownError)
 }
 
-/// `y = alpha * lrn(x) + beta * y`; the scale saved in `ws` (a float per element of y) when not 0.
+/// MIOpen's conditions (projects/miopen/src/ocl/lrn_ocl.cpp, ocl/mloNorm.cpp, mlo_dir_conv.cpp:350-365): a
+/// window of at least 1, K not 0, float or half data of one type (the kernels' `_FLOAT` names no other type).
+fn check_lrn(l: &Lrn, ts: &[&TensorDesc]) -> R {
+    unknown(l.n >= 1, "LRN: wrong kernel size")?;
+    check(ts.iter().all(|t| t.lens.len() == 4 && t.lens == ts[0].lens), "LRN: 4 dimensions, the same lengths")?;
+    let t = ts[0].dtype;
+    unknown(matches!(t, miopenFloat | miopenHalf) && ts.iter().all(|d| d.dtype == t), "LRN: unsupported types")
+}
+
+/// `p` as the kernels take it: MIOpen's double parameter made a float, then the data's type (`as_float`).
+fn par(v: f64, t: u32) -> Param {
+    Param::of(f64::from(v as f32), t)
+}
+
+/// `y = lrn(x)` as MIOpen 7.2.4 computes it (`kernels/ops_lrn.cu`), its scale saved in `ws` (an element of the
+/// data's type per element of y) when not 0. MIOpen reads neither factor: `y` is overwritten.
 #[allow(clippy::too_many_arguments)]
 pub fn lrn_forward(
     h: &mut Handle,
     l: &Lrn,
-    alpha: f32,
+    _alpha: f32,
     x: &TensorDesc,
     xp: u64,
-    beta: f32,
+    _beta: f32,
     y: &TensorDesc,
     yp: u64,
     ws: u64,
 ) -> R {
-    check_shapes(l, x, y)?;
-    let (xi, yi, a) = (TensorInfo::of(x)?, TensorInfo::of(y)?, l.args());
-    let (mut alpha, mut beta) = (alpha, beta);
-    if let Some(d) = l.cudnn(x.dtype)? {
-        let (xd, yd) = (desc(x)?, desc(y)?);
-        let (al, be) = (scale(alpha, x.dtype), scale(beta, x.dtype));
-        let ch = h.cudnn()?;
-        let f = d.0;
-        call!(f.cudnnLRNCrossChannelForward(ch, d.1, 0, al.ptr(), xd.0, xp as _, be.ptr(), yd.0, yp as _))?;
-        if ws == 0 {
-            return Ok(());
-        }
-        // The kernel then only fills the workspace: y = 0 * lrn(x) + 1 * y keeps cuDNN's result.
-        (alpha, beta) = (0.0, 1.0);
+    check_lrn(l, &[x, y])?;
+    // lrn_ocl.cpp:41-42, 99-100.
+    unknown(x.is_packed() && y.is_packed(), "LRN: only packed tensors")?;
+    let cross = l.mode == miopenLRNCrossChannel;
+    // mlo_internal.hpp:550-552: alpha over the window's area, n or n * n.
+    let area = f64::from(if cross { l.n } else { l.n * l.n });
+    unknown(l.k as f32 != 0.0, "LRN: expect non-zero bias/K")?;
+    let t = x.dtype;
+    let (aoa, beta, k) = (par(l.alpha / area, t), par(l.beta, t), par(l.k, t));
+    let a = l.args();
+    let [bn, c, hh, ww] = [x.lens[0], x.lens[1], x.lens[2], x.lens[3]];
+    let sfx = suffix(t)?;
+    if cross {
+        let (bn, c, hw) = (bn as c_int, c as c_int, (hh * ww) as c_int);
+        let args = [
+            (&xp as *const u64).cast(),
+            (&yp as *const u64).cast(),
+            (&ws as *const u64).cast(),
+            (&bn as *const c_int).cast(),
+            (&c as *const c_int).cast(),
+            (&hw as *const c_int).cast(),
+            (&a as *const LrnArgs).cast(),
+            aoa.arg(),
+            beta.arg(),
+            k.arg(),
+        ];
+        // SAFETY: packed tensors' device memory; `ws` holds an element per element of y when not 0.
+        return unsafe { launch(&LRN, h, &format!("lrn_across_fwd{sfx}"), linear((bn * hw) as u64), &args) };
     }
-    let name = format!("lrn_fwd{}", suffix(x.dtype)?);
-    // SAFETY: the tensors' device memory; `ws` holds a float per element when not 0.
-    unsafe { launch(&LRN, h, &name, linear(yi.numel()), &zlocm_kernels::args![xi, xp, yi, yp, a, ws, alpha, beta]) }
+    // mloNorm.cpp:84-88: tiles of 2 outputs along a dimension longer than 8.
+    let (nv, nh) = (if hh <= 8 { 1 } else { 2 }, if ww <= 8 { 1 } else { 2 });
+    let tiles = (bn * c) as u64 * hh.div_ceil(nv as usize) as u64 * ww.div_ceil(nh as usize) as u64;
+    let (nc, hh, ww) = ((bn * c) as c_int, hh as c_int, ww as c_int);
+    let args = [
+        (&xp as *const u64).cast(),
+        (&yp as *const u64).cast(),
+        (&ws as *const u64).cast(),
+        (&nc as *const c_int).cast(),
+        (&hh as *const c_int).cast(),
+        (&ww as *const c_int).cast(),
+        (&nv as *const c_int).cast(),
+        (&nh as *const c_int).cast(),
+        (&a as *const LrnArgs).cast(),
+        aoa.arg(),
+        beta.arg(),
+        k.arg(),
+    ];
+    // SAFETY: as above.
+    unsafe { launch(&LRN, h, &format!("lrn_within_fwd{sfx}"), linear(tiles), &args) }
 }
 
-/// `dx = alpha * lrn'(x, y, dy) + beta * dx`.
+/// `dx = lrn'(x, y, dy)` as MIOpen 7.2.4 computes it from the scale its forward saved in `ws` (MIOpen reads
+/// neither factor: `dx` is overwritten).
 #[allow(clippy::too_many_arguments)]
 pub fn lrn_backward(
     h: &mut Handle,
     l: &Lrn,
-    alpha: f32,
+    _alpha: f32,
     y: &TensorDesc,
     yp: u64,
     dy: &TensorDesc,
     dyp: u64,
     x: &TensorDesc,
     xp: u64,
-    beta: f32,
+    _beta: f32,
     dx: &TensorDesc,
     dxp: u64,
+    ws: u64,
 ) -> R {
-    check_shapes(l, x, y)?;
-    check(dy.lens == x.lens && dx.lens == x.lens, "LRN: gradients differ from x")?;
-    if let Some(d) = l.cudnn(x.dtype)? {
-        let (yd, dyd, xd, dxd) = (desc(y)?, desc(dy)?, desc(x)?, desc(dx)?);
-        let (al, be) = (scale(alpha, x.dtype), scale(beta, x.dtype));
-        let ch = h.cudnn()?;
-        let f = d.0;
-        return call!(f.cudnnLRNCrossChannelBackward(
-            ch,
-            d.1,
-            0,
-            al.ptr(),
-            yd.0,
-            yp as _,
-            dyd.0,
-            dyp as _,
-            xd.0,
-            xp as _,
-            be.ptr(),
-            dxd.0,
-            dxp as _
-        ));
+    check_lrn(l, &[x, y, dy, dx])?;
+    // lrn_ocl.cpp:290 (`norm_K`, a double).
+    unknown(l.k != 0.0, "LRN: expect non-zero bias/K")?;
+    check(ws != 0, "LRN: the backward reads the forward's workspace")?;
+    check([x, y, dy, dx].iter().all(|t| t.is_packed()), "LRN: packed tensors")?;
+    let t = x.dtype;
+    let a = l.args();
+    let [bn, c, hh, ww] = [x.lens[0], x.lens[1], x.lens[2], x.lens[3]];
+    let sfx = suffix(t)?;
+    let beta = par(l.beta, t);
+    if l.mode == miopenLRNCrossChannel {
+        // lrn_ocl.cpp:286-287: 2 * alpha * beta / n in double, made a float.
+        let ratio = par(2.0 * l.alpha * l.beta / f64::from(l.n), t);
+        let (bn, c, hw) = (bn as c_int, c as c_int, (hh * ww) as c_int);
+        let args = [
+            (&yp as *const u64).cast(),
+            (&xp as *const u64).cast(),
+            (&dyp as *const u64).cast(),
+            (&ws as *const u64).cast(),
+            (&dxp as *const u64).cast(),
+            (&bn as *const c_int).cast(),
+            (&c as *const c_int).cast(),
+            (&hw as *const c_int).cast(),
+            (&a as *const LrnArgs).cast(),
+            ratio.arg(),
+            beta.arg(),
+        ];
+        // SAFETY: packed tensors' device memory; `ws` the forward's scale.
+        return unsafe { launch(&LRN, h, &format!("lrn_across_bwd{sfx}"), linear((bn * hw) as u64), &args) };
     }
-    let (yi, dyi, xi, dxi, a) =
-        (TensorInfo::of(y)?, TensorInfo::of(dy)?, TensorInfo::of(x)?, TensorInfo::of(dx)?, l.args());
-    let name = format!("lrn_bwd{}", suffix(x.dtype)?);
-    // SAFETY: the tensors' device memory.
-    unsafe {
-        launch(
-            &LRN,
-            h,
-            &name,
-            linear(dxi.numel()),
-            &zlocm_kernels::args![yi, yp, dyi, dyp, xi, xp, dxi, dxp, a, alpha, beta],
-        )
-    }
+    let alpha = par(l.alpha, t);
+    let (nc, hh, ww) = ((bn * c) as c_int, hh as c_int, ww as c_int);
+    let args = [
+        (&yp as *const u64).cast(),
+        (&xp as *const u64).cast(),
+        (&dyp as *const u64).cast(),
+        (&ws as *const u64).cast(),
+        (&dxp as *const u64).cast(),
+        (&nc as *const c_int).cast(),
+        (&hh as *const c_int).cast(),
+        (&ww as *const c_int).cast(),
+        (&a as *const LrnArgs).cast(),
+        alpha.arg(),
+        beta.arg(),
+    ];
+    // SAFETY: as above.
+    unsafe { launch(&LRN, h, &format!("lrn_within_bwd{sfx}"), linear(x.elements() as u64), &args) }
 }
 
 pub fn miopenCreateLRNDescriptor(d: Option<&mut miopenLRNDescriptor_t>) -> Status {
@@ -281,13 +290,13 @@ pub unsafe fn miopenLRNBackward(
     beta: *const c_void,
     dx_desc: miopenTensorDescriptor_t,
     dx: *mut c_void,
-    _ws: *const c_void,
+    ws: *const c_void,
 ) -> Status {
     status((|| {
         let (h, l) = (handle(h)?, lrn(d)?);
         let (yd, dyd, xd, dxd) = (tensor(y_desc)?, tensor(dy_desc)?, tensor(x_desc)?, tensor(dx_desc)?);
         check(!y.is_null() && !dy.is_null() && !x.is_null() && !dx.is_null(), "null data")?;
         let (al, be) = (factor(alpha, 1.0), factor(beta, 0.0));
-        h.timed(|h| lrn_backward(h, l, al, yd, addr(y), dyd, addr(dy), xd, addr(x), be, dxd, addr(dx)))
+        h.timed(|h| lrn_backward(h, l, al, yd, addr(y), dyd, addr(dy), xd, addr(x), be, dxd, addr(dx), addr(ws)))
     })())
 }

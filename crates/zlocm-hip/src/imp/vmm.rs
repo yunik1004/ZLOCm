@@ -209,6 +209,14 @@ pub unsafe fn hipMemPoolCreate(
     let Some(mem_pool) = mem_pool else { return hipErrorInvalidValue };
     let Some(p) = pool_props else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
+    // As CLR's: pinned memory of a device, outside a capture CLR refuses it in.
+    if p.allocType != hipMemAllocationTypePinned
+        || p.location.type_ != hipMemLocationTypeDevice
+        || !(0..ctx::device_count()).contains(&p.location.id)
+    {
+        return hipErrorInvalidValue;
+    }
+    tri!(super::capture::refused());
     let c = MemPoolProps {
         alloc_type: p.allocType as c_int,
         handle_types: p.handleTypes as c_int,
@@ -219,12 +227,19 @@ pub unsafe fn hipMemPoolCreate(
         reserved: [0; 54],
     };
     cu!((d.cuMemPoolCreate)(std::ptr::from_mut(mem_pool).cast(), &c));
+    super::reset::pool_created((*mem_pool).cast(), p.location.id);
     hipSuccess
 }
 
+/// As CLR's: a pool, outside a capture CLR refuses it in.
 pub unsafe fn hipMemPoolDestroy(mem_pool: hipMemPool_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    if mem_pool.is_null() {
+        return hipErrorInvalidValue;
+    }
+    tri!(super::capture::refused());
     cu!((d.cuMemPoolDestroy)(mem_pool.cast()));
+    super::reset::pool_destroyed(mem_pool.cast());
     hipSuccess
 }
 
@@ -318,8 +333,13 @@ pub unsafe fn hipMallocFromPoolAsync(
 ) -> hipError_t {
     let Some(dev_ptr) = dev_ptr else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
+    if let Some(r) = super::graphmem::captured_malloc(d, stream.cast(), size) {
+        *dev_ptr = hip_ptr(tri!(r));
+        return hipSuccess;
+    }
     let mut p = 0;
     cu!((d.cuMemAllocFromPoolAsync)(&mut p, size, mem_pool.cast(), stream.cast()));
+    super::reset::allocated(p, super::reset::Kind::Device);
     *dev_ptr = hip_ptr(p);
     hipSuccess
 }
@@ -338,9 +358,13 @@ pub unsafe fn hipDeviceGetMemPool(mem_pool: *mut hipMemPool_t, device: c_int) ->
     hipSuccess
 }
 
+/// As CLR's: a pool and a device (`hipErrorInvalidValue` otherwise), outside a capture CLR refuses it in.
 pub unsafe fn hipDeviceSetMemPool(device: c_int, mem_pool: hipMemPool_t) -> hipError_t {
-    tri!(ctx::check_device(device));
     let d = tri!(ctx::bind());
+    if mem_pool.is_null() || !(0..ctx::device_count()).contains(&device) {
+        return hipErrorInvalidValue;
+    }
+    tri!(super::capture::refused());
     cu!((d.cuDeviceSetMemPool)(device, mem_pool.cast()));
     hipSuccess
 }

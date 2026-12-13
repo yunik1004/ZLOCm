@@ -15,7 +15,7 @@ use zlocm_cuda::{CUDA_SUCCESS, driver};
 /// The tests share the GPU's context; each takes this lock (cuSOLVER's handles are per thread anyway).
 pub static GPU: Mutex<()> = Mutex::new(());
 
-/// A handle with device 0's context current, or None (no device: the test passes, skipped).
+/// A handle with device 0's context current; the test fails without a device.
 pub fn handle() -> Option<Handle> {
     if !context() {
         return None;
@@ -581,13 +581,57 @@ pub fn reflector(n: usize, unit: usize, below: &[Z], before: bool, tau: Z) -> M 
     h
 }
 
+/// v of `reflector(n, unit, part, before, tau)`.
+pub fn reflector_v(n: usize, unit: usize, part: &[Z], before: bool) -> Vec<Z> {
+    let mut v = vec![Z::default(); n];
+    v[unit] = Z::r(1.0);
+    if before {
+        v[..unit].copy_from_slice(&part[..unit]);
+    } else {
+        for (k, x) in part.iter().enumerate() {
+            v[unit + 1 + k] = *x;
+        }
+    }
+    v
+}
+
+/// q := q H, or q H^H when `adj` (H = I - tau v v^H), as rank-1 updates.
+pub fn times_reflector(q: &mut M, v: &[Z], tau: Z, adj: bool) {
+    let t = if adj { tau.conj() } else { tau };
+    for i in 0..q.r {
+        let mut s = Z::default();
+        for (j, &x) in v.iter().enumerate() {
+            s = s + q[(i, j)] * x;
+        }
+        let s = t * s;
+        for (j, &x) in v.iter().enumerate() {
+            q[(i, j)] = q[(i, j)] - s * x.conj();
+        }
+    }
+}
+
+/// q := H q, or H^H q when `adj`, as rank-1 updates.
+pub fn reflector_times(q: &mut M, v: &[Z], tau: Z, adj: bool) {
+    let t = if adj { tau.conj() } else { tau };
+    for j in 0..q.c {
+        let mut s = Z::default();
+        for (i, &x) in v.iter().enumerate() {
+            s = s + x.conj() * q[(i, j)];
+        }
+        let s = t * s;
+        for (i, &x) in v.iter().enumerate() {
+            q[(i, j)] = q[(i, j)] - x * s;
+        }
+    }
+}
+
 /// Q = H(0) H(1) ... H(k-1) of geqrf's reflectors stored below the diagonal of a (m x k used).
 pub fn q_of_qr(a: &M, tau: &[Z]) -> M {
     let m = a.r;
     let mut q = M::eye(m);
     for (i, &t) in tau.iter().enumerate() {
         let below: Vec<Z> = (i + 1..m).map(|r| a[(r, i)]).collect();
-        q = q.mul(&reflector(m, i, &below, false, t));
+        times_reflector(&mut q, &reflector_v(m, i, &below, false), t, false);
     }
     q
 }
@@ -598,7 +642,7 @@ pub fn q_of_lq(a: &M, tau: &[Z]) -> M {
     let mut q = M::eye(n);
     for (i, &t) in tau.iter().enumerate() {
         let right: Vec<Z> = (i + 1..n).map(|c| a[(i, c)].conj()).collect();
-        q = reflector(n, i, &right, false, t).h().mul(&q);
+        reflector_times(&mut q, &reflector_v(n, i, &right, false), t, true);
     }
     q
 }
@@ -611,7 +655,7 @@ pub fn q_of_ql(a: &M, tau: &[Z]) -> M {
         let col = n - k + i;
         let unit = m - k + i;
         let above: Vec<Z> = (0..unit).map(|r| a[(r, col)]).collect();
-        q = reflector(m, unit, &above, true, t).mul(&q);
+        reflector_times(&mut q, &reflector_v(m, unit, &above, true), t, false);
     }
     q
 }
@@ -624,7 +668,7 @@ pub fn q_of_rq(a: &M, tau: &[Z]) -> M {
         let row = m - k + i;
         let unit = n - k + i;
         let left: Vec<Z> = (0..unit).map(|c| a[(row, c)].conj()).collect();
-        q = q.mul(&reflector(n, unit, &left, true, t).h());
+        times_reflector(&mut q, &reflector_v(n, unit, &left, true), t, true);
     }
     q
 }
@@ -840,7 +884,7 @@ macro_rules! each_complex {
     }};
 }
 
-/// Takes the GPU lock and a handle, or returns (skipped) without a device.
+/// Takes the GPU lock and a handle, failing the test without a device.
 #[macro_export]
 macro_rules! setup {
     () => {{
@@ -856,7 +900,8 @@ macro_rules! setup {
 pub fn unitary<T: S>(n: usize, rng: &mut Rng) -> M {
     let mut q = M::random::<T>(n, n, rng);
     for j in 0..n {
-        for k in 0..j {
+        // modified Gram-Schmidt twice: orthonormal to rounding whatever the random matrix's condition
+        for k in (0..j).chain(0..j) {
             let mut d = Z::default();
             for i in 0..n {
                 d = d + q[(i, k)].conj() * q[(i, j)];

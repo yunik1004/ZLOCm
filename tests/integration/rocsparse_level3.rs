@@ -1,5 +1,5 @@
 #![allow(clippy::macro_metavars_in_unsafe)] // ok! wraps the call it checks
-//! zlocm's rocSPARSE level 3 functions against the CPU. Each test returns early, passing, when there is no CUDA
+//! zlocm's rocSPARSE level 3 functions against the CPU. Each test fails when there is no CUDA
 //! device or no cuSPARSE.
 
 #[path = "common/cuda.rs"]

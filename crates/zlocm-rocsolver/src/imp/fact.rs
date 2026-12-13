@@ -2,13 +2,16 @@
 //! Cholesky (potf2, potrf, potrs, posv, potri, lauum), triangular inverses (trtri), symmetric indefinite (sytf2,
 //! sytrf, lasyf) and block tridiagonal (geblttrf_npvt, geblttrs_npvt) ones.
 
+use super::bat;
+use super::blk;
 use super::common::*;
 use crate::Ctx;
+use crate::log::Ch;
 use crate::run::{FACT, HOUSE, Sizes};
 use zlocm_rocsolver_sys::rocblas_handle;
 
-/// LU of each problem: the kernels for small problems, cuSOLVER's getrf one problem at a time otherwise. Pivots
-/// (when `pivot`) are 1-based; info is the first zero pivot.
+/// LU of each problem: the kernels for small problems; otherwise cuSOLVER's getrf for one strided problem, rocSOLVER's
+/// batched blocked algorithm (`bat`) for a batch. Pivots (when `pivot`) are 1-based; info is the first zero pivot.
 fn lu<T: Elem>(
     handle: rocblas_handle,
     m: i64,
@@ -27,32 +30,55 @@ fn lu<T: Elem>(
         m >= 0 && n >= 0 && lda >= m.max(1) && batch >= 0,
         (m * n == 0 || has(&a)) && (!pivot || k == 0 || has(&ipiv)) && (batch == 0 || has(&info))
     );
-    let nvidia = k > SMALL;
+    let nvidia = k > SMALL && !bat::batched(&a, batch);
     let mut sz = Sizes::default();
     if nvidia {
-        sz.work::<i64>(k, batch).work::<i32>(1, batch);
+        sz.work::<i64>(k, 1).work::<i32>(1, 1);
+    } else if k > SMALL {
+        bat::getrf_size(&mut sz, batch);
     }
     let mut run = crate::start!(handle, sz.0);
     st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
+        {
+            // rocSOLVER's getrf resets info itself only on its quick return (getf2 sets it otherwise)
+            let _log = (k == 0).then(|| crate::logged!(kernel "reset_info"));
+            set_ints(&run, info, 1, 0, batch)?;
+        }
         if k == 0 || batch == 0 {
             return Ok(());
         }
-        if !nvidia {
+        if k <= SMALL {
+            let _log = crate::logged!(rocsolver "getf2", "m:" => m, "n:" => n, "shiftA:" => 0, "inca:" => 1,
+                "lda:" => lda, "shiftP:" => 0, "bc:" => batch);
             return run.launch(&FACT, "getf2", T::P, batch, &args![m, n, a, lda, ipiv, info, pivot as i32, batch]);
         }
-        let piv: Ints = run.work::<i64>(k, batch).cast::<crate::arg::Int>().wide64();
-        let inf = info32(&mut run, batch);
-        let pa = run.ptrs(&a, batch)?;
-        for (j, &p) in pa.iter().enumerate() {
-            let pp = if pivot { piv.addr(j as i64, 8) } else { 0 };
-            nvx::getrf::<T>(&mut run, m, n, p, lda, pp, inf.addr(j as i64, 4))?;
+        if !nvidia {
+            return bat::getrf(&mut run, m, n, a, lda, ipiv, info, batch, pivot);
         }
-        if pivot {
-            copy_ints(&run, piv, ipiv, k, 0, batch)?;
-        }
-        copy_ints(&run, inf, info, 1, 0, batch)
+        getrf_one(&mut run, m, n, a, lda, ipiv, info, pivot)
     })())
+}
+
+/// cuSOLVER's getrf of the one strided problem at `a` (pivots and info copied to the caller's widths).
+fn getrf_one<T: Elem>(
+    run: &mut Run,
+    m: i64,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    ipiv: Ints,
+    info: Ints,
+    pivot: bool,
+) -> Result<(), Status> {
+    let k = m.min(n);
+    let piv: Ints = run.work::<i64>(k, 1).cast::<crate::arg::Int>().wide64();
+    let inf = info32(run, 1);
+    let pp = if pivot { piv.addr(0, 8) } else { 0 };
+    nvx::getrf::<T>(run, m, n, a.addr(0, size_of::<T>()), lda, pp, inf.addr(0, 4))?;
+    if pivot {
+        copy_ints(run, piv, ipiv, k, 0, 1)?;
+    }
+    copy_ints(run, inf, info, 1, 0, 1)
 }
 
 pub fn getrf<T: Elem>(
@@ -107,26 +133,25 @@ fn lu_solve<T: Elem>(
     if n <= SMALL {
         return run.launch(&FACT, "getrs", T::P, batch, &args![tr, n, nrhs, a, lda, ipiv, b, ldb, batch]);
     }
-    let piv: Ints = run.work::<i64>(n, batch).cast::<crate::arg::Int>().wide64();
-    let inf = info32(run, batch);
-    copy_ints(run, ipiv, piv, n, 0, batch)?;
-    let (pa, pb) = (run.ptrs(&a, batch)?, run.ptrs(&b, batch)?);
+    if bat::batched(&a, batch) || bat::batched(&b, batch) {
+        return bat::getrs(run, tr as u8, n, nrhs, a, lda, ipiv, b, ldb, batch);
+    }
+    let piv: Ints = run.work::<i64>(n, 1).cast::<crate::arg::Int>().wide64();
+    let inf = info32(run, 1);
+    copy_ints(run, ipiv, piv, n, 0, 1)?;
     let op = match tr as u8 {
         b'N' => 0,
         b'T' => 1,
         _ => 2,
     };
-    for j in 0..batch as usize {
-        let (pj, ij) = (piv.addr(j as i64, 8), inf.addr(j as i64, 4));
-        nvx::getrs::<T>(run, op, n, nrhs, pa[j], lda, pj, pb[j], ldb, ij)?;
-    }
-    Ok(())
+    let (pa, pb) = (a.addr(0, size_of::<T>()), b.addr(0, size_of::<T>()));
+    nvx::getrs::<T>(run, op, n, nrhs, pa, lda, piv.addr(0, 8), pb, ldb, inf.addr(0, 4))
 }
 
-/// The workspace `lu_solve` takes.
+/// The workspace `lu_solve` takes (the most either path takes, in the order they take it).
 fn lu_solve_size(sz: &mut Sizes, n: i64, batch: i64) {
     if n > SMALL {
-        sz.work::<i64>(n, batch).work::<i32>(1, batch);
+        sz.add((n * 8 + 3 * 8 * batch) as usize).work::<i32>(1, 1);
     }
 }
 
@@ -181,7 +206,12 @@ fn gesv_<T: Elem>(
             && x.is_none_or(|x| n * nrhs == 0 || has(&x.0))
     );
     let mut sz = Sizes::default();
-    sz.work::<i64>(n, batch).work::<i32>(1, batch).work::<T>(n * nrhs, batch);
+    sz.work::<i32>(1, batch).work::<T>(n * nrhs, batch);
+    // the factorization's workspace (either path's), then the solve's
+    let (mut f, mut g) = (Sizes::default(), Sizes::default());
+    f.work::<i64>(n, 1).work::<i32>(1, 1);
+    bat::getrf_size(&mut g, batch);
+    sz.0 += f.0.max(g.0);
     lu_solve_size(&mut sz, n, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
@@ -197,17 +227,15 @@ fn gesv_<T: Elem>(
             None => (b, ldb),
         };
         // the LU factorization (as getrf), info into a copy of 32 bits
-        let piv: Ints = run.work::<i64>(n, batch).cast::<crate::arg::Int>().wide64();
         let inf = info32(&mut run, batch);
         let save: Buf<T> = run.work::<T>(n * nrhs, batch);
+        set_ints(&run, inf, 1, 0, batch)?;
         if n <= SMALL {
             run.launch(&FACT, "getf2", T::P, batch, &args![n, n, a, lda, ipiv, inf, 1i32, batch])?;
+        } else if bat::batched(&a, batch) {
+            bat::getrf(&mut run, n, n, a, lda, ipiv, inf, batch, true)?;
         } else {
-            let pa = run.ptrs(&a, batch)?;
-            for (j, &p) in pa.iter().enumerate() {
-                nvx::getrf::<T>(&mut run, n, n, p, lda, piv.addr(j as i64, 8), inf.addr(j as i64, 4))?;
-            }
-            copy_ints(&run, piv, ipiv, n, 0, batch)?;
+            getrf_one(&mut run, n, n, a, lda, ipiv, inf, true)?;
         }
         copy_ints(&run, inf, info, 1, 0, batch)?;
         if nrhs == 0 {
@@ -256,6 +284,7 @@ pub fn gesv_outofplace<T: Elem>(
 
 /// The inverse from the LU factors (pivots `ipiv`, or none when null) into C (or A).
 fn inverse<T: Elem>(
+    ctx: &Ctx,
     handle: rocblas_handle,
     n: i64,
     a: Buf<T>,
@@ -275,23 +304,21 @@ fn inverse<T: Elem>(
             && (batch == 0 || has(&info))
             && c.is_none_or(|c| n == 0 || has(&c.0))
     );
-    let mut sz = Sizes::default();
-    sz.work::<T>(n * n, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        if n == 0 || batch == 0 {
-            return Ok(());
+    let batched = ctx.form != 0;
+    let arrays = a.arr != 0;
+    match c {
+        Some((cb, ldc)) => blk::call::<T>(handle, batch, arrays, 0, 0, |ex, _| {
+            blk::getri_outofplace(ex, n, a, lda, ipiv, cb, ldc, info)
+        }),
+        None => {
+            let (ws, tmp) = (blk::getri_ws(batched, n), blk::getri_tmp(batched, n));
+            blk::call::<T>(handle, batch, arrays, ws, tmp, |ex, w| blk::getri(ex, batched, n, a, lda, ipiv, info, w))
         }
-        let w = run.work::<T>(n * n, batch);
-        let (cb, ldc) = c.unwrap_or((Buf::null(), lda));
-        let p = ipiv.unwrap_or(Ints::null());
-        run.launch(&FACT, "getri", T::P, batch, &args![n, a, lda, p, cb, ldc, info, w, batch])
-    })())
+    }
 }
 
 pub fn getri<T: Elem>(
-    _: &Ctx,
+    ctx: &Ctx,
     handle: rocblas_handle,
     n: i64,
     a: Buf<T>,
@@ -300,11 +327,11 @@ pub fn getri<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    inverse(handle, n, a, lda, Some(ipiv), None, info, batch)
+    inverse(ctx, handle, n, a, lda, Some(ipiv), None, info, batch)
 }
 
 pub fn getri_npvt<T: Elem>(
-    _: &Ctx,
+    ctx: &Ctx,
     handle: rocblas_handle,
     n: i64,
     a: Buf<T>,
@@ -312,11 +339,11 @@ pub fn getri_npvt<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    inverse(handle, n, a, lda, None, None, info, batch)
+    inverse(ctx, handle, n, a, lda, None, None, info, batch)
 }
 
 pub fn getri_outofplace<T: Elem>(
-    _: &Ctx,
+    ctx: &Ctx,
     handle: rocblas_handle,
     n: i64,
     a: Buf<T>,
@@ -327,11 +354,11 @@ pub fn getri_outofplace<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    inverse(handle, n, a, lda, Some(ipiv), Some((c, ldc)), info, batch)
+    inverse(ctx, handle, n, a, lda, Some(ipiv), Some((c, ldc)), info, batch)
 }
 
 pub fn getri_npvt_outofplace<T: Elem>(
-    _: &Ctx,
+    ctx: &Ctx,
     handle: rocblas_handle,
     n: i64,
     a: Buf<T>,
@@ -341,7 +368,7 @@ pub fn getri_npvt_outofplace<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    inverse(handle, n, a, lda, None, Some((c, ldc)), info, batch)
+    inverse(ctx, handle, n, a, lda, None, Some((c, ldc)), info, batch)
 }
 
 pub fn laswp<T: Elem>(
@@ -365,7 +392,7 @@ pub fn laswp<T: Elem>(
 }
 
 pub fn trtri<T: Elem>(
-    _: &Ctx,
+    ctx: &Ctx,
     handle: rocblas_handle,
     uplo: u32,
     diag: u32,
@@ -382,35 +409,46 @@ pub fn trtri<T: Elem>(
         n >= 0 && lda >= n.max(1) && batch >= 0,
         (n == 0 || has(&a)) && (batch == 0 || has(&info))
     );
-    let mut sz = Sizes::default();
-    sz.work::<T>(n, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        if n == 0 || batch == 0 {
-            return Ok(());
-        }
-        let w = run.work::<T>(n, batch);
-        let (u, unit) = (up.unwrap_or(true) as i32, (diag == 132) as i32);
-        run.launch(&FACT, "trtri", T::P, batch, &args![u, unit, n, a, lda, info, w, batch])
-    })())
+    let batched = ctx.form != 0;
+    let (ws, tmp) = (blk::trtri_ws(n), blk::trtri_tmp(batched, n));
+    let (u, unit) = (up.unwrap_or(true), diag == 132);
+    blk::call::<T>(handle, batch, a.arr != 0, ws, tmp, |ex, w| blk::trtri(ex, batched, u, unit, n, a, lda, info, w))
 }
 
-/// Cholesky factorization of each problem: kernels for small problems, cuSOLVER's potrf otherwise.
-fn chol<T: Elem>(run: &mut Run, up: bool, n: i64, a: Buf<T>, lda: i64, info: Ints, batch: i64) -> Result<(), Status> {
-    set_ints(run, info, 1, 0, batch)?;
+/// The workspace [`chol`] and [`chol_solve`] take.
+pub fn chol_size(sz: &mut Sizes, batch: i64) {
+    sz.work::<u64>(3, batch);
+}
+
+/// Cholesky factorization of each problem: kernels for small problems; otherwise cuSOLVER's potrf for one strided
+/// problem, rocSOLVER's batched blocked algorithm (`bat`) for a batch.
+pub fn chol<T: Elem>(
+    run: &mut Run,
+    up: bool,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    info: Ints,
+    batch: i64,
+) -> Result<(), Status> {
+    {
+        let _log = crate::logged!(kernel "reset_info");
+        set_ints(run, info, 1, 0, batch)?;
+    }
     if n == 0 || batch == 0 {
         return Ok(());
     }
     if n <= SMALL {
+        let _log = crate::logged!(rocsolver "potf2", "uplo:" => Ch(if up { b'U' } else { b'L' }), "n:" => n,
+            "shiftA:" => 0, "lda:" => lda, "bc:" => batch);
         return run.launch(&FACT, "potf2", T::P, batch, &args![up as i32, n, a, lda, info, batch]);
     }
-    let inf = info32(run, batch);
-    let pa = run.ptrs(&a, batch)?;
-    for (j, &p) in pa.iter().enumerate() {
-        nvx::potrf::<T>(run, up, n, p, lda, inf.addr(j as i64, 4))?;
+    if bat::batched(&a, batch) {
+        return bat::potrf(run, up, n, a, lda, info, batch);
     }
-    copy_ints(run, inf, info, 1, 0, batch)
+    let inf = run.work::<u64>(3, batch).cast::<crate::arg::Int>();
+    nvx::potrf::<T>(run, up, n, a.addr(0, size_of::<T>()), lda, inf.addr(0, 4))?;
+    copy_ints(run, inf, info, 1, 0, 1)
 }
 
 pub fn potrf<T: Elem>(
@@ -431,7 +469,7 @@ pub fn potrf<T: Elem>(
         (n == 0 || has(&a)) && (batch == 0 || has(&info))
     );
     let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch);
+    chol_size(&mut sz, batch);
     let mut run = crate::start!(handle, sz.0);
     st(chol(&mut run, up.unwrap_or(true), n, a, lda, info, batch))
 }
@@ -457,12 +495,12 @@ fn chol_solve<T: Elem>(
     if n <= SMALL {
         return run.launch(&FACT, "potrs", T::P, batch, &args![up as i32, n, nrhs, a, lda, b, ldb, batch]);
     }
-    let inf = info32(run, batch);
-    let (pa, pb) = (run.ptrs(&a, batch)?, run.ptrs(&b, batch)?);
-    for j in 0..batch as usize {
-        nvx::potrs::<T>(run, up, n, nrhs, pa[j], lda, pb[j], ldb, inf.addr(j as i64, 4))?;
+    if bat::batched(&a, batch) || bat::batched(&b, batch) {
+        return bat::potrs(run, up, n, nrhs, a, lda, b, ldb, batch);
     }
-    Ok(())
+    let inf = run.work::<u64>(3, batch).cast::<crate::arg::Int>();
+    let (pa, pb) = (a.addr(0, size_of::<T>()), b.addr(0, size_of::<T>()));
+    nvx::potrs::<T>(run, up, n, nrhs, pa, lda, pb, ldb, inf.addr(0, 4))
 }
 
 pub fn potrs<T: Elem>(
@@ -485,7 +523,7 @@ pub fn potrs<T: Elem>(
         (n == 0 || has(&a)) && (n * nrhs == 0 || has(&b))
     );
     let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch);
+    chol_size(&mut sz, batch);
     let mut run = crate::start!(handle, sz.0);
     st(chol_solve(&mut run, up.unwrap_or(true), n, nrhs, a, lda, b, ldb, batch))
 }
@@ -511,7 +549,9 @@ pub fn posv<T: Elem>(
         (n == 0 || has(&a)) && (n * nrhs == 0 || has(&b)) && (batch == 0 || has(&info))
     );
     let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch).work::<T>(n * nrhs, batch).work::<i32>(1, batch).work::<i32>(1, batch);
+    sz.work::<i32>(1, batch).work::<T>(n * nrhs, batch);
+    chol_size(&mut sz, batch);
+    chol_size(&mut sz, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         let up = up.unwrap_or(true);
@@ -529,7 +569,7 @@ pub fn posv<T: Elem>(
 }
 
 pub fn potri<T: Elem>(
-    _: &Ctx,
+    ctx: &Ctx,
     handle: rocblas_handle,
     uplo: u32,
     n: i64,
@@ -545,33 +585,25 @@ pub fn potri<T: Elem>(
         n >= 0 && lda >= n.max(1) && batch >= 0,
         (n == 0 || has(&a)) && (batch == 0 || has(&info))
     );
-    let mut sz = Sizes::default();
-    sz.work::<T>(n * n, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        if n == 0 || batch == 0 {
-            return Ok(());
-        }
-        let w = run.work::<T>(n * n, batch);
-        run.launch(&FACT, "potri", T::P, batch, &args![up.unwrap_or(true) as i32, n, a, lda, info, w, batch])
-    })())
+    let batched = ctx.form != 0;
+    let (ws, tmp) = (blk::potri_ws(n), blk::potri_tmp(batched, n));
+    let u = up.unwrap_or(true);
+    blk::call::<T>(handle, batch, a.arr != 0, ws, tmp, |ex, w| blk::potri(ex, batched, u, n, a, lda, info, w))
 }
 
 pub fn lauum<T: Elem>(_: &Ctx, handle: rocblas_handle, uplo: u32, n: i64, a: Buf<T>, lda: i64, batch: i64) -> Status {
     let up = upper(uplo);
     crate::ck!(handle, up.is_some(), n >= 0 && lda >= n.max(1), n == 0 || has(&a));
-    let mut sz = Sizes::default();
-    sz.work::<T>(n * n, batch);
-    let mut run = crate::start!(handle, sz.0);
-    if n == 0 {
-        return st(Ok(()));
-    }
-    let w = run.work::<T>(n * n, batch);
-    st(run.launch(&FACT, "lauum", T::P, batch, &args![up.unwrap_or(true) as i32, n, a, lda, w, batch]))
+    let u = up.unwrap_or(true);
+    blk::call::<T>(handle, batch, a.arr != 0, n * n, l3_trmm_tmp(n), |ex, w| blk::lauum(ex, u, n, a, lda, None, w))
 }
 
-pub fn sytrf<T: Elem>(
+/// Temporaries of lauum's trmm.
+fn l3_trmm_tmp(n: i64) -> i64 {
+    super::l3::trmm_tmp(true, n, n)
+}
+
+pub fn sytf2<T: Elem>(
     _: &Ctx,
     handle: rocblas_handle,
     uplo: u32,
@@ -602,7 +634,27 @@ pub fn sytrf<T: Elem>(
     })())
 }
 
-pub use sytrf as sytf2;
+pub fn sytrf<T: Elem>(
+    _: &Ctx,
+    handle: rocblas_handle,
+    uplo: u32,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    ipiv: Ints,
+    info: Ints,
+    batch: i64,
+) -> Status {
+    let up = upper(uplo);
+    crate::ck!(
+        handle,
+        up.is_some(),
+        n >= 0 && lda >= n.max(1) && batch >= 0,
+        (n == 0 || (has(&a) && has(&ipiv))) && (batch == 0 || has(&info))
+    );
+    let u = up.unwrap_or(true);
+    blk::call::<T>(handle, batch, a.arr != 0, blk::sytrf_ws(n), 0, |ex, w| blk::sytrf(ex, u, n, a, lda, ipiv, info, w))
+}
 
 pub fn lasyf<T: Elem>(
     _: &Ctx,
@@ -669,23 +721,10 @@ fn blttrf<T: Elem>(
             && ldc >= incc * nb,
         (nb * nblocks == 0 || (has(&a) && has(&b) && has(&c))) && (batch == 0 || has(&info))
     );
-    let mut sz = Sizes::default();
-    sz.work::<T>(2 * nb * nb, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        if nb == 0 || nblocks == 0 || batch == 0 {
-            return Ok(());
-        }
-        let w = run.work::<T>(2 * nb * nb, batch);
-        run.launch(
-            &FACT,
-            "geblttrf",
-            T::P,
-            batch,
-            &args![nb, nblocks, a, inca, lda, b, incb, ldb, c, incc, ldc, info, w, batch],
-        )
-    })())
+    let arrays = a.arr != 0;
+    blk::call::<T>(handle, batch, arrays, blk::geblt_ws(nb), 0, |ex, w| {
+        blk::geblttrf(ex, nb, nblocks, (a, inca, lda), (b, incb, ldb), (c, incc, ldc), info, w)
+    })
 }
 
 pub fn geblttrf_npvt<T: Elem>(
@@ -762,20 +801,10 @@ fn blttrs<T: Elem>(
             && ldx >= incx * nb,
         (nb * nblocks == 0 || (has(&a) && has(&b) && has(&c))) && (nb * nblocks * nrhs == 0 || has(&x))
     );
-    let mut sz = Sizes::default();
-    sz.work::<T>(nb * nb + nb * nrhs, batch);
-    let mut run = crate::start!(handle, sz.0);
-    if nb == 0 || nblocks == 0 || nrhs == 0 || batch == 0 {
-        return st(Ok(()));
-    }
-    let w = run.work::<T>(nb * nb + nb * nrhs, batch);
-    st(run.launch(
-        &FACT,
-        "geblttrs",
-        T::P,
-        batch,
-        &args![nb, nblocks, nrhs, a, inca, lda, b, incb, ldb, c, incc, ldc, x, incx, ldx, w, batch],
-    ))
+    let arrays = a.arr != 0;
+    blk::call::<T>(handle, batch, arrays, 0, 0, |ex, _| {
+        blk::geblttrs(ex, nb, nblocks, nrhs, (a, inca, lda), (b, incb, ldb), (c, incc, ldc), (x, incx, ldx))
+    })
 }
 
 pub fn geblttrs_npvt<T: Elem>(

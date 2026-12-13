@@ -4,7 +4,7 @@
 //! `graphapi/conv_bias_res_add_activ_forward_executor.cpp`), written as MessagePack: convolution solutions of each
 //! direction and algorithm class, an activation and a fused problem's; find 2.0 and convolution + bias + residual
 //! add + ReLU execution plans. MIOpen's refusals: validation and magic numbers, versions, malformed data, solutions
-//! of a plan that do not load, variant packs with unknown tensors. GPU tests return early, passing, without a CUDA
+//! of a plan that do not load, variant packs with unknown tensors. GPU tests fail without a CUDA
 //! device or cuDNN.
 
 #[path = "common/conv_ref.rs"]
@@ -287,7 +287,7 @@ fn miopen_solutions() {
     let (x, w, dy) = (data(numel(&xl), 31), data(numel(&wl), 32), data(numel(&yl), 33));
     let (xp, wp, yp) = (dev(&x), dev(&w), dev(&dy));
     // Convolutions in each direction, named by solvers of MIOpen's registry of each algorithm class; the last's
-    // solver unknown to MIOpen 7.2.4 (no class: any algorithm).
+    // solver unknown to MIOpen 7.2.4 (id 0, no class: any algorithm).
     let cases = [
         (miopenProblemDirectionForward, "ConvBinWinogradRxSf2x3g1", Some(miopenConvolutionAlgoWinograd), 0, "y"),
         (miopenProblemDirectionBackward, "GemmBwdRest", Some(miopenConvolutionAlgoGEMM), 1 << 20, "x"),
@@ -310,6 +310,14 @@ fn miopen_solutions() {
         ok(unsafe { miopenGetSolutionTime(sol, &mut time) });
         ok(unsafe { miopenGetSolutionSolverId(sol, &mut id) });
         assert_eq!((got_ws, time), (ws, 0.25));
+        // MIOpen 7.2.4's registry id of the solver's name (projects/miopen/src/solver.cpp), 0 for an unknown name.
+        let registry =
+            [("ConvBinWinogradRxSf2x3g1", 84), ("GemmBwdRest", 97), ("ConvHipImplicitGemmWrwV4R4Xdlops", 73)]
+                .into_iter()
+                .chain([("ConvOclDirectFwd", 11), ("fft", 34)])
+                .find(|&(n, _)| n == solver)
+                .map_or(0, |(_, i)| i);
+        assert_eq!(id, registry, "{solver}");
         match class {
             Some(c) => {
                 ok(unsafe { miopenGetSolverIdConvAlgorithm(id, &mut algo) });
@@ -317,11 +325,15 @@ fn miopen_solutions() {
             }
             None => assert_eq!(unsafe { miopenGetSolverIdConvAlgorithm(id, &mut algo) }, miopenStatusInvalidValue),
         }
-        // Run as loaded, then saved again (in zlocm's form), loaded and run on fresh buffers.
+        // Run as loaded. Loaded with kernels it does not save again (as MIOpen's); without them it saves, and is
+        // loaded and run on fresh buffers.
         let mut size = 0;
-        ok(unsafe { miopenGetSolutionSize(sol, &mut size) });
+        assert_eq!(unsafe { miopenGetSolutionSize(sol, &mut size) }, miopenStatusInvalidValue);
+        let plain = load(&conv_solution(&s, dir, solver, ws).without("kernels").without("binaries").bytes()).unwrap();
+        ok(unsafe { miopenGetSolutionSize(plain, &mut size) });
         let mut blob = vec![0u8; size];
-        ok(unsafe { miopenSaveSolution(sol, blob.as_mut_ptr().cast()) });
+        ok(unsafe { miopenSaveSolution(plain, blob.as_mut_ptr().cast()) });
+        ok(unsafe { miopenDestroySolution(plain) });
         let again = load(&blob).expect("saved again");
         let mut id2 = 0;
         ok(unsafe { miopenGetSolutionSolverId(again, &mut id2) });
@@ -361,9 +373,11 @@ fn miopen_solutions() {
     )
     .expect("activation solution");
     let ay = zeros::<f32>(x.len());
-    ok(run(h, sol, &[(miopenTensorActivationX, xp), (miopenTensorActivationY, ay)], 0));
-    let want: Vec<f32> = x.iter().map(|&v| if v > 0.0 { v } else { 0.1 * v }).collect();
-    close(&peek::<f32>(ay, x.len()), &want, 1e-6);
+    // MIOpen's Solution::Run refuses an activation problem alone (projects/miopen/src/solution.cpp).
+    assert_eq!(
+        run(h, sol, &[(miopenTensorActivationX, xp), (miopenTensorActivationY, ay)], 0),
+        miopenStatusNotImplemented
+    );
     ok(unsafe { miopenDestroySolution(sol) });
 
     // Fused convolution + bias + ReLU, each problem with the descriptors MIOpen's propagation gives it.
@@ -425,6 +439,39 @@ fn miopen_solutions() {
     ok(unsafe { miopenDestroy(h) });
 }
 
+/// A convolution of MIOpen's Same and Valid padding modes, which only MIOpen's own serialized descriptors carry: the
+/// pads as given, the output's lengths the problem's (projects/miopen/src/convolution.cpp:298-352,
+/// problem.cpp:863-875).
+#[test]
+fn padding_modes() {
+    let Some(h) = handle() else { return };
+    // Same with pads 1 of a 3x3 filter, stride (1, 2): output 7x3, as the default mode's.
+    let same = shape();
+    // Valid: no pads, output 5x2.
+    let valid = Shape { pad: vec![0, 0], ..shape() };
+    for (s, mode) in [(same, 1), (valid, 2)] {
+        let (xl, wl, yl) = (s.xl(), s.wl(), s.yl());
+        let (x, w) = (data(numel(&xl), 41), data(numel(&wl), 42));
+        let tensors = [
+            (miopenTensorConvolutionX, tensor_json(&xl)),
+            (miopenTensorConvolutionW, tensor_json(&wl)),
+            (miopenTensorConvolutionY, tensor_json(&yl)),
+        ];
+        let op = conv_json(&s).with("paddingMode", J::I(mode));
+        let problem = single(problem_json(miopenProblemDirectionForward, &tensors, 0, op));
+        let sol = load(&solution_json("ConvDirectNaiveConvFwd", 0, problem).bytes()).expect("loads");
+        let (xp, wp, yp) = (dev(&x), dev(&w), zeros::<f32>(numel(&yl)));
+        ok(run(
+            h,
+            sol,
+            &[(miopenTensorConvolutionX, xp), (miopenTensorConvolutionW, wp), (miopenTensorConvolutionY, yp)],
+            0,
+        ));
+        close(&peek::<f32>(yp, numel(&yl)), &ref_fwd(&s, &x, &w), 1e-4);
+        ok(unsafe { miopenDestroySolution(sol) });
+    }
+}
+
 #[test]
 fn solution_refusals() {
     let s = shape();
@@ -449,9 +496,9 @@ fn solution_refusals() {
     assert_eq!(load(&good.with("problem", bad_type).bytes()), Err(miopenStatusInternalError));
     let bad_primitive = single(p.with("primitive", J::I(9)));
     assert_eq!(load(&good.with("problem", bad_primitive).bytes()), Err(miopenStatusInternalError));
-    // zlocm's own form, cut short.
+    // Bytes that are no MessagePack value: nlohmann's parse error.
     let mut sol = null_mut();
-    assert_eq!(unsafe { miopenLoadSolution(&mut sol, c"zlocmSol".as_ptr(), 8) }, miopenStatusBadParm);
+    assert_eq!(unsafe { miopenLoadSolution(&mut sol, c"zlocmSol".as_ptr(), 8) }, miopenStatusUnknownError);
 }
 
 fn s_(v: &str) -> J {
@@ -521,6 +568,28 @@ fn graph_tensor(id: i64, lens: &[usize]) -> J {
     tensor_json(lens).with("id", J::I(id.into())).with("is_virtual", J::B(false))
 }
 
+/// The NHWC strides of N, C, H, W lengths.
+fn nhwc_strides(l: &[usize]) -> Vec<usize> {
+    vec![l[1] * l[2] * l[3], 1, l[3] * l[1], l[1]]
+}
+
+/// N, C, H, W data in NHWC order.
+fn to_nhwc(v: &[f32], l: &[usize]) -> Vec<f32> {
+    let st = nhwc_strides(l);
+    let mut o = vec![0f32; v.len()];
+    for (i, &e) in v.iter().enumerate() {
+        let (n, c, y, x) = (i / (l[1] * l[2] * l[3]), (i / (l[2] * l[3])) % l[1], (i / l[3]) % l[2], i % l[3]);
+        o[n * st[0] + c * st[1] + y * st[2] + x * st[3]] = e;
+    }
+    o
+}
+
+/// A graph tensor in NHWC memory.
+fn graph_tensor_nhwc(id: i64, lens: &[usize]) -> J {
+    let u = |v: &[usize]| J::A(v.iter().map(|&x| J::I(x as i128)).collect());
+    graph_tensor(id, lens).with("strides", u(&nhwc_strides(lens)))
+}
+
 #[test]
 fn miopen_plans() {
     let Some(h) = handle() else { return };
@@ -534,7 +603,9 @@ fn miopen_plans() {
         (miopenProblemDirectionForward, "ConvBinWinogradRxSf2x3g1", 0usize),
         (miopenProblemDirectionBackward, "GemmBwdRest", 1 << 20),
     ] {
-        let sol = conv_solution(&s, dir, solver, ws).bytes();
+        // MIOpen's solution without kernels, which saves again; the one with kernels does not.
+        let with_kernels = conv_solution(&s, dir, solver, ws).bytes();
+        let sol = conv_solution(&s, dir, solver, ws).without("kernels").without("binaries").bytes();
         let executor = J::O(vec![
             ("name", s_("GraphExecutorFind20")),
             ("solution", s_(&base64(&sol))),
@@ -554,12 +625,27 @@ fn miopen_plans() {
         let name = MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS;
         ok(unsafe { miopenBackendGetAttribute(plan, name, MIOPEN_TYPE_INT64, 4, &mut n, ids.as_mut_ptr().cast()) });
         assert_eq!(&ids[..n as usize], &[7]);
-        // Its bytes are given back as they came, with the terminating zero.
-        let mut back = vec![0u8; bytes.len() + 1];
+        // Its bytes are given back as MIOpen writes them (`execution_plan.cpp:32-39`): the solution as loaded, saved
+        // again (`GraphExecutorFind20`'s `to_json`), with the terminating zero.
+        let (mut loaded, mut size) = (null_mut(), 0usize);
+        ok(unsafe { miopenLoadSolution(&mut loaded, sol.as_ptr().cast(), sol.len()) });
+        ok(unsafe { miopenGetSolutionSize(loaded, &mut size) });
+        let mut resaved = vec![0u8; size];
+        ok(unsafe { miopenSaveSolution(loaded, resaved.as_mut_ptr().cast()) });
+        ok(unsafe { miopenDestroySolution(loaded) });
+        let want = plan_json(executor.with("solution", s_(&base64(&resaved)))).bytes();
+        let mut back = vec![0u8; want.len() + 1];
         let name = MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION;
         let room = back.len() as i64;
         ok(unsafe { miopenBackendGetAttribute(plan, name, MIOPEN_TYPE_CHAR, room, &mut n, back.as_mut_ptr().cast()) });
-        assert_eq!(back, [bytes.as_slice(), &[0]].concat());
+        assert_eq!(back, [want.as_slice(), &[0]].concat());
+        // A plan whose solution has kernels reads and runs, but MIOpen's `getJson` cannot save the solution again
+        // ("Solution failed to be serialized").
+        let kept = plan_from(&plan_json(executor.with("solution", s_(&base64(&with_kernels)))).bytes()).expect("plan");
+        let st =
+            unsafe { miopenBackendGetAttribute(kept, name, MIOPEN_TYPE_CHAR, room, &mut n, back.as_mut_ptr().cast()) };
+        assert_eq!(st, miopenStatusUnknownError);
+        destroy(kept);
         let (xo, yo) = (zeros::<f32>(x.len()), zeros::<f32>(dy.len()));
         let dyp = dev(&dy);
         let (io, outp, want) = if dir == miopenProblemDirectionForward {
@@ -584,15 +670,17 @@ fn miopen_plans() {
         }
     }
 
-    // MIOpen's convolution + bias + residual add + ReLU executor: y = relu(conv(x, w) + z + bias).
+    // MIOpen's convolution + bias + residual add + ReLU executor: y = relu(conv(x, w) + z + bias), in NHWC (the
+    // only layout ConvCKIgemmFwdBiasResAddActivFused takes; NCHW is miopenStatusUnsupportedOp).
     let bl = [1, s.k, 1, 1];
     let (z, b) = (data(numel(&yl), 44), data(s.k, 45));
-    let (zp, bp, yp) = (dev(&z), dev(&b), zeros::<f32>(numel(&yl)));
+    let (zp, bp, yp) = (dev(&to_nhwc(&z, &yl)), dev(&b), zeros::<f32>(numel(&yl)));
+    let (xnp, wnp) = (dev(&to_nhwc(&x, &xl)), dev(&to_nhwc(&w, &wl)));
     let i = |v: &[usize]| J::A(v.iter().map(|&x| J::I(x as i128)).collect());
     let executor = J::O(vec![
         ("name", s_("ConvBiasResAddActivForwardExecutor")),
-        ("x_tensor", graph_tensor(1, &xl)),
-        ("w_tensor", graph_tensor(2, &wl)),
+        ("x_tensor", graph_tensor_nhwc(1, &xl)),
+        ("w_tensor", graph_tensor_nhwc(2, &wl)),
         (
             "convolution",
             J::O(vec![
@@ -606,22 +694,31 @@ fn miopen_plans() {
             ]),
         ),
         ("group_count", J::I(s.g as i128)),
-        ("z_tensor", graph_tensor(3, &yl)),
+        ("z_tensor", graph_tensor_nhwc(3, &yl)),
         ("bias_tensor", graph_tensor(4, &bl)),
-        ("y_tensor", graph_tensor(5, &yl)),
+        ("y_tensor", graph_tensor_nhwc(5, &yl)),
         ("alpha1", J::F(1.0)),
         ("alpha2", J::F(1.0)),
         ("activation_alpha", J::F(1.0)),
     ]);
     let plan = plan_from(&plan_json(executor.clone()).bytes()).expect("MIOpen's fused plan");
     assert_eq!(get_i64(plan, MIOPEN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE), 0);
-    ok(execute(h, plan, &[(1, xp), (2, wp), (3, zp), (4, bp), (5, yp)], 0));
+    ok(execute(h, plan, &[(1, xnp), (2, wnp), (3, zp), (4, bp), (5, yp)], 0));
     let sp = yl[2] * yl[3];
     let want: Vec<f32> =
         ref_fwd(&s, &x, &w).iter().enumerate().map(|(i, v)| (v + z[i] + b[ch(i, s.k, sp)]).max(0.0)).collect();
-    close(&peek::<f32>(yp, want.len()), &want, 1e-4);
+    close(&peek::<f32>(yp, want.len()), &to_nhwc(&want, &yl), 1e-4);
     // A tensor missing from the variant pack.
-    assert_eq!(execute(h, plan, &[(1, xp), (2, wp), (3, zp), (5, yp)], 0), miopenStatusBadParm);
+    assert_eq!(execute(h, plan, &[(1, xnp), (2, wnp), (3, zp), (5, yp)], 0), miopenStatusBadParm);
+    destroy(plan);
+    let nchw = executor
+        .clone()
+        .with("x_tensor", graph_tensor(1, &xl))
+        .with("w_tensor", graph_tensor(2, &wl))
+        .with("z_tensor", graph_tensor(3, &yl))
+        .with("y_tensor", graph_tensor(5, &yl));
+    let plan = plan_from(&plan_json(nchw).bytes()).expect("MIOpen's fused plan, NCHW");
+    assert_eq!(execute(h, plan, &[(1, xp), (2, wp), (3, zp), (4, bp), (5, yp)], 0), miopenStatusUnsupportedOp);
     destroy(plan);
 
     // Refusals: another version; an executor MIOpen does not have; a member missing.
@@ -640,8 +737,134 @@ fn miopen_plans() {
         true
     }));
 
-    for p in [xp, wp, zp, bp, yp] {
+    for p in [xp, wp, zp, bp, yp, xnp, wnp] {
         free(p);
     }
     ok(unsafe { miopenDestroy(h) });
+}
+
+/// `conv_solution` with its tensors in the order `ids` and no kernels.
+fn conv_solution_in(s: &Shape, ids: &[u32], perf_cfg: Option<&str>) -> J {
+    let t = |id| {
+        if id == miopenTensorConvolutionX {
+            tensor_json(&s.xl())
+        } else if id == miopenTensorConvolutionW {
+            tensor_json(&s.wl())
+        } else {
+            tensor_json(&s.yl())
+        }
+    };
+    let tensors: Vec<(u32, J)> = ids.iter().map(|&id| (id, t(id))).collect();
+    let p = single(problem_json(miopenProblemDirectionForward, &tensors, 0, conv_json(s)));
+    let j = solution_json("ConvBinWinogradRxSf2x3g1", 0, p).without("kernels").without("binaries");
+    match perf_cfg {
+        Some(c) => j.with("perf_cfg", s_(c)),
+        None => j.without("perf_cfg"),
+    }
+}
+
+fn save(sol: miopenSolution_t) -> Result<Vec<u8>, u32> {
+    let mut size = 0usize;
+    match unsafe { miopenGetSolutionSize(sol, &mut size) } {
+        0 => {}
+        e => return Err(e),
+    }
+    let mut out = vec![0u8; size];
+    match unsafe { miopenSaveSolution(sol, out.as_mut_ptr().cast()) } {
+        0 => Ok(out),
+        e => Err(e),
+    }
+}
+
+/// MIOpen's solutions saved again are MIOpen's bytes: `perf_cfg` kept, the tensors in the order MIOpen's
+/// `std::unordered_map` gives after emplacing them as read (for argument ids 1, 2, 3 in 13 buckets, the reverse);
+/// one with kernels loads and is not saved again (`miopenStatusInvalidValue`, `solution.cpp:740-744`).
+#[test]
+fn solution_bytes() {
+    let s = shape();
+    let (x, w, y) = (miopenTensorConvolutionX, miopenTensorConvolutionW, miopenTensorConvolutionY);
+    for cfg in [Some("64,16,1,1"), None] {
+        let sol = load(&conv_solution_in(&s, &[x, w, y], cfg).bytes()).expect("loads");
+        assert_eq!(save(sol).expect("saves"), conv_solution_in(&s, &[y, w, x], cfg).bytes());
+        let again = load(&save(sol).unwrap()).expect("loads again");
+        assert_eq!(save(again).unwrap(), conv_solution_in(&s, &[x, w, y], cfg).bytes());
+        ok(unsafe { miopenDestroySolution(again) });
+        ok(unsafe { miopenDestroySolution(sol) });
+    }
+    let sol = load(&conv_solution(&s, miopenProblemDirectionForward, "ConvBinWinogradRxSf2x3g1", 0).bytes()).unwrap();
+    assert_eq!(save(sol), Err(miopenStatusInvalidValue));
+    let mut id = 0u64;
+    ok(unsafe { miopenGetSolutionSolverId(sol, &mut id) });
+    assert_eq!(id, 84);
+    ok(unsafe { miopenDestroySolution(sol) });
+    // A solver MIOpen 7.2.4 does not name is saved as `solver::Id::ToString` of the invalid id.
+    let unknown = conv_solution_in(&s, &[x, w, y], None).with("solver", s_("NoSuchSolver"));
+    let sol = load(&unknown.bytes()).unwrap();
+    let want = conv_solution_in(&s, &[y, w, x], None).with("solver", s_("INVALID_SOLVER_ID_0"));
+    assert_eq!(save(sol).unwrap(), want.bytes());
+    ok(unsafe { miopenDestroySolution(sol) });
+    // Kernels without binaries are not read (`solution.cpp:849`); a kernel of a program not there is refused.
+    let no_bin = conv_solution(&s, miopenProblemDirectionForward, "ConvBinWinogradRxSf2x3g1", 0).without("binaries");
+    let sol = load(&no_bin.bytes()).unwrap();
+    assert!(save(sol).is_ok());
+    ok(unsafe { miopenDestroySolution(sol) });
+    let bad =
+        conv_solution(&s, miopenProblemDirectionForward, "ConvBinWinogradRxSf2x3g1", 0).with("binaries", J::A(vec![]));
+    assert_eq!(load(&bad.bytes()).err(), Some(miopenStatusUnknownError));
+}
+
+/// A solution Find gives saves as MIOpen's would: the problem's tensors in the order of its map filled X, W, Y (the
+/// reverse), the solver's registry name, its time and workspace, no tuning and no kernels (zlocm has no AMD code
+/// objects to attach, with or without `miopenSetFindOptionAttachBinaries`).
+#[test]
+fn found_solution_bytes() {
+    let Some(h) = handle() else { return };
+    let s = shape();
+    let mut c = null_mut();
+    ok(unsafe { miopenCreateConvolutionDescriptor(&mut c) });
+    let i = |v: &[usize]| v.iter().map(|&x| x as i32).collect::<Vec<_>>();
+    let (p, st, d) = (i(&s.pad), i(&s.stride), i(&s.dil));
+    let mode = miopenConvolutionMode_t::miopenConvolution;
+    ok(unsafe { miopenInitConvolutionNdDescriptor(c, p.len() as i32, p.as_ptr(), st.as_ptr(), d.as_ptr(), mode) });
+    ok(unsafe { miopenSetConvolutionGroupCount(c, s.g as i32) });
+    let mut prob = null_mut();
+    ok(unsafe { miopenCreateConvProblem(&mut prob, c, miopenProblemDirectionForward) });
+    let (x, w, y) = (miopenTensorConvolutionX, miopenTensorConvolutionW, miopenTensorConvolutionY);
+    for (id, lens) in [(x, s.xl()), (w, s.wl()), (y, s.yl())] {
+        ok(unsafe { miopenSetProblemTensorDescriptor(prob, id, f32_tensor(&lens)) });
+    }
+    let mut opts = null_mut();
+    ok(unsafe { miopenCreateFindOptions(&mut opts) });
+    ok(unsafe { miopenSetFindOptionAttachBinaries(opts, 1) });
+    let (mut sols, mut n) = ([null_mut(); 8], 0usize);
+    ok(unsafe { miopenFindSolutions(h, prob, opts, sols.as_mut_ptr(), &mut n, sols.len()) });
+    // The registry names of the forward solvers zlocm reports (`solvers.rs`).
+    let names = [
+        (11, "ConvOclDirectFwd"),
+        (34, "fft"),
+        (53, "ConvBinWinogradRxSf2x3"),
+        (84, "ConvBinWinogradRxSf2x3g1"),
+        (85, "ConvDirectNaiveConvFwd"),
+        (88, "GemmFwd1x1_0_1"),
+        (91, "GemmFwdRest"),
+        (128, "ConvHipImplicitGemmFwdXdlops"),
+        (137, "ConvHipImplicitGemmGroupFwdXdlops"),
+    ];
+    assert!(n > 0);
+    for &sol in &sols[..n] {
+        let (mut id, mut time, mut ws) = (0u64, 0f32, 0usize);
+        ok(unsafe { miopenGetSolutionSolverId(sol, &mut id) });
+        ok(unsafe { miopenGetSolutionTime(sol, &mut time) });
+        ok(unsafe { miopenGetSolutionWorkspaceSize(sol, &mut ws) });
+        let name = names.iter().find(|e| e.0 == id).expect("a known solver").1;
+        let want = conv_solution_in(&s, &[y, w, x], None)
+            .with("solver", s_(name))
+            .with("time", J::F(f64::from(time)))
+            .with("workspace", J::I(ws as i128));
+        assert_eq!(save(sol).unwrap(), want.bytes(), "{name}");
+        ok(unsafe { miopenDestroySolution(sol) });
+    }
+    ok(unsafe { miopenDestroyFindOptions(opts) });
+    ok(unsafe { miopenDestroyProblem(prob) });
+    ok(unsafe { miopenDestroyConvolutionDescriptor(c) });
 }

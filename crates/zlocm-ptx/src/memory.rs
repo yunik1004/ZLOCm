@@ -123,6 +123,13 @@ fn next(em: &mut Em, op: Rmw, wide: bool, tmp: &str, a: &str, b: &str) -> String
     n
 }
 
+/// An LDS barrier arrive of 1 (`DS_ATOMIC_ASYNC_BARRIER_ARRIVE_B64`) at the LDS byte address `at` (with
+/// `%ldsbase`) where `exec`, labelled `label`.
+pub(super) fn arrive(em: &mut Em, label: &str, exec: &str, at: &str) {
+    let (sp, at) = em.lds_at(at);
+    cas_loop(em, label, exec, sp, &at, Rmw::Arrive, true, ["1", "0"]);
+}
+
 /// A compare-and-swap loop making `op` at `[at]` in `space` where `exec`, labelled `label`: the old value.
 #[allow(clippy::too_many_arguments)]
 fn cas_loop(em: &mut Em, label: &str, exec: &str, space: &str, at: &str, op: Rmw, wide: bool, ab: [&str; 2]) -> String {

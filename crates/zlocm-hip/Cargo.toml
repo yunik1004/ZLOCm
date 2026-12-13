@@ -8,14 +8,14 @@ rust-version.workspace = true
 
 [lib]
 name = "amdhip64"
-# Linked into libamdhip64.so.7 by tools/build-hip.sh with the real library's symbol versions.
-crate-type = ["staticlib", "rlib"]
+# Linked into libamdhip64.so.7 by crates/zlocm-so with the real library's symbol versions.
 
 [dependencies]
 zlocm-hip-sys = { path = "../zlocm-hip-sys" }
 zlocm-hip-macros = { path = "../zlocm-hip-macros" }
 zlocm-cuda = { path = "../zlocm-cuda" }
 zlocm-entry = { path = "../zlocm-entry" }
+zlocm-comgr = { path = "../zlocm-comgr" }
 zlocm-isa.workspace = true
 zlocm-loader.workspace = true
 zlocm-ptx = { path = "../zlocm-ptx" }
@@ -28,6 +28,10 @@ workspace = true
 [[test]]
 name = "cuda"
 path = "../../tests/integration/hip_cuda.rs"
+
+[[test]]
+name = "device"
+path = "../../tests/integration/hip_device.rs"
 
 [[test]]
 name = "kernels"
@@ -50,12 +54,32 @@ name = "matrix"
 path = "../../tests/integration/hip_matrix.rs"
 
 [[test]]
+name = "trans"
+path = "../../tests/integration/hip_trans.rs"
+
+[[test]]
 name = "valu12"
 path = "../../tests/integration/hip_valu12.rs"
 
 [[test]]
 name = "matrix2"
 path = "../../tests/integration/hip_matrix2.rs"
+
+[[test]]
+name = "hostcall"
+path = "../../tests/integration/hip_hostcall.rs"
+
+[[test]]
+name = "tracer"
+path = "../../tests/integration/hip_tracer.rs"
+
+[[test]]
+name = "dispatch"
+path = "../../tests/integration/hip_dispatch.rs"
+
+[[test]]
+name = "semantics"
+path = "../../tests/integration/hip_semantics.rs"
 
 [[test]]
 name = "memory"
@@ -70,9 +94,25 @@ name = "trap"
 path = "../../tests/integration/hip_trap.rs"
 
 [[test]]
+name = "capture"
+path = "../../tests/integration/hip_capture.rs"
+
+[[test]]
 name = "runtime"
 path = "../../tests/integration/hip_runtime.rs"
 
 [[test]]
 name = "managed"
 path = "../../tests/integration/hip_managed.rs"
+
+[[test]]
+name = "variants"
+path = "../../tests/integration/hip_variants.rs"
+
+[[test]]
+name = "link"
+path = "../../tests/integration/hip_link.rs"
+
+[dev-dependencies]
+zlocm-libs = { path = "../zlocm-libs" }
+zlocm-cli = { path = "../zlocm-cli" }

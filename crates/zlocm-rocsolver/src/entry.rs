@@ -24,15 +24,69 @@ impl zlocm_entry::Ret<Solver> for u32 {
     }
 }
 
-/// Runs an implemented entry point (logged as rocSOLVER's logger does when one is active).
+/// Runs an implemented entry point in the HIP device's context (`zlocm_kernels::device::entry`).
 pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
-    if name.starts_with("rocsolver_log_") || !crate::imp::aux::logging() {
-        return zlocm_entry::call::<Solver, R>(name, f);
+    zlocm_entry::call::<Solver, R>(name, || zlocm_kernels::device::entry(f))
+}
+
+/// A scalar argument of a typed function as rocSOLVER's logger prints it.
+pub trait LogArg {
+    fn log_arg(self) -> crate::log::Arg;
+}
+macro_rules! log_int {
+    ($($t:ty),*) => {$(
+        impl LogArg for $t {
+            fn log_arg(self) -> crate::log::Arg {
+                crate::log::Arg::Int(self as i64)
+            }
+        }
+    )*};
+}
+log_int!(i32, i64, u32, u16, usize);
+impl LogArg for f32 {
+    fn log_arg(self) -> crate::log::Arg {
+        crate::log::Arg::Single(self)
     }
-    let start = std::time::Instant::now();
-    let r = zlocm_entry::call::<Solver, R>(name, f);
-    crate::imp::aux::log_call(name, start);
+}
+impl LogArg for f64 {
+    fn log_arg(self) -> crate::log::Arg {
+        crate::log::Arg::Real(self)
+    }
+}
+impl<T> LogArg for *mut T {
+    fn log_arg(self) -> crate::log::Arg {
+        crate::log::Arg::Ptr(self as usize)
+    }
+}
+impl<T> LogArg for *const T {
+    fn log_arg(self) -> crate::log::Arg {
+        crate::log::Arg::Ptr(self as usize)
+    }
+}
+
+/// [`call`] of a typed function, logged as rocSOLVER's ROCSOLVER_ENTER_TOP logs it when a logger is active, with
+/// `args` its scalar arguments named.
+pub fn call_logged<const N: usize>(
+    name: &str,
+    args: impl FnOnce() -> [crate::log::Named; N],
+    f: impl FnOnce() -> u32,
+) -> u32 {
+    if !crate::log::enabled() {
+        return call(name, f);
+    }
+    let args = args();
+    let Some(c) = crate::log::enter(name, &args) else { return call(name, f) };
+    let r = call(name, f);
+    crate::log::exit(c, r == rocblas_status_success && !size_query(&args));
     r
+}
+
+/// Whether the call's handle queries workspace sizes (its routine returns before its template).
+fn size_query(args: &[crate::log::Named]) -> bool {
+    let Some(&(_, _, crate::log::Arg::Ptr(h))) = args.iter().find(|a| a.0 == "handle") else { return false };
+    let Ok(rb) = crate::rocblas::rocblas() else { return false };
+    // SAFETY: rocBLAS's function on the caller's handle.
+    h != 0 && unsafe { (rb.rocblas_is_device_memory_size_query)(h as zlocm_rocsolver_sys::rocblas_handle) }
 }
 
 /// An entry point zlocm does not implement: logged once (every time with `ZLOCM_LOG=trace`).

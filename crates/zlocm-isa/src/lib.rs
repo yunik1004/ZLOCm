@@ -38,11 +38,11 @@ pub struct Profile {
     /// `TotalNumVGPRs`).
     pub vgprs: u32,
     pub matrix: MatrixIsa,
-    /// The fake device this profile reports by default.
+    /// The device reported when `ZLOCM_ARCH` names this profile.
     pub device: DeviceInfo,
 }
 
-/// Properties the fake device reports through `hipGetDeviceProperties`.
+/// Properties the device reports through `hipGetDeviceProperties` when `ZLOCM_ARCH` names the profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub marketing_name: &'static str,

@@ -1,37 +1,32 @@
 //! MIOpen's soft margin and multi-class margin losses and its sum/product and extreme reductions along one
-//! dimension, as `kernels/new_loss.cu`. Tensors may have any strides. A summed or averaged loss takes a workspace
-//! of one double per block of the first pass, which makes it deterministic.
+//! dimension, as `kernels/new_loss.cu`. Tensors may have any strides. A summed or averaged loss takes MIOpen's
+//! workspace and phases: each item's loss as a float, then sums of 256 floats a pass.
 
 use crate::entry::{R, Status, check, status};
 use crate::handle::Handle;
 use crate::kernels::{TensorInfo, linear, suffix};
 use crate::newop::{Arg, arg, blocks, of, put, req, run};
-use crate::tensor::TensorDesc;
+use crate::tensor::{TensorDesc, type_size};
 use std::ffi::{c_int, c_long, c_void};
 use zlocm_dnn_sys::miopenDataType_t::*;
 use zlocm_dnn_sys::miopenLossReductionMode_t::*;
 use zlocm_dnn_sys::miopenReduceCalculationNanPropagation_t::*;
 use zlocm_dnn_sys::miopenReduceCalculationOp_t::*;
 use zlocm_dnn_sys::miopenReduceExtremeOp_t::*;
+use zlocm_dnn_sys::miopenStatus_t::*;
 use zlocm_dnn_sys::*;
 use zlocm_kernels::{Kernels, args};
 
 /// `kernels/new_loss.cu`.
-static LOSS: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/new_loss.fatbin")));
+pub(crate) static LOSS: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/new_loss.fatbin")));
 
 const THREADS: u32 = 256;
 
-/// The most blocks a reduced loss's first pass has.
-const MAX_PARTS: usize = 1024;
-
-/// The blocks of a reduced loss's first pass over `n` items.
-fn parts(n: usize) -> usize {
-    n.div_ceil(THREADS as usize).clamp(1, MAX_PARTS)
-}
-
-/// The workspace a loss over `n` items reduced by `reduction` takes.
+/// The workspace a loss over `n` items reduced by `reduction` takes (forward_softmarginloss.cpp:263-275,
+/// forward_multimarginloss.cpp:305-317): none unreduced, else `MultiBufferWorkspaceTraits` of a float per item and
+/// a float per 256 items.
 fn loss_workspace(n: usize, reduction: u32) -> usize {
-    if reduction == MIOPEN_LOSS_REDUCTION_NONE { 0 } else { parts(n) * size_of::<f64>() }
+    if reduction == MIOPEN_LOSS_REDUCTION_NONE { 0 } else { crate::newop::multi_buffer(&[n * 4, n.div_ceil(256) * 4]) }
 }
 
 /// Checks the reduction mode and the output's lengths for it: the items' for none, one element otherwise.
@@ -44,8 +39,11 @@ fn loss_output(o: &TensorDesc, items: &[usize], reduction: u32) -> R {
     }
 }
 
-/// Runs a loss's first pass `name` (whose last arguments are its output and the workspace) and, when reduced, the
-/// pass writing `scale` times the sum.
+/// Runs a loss's first pass `name` over `items` (whose last arguments are its output, the workspace and the item
+/// count dividing each item for the mean, 0 otherwise) and, when reduced, MIOpen's second phase
+/// (forward_softmarginloss.cpp:101-157, 219-239; forward_multimarginloss.cpp:130-188, 261-281): while more than 256
+/// floats are left, ReduceSumFLOATACCUM adds each 256 into the other buffer of the workspace, then ReduceSum adds
+/// the last ones into the output.
 ///
 /// # Safety
 /// `head` are the kernel's other parameters; `out` and `ws` are the output's memory and a workspace of
@@ -59,20 +57,30 @@ unsafe fn loss_passes(
     head: &[*const c_void],
     out: Arg,
     ws: u64,
-    reduced: bool,
-    scale: f64,
+    reduction: u32,
 ) -> R {
     let sfx = suffix(dtype)?;
+    let reduced = reduction != MIOPEN_LOSS_REDUCTION_NONE;
+    let mean_n = if reduction == MIOPEN_LOSS_REDUCTION_MEAN { items as u64 } else { 0 };
     let ws = if reduced { ws } else { 0 };
     let mut a = head.to_vec();
-    a.extend_from_slice(&args![out.t, out.p, ws]);
-    let grid = if reduced { parts(items) as u64 } else { linear(items as u64).grid.0 as u64 };
+    a.extend_from_slice(&args![out.t, out.p, ws, mean_n]);
     // SAFETY: the caller's.
     unsafe {
-        blocks(&LOSS, h, &format!("{name}{sfx}"), if items == 0 { 0 } else { grid }, THREADS, &a)?;
+        if items > 0 {
+            crate::kernels::launch(&LOSS, h, &format!("{name}{sfx}"), linear(items as u64), &a)?;
+        }
         if reduced {
-            let n = if items == 0 { 0i64 } else { parts(items) as i64 };
-            blocks(&LOSS, h, &format!("loss_finish{sfx}"), 1, THREADS, &args![ws, n, scale, out.t, out.p])?;
+            let (mut src, mut dst) = (ws, ws + crate::newop::multi_buffer(&[items * 4]) as u64);
+            let mut n = items;
+            while n > THREADS as usize {
+                let len = n as i64;
+                blocks(&LOSS, h, "loss_reduce", n.div_ceil(THREADS as usize) as u64, THREADS, &args![src, dst, len])?;
+                std::mem::swap(&mut src, &mut dst);
+                n = n.div_ceil(THREADS as usize);
+            }
+            let len = n as i64;
+            blocks(&LOSS, h, &format!("loss_finish{sfx}"), 1, THREADS, &args![src, len, out.t, out.p])?;
         }
     }
     Ok(())
@@ -117,8 +125,8 @@ pub unsafe fn miopenSoftMarginLossForward(
         let n = id.elements();
         let reduced = reduction != MIOPEN_LOSS_REDUCTION_NONE;
         check(!reduced || (!workspace.is_null() && workspace_size >= loss_workspace(n, reduction)), "workspace")?;
+        // Every element by its own index in each tensor, at any rank (docs/ARCHITECTURE.md, MIOpen's deviations).
         let (ia, ta, oa) = (of(id, input)?, of(td, target)?, of(od, output)?);
-        let scale = if reduction == MIOPEN_LOSS_REDUCTION_MEAN { 1.0 / n as f64 } else { 1.0 };
         // SAFETY: the tensors' memory and the workspace checked above.
         unsafe {
             loss_passes(
@@ -129,8 +137,7 @@ pub unsafe fn miopenSoftMarginLossForward(
                 &args![ia.t, ia.p, ta.t, ta.p],
                 oa,
                 workspace as u64,
-                reduced,
-                scale,
+                reduction,
             )
         }
     })
@@ -157,7 +164,10 @@ pub unsafe fn miopenSoftMarginLossBackward(
         check(reduction <= MIOPEN_LOSS_REDUCTION_MEAN, "bad reduction")?;
         check(gd.lens == id.lens || gd.elements() == 1, "output gradient lengths")?;
         let n = id.elements();
-        let scale = if reduction == MIOPEN_LOSS_REDUCTION_MEAN { 1.0 / n as f32 } else { 1.0 };
+        // The mean's gradient divides each item by n as a float (MIOpenSoftMarginLoss.cpp:104).
+        let mean_n = if reduction == MIOPEN_LOSS_REDUCTION_MEAN { n as u64 } else { 0 };
+        // Every element by its own index in each tensor, at any rank (docs/ARCHITECTURE.md, MIOpen's deviations); an
+        // output gradient of one element is read once.
         let (ia, ta, ga, da) = (of(id, input)?, of(td, target)?, of(gd, g)?, of(dd, d)?);
         let name = format!("soft_margin_bwd{}", suffix(id.dtype)?);
         // SAFETY: the tensors' memory.
@@ -168,7 +178,7 @@ pub unsafe fn miopenSoftMarginLossBackward(
                     h,
                     &name,
                     linear(n as u64),
-                    &args![ia.t, ia.p, ta.t, ta.p, ga.t, ga.p, da.t, da.p, scale],
+                    &args![ia.t, ia.p, ta.t, ta.p, ga.t, ga.p, da.t, da.p, mean_n],
                 )?;
             }
         }
@@ -239,7 +249,6 @@ pub unsafe fn miopenMultiMarginLossForward(
         let reduced = reduction != MIOPEN_LOSS_REDUCTION_NONE;
         check(!reduced || (!workspace.is_null() && workspace_size >= loss_workspace(n, reduction)), "workspace")?;
         let (ia, ta, wa, oa) = (of(id, input)?, of(td, target)?, of(wd, weight)?, of(od, output)?);
-        let scale = if reduction == MIOPEN_LOSS_REDUCTION_MEAN { 1.0 / n as f64 } else { 1.0 };
         // SAFETY: the tensors' memory and the workspace checked above.
         unsafe {
             loss_passes(
@@ -250,8 +259,7 @@ pub unsafe fn miopenMultiMarginLossForward(
                 &args![ia.t, ia.p, ta.t, ta.p, wa.t, wa.p, p, margin],
                 oa,
                 workspace as u64,
-                reduced,
-                scale,
+                reduction,
             )
         }
     })
@@ -274,6 +282,11 @@ fn rows(x: &TensorDesc, dim: i32, y: &TensorDesc) -> R<(TensorInfo, i64, i64)> {
     Ok((TensorInfo::new(&kept, &x.strides)?, x.strides[dim] as i64, x.lens[dim] as i64))
 }
 
+/// The workspace MIOpen's ReduceCalculationForward asks for, which zlocm's kernel leaves unused: SumForward's or
+/// ProdForward's `GetWorkspaceSize` (solver/reduce/forward_sum.cpp:255-275, forward_prod.cpp:255-275), a partial
+/// result of each output per split of the reduced dimension ([`crate::newop::parallelism`]) in x's type, or 0
+/// unsplit; `SIZE_MAX` when the solver does not apply (reducecalculation.cpp:53-55, 66-68): x and y of one type, both
+/// contiguous, not reducing the last dimension, and not a problem MIOpen leaves to ROCm's PyTorch.
 pub unsafe fn miopenGetReduceCalculationWorkspaceSize(
     h: miopenHandle_t,
     x_desc: miopenTensorDescriptor_t,
@@ -283,12 +296,53 @@ pub unsafe fn miopenGetReduceCalculationWorkspaceSize(
     size: Option<&mut usize>,
 ) -> Status {
     status((|| {
-        crate::handle::handle(h)?;
+        let h = crate::handle::handle(h)?;
         let (xd, yd) = (req(x_desc)?, req(y_desc)?);
         check(matches!(op, MIOPEN_REDUCE_CALCULATION_PROD | MIOPEN_REDUCE_CALCULATION_SUM), "bad op")?;
         rows(xd, dim, yd)?;
-        put(size, 0)
+        let (len, outputs) = (xd.lens[dim as usize], yd.elements());
+        let cus = crate::newop::compute_units(h)?;
+        let split = crate::newop::parallelism(cus, outputs, len);
+        // IsImprovementOverROCm (include/miopen/reduce/utils.hpp:72-91): split, fewer than 64 * `need` values
+        // and rows longer than 64 is left to ROCm's PyTorch.
+        let rocm = split.is_some() && outputs * len < 256 * cus * 4 * 64 && len > 64;
+        let applies = xd.dtype == yd.dtype
+            && xd.is_contiguous()
+            && yd.is_contiguous()
+            && dim as usize != xd.lens.len() - 1
+            && !rocm;
+        let bytes = if applies { split.unwrap_or(0) * outputs * type_size(xd.dtype) } else { usize::MAX };
+        put(size, bytes)
     })())
+}
+
+/// SumForward's and ProdForward's `IsApplicable` (solver/reduce/forward_sum.cpp:44-60, forward_prod.cpp:44-60 of
+/// MIOpen 7.2.4), the only solvers of ReduceCalculationForward: x and y of one type, then a valid dimension and y's
+/// lengths x's without it (both `miopenStatusBadParm`, include/miopen/reduce/problem_description.hpp:214-245),
+/// then both contiguous, not the last dimension reduced, and not a problem left to ROCm's PyTorch
+/// (`IsImprovementOverROCm`, include/miopen/reduce/utils.hpp:66-91); a failed condition is
+/// `miopenStatusNotImplemented` ("No solver found", find_solution.hpp:482). The kernels build for half, float and
+/// bfloat16 only; another type fails to compile (`miopenStatusUnknownError`).
+fn reduce_calc_applicable(h: &mut Handle, xd: &TensorDesc, dim: i32, yd: &TensorDesc) -> R {
+    if xd.dtype != yd.dtype {
+        return Err(miopenStatusNotImplemented);
+    }
+    check(dim >= 0 && (dim as usize) < xd.lens.len(), "dim out of range")?;
+    let dim = dim as usize;
+    if xd.lens.len() > 1 {
+        let kept: Vec<usize> = xd.lens.iter().enumerate().filter(|&(i, _)| i != dim).map(|(_, &l)| l).collect();
+        check(yd.lens.len() >= kept.len() && yd.lens[..kept.len()] == kept[..], "y lengths are not x's without dim")?;
+    }
+    let (len, outputs) = (xd.lens[dim], yd.elements());
+    let cus = crate::newop::compute_units(h)?;
+    let rocm = crate::newop::parallelism(cus, outputs, len).is_some() && outputs * len < 256 * cus * 4 * 64 && len > 64;
+    if !xd.is_contiguous() || !yd.is_contiguous() || dim == xd.lens.len() - 1 || rocm {
+        return Err(miopenStatusNotImplemented);
+    }
+    if !matches!(xd.dtype, miopenHalf | miopenFloat | miopenBFloat16) {
+        return Err(miopenStatusUnknownError);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,12 +360,20 @@ pub unsafe fn miopenReduceCalculationForward(
 ) -> Status {
     run(h, |h| {
         let (xd, yd) = (req(x_desc)?, req(y_desc)?);
+        // An op other than sum and product: reducecalculation.cpp:139.
+        if !matches!(op, MIOPEN_REDUCE_CALCULATION_PROD | MIOPEN_REDUCE_CALCULATION_SUM) {
+            return Err(miopenStatusUnsupportedOp);
+        }
+        reduce_calc_applicable(h, xd, dim, yd)?;
         check(!x.is_null() && !y.is_null(), "null tensor")?;
-        check(matches!(op, MIOPEN_REDUCE_CALCULATION_PROD | MIOPEN_REDUCE_CALCULATION_SUM), "bad op")?;
-        check(xd.dtype == yd.dtype, "types differ")?;
         let (base, stride, len) = rows(xd, dim, yd)?;
         let (xp, ya) = (x as u64, of(yd, y)?);
-        let (op, keep) = (op as c_int, c_int::from(nan == MIOPEN_REDUCE_CALCULATION_PROPAGATE_NAN));
+        // NaNs propagate unless MIOPEN_REDUCE_CALCULATION_NOT_PROPAGATE_NAN skips them. Deliberately not MIOpen
+        // 7.2.4's kernels, which zero them when asked to propagate them (MIOpenReduceCalculation.cpp:61-64, 103-106).
+        let (op, nan_skip) = (op as c_int, c_int::from(nan != MIOPEN_REDUCE_CALCULATION_PROPAGATE_NAN));
+        // SumForward's and ProdForward's split into partials (forward_sum.cpp:81-83, reduce/utils.hpp:49-65).
+        let cus = crate::newop::compute_units(h)?;
+        let split = crate::newop::parallelism(cus, yd.elements(), len as usize).unwrap_or(0) as i64;
         let name = format!("reduce_calc{}", suffix(xd.dtype)?);
         let n = base.numel();
         // SAFETY: the tensors' memory.
@@ -322,7 +384,7 @@ pub unsafe fn miopenReduceCalculationForward(
                     h,
                     &name,
                     linear(n),
-                    &args![base, xp, stride, len, ya.t, ya.p, op, keep],
+                    &args![base, xp, stride, len, ya.t, ya.p, op, nan_skip, split],
                 )?;
             }
         }

@@ -13,9 +13,9 @@ pub(crate) const BEGIN: &str = "\t//@begin";
 /// Between a function's pieces and its definition, so that `Module::parts` can make the function alone visible.
 pub(crate) const MARK: &str = "//@pieces\n";
 
-/// Lines of a region past which it becomes a piece: 16,000, or `ZLOCM_RUN_LINES` (tests cut small kernels with it).
-pub(crate) fn run_lines() -> usize {
-    std::env::var("ZLOCM_RUN_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(16_000).max(1)
+/// The explicitly requested piece size. The default is selected for each translated function.
+pub(crate) fn run_lines() -> Option<usize> {
+    std::env::var("ZLOCM_RUN_LINES").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v.max(1))
 }
 
 /// Words of a line that only the kernel or the function itself can run: the dispatch packet, kernel parameters,
@@ -378,7 +378,7 @@ fn cut(run: &Region, body: &Body, name: &str, em: &mut Em, out: &mut String) -> 
     if !entries.is_empty() {
         let _ = writeln!(out, "\tmov.b32 %zxc, 0;\nZE_{name}:");
     }
-    out.push_str(&call_sequence(name, &regs, em.halves, !exits.is_empty(), !entries.is_empty()));
+    out.push_str(&call_sequence(name, &regs, em.halves, !exits.is_empty(), !entries.is_empty(), 0));
     // VSKIP is off at every cut (`Em::cut_point`), whatever it is at the end of the code.
     let vskip = em.vskip.take();
     em.refresh_exec();

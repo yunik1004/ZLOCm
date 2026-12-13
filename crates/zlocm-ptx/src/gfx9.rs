@@ -10,12 +10,18 @@ use crate::{Em, Error, Result, unsupported};
 mod buffer;
 #[path = "convert.rs"]
 mod convert;
+#[path = "excp.rs"]
+mod excp;
 #[path = "memory.rs"]
 mod memory;
 #[path = "mfma.rs"]
 mod mfma;
+#[path = "minmax.rs"]
+mod minmax;
 #[path = "swmmac.rs"]
 mod swmmac;
+#[path = "trans.rs"]
+mod trans;
 #[path = "valu12.rs"]
 mod valu12;
 #[path = "valu_more.rs"]
@@ -548,11 +554,12 @@ const SALU: &[(&str, &str, Scc, &str)] = &[
     ("s_mulk_i32", " -> b32", Scc::Keep, "mul.lo.u32 $d, $D, $k"),
 ];
 
-/// The offset in the code object of the address in `s[pair:pair+1]`, and a predicate for comparing it.
-fn code_offset(em: &mut Em, pair: u8) -> (String, String) {
+/// The offset in the code object of the address in `s[pair:pair+1]` (32 bits, and all 64), and a predicate for
+/// comparing it.
+fn code_offset(em: &mut Em, pair: u8) -> (String, String, String) {
     let (a, t, p) = (em.d(), em.t(), em.p());
     em.line(format!("mov.b64 {a}, {{%s{pair}, %s{}}}; sub.u64 {a}, {a}, %codebase; cvt.u32.u64 {t}, {a}", pair + 1));
-    (t, p)
+    (t, p, a)
 }
 
 /// `s_swappc_b64` (call: the return address to dst, then a PTX call of the callee) and `s_setpc_b64` (a jump to a
@@ -582,10 +589,17 @@ fn call(em: &mut Em, i: &Inst) -> Result<()> {
         } else {
             // One of several functions, by the address in the source pair; any other traps.
             let Operand::S(pair) = i.src[0] else { return unsupported("call source") };
-            let (t, p) = code_offset(em, pair);
+            let (t, p, a) = code_offset(em, pair);
             let at = i.offset;
             for c in &targets {
-                em.line(format!("setp.eq.u32 {p}, {t}, {c}; @{p} bra.uni C{at}_{c}"));
+                // A function of another code object's image runs where that image lies (`Image::displaced`).
+                match em.call_deltas.get(c) {
+                    Some(&d) => {
+                        let full = i64::from(*c).wrapping_add(d);
+                        em.line(format!("setp.eq.s64 {p}, {a}, {full}; @{p} bra.uni C{at}_{c}"));
+                    }
+                    None => em.line(format!("setp.eq.u32 {p}, {t}, {c}; @{p} bra.uni C{at}_{c}")),
+                }
             }
             em.line("trap");
             for c in &targets {
@@ -601,7 +615,7 @@ fn call(em: &mut Em, i: &Inst) -> Result<()> {
     } else if !em.func && !em.indirect.is_empty() {
         // To one of the addresses it may go to; anything else traps.
         let Operand::S(pair) = i.src[0] else { return unsupported("jump source") };
-        let (t, p) = code_offset(em, pair);
+        let (t, p, _) = code_offset(em, pair);
         for c in em.indirect.clone() {
             em.line(format!("setp.eq.u32 {p}, {t}, {c}; @{p} bra.uni L{c}"));
         }
@@ -650,15 +664,10 @@ fn salu(em: &mut Em, i: &Inst) -> Result<()> {
         let (id, off, bits, _) = hwreg(i.imm);
         let v = em.t();
         match id {
-            // HW_ID: the wave in its SIMD [3:0], the SIMD [5:4], the compute unit [11:8], the shader engine
-            // [14:13], from the warp and SM numbers.
-            4 => {
-                let t = em.t();
-                em.line(format!("mov.u32 {v}, %warpid; and.b32 {v}, {v}, 0x3F; mov.u32 {t}, %smid"));
-                em.line(format!("bfi.b32 {v}, {t}, {v}, 8, 4; shr.u32 {t}, {t}, 4; bfi.b32 {v}, {t}, {v}, 13, 2"));
-            }
+            4 | 20 => hw_id(em, id, &v),
+            2 => status(em, &v),
             1 => em.line(format!("mov.b32 {v}, {:#x}", em.mode)),
-            // Others (STATUS, TRAPSTS, XCC_ID, ...): zero, as one XCC with no traps pending reads.
+            // Others (TRAPSTS without writes, GPR_ALLOC, LDS_ALLOC, IB_STS, the performance snapshots...): zero.
             _ => em.line(format!("mov.b32 {v}, 0")),
         }
         let d = em.t();
@@ -690,6 +699,49 @@ fn salu(em: &mut Em, i: &Inst) -> Result<()> {
     Ok(())
 }
 
+/// HW_ID (4) or gfx950's XCC_ID (20) into `v`, from the SM a warp runs on, as HIP's `__smid` composes them back
+/// (amd_device_functions.h: XCC_ID[3:0], HW_ID's SE_ID[14:13] and CU_ID[11:8]): the SM's XCC is its number modulo
+/// the profile's 8 XCCs (AMD spreads workgroups over XCCs by turns), and of the rest, 16 compute units to a shader
+/// engine. The wave's slot is %warpid (WAVE_ID[3:0], SIMD_ID[5:4]); the queue, pipe, VMID and thread-group fields,
+/// which the runtime and its scheduling decide, read 0.
+fn hw_id(em: &mut Em, id: u32, v: &str) {
+    const XCCS: u32 = 8;
+    let (t, u) = (em.t(), em.t());
+    em.line(format!("mov.u32 {t}, %smid"));
+    if id == 20 {
+        em.line(format!("rem.u32 {v}, {t}, {XCCS}"));
+        return;
+    }
+    em.line(format!("div.u32 {t}, {t}, {XCCS}; mov.u32 {v}, %warpid; and.b32 {v}, {v}, 0x3F"));
+    em.line(format!("bfi.b32 {v}, {t}, {v}, 8, 4; shr.u32 {u}, {t}, 4; bfi.b32 {v}, {u}, {v}, 13, 2"));
+}
+
+/// STATUS (2) into `v`: SCC [0], TRAP_EN [6] (ROCm's runtime installs a trap handler for every queue), EXECZ [9],
+/// VCCZ [10], IN_TG [11] (the workgroup has more than one wave), VALID [16]; the priorities, trace, debug and
+/// export bits a compute wave outside a trap handler has clear read 0.
+fn status(em: &mut Em, v: &str) {
+    let (t, p) = (em.t(), em.p());
+    em.line(format!("selp.b32 {v}, 0x10041, 0x10040, %scc"));
+    for (bit, base) in [(9, EXEC), (10, VCC)] {
+        let (lo, hi) = (base as usize, base as usize + 1);
+        em.line(format!("or.b32 {t}, %s{lo}, %s{hi}; setp.eq.u32 {p}, {t}, 0; @{p} or.b32 {v}, {v}, {}", 1 << bit));
+    }
+    em.line(format!("setp.gt.u32 {p}, %bsize, {}; @{p} or.b32 {v}, {v}, 0x800", 32 * em.halves));
+}
+
+/// An LDS barrier arrive of 1 at the LDS byte address `at` where `exec` (`memory::arrive`).
+pub(crate) fn lds_arrive(em: &mut Em, label: &str, exec: &str, at: &str) {
+    memory::arrive(em, label, exec, at);
+}
+
+/// `s_trap 3`, `llvm.debugtrap`: with no debugger attached ROCm's trap handler returns at once and the wave goes
+/// on (LLVM AMDGPUUsage, "AMDGPU Trap Handler for AMDHSA OS": "If debugger not enabled then behaves as a
+/// no-operation"). Every other trap ID (2, `llvm.trap`, the rest reserved) halts the wave and puts its queue in the
+/// error state: the dispatch aborts.
+pub(crate) fn debugtrap(i: &Inst) -> bool {
+    i.name == "s_trap" && i.imm & 0xFF == 3
+}
+
 fn sopp(em: &mut Em, i: &Inst) -> Result<()> {
     if let Some(done) = scalar::sopp(em, i) {
         return done;
@@ -706,6 +758,9 @@ fn sopp(em: &mut Em, i: &Inst) -> Result<()> {
             em.gpr_idx = None;
         }
         "s_barrier" => em.line("bar.sync 0"),
+        "s_trap" if debugtrap(i) => {}
+        // An undecodable instruction (`crate::illegal`): an illegal instruction exception.
+        "v_illegal" => em.line("trap"),
         "s_trap" => {
             // Report where the wave trapped (lane 0), with its scalar registers, then abort as AMD's trap handler
             // would.
@@ -842,11 +897,17 @@ fn smem(em: &mut Em, i: &Inst) -> Result<()> {
         "s_store_dwordx2" | "s_buffer_store_dwordx2" => 2,
         "s_store_dwordx4" | "s_buffer_store_dwordx4" => 4,
         "s_dcache_inv" | "s_dcache_wb" | "s_dcache_inv_vol" | "s_dcache_wb_vol" => return Ok(()),
-        // s_memtime counts shader clocks, s_memrealtime a constant 100 MHz clock (%globaltimer counts ns).
+        // s_memtime counts at the 1 GHz AMD's runtime reports (SM clocks scaled by the module's factor, fine-grained
+        // where %globaltimer may tick only every microsecond), s_memrealtime a constant 100 MHz clock (%globaltimer
+        // counts ns).
         "s_memtime" | "s_memrealtime" => {
             let d = em.d();
             if i.name == "s_memtime" {
-                em.line(format!("mov.u64 {d}, %clock64"));
+                let (k, lo) = (em.d(), em.d());
+                em.uses_clock = true;
+                em.line(format!("ld.const.u64 {k}, [{}]; mov.u64 {d}, %clock64", crate::CLOCK_SCALE));
+                em.line(format!("mul.lo.u64 {lo}, {d}, {k}; mul.hi.u64 {d}, {d}, {k}"));
+                em.line(format!("shr.b64 {lo}, {lo}, 32; shl.b64 {d}, {d}, 32; or.b64 {d}, {d}, {lo}"));
             } else {
                 em.line(format!("mov.u64 {d}, %globaltimer; div.u64 {d}, {d}, 10"));
             }
@@ -869,6 +930,30 @@ fn smem(em: &mut Em, i: &Inst) -> Result<()> {
 }
 
 // Vector ALU.
+
+/// The template of a `VALU` entry `trans.rs` writes.
+const TRANS: &str = "trans";
+
+/// The template of a `VALU` entry `minmax.rs` writes.
+const MINMAX: &str = "minmax";
+
+/// The PTX template of the `VALU` entry `name` whose template is `tmpl`.
+fn template(em: &mut Em, name: &str, tmpl: &'static str) -> std::borrow::Cow<'static, str> {
+    if tmpl == MINMAX {
+        // GFX12 has no MODE.IEEE (its min / max are other instructions' aliases).
+        let ieee = if em.family == zlocm_isa::Family::Gfx9 { scalar::mode_is(em, 0x200, 0x200) } else { "0".into() };
+        return minmax::template(name, &ieee).expect("a minimum or maximum").into();
+    }
+    if tmpl != TRANS {
+        return tmpl.into();
+    }
+    match name.strip_prefix("v_div_fixup_") {
+        // The f16 one keeps the high half.
+        Some("f16") => (trans::div_fixup("f16") + "; and.b32 $e, $D, 0xFFFF0000; or.b32 $d, $d, $e").into(),
+        Some(ty) => trans::div_fixup(ty).into(),
+        None => trans::template(name).expect("a transcendental").into(),
+    }
+}
 
 #[rustfmt::skip]
 const VALU: &[(&str, &str, &str)] = &[
@@ -898,35 +983,22 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_cvt_f64_u32", "u32 -> f64", "cvt.rn.f64.u32 $d, $0"),
     ("v_cvt_i32_f64", "f64 -> i32", "cvt.rzi.s32.f64 $d, $0"),
     ("v_cvt_u32_f64", "f64 -> u32", "cvt.rzi.u32.f64 $d, $0"),
-    ("v_rcp_f32", "f32 -> f32", "rcp.rn.f32 $d, $0"),
-    ("v_rcp_iflag_f32", "f32 -> f32", "rcp.rn.f32 $d, $0"),
-    ("v_rsq_f32", "f32 -> f32", "rsqrt.approx.f32 $d, $0"),
-    ("v_sqrt_f32", "f32 -> f32", "sqrt.rn.f32 $d, $0"),
-    ("v_exp_f32", "f32 -> f32", "ex2.approx.f32 $d, $0"),
-    // To within an ulp or two of the result, as AMD's: lg2.approx's error is absolute, thousands of ulps near 1.
-    // x = 2^e m, m in [1/sqrt 2, sqrt 2), and log2 m = s P(s^2), s = (m - 1)/(m + 1), P log2(e) times atanh's
-    // series; zero, subnormals, infinities, NaN and negatives as lg2.approx.
-    ("v_log_f32", "f32 -> f32", concat!(
-        "{ .reg .b32 %lb, %le, %lt; .reg .f32 %lm, %ls, %lz, %lp; .reg .pred %lq, %lr; ",
-        "mov.b32 %lb, $0; sub.s32 %le, %lb, 0x3F3504F3; shr.s32 %le, %le, 23; shl.b32 %lt, %le, 23; ",
-        "sub.s32 %lb, %lb, %lt; mov.b32 %lm, %lb; sub.f32 %lm, %lm, 0f3F800000; add.f32 %ls, %lm, 0f40000000; ",
-        "div.rn.f32 %ls, %lm, %ls; mul.f32 %lz, %ls, %ls; ",
-        "fma.rn.f32 %lp, %lz, 0f3E864D42, 0f3EA4258A; fma.rn.f32 %lp, %lp, %lz, 0f3ED30BB1; ",
-        "fma.rn.f32 %lp, %lp, %lz, 0f3F13BB63; fma.rn.f32 %lp, %lp, %lz, 0f3F76384F; ",
-        "fma.rn.f32 %lp, %lp, %lz, 0f4038AA3B; mul.f32 %lp, %ls, %lp; cvt.rn.f32.s32 %lz, %le; add.f32 %lp, %lz, %lp; ",
-        "setp.ge.f32 %lq, $0, 0f00800000; setp.lt.f32 %lr, $0, 0f7F800000; and.pred %lq, %lq, %lr; ",
-        "lg2.approx.f32 $d, $0; @%lq mov.f32 $d, %lp; }"
-    )),
-    ("v_sin_f32", "f32 -> f32", "mul.f32 $e, $0, 0f40C90FDB; sin.approx.f32 $d, $e"),
-    ("v_cos_f32", "f32 -> f32", "mul.f32 $e, $0, 0f40C90FDB; cos.approx.f32 $d, $e"),
+    ("v_rcp_f32", "f32 -> f32", TRANS),
+    ("v_rcp_iflag_f32", "f32 -> f32", TRANS),
+    ("v_rsq_f32", "f32 -> f32", TRANS),
+    ("v_sqrt_f32", "f32 -> f32", TRANS),
+    ("v_exp_f32", "f32 -> f32", TRANS),
+    ("v_log_f32", "f32 -> f32", TRANS),
+    ("v_sin_f32", "f32 -> f32", TRANS),
+    ("v_cos_f32", "f32 -> f32", TRANS),
     ("v_floor_f32", "f32 -> f32", "cvt.rmi.f32.f32 $d, $0"),
     ("v_ceil_f32", "f32 -> f32", "cvt.rpi.f32.f32 $d, $0"),
     ("v_trunc_f32", "f32 -> f32", "cvt.rzi.f32.f32 $d, $0"),
     ("v_rndne_f32", "f32 -> f32", "cvt.rni.f32.f32 $d, $0"),
     ("v_fract_f32", "f32 -> f32", "cvt.rmi.f32.f32 $e, $0; sub.f32 $d, $0, $e; min.f32 $d, $d, 0f3F7FFFFF"),
-    ("v_rcp_f64", "f64 -> f64", "rcp.rn.f64 $d, $0"),
-    ("v_rsq_f64", "f64 -> f64", "rsqrt.approx.f64 $d, $0"),
-    ("v_sqrt_f64", "f64 -> f64", "sqrt.rn.f64 $d, $0"),
+    ("v_rcp_f64", "f64 -> f64", TRANS),
+    ("v_rsq_f64", "f64 -> f64", TRANS),
+    ("v_sqrt_f64", "f64 -> f64", TRANS),
     ("v_floor_f64", "f64 -> f64", "cvt.rmi.f64.f64 $d, $0"),
     ("v_ceil_f64", "f64 -> f64", "cvt.rpi.f64.f64 $d, $0"),
     ("v_trunc_f64", "f64 -> f64", "cvt.rzi.f64.f64 $d, $0"),
@@ -938,8 +1010,8 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_subrev_f32", "f32 f32 -> f32", "sub.rn.f32 $d, $1, $0"),
     ("v_mul_f32", "f32 f32 -> f32", "mul.rn.f32 $d, $0, $1"),
     ("v_mul_legacy_f32", "f32 f32 -> f32", "mul.rn.f32 $d, $0, $1; setp.eq.f32 $p, $0, 0f00000000; @$p mov.b32 $d, 0; setp.eq.f32 $p, $1, 0f00000000; @$p mov.b32 $d, 0"),
-    ("v_min_f32", "f32 f32 -> f32", "min.f32 $d, $0, $1"),
-    ("v_max_f32", "f32 f32 -> f32", "max.f32 $d, $0, $1"),
+    ("v_min_f32", "f32 f32 -> f32", MINMAX),
+    ("v_max_f32", "f32 f32 -> f32", MINMAX),
     ("v_min_i32", "i32 i32 -> i32", "min.s32 $d, $0, $1"),
     ("v_max_i32", "i32 i32 -> i32", "max.s32 $d, $0, $1"),
     ("v_min_u32", "u32 u32 -> u32", "min.u32 $d, $0, $1"),
@@ -981,8 +1053,8 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_fma_f64", "f64 f64 f64 -> f64", "fma.rn.f64 $d, $0, $1, $2"),
     ("v_add_f64", "f64 f64 -> f64", "add.rn.f64 $d, $0, $1"),
     ("v_mul_f64", "f64 f64 -> f64", "mul.rn.f64 $d, $0, $1"),
-    ("v_min_f64", "f64 f64 -> f64", "min.f64 $d, $0, $1"),
-    ("v_max_f64", "f64 f64 -> f64", "max.f64 $d, $0, $1"),
+    ("v_min_f64", "f64 f64 -> f64", MINMAX),
+    ("v_max_f64", "f64 f64 -> f64", MINMAX),
     ("v_mul_lo_u32", "u32 u32 -> u32", "mul.lo.u32 $d, $0, $1"),
     ("v_mul_hi_u32", "u32 u32 -> u32", "mul.hi.u32 $d, $0, $1"),
     ("v_mul_hi_i32", "i32 i32 -> i32", "mul.hi.s32 $d, $0, $1"),
@@ -992,13 +1064,13 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_bfm_b32", "u32 u32 -> b32", "and.b32 $e, $0, 31; shl.b32 $d, 1, $e; sub.u32 $d, $d, 1; and.b32 $e, $1, 31; shl.b32 $d, $d, $e"),
     ("v_alignbit_b32", "b32 b32 u32 -> b32", "shf.r.wrap.b32 $d, $1, $0, $2"),
     ("v_alignbyte_b32", "b32 b32 u32 -> b32", "and.b32 $e, $2, 3; shl.b32 $e, $e, 3; shf.r.wrap.b32 $d, $1, $0, $e"),
-    ("v_min3_f32", "f32 f32 f32 -> f32", "min.f32 $d, $0, $1; min.f32 $d, $d, $2"),
-    ("v_max3_f32", "f32 f32 f32 -> f32", "max.f32 $d, $0, $1; max.f32 $d, $d, $2"),
+    ("v_min3_f32", "f32 f32 f32 -> f32", MINMAX),
+    ("v_max3_f32", "f32 f32 f32 -> f32", MINMAX),
     ("v_min3_i32", "i32 i32 i32 -> i32", "min.s32 $d, $0, $1; min.s32 $d, $d, $2"),
     ("v_max3_i32", "i32 i32 i32 -> i32", "max.s32 $d, $0, $1; max.s32 $d, $d, $2"),
     ("v_min3_u32", "u32 u32 u32 -> u32", "min.u32 $d, $0, $1; min.u32 $d, $d, $2"),
     ("v_max3_u32", "u32 u32 u32 -> u32", "max.u32 $d, $0, $1; max.u32 $d, $d, $2"),
-    ("v_med3_f32", "f32 f32 f32 -> f32", "min.f32 $d, $0, $1; max.f32 $e, $0, $1; min.f32 $e, $e, $2; max.f32 $d, $d, $e"),
+    ("v_med3_f32", "f32 f32 f32 -> f32", MINMAX),
     ("v_med3_i32", "i32 i32 i32 -> i32", "min.s32 $d, $0, $1; max.s32 $e, $0, $1; min.s32 $e, $e, $2; max.s32 $d, $d, $e"),
     ("v_med3_u32", "u32 u32 u32 -> u32", "min.u32 $d, $0, $1; max.u32 $e, $0, $1; min.u32 $e, $e, $2; max.u32 $d, $d, $e"),
     ("v_lshl_add_u32", "b32 u32 u32 -> u32", "and.b32 $e, $1, 31; shl.b32 $d, $0, $e; add.u32 $d, $d, $2"),
@@ -1051,28 +1123,28 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_sub_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; sub.rn.f16 %a, %a, %b; cvt.u32.u16 $d, %a; }"),
     ("v_subrev_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; sub.rn.f16 %a, %b, %a; cvt.u32.u16 $d, %a; }"),
     ("v_mul_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; mul.rn.f16 %a, %a, %b; cvt.u32.u16 $d, %a; }"),
-    ("v_max_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; max.f16 %a, %a, %b; cvt.u32.u16 $d, %a; }"),
-    ("v_min_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; min.f16 %a, %a, %b; cvt.u32.u16 $d, %a; }"),
+    ("v_max_f16", "f16 f16 -> b32", MINMAX),
+    ("v_min_f16", "f16 f16 -> b32", MINMAX),
     ("v_fmac_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b, %c; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; cvt.u16.u32 %c, $D; fma.rn.f16 %a, %a, %b, %c; cvt.u32.u16 $d, %a; }"),
     ("v_mac_f16", "f16 f16 -> b32", "{ .reg .b16 %a, %b, %c; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; cvt.u16.u32 %c, $D; mul.rn.f16 %a, %a, %b; add.rn.f16 %a, %a, %c; cvt.u32.u16 $d, %a; }"),
     ("v_fma_f16", "f16 f16 f16 -> b32", "{ .reg .b16 %a, %b, %c; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; cvt.u16.u32 %c, $2; fma.rn.f16 %a, %a, %b, %c; cvt.u32.u16 $d, %a; }; and.b32 $e, $D, 0xFFFF0000; or.b32 $d, $d, $e"),
     ("v_mad_f16", "f16 f16 f16 -> b32", "{ .reg .b16 %a, %b, %c; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; cvt.u16.u32 %c, $2; mul.rn.f16 %a, %a, %b; add.rn.f16 %a, %a, %c; cvt.u32.u16 $d, %a; }; and.b32 $e, $D, 0xFFFF0000; or.b32 $d, $d, $e"),
-    ("v_div_fixup_f16", "f16 f16 f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $2; cvt.f32.f16 $e, %a; cvt.u16.u32 %a, $1; cvt.f32.f16 $f, %a; div.rn.f32 $e, $e, $f; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }; and.b32 $e, $D, 0xFFFF0000; or.b32 $d, $d, $e"),
-    ("v_rcp_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; rcp.rn.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_sqrt_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; sqrt.rn.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_rsq_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; rsqrt.approx.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_log_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; lg2.approx.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_exp_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; ex2.approx.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_sin_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; mul.f32 $e, $e, 0f40C90FDB; sin.approx.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_cos_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; mul.f32 $e, $e, 0f40C90FDB; cos.approx.f32 $e, $e; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
+    ("v_div_fixup_f16", "f16 f16 f16 -> b32", TRANS),
+    ("v_rcp_f16", "f16 -> b32", TRANS),
+    ("v_sqrt_f16", "f16 -> b32", TRANS),
+    ("v_rsq_f16", "f16 -> b32", TRANS),
+    ("v_log_f16", "f16 -> b32", TRANS),
+    ("v_exp_f16", "f16 -> b32", TRANS),
+    ("v_sin_f16", "f16 -> b32", TRANS),
+    ("v_cos_f16", "f16 -> b32", TRANS),
     ("v_fract_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; cvt.rmi.f32.f32 $f, $e; sub.f32 $e, $e, $f; min.f32 $e, $e, 0f3F7FE000; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
     ("v_floor_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.rmi.f16.f16 %a, %a; cvt.u32.u16 $d, %a; }"),
     ("v_ceil_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.rpi.f16.f16 %a, %a; cvt.u32.u16 $d, %a; }"),
     ("v_trunc_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.rzi.f16.f16 %a, %a; cvt.u32.u16 $d, %a; }"),
     ("v_rndne_f16", "f16 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.rni.f16.f16 %a, %a; cvt.u32.u16 $d, %a; }"),
     ("v_ldexp_f16", "f16 i32 -> b32", "{ .reg .b16 %a; cvt.u16.u32 %a, $0; cvt.f32.f16 $e, %a; min.s32 $f, $1, 64; max.s32 $f, $f, -64; add.s32 $f, $f, 127; shl.b32 $f, $f, 23; mul.rn.f32 $e, $e, $f; cvt.rn.f16.f32 %a, $e; cvt.u32.u16 $d, %a; }"),
-    ("v_max3_f16", "f16 f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; max.f16 %a, %a, %b; cvt.u16.u32 %b, $2; max.f16 %a, %a, %b; cvt.u32.u16 $d, %a; }"),
-    ("v_min3_f16", "f16 f16 f16 -> b32", "{ .reg .b16 %a, %b; cvt.u16.u32 %a, $0; cvt.u16.u32 %b, $1; min.f16 %a, %a, %b; cvt.u16.u32 %b, $2; min.f16 %a, %a, %b; cvt.u32.u16 $d, %a; }"),
+    ("v_max3_f16", "f16 f16 f16 -> b32", MINMAX),
+    ("v_min3_f16", "f16 f16 f16 -> b32", MINMAX),
     ("v_cvt_pk_f16_f32", "f32 f32 -> b32", "{ .reg .b16 %l, %h; cvt.rn.f16.f32 %l, $0; cvt.rn.f16.f32 %h, $1; mov.b32 $d, {%l, %h}; }"),
     ("v_pack_b32_f16", "f16 f16 -> b32", "prmt.b32 $d, $0, $1, 0x5410"),
     ("v_cvt_pk_u16_u32", "u32 u32 -> b32", "min.u32 $e, $0, 0xFFFF; min.u32 $f, $1, 0xFFFF; prmt.b32 $d, $e, $f, 0x5410"),
@@ -1080,12 +1152,11 @@ const VALU: &[(&str, &str, &str)] = &[
     ("v_sat_pk_u8_i16", "b32 -> b32", "bfe.s32 $e, $0, 0, 16; max.s32 $e, $e, 0; min.s32 $e, $e, 255; bfe.s32 $f, $0, 16, 16; max.s32 $f, $f, 0; min.s32 $f, $f, 255; shl.b32 $f, $f, 8; or.b32 $d, $e, $f"),
     ("v_cvt_f32_bf16", "b32 -> f32", "shl.b32 $d, $0, 16"),
     ("v_cvt_pk_bf16_f32", "f32 f32 -> b32", "cvt.rn.bf16x2.f32 $d, $1, $0"),
-    // Division: zlocm skips the scaling (div_scale returns its operand and no scale flag) and div_fixup divides
-    // exactly, so the sequence yields the correctly rounded quotient whatever the steps between compute.
-    ("v_div_fmas_f32", "f32 f32 f32 -> f32", "fma.rn.f32 $d, $0, $1, $2"),
-    ("v_div_fmas_f64", "f64 f64 f64 -> f64", "fma.rn.f64 $d, $0, $1, $2"),
-    ("v_div_fixup_f32", "f32 f32 f32 -> f32", "div.rn.f32 $d, $2, $1"),
-    ("v_div_fixup_f64", "f64 f64 f64 -> f64", "div.rn.f64 $d, $2, $1"),
+    // Division steps (`trans.rs`); v_div_fmas reads VCC and is translated apart.
+    ("v_div_fmas_f32", "f32 f32 f32 -> f32", TRANS),
+    ("v_div_fmas_f64", "f64 f64 f64 -> f64", TRANS),
+    ("v_div_fixup_f32", "f32 f32 f32 -> f32", TRANS),
+    ("v_div_fixup_f64", "f64 f64 f64 -> f64", TRANS),
 ];
 
 /// VOP3 float source modifiers: abs/neg apply to float sources only.
@@ -1107,8 +1178,11 @@ fn float_mods(em: &mut Em, mut v: String, ty: Ty, abs: bool, neg: bool) -> Strin
         match (ty, op) {
             (Ty::F16, "abs") => em.line(format!("and.b32 {r}, {v}, 0x7FFF")),
             (Ty::F16, _) => em.line(format!("xor.b32 {r}, {v}, 0x8000")),
-            (Ty::F64, _) => em.line(format!("{op}.f64 {r}, {v}")),
-            _ => em.line(format!("{op}.f32 {r}, {v}")),
+            // Sign-bit operations, as AMD's modifiers are: PTX abs and neg may return a canonical NaN for a NaN.
+            (Ty::F64, "abs") => em.line(format!("and.b64 {r}, {v}, 0x7FFFFFFFFFFFFFFF")),
+            (Ty::F64, _) => em.line(format!("xor.b64 {r}, {v}, 0x8000000000000000")),
+            (_, "abs") => em.line(format!("and.b32 {r}, {v}, 0x7FFFFFFF")),
+            _ => em.line(format!("xor.b32 {r}, {v}, 0x80000000")),
         }
         v = r;
     }
@@ -1273,23 +1347,29 @@ fn active_source(em: &mut Em, src: String, valid: String) -> (String, String) {
     (src, valid)
 }
 
+/// Whether DPP16 control `w` lets lane half `h` (active by `exec`) write: row and bank masks, and invalid reads
+/// without bound_ctrl, disable the write.
+fn dpp_writes(em: &mut Em, w: u32, h: usize, exec: &str) -> String {
+    let (row_mask, bank_mask, bound_ctrl) = (w >> 28 & 0xf, w >> 24 & 0xf, w >> 19 & 1 == 1);
+    let (_, valid) = dpp_lane(em, w, None, h);
+    let (t, p, q) = (em.t(), em.p(), em.p());
+    em.line(format!("and.pred {p}, {exec}, 1"));
+    em.line(format!("shr.u32 {t}, %lane, 4; add.u32 {t}, {t}, {}; shr.u32 {t}, {row_mask}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {q}, {t}, 0; and.pred {p}, {p}, {q}", 2 * h));
+    em.line(format!("shr.u32 {t}, %lane, 2; and.b32 {t}, {t}, 3; shr.u32 {t}, {bank_mask}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {q}, {t}, 0; and.pred {p}, {p}, {q}"));
+    if !bound_ctrl && !fetch_inactive(em, w) {
+        em.line(format!("and.pred {p}, {p}, {valid}"));
+    }
+    p
+}
+
 /// Writes a vector result of lane half `h` under `exec`, through SDWA destination selection or DPP write masks.
 fn vput(em: &mut Em, i: &Inst, h: usize, v: &str, ty: Ty, exec: &str) -> Result<()> {
     if let Some(w) = i.mods.dpp {
-        // Row and bank masks, and invalid reads without bound_ctrl, disable the write.
-        let (row_mask, bank_mask, bound_ctrl) = (w >> 28 & 0xf, w >> 24 & 0xf, w >> 19 & 1 == 1);
         if i.mods.dpp8 {
             // Every lane is written; a read of an inactive lane is 0.
             return put_vector(em, i.dst, h, v, ty, exec);
         }
-        let (_, valid) = dpp_lane(em, w, None, h);
-        let (t, p, q) = (em.t(), em.p(), em.p());
-        em.line(format!("and.pred {p}, {exec}, 1"));
-        em.line(format!("shr.u32 {t}, %lane, 4; add.u32 {t}, {t}, {}; shr.u32 {t}, {row_mask}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {q}, {t}, 0; and.pred {p}, {p}, {q}", 2 * h));
-        em.line(format!("shr.u32 {t}, %lane, 2; and.b32 {t}, {t}, 3; shr.u32 {t}, {bank_mask}, {t}; and.b32 {t}, {t}, 1; setp.ne.u32 {q}, {t}, 0; and.pred {p}, {p}, {q}"));
-        if !bound_ctrl && !fetch_inactive(em, w) {
-            em.line(format!("and.pred {p}, {p}, {valid}"));
-        }
+        let p = dpp_writes(em, w, h, exec);
         return put_vector(em, i.dst, h, v, ty, &p);
     }
     let Some(w) = i.mods.sdwa.filter(|_| i.format != Format::Vopc) else {
@@ -1337,18 +1417,51 @@ fn omod_scale(omod: u32, wide: bool) -> Option<&'static str> {
     })
 }
 
+/// VOP3's output modifiers (CDNA 4 ISA 6.5, "Output modifiers"): OMOD scales the result, flushing denormal and -0
+/// results to zero, unless MODE.IEEE is set or the type's output denormals are enabled (MODE.FP_DENORM 2 or 3),
+/// where the hardware ignores it (as LLVM's SIFoldOperands says); clamp saturates to [0, 1], a NaN to 0 under
+/// MODE.DX10_CLAMP and passed through otherwise, -0 to -0. GFX12 has neither mode bit: OMOD applies, clamp takes NaN to 0.
 fn output_mods(em: &mut Em, i: &Inst, v: String, ty: Ty) -> Result<String> {
     if i.format != Format::Vop3 || !ty.float() || (i.mods.omod == 0 && !i.mods.clamp) {
         return Ok(v);
     }
-    let t = if ty.wide() { "f64" } else { "f32" };
-    let r = em.temp(ty.wide());
-    em.line(format!("mov.b{} {r}, {v}", if ty.wide() { 64 } else { 32 }));
-    if let Some(s) = omod_scale(i.mods.omod as u32, ty.wide()) {
-        em.line(format!("mul.rn.{t} {r}, {r}, {s}"));
+    let wide = ty.wide();
+    let gfx9 = em.family == zlocm_isa::Family::Gfx9;
+    let (t, b) = if wide { ("f64", "b64") } else { ("f32", "b32") };
+    let r = em.temp(wide);
+    em.line(format!("mov.{b} {r}, {v}"));
+    if let Some(s) = omod_scale(i.mods.omod as u32, wide) {
+        // IEEE off and output denormals flushed: MODE[9] = 0, MODE.FP_DENORM's output bit (5 or 7) clear.
+        let out_den = if ty == Ty::F32 { 0x20 } else { 0x80 };
+        let p = if gfx9 { scalar::mode_is(em, 0x200 | out_den, 0) } else { "1".to_string() };
+        if p != "0" {
+            let (q, g) = (if p == "1" { String::new() } else { format!("@{p} ") }, em.temp(wide));
+            if wide {
+                let (e, z) = (em.d(), em.p());
+                em.line(format!("mul.rn.f64 {g}, {r}, {s}; add.rn.f64 {g}, {g}, 0d0000000000000000"));
+                em.line(format!("and.b64 {e}, {g}, 0x7FF0000000000000; setp.eq.u64 {z}, {e}, 0; @{z} mov.b64 {g}, 0"));
+            } else {
+                em.line(format!("mul.rn.ftz.f32 {g}, {r}, {s}; add.rn.ftz.f32 {g}, {g}, 0f00000000"));
+            }
+            em.line(format!("{q}mov.{b} {r}, {g}"));
+        }
     }
     if i.mods.clamp {
-        em.line(format!("cvt.sat.{t}.{t} {r}, {r}"));
+        // -0 stays -0 (as LLVM folds a clamp of -0); PTX's saturation gives +0.
+        let (n, c, z) = (em.p(), em.temp(wide), em.p());
+        em.line(
+            format!(
+                "setp.nan.{t} {n}, {r}, {r}; cvt.sat.{t}.{t} {c}, {r}; setp.eq.{t} {z}, {r}, 0d0000000000000000; \
+             @{z} mov.{b} {c}, {r}"
+            )
+            .replace("0d0000000000000000", if wide { "0d0000000000000000" } else { "0f00000000" }),
+        );
+        let dx10 = if gfx9 { scalar::mode_is(em, 0x100, 0x100) } else { "1".to_string() };
+        match dx10.as_str() {
+            "1" => em.line(format!("mov.{b} {r}, {c}")),
+            "0" => em.line(format!("@!{n} mov.{b} {r}, {c}")),
+            p => em.line(format!("not.pred {n}, {n}; or.pred {n}, {n}, {p}; @{n} mov.{b} {r}, {c}")),
+        }
     }
     Ok(r)
 }
@@ -1508,17 +1621,39 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
             return Ok(());
         }
         "v_div_scale_f32" | "v_div_scale_f64" => {
-            let ty = if i.name.ends_with("f64") { Ty::F64 } else { Ty::F32 };
-            let mut zero = Vec::new();
+            let wide = i.name.ends_with("f64");
+            let ty = if wide { Ty::F64 } else { Ty::F32 };
+            let mut vcc = Vec::new();
             for h in 0..em.halves {
-                let v = vsrc(em, i, 0, h, ty)?;
+                let mut s = Vec::new();
+                for k in 0..3 {
+                    let v = vsrc(em, i, k, h, ty)?;
+                    s.push(modify(em, i, k, v, ty));
+                }
+                let (d, p) = (em.temp(ty.wide()), em.p());
+                em.line(trans::div_scale(wide, &s[0], &s[1], &s[2], &d, &p));
                 let e = em.exec(h);
-                put_vector(em, i.dst, h, &v, ty, &e)?;
-                let p = em.p();
-                em.line(format!("setp.ne.b32 {p}, 0, 0"));
-                zero.push(p);
+                put_vector(em, i.dst, h, &d, ty, &e)?;
+                vcc.push(p);
             }
-            return em.put_mask(i.sdst, &zero);
+            return em.put_mask(i.sdst, &vcc);
+        }
+        "v_div_fmas_f32" | "v_div_fmas_f64" => {
+            let wide = i.name.ends_with("f64");
+            let ty = if wide { Ty::F64 } else { Ty::F32 };
+            for h in 0..em.halves {
+                let mut s = Vec::new();
+                for k in 0..3 {
+                    let v = vsrc(em, i, k, h, ty)?;
+                    s.push(modify(em, i, k, v, ty));
+                }
+                let (d, m) = (em.temp(ty.wide()), em.bit(VCC, h));
+                em.line(trans::div_fmas(wide, &s[0], &s[1], &s[2], &m, &d));
+                let d = output_mods(em, i, d, ty)?;
+                let e = em.exec(h);
+                vput(em, i, h, &d, ty, &e)?;
+            }
+            return Ok(());
         }
         _ => {}
     }
@@ -1555,24 +1690,54 @@ fn valu(em: &mut Em, i: &Inst) -> Result<()> {
             tmpl = sat;
         }
     }
+    let tmpl = template(em, i.name, tmpl);
+    let tmpl = tmpl.as_ref();
     let (tys, dst) = signature(sig);
     let dst = dst.expect("vector ops have a result");
+    let op_sel16 = i.format == Format::Vop3 && OP_SEL16.contains(&i.name);
     for h in 0..em.halves {
         let mut srcs = Vec::new();
         for (k, &t) in tys.iter().enumerate() {
-            srcs.push(vsrc(em, i, k, h, t)?);
+            // A VOP3 f16 source, or a 16-bit integer one of an op_sel op, is the half its op_sel bit picks.
+            srcs.push(if t == Ty::F16 || (op_sel16 && t == Ty::U32) {
+                valu_more::src16(em, i, k, h, t == Ty::F16)?
+            } else {
+                vsrc(em, i, k, h, t)?
+            });
         }
         let d = em.temp(dst.wide());
         let cur = if tmpl.contains("$D") { Some(src(em, i.dst, h, dst)?) } else { None };
         let lt = if h == 0 { ("%lmasklt", "0") } else { ("0xFFFFFFFF", "%lmasklt") };
         let text = fill(em, tmpl, &Fill { srcs: &srcs, d: &d, cur: cur.as_deref(), imm: 0, lt });
         em.line(text);
-        let d = output_mods(em, i, d, dst)?;
+        let mut d = output_mods(em, i, d, dst)?;
+        if op_sel16 && i.mods.op_sel >> 3 & 1 == 1 {
+            // op_sel[3]: the 16-bit result goes to the destination's high half, the low half kept.
+            let (cur, hi) = (src(em, i.dst, h, Ty::B32)?, em.t());
+            em.line(format!("prmt.b32 {hi}, {cur}, {d}, 0x5410"));
+            d = hi;
+        }
         let e = em.exec(h);
         vput(em, i, h, &d, dst, &e)?;
     }
     Ok(())
 }
+
+/// The table's 16-bit-result ops that take VOP3 `op_sel` (LLVM's GFX9 `VOP3_OPSEL` forms): each source the half its
+/// bit picks, op_sel[3] the destination half the result goes to.
+const OP_SEL16: &[&str] = &[
+    "v_fma_f16",
+    "v_mad_f16",
+    "v_div_fixup_f16",
+    "v_max3_f16",
+    "v_min3_f16",
+    "v_max3_u16",
+    "v_min3_u16",
+    "v_med3_u16",
+    "v_max3_i16",
+    "v_min3_i16",
+    "v_med3_i16",
+];
 
 /// A vector instruction between `s_set_gpr_idx_on` and `s_set_gpr_idx_off`, or a `v_movrel*`: its operands named in the
 /// mode (1: source, 8: destination) are offset by the index in M0[7:0]. A `v_mov_b32` is translated, with an indexed
@@ -1725,7 +1890,34 @@ fn to_fp8(em: &mut Em, x: &str, bf8: bool) -> String {
         let x = em.v(0, 0);
         Ok(vec![to_fp8_inline(em, &x, bf8)])
     });
-    out.expect("the conversion has no failure").remove(0)
+    let r = out.expect("the conversion has no failure").remove(0);
+    if !bf8 {
+        fp8_overflow(em, &r, x, None, 0x7F);
+    }
+    r
+}
+
+/// MODE.FP16_OVFL in a conversion to FP8 (E4M3), whose code `r` (in the low byte) was made from the f32 bits `x`
+/// (scaled by the E8M0 `field`, if any): set, an infinity or a value past the largest becomes the largest, 0x7E
+/// with its sign, where it is NaN clear (CDNA 4 ISA 7.3, "CVT_*FP8_F32 and CVT*_BF8_F32 FP16_OVFL rule"). BF8
+/// saturates either way in ROCm's model of gfx950 (amd_hip_ocp_host.hpp, `inf<E5M2, true>`), which zlocm follows.
+/// gfx1250's E5M3 (`mag` 0xFF, no sign) likewise: 0xFF (NaN) or, with FP16_OVFL, 0xFE (CDNA 5 ISA 7.12: "convert
+/// F32 into E5M3, with FP16_OVFL controlling overflow behavior").
+pub(crate) fn fp8_overflow(em: &mut Em, r: &str, x: &str, field: Option<&str>, mag: u32) {
+    let on = scalar::mode_is(em, 1 << 23, 1 << 23);
+    if on == "0" {
+        return;
+    }
+    let (t, p, q) = (em.t(), em.p(), em.p());
+    em.line(format!("and.b32 {t}, {r}, {mag:#x}; setp.eq.u32 {p}, {t}, {mag:#x}"));
+    em.line(format!("and.b32 {t}, {x}, 0x7FFFFFFF; setp.le.u32 {q}, {t}, 0x7F800000; and.pred {p}, {p}, {q}"));
+    if let Some(f) = field {
+        em.line(format!("setp.ne.u32 {q}, {f}, 255; and.pred {p}, {p}, {q}"));
+    }
+    if on != "1" {
+        em.line(format!("and.pred {p}, {p}, {on}"));
+    }
+    em.line(format!("@{p} xor.b32 {r}, {r}, 1"));
 }
 
 fn to_fp8_inline(em: &mut Em, x: &str, bf8: bool) -> String {
@@ -2307,6 +2499,13 @@ fn packed(em: &mut Em, i: &Inst) -> Result<()> {
             (tys.len(), tys[0], t, false)
         }
     };
+    let element = match i.name {
+        "v_pk_max_f16" => "v_max_f16",
+        "v_pk_min_f16" => "v_min_f16",
+        n => n,
+    };
+    let op = template(em, element, op);
+    let op = op.as_ref();
     for h in 0..em.halves {
         let mut res = Vec::new();
         for part in 0..2 {
@@ -2359,7 +2558,9 @@ fn packed(em: &mut Em, i: &Inst) -> Result<()> {
 
 /// The dot products `v_dot<n>[c]_<result>_<element>`: the sum of the products of the n elements packed in two
 /// dwords, onto src2 (or, the `c` forms, onto the destination). Integer forms wrap, or with clamp saturate; the float
-/// forms accumulate in f32 by fused multiply-adds.
+/// forms accumulate in f32 by fused multiply-adds, on gfx950 flushing input and output denormals whatever MODE says
+/// (CDNA 4 ISA 6.4: "V_DOT2 instructions operating on floating point data do not support denormal and rounding
+/// modes. They flush input and output denorms").
 fn dot(em: &mut Em, i: &Inst) -> Result<()> {
     let name = i.name.strip_prefix("v_dot").unwrap();
     let (count, rest) = name.split_at(1);
@@ -2390,7 +2591,23 @@ fn dot(em: &mut Em, i: &Inst) -> Result<()> {
         match elem {
             "f16" | "bf16" => {
                 let (x, y) = (em.t(), em.t());
+                let flush = em.family == zlocm_isa::Family::Gfx9;
+                let ftz = if flush { ".ftz" } else { "" };
                 em.line(format!("mov.b32 {d}, {c}"));
+                if flush && elem == "f16" {
+                    // f16 denormals, normal in f32, flushed by hand (bf16's and the f32 ones by `.ftz`).
+                    for v in [&mut a, &mut b] {
+                        let (t, m) = (em.t(), em.t());
+                        em.line(format!("and.b32 {m}, {v}, 0x7C007C00; mov.b32 {t}, {v}"));
+                        for (exp, keep) in [(0x7C00, 0xFFFF8000u32), (0x7C00_0000, 0x8000FFFF)] {
+                            let p = em.p();
+                            em.line(format!(
+                                "and.b32 {x}, {m}, {exp:#x}; setp.eq.u32 {p}, {x}, 0; @{p} and.b32 {t}, {t}, {keep:#x}"
+                            ));
+                        }
+                        *v = t;
+                    }
+                }
                 for k in 0..2 {
                     if elem == "f16" {
                         em.line(format!(
@@ -2403,7 +2620,7 @@ fn dot(em: &mut Em, i: &Inst) -> Result<()> {
                     } else {
                         em.line(format!("and.b32 {x}, {a}, 0xFFFF0000; and.b32 {y}, {b}, 0xFFFF0000"));
                     }
-                    em.line(format!("fma.rn.f32 {d}, {x}, {y}, {d}"));
+                    em.line(format!("fma.rn{ftz}.f32 {d}, {x}, {y}, {d}"));
                 }
             }
             "i8" | "u8" if !i.mods.clamp => {
@@ -2584,9 +2801,18 @@ fn address(em: &mut Em, i: &Inst, h: usize) -> Result<String> {
 }
 
 /// The ordering of a coherent access, which sc0 / sc1 ask for (past the CU's cache: what flags other workgroups
-/// poll need), as AMD orders them (s_waitcnt between them): acquire for loads, release for stores; None without.
+/// poll need), as AMD orders them (s_waitcnt between them): acquire for loads, release for stores, at system scope
+/// with both (LLVM's memory model for gfx942 / gfx950: sc0 sc1 is a system-scope access; GFX12's SCOPE_SYS
+/// decodes to both), else at GPU scope (sc1 alone is the agent's; sc0 alone, the workgroup's, is kept at GPU scope
+/// too, a stronger ordering than it asks); None without.
 fn coherence(i: &Inst, load: bool) -> Option<&'static str> {
-    (i.mods.cache & 0b101 != 0).then_some(if load { ".acquire.gpu" } else { ".release.gpu" })
+    Some(match (i.mods.cache & 0b101, load) {
+        (0, _) => return None,
+        (0b101, true) => ".acquire.sys",
+        (0b101, false) => ".release.sys",
+        (_, true) => ".acquire.gpu",
+        (_, false) => ".release.gpu",
+    })
 }
 
 fn flat(em: &mut Em, i: &Inst) -> Result<()> {
@@ -2760,7 +2986,19 @@ type AtomicAddress<'a> = dyn FnMut(&mut Em, usize) -> Result<(String, Option<Str
 
 /// FLAT/GLOBAL/buffer atomics (the data in `src[1]`); with glc (sc0) the destination gets the value before the
 /// operation.
+/// FLAT/GLOBAL/buffer atomics; at system scope (sc1, as LLVM's memory model for gfx942 and gfx950 sets it on a
+/// system-scope atomic; GFX12's SCOPE_SYS decodes to it) PTX's `.sys` scope, else its default `.gpu`.
 fn atomic(em: &mut Em, i: &Inst, space: &str, address: &mut AtomicAddress) -> Result<()> {
+    let start = em.body.len();
+    let done = atomic_at(em, i, space, address);
+    if i.mods.cache & 4 != 0 {
+        let text = em.body.split_off(start).replace("atom.", "atom.sys.");
+        em.body.push_str(&text);
+    }
+    done
+}
+
+fn atomic_at(em: &mut Em, i: &Inst, space: &str, address: &mut AtomicAddress) -> Result<()> {
     if i.format == Format::Scratch {
         return unsupported("scratch atomic");
     }

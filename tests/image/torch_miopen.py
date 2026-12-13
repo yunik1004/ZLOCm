@@ -1,7 +1,7 @@
 """torch's MIOpen paths on zlocm-dnn (cuDNN) against the CPU: convolutions (1-, 2- and 3-dimensional, grouped,
 dilated, strided, transposed, forward and backward, in both of torch's find and immediate modes), batch
 normalization (training, evaluation, backward), recurrent layers (LSTM, GRU, RNN; one and two directions, several
-layers, backward), and CTC loss. Run under tools/run.sh with ZLOCM_NVIDIA_LIBS naming cuDNN; with ZLOCM_LOG=trace
+layers, backward), and CTC loss. Run under zlocm-run with ZLOCM_NVIDIA_LIBS naming cuDNN; with ZLOCM_LOG=trace
 the miopen calls show in the log."""
 import torch
 import torch.nn.functional as F

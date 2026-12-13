@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_rocsparse"
-# Linked by tools/build-math.sh into librocsparse.so.1, exporting exactly exports-rocsparse.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into librocsparse.so.1, exporting exactly exports-rocsparse.txt.
 
 [dependencies]
 zlocm-rocsparse-sys = { path = "../zlocm-rocsparse-sys" }
@@ -17,8 +16,8 @@ zlocm-hip-macros = { path = "../zlocm-hip-macros" }
 zlocm-entry = { path = "../zlocm-entry" }
 zlocm-cuda = { path = "../zlocm-cuda" }
 zlocm-kernels = { path = "../zlocm-kernels" }
+zlocm-isa.workspace = true
 libloading = "0.8"
-paste = "1"
 
 [build-dependencies]
 zlocm-kernels-build = { path = "../zlocm-kernels-build" }
@@ -28,12 +27,18 @@ workspace = true
 
 [dev-dependencies]
 paste = "1"
+# The rocBLAS of the SDDMM test's dense algorithm, linked into its binary (tests/integration/rocsparse_sddmm.rs).
+zlocm-rocblas = { path = "../zlocm-rocblas" }
 
 # Tests live under the repository's tests/ (see tests/README.md).
 
 [[test]]
 name = "aux"
 path = "../../tests/integration/rocsparse_aux.rs"
+
+[[test]]
+name = "capture"
+path = "../../tests/integration/rocsparse_capture.rs"
 
 [[test]]
 name = "level1"
@@ -80,5 +85,41 @@ name = "gtsv"
 path = "../../tests/integration/rocsparse_gtsv.rs"
 
 [[test]]
+name = "sconv"
+path = "../../tests/integration/rocsparse_sconv.rs"
+
+[[test]]
 name = "spsv"
 path = "../../tests/integration/rocsparse_spsv.rs"
+
+[[test]]
+name = "spmv"
+path = "../../tests/integration/rocsparse_spmv.rs"
+
+[[test]]
+name = "spmvf"
+path = "../../tests/integration/rocsparse_spmvf.rs"
+
+[[test]]
+name = "spmm"
+path = "../../tests/integration/rocsparse_spmm.rs"
+
+[[test]]
+name = "sddmm"
+path = "../../tests/integration/rocsparse_sddmm.rs"
+
+[[test]]
+name = "debug"
+path = "../../tests/integration/rocsparse_debug.rs"
+
+[[test]]
+name = "debug_precond"
+path = "../../tests/integration/rocsparse_debug_precond.rs"
+
+[[test]]
+name = "debug_solve"
+path = "../../tests/integration/rocsparse_debug_solve.rs"
+
+[[test]]
+name = "debug_sptrsv"
+path = "../../tests/integration/rocsparse_debug_sptrsv.rs"

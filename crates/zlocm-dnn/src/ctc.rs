@@ -1,33 +1,27 @@
-//! MIOpen's CTC loss on cuDNN's (`cudnnCTCLoss`, which applies the softmax to its input and gives the gradient with
-//! respect to that input). Probabilities given as such (no softmax layer) go in as their logarithm, and their
-//! gradient comes back with respect to them; a blank label other than 0 is swapped with class 0 on the way in and
-//! out (`ops_ctc.cu`). MIOpen reads labels and lengths from host memory; programs also pass device memory (PyTorch
-//! does), which is copied to the host first.
+//! MIOpen's CTC loss (`ctc.cpp`, `ocl/ctcocl.cpp`, `kernels/MIOpenCTCLoss.cl` of MIOpen 7.2.4): its checks and
+//! workspace size on the host labels and lengths, the workspace laid out as MIOpen lays it out (input lengths, label
+//! lengths, label offsets, repeat counts, labels and the extended label sequences as ints, then the log-softmax of
+//! the activations, the forward variables and the backward rows, in elements of the data type), the log-softmax by
+//! the library's softmax, and MIOpen's `CTCLossGPU` (`ops_ctc.cu`). The host arrays go to the workspace in one copy,
+//! which MIOpen's `hipMemcpyWithStream` copies also wait for. MIOpen reads labels and lengths from host memory;
+//! programs also pass device memory, which is read back first. Negative label ids are refused, empty label
+//! sequences and sequences without input steps get their loss, and the gradient past each input length is 0, where
+//! MIOpen's kernel goes wrong (`ops_ctc.cu`, `docs/ARCHITECTURE.md`).
 
-use crate::cudnn::{self, CudnnStatus, Desc, call, cudnn_fns};
-use crate::entry::{R, Status, check, deref, status};
+use crate::entry::{BAD_PARM, R, Status, check, deref, status};
 use crate::handle::{Handle, drv, handle};
-use crate::kernels::{TensorInfo, launch, linear};
+use crate::kernels::launch;
 use crate::object::{self, Kind};
 use crate::ops::{CTC, addr};
+use crate::softmax::softmax_forward;
 use crate::tensor::{TensorDesc, tensor};
 use std::ffi::{c_int, c_void};
 use zlocm_dnn_sys::miopenDataType_t::*;
+use zlocm_dnn_sys::miopenSoftmaxAlgorithm_t::MIOPEN_SOFTMAX_LOG;
+use zlocm_dnn_sys::miopenSoftmaxMode_t::MIOPEN_SOFTMAX_MODE_CHANNEL;
+use zlocm_dnn_sys::miopenStatus_t::*;
 use zlocm_dnn_sys::*;
-
-cudnn_fns! {
-    pub struct Fns {
-        fn cudnnCreateCTCLossDescriptor(d: *mut Desc) -> CudnnStatus;
-        fn cudnnSetCTCLossDescriptorEx(d: Desc, comp: u32, norm: u32, nan: u32) -> CudnnStatus;
-        fn cudnnDestroyCTCLossDescriptor(d: Desc) -> CudnnStatus;
-        fn cudnnGetCTCLossWorkspaceSize(h: cudnn::Handle, pd: Desc, gd: Desc, labels: *const c_int,
-            label_lengths: *const c_int, input_lengths: *const c_int, algo: u32, d: Desc, size: *mut usize)
-            -> CudnnStatus;
-        fn cudnnCTCLoss(h: cudnn::Handle, pd: Desc, probs: *const c_void, labels: *const c_int,
-            label_lengths: *const c_int, input_lengths: *const c_int, costs: *mut c_void, gd: Desc,
-            grads: *mut c_void, algo: u32, d: Desc, ws: *mut c_void, ws_size: usize) -> CudnnStatus;
-    }
-}
+use zlocm_kernels::Shape;
 
 /// A MIOpen CTC loss descriptor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,25 +45,6 @@ fn ctc<'a>(d: miopenCTCLossDescriptor_t) -> R<&'a Ctc> {
     object::get::<Ctc, _>(d)
 }
 
-struct CudnnCtc(&'static Fns, Desc);
-
-impl Drop for CudnnCtc {
-    fn drop(&mut self) {
-        // SAFETY: a descriptor this value owns.
-        unsafe { (self.0.cudnnDestroyCTCLossDescriptor)(self.1) };
-    }
-}
-
-fn cudnn_ctc() -> R<CudnnCtc> {
-    let f = Fns::get()?;
-    let mut d = std::ptr::null_mut();
-    call!(f.cudnnCreateCTCLossDescriptor(&mut d))?;
-    let c = CudnnCtc(f, d);
-    // CUDNN_LOSS_NORMALIZATION_SOFTMAX: cuDNN applies the softmax to its input.
-    call!(f.cudnnSetCTCLossDescriptorEx(d, cudnn::dt::FLOAT, 1, 0))?;
-    Ok(c)
-}
-
 /// Whether `p` is device memory (as opposed to host memory the program owns).
 fn on_device(p: *const c_int) -> bool {
     const MEMORY_TYPE: c_int = 2;
@@ -86,7 +61,10 @@ fn on_device(p: *const c_int) -> bool {
 /// # Safety
 /// `p` holds `n` ints.
 unsafe fn ints(h: &Handle, p: *const c_int, n: usize) -> R<Vec<c_int>> {
-    check(!p.is_null(), "CTC: null array")?;
+    check(!p.is_null() || n == 0, "CTC: null array")?;
+    if n == 0 {
+        return Ok(vec![]);
+    }
     if on_device(p) {
         let mut b = vec![0u8; n * 4];
         h.download(&mut b, p as u64)?;
@@ -97,148 +75,188 @@ unsafe fn ints(h: &Handle, p: *const c_int, n: usize) -> R<Vec<c_int>> {
     }
 }
 
-/// The labels and lengths on the host, checked as MIOpen checks them, labels renumbered for cuDNN's blank 0.
-struct Labels {
-    labels: Vec<c_int>,
-    label_lengths: Vec<c_int>,
-    input_lengths: Vec<c_int>,
+/// Fails with `status` (MIOpen's `MIOPEN_THROW`) unless `c`.
+fn throw(c: bool, s: Status, what: &str) -> R {
+    if c {
+        return Ok(());
+    }
+    if zlocm_entry::tracing() {
+        eprintln!("zlocm: MIOpen: CTC: {what}");
+    }
+    Err(s)
 }
 
+/// MIOpen's problem: the shape, and the ints the workspace starts with.
+struct Problem {
+    t: usize,
+    n: usize,
+    a: usize,
+    max_label: usize,
+    total_label: usize,
+    /// Input lengths, label lengths, label offsets, repeats (N each), then the labels.
+    dims: Vec<c_int>,
+}
+
+impl Problem {
+    /// `GetCTCLossWorkspaceSize`'s count: the ints, then T*N*A + T*N*S + 2*N*S floats (S = 2 * max label + 1),
+    /// whatever the data type.
+    fn workspace(&self) -> usize {
+        let s = 2 * self.max_label + 1;
+        let ints = 4 * self.n + self.total_label + self.n * s;
+        let dat = self.t * self.n * self.a + self.t * self.n * s + 2 * self.n * s;
+        dat * 4 + ints * 4
+    }
+}
+
+/// The labels and lengths read and checked as MIOpen's host loop checks them, failing with `bad` (BadParm when
+/// sizing the workspace, UnknownError in the loss).
+///
 /// # Safety
 /// The arrays hold what the tensors' batch size says.
-unsafe fn labels(
+#[allow(clippy::too_many_arguments)]
+unsafe fn problem(
     h: &Handle,
-    c: &Ctc,
     probs: &TensorDesc,
+    grads: &TensorDesc,
     labels: *const c_int,
     label_lengths: *const c_int,
     input_lengths: *const c_int,
-) -> R<Labels> {
-    check(probs.lens.len() == 3, "CTC: probabilities are T, N, A")?;
+    bad: Status,
+) -> R<Problem> {
+    check(probs.lens.len() >= 3 && grads.lens.len() >= 3, "CTC: probabilities are T, N, A")?;
+    throw(probs.lens[..3] == grads.lens[..3], bad, "probs tensor's dimension does not match gradients tensor's")?;
     let (t, n, a) = (probs.lens[0], probs.lens[1], probs.lens[2]);
-    check(c.blank >= 0 && (c.blank as usize) < a, "CTC: blank label out of range")?;
     // SAFETY: the caller's.
     let (ll, il) = unsafe { (ints(h, label_lengths, n)?, ints(h, input_lengths, n)?) };
-    check(ll.iter().all(|&l| l >= 0) && il.iter().all(|&l| l >= 0), "CTC: negative length")?;
+    // MIOpen sums the lengths as they are; a negative one would make it read before the labels.
+    check(ll.iter().all(|&l| l >= 0), "CTC: negative label length")?;
     let total: usize = ll.iter().map(|&l| l as usize).sum();
     // SAFETY: the caller's: the labels of all sequences, one after another.
-    let mut lab = unsafe { ints(h, labels, total)? };
-    let mut at = 0;
-    for (&l, &i) in ll.iter().zip(&il) {
-        let seq = &lab[at..at + l as usize];
-        check(seq.iter().all(|&x| x >= 0 && (x as usize) < a && x != c.blank), "CTC: label out of range")?;
-        let repeats = seq.windows(2).filter(|w| w[0] == w[1]).count() as c_int;
-        check(l + repeats <= i, "CTC: label sequence longer than its input")?;
-        check(i as usize <= t, "CTC: input length past the time steps")?;
-        at += l as usize;
+    let lab = unsafe { ints(h, labels, total)? };
+    let (mut offsets, mut repeats) = (vec![0; n], vec![0; n]);
+    let mut at = 0usize;
+    for i in 0..n {
+        throw(il[i] as i64 <= t as i64, bad, "Wrong input time step")?;
+        offsets[i] = at as c_int;
+        let seq = &lab[at..at + ll[i] as usize];
+        // MIOpen refuses ids past the classes only; a negative one indexes before each step's row.
+        throw(seq.iter().all(|&x| x >= 0 && (x as i64) < a as i64), bad, "Wrong label id")?;
+        repeats[i] = seq.windows(2).filter(|w| w[0] == w[1]).count() as c_int;
+        throw(ll[i] + repeats[i] <= il[i], bad, "Error: label length exceeds input time step")?;
+        at += ll[i] as usize;
     }
-    for x in &mut lab {
-        *x = if *x == 0 {
-            c.blank
-        } else if *x == c.blank {
-            0
-        } else {
-            *x
-        };
-    }
-    Ok(Labels { labels: lab, label_lengths: ll, input_lengths: il })
+    let max_label = ll.iter().copied().max().unwrap_or(0) as usize;
+    let dims = [il, ll, offsets, repeats, lab].concat();
+    Ok(Problem { t, n, a, max_label, total_label: total, dims })
 }
 
-/// cuDNN's packed T, N, A descriptor of `probs`'s shape.
-fn packed(probs: &TensorDesc) -> R<(TensorDesc, cudnn::Tensor)> {
-    let p = TensorDesc::packed(miopenFloat, &probs.lens)?;
-    let d = cudnn::Tensor::with(&p.lens, &p.strides, cudnn::dt::FLOAT)?;
-    Ok((p, d))
+/// `GetMaxMemoryAllocSize`: 85% of the device's memory.
+fn max_alloc() -> R<usize> {
+    let d = drv()?;
+    let (mut free, mut total) = (0usize, 0usize);
+    // SAFETY: two out-parameters.
+    crate::handle::cu(unsafe { (d.cuMemGetInfo_v2)(&mut free, &mut total) })?;
+    Ok((total as f64 * 0.85).floor() as usize)
 }
 
-fn cudnn_workspace(h: &mut Handle, probs: &TensorDesc, l: &Labels) -> R<usize> {
-    let d = cudnn_ctc()?;
-    let (_, pd) = packed(probs)?;
-    let f = d.0;
-    let ch = h.cudnn()?;
-    let mut size = 0;
-    call!(f.cudnnGetCTCLossWorkspaceSize(
-        ch,
-        pd.0,
-        pd.0,
-        l.labels.as_ptr(),
-        l.label_lengths.as_ptr(),
-        l.input_lengths.as_ptr(),
-        0,
-        d.1,
-        &mut size
-    ))?;
-    Ok(size)
+/// The kernel's arguments (`CtcArgs` of `ops_ctc.cu`).
+#[repr(C)]
+struct Args {
+    probs: u64,
+    ws: u64,
+    dim: u64,
+    losses: u64,
+    grads: u64,
+    batch: u32,
+    classes: u32,
+    max_t: u32,
+    max_s: u32,
+    lb_prime_offset: u64,
+    alpha_offset: u64,
+    beta_offset: u64,
+    ps0: u64,
+    ps1: u64,
+    gs0: u64,
+    gs1: u64,
+    blank: i32,
+    softmax: i32,
 }
 
-/// The loss of each batch element in `losses`, and its gradient in `grads` (when not 0).
+/// MIOpen's `CTCLossDescriptor::CTCLoss` on the checked problem `p`.
 #[allow(clippy::too_many_arguments)]
 fn ctc_loss(
     h: &mut Handle,
     c: &Ctc,
     probs: &TensorDesc,
     pp: u64,
-    l: &Labels,
+    p: &Problem,
     losses: u64,
     grads: &TensorDesc,
     gp: u64,
     ws: u64,
     ws_size: usize,
 ) -> R {
-    check(probs.dtype == miopenFloat && grads.dtype == miopenFloat, "CTC: float data only")?;
-    check(grads.lens == probs.lens, "CTC: gradients differ from probabilities")?;
-    check(pp != 0 && losses != 0 && gp != 0, "CTC: null data")?;
-    let need = cudnn_workspace(h, probs, l)?;
-    let own;
-    let ws = if ws != 0 && ws_size >= need {
-        ws
+    // MIOpen writes its workspace without looking at the size given; a short one is refused here.
+    check(ws != 0 && ws_size >= p.workspace(), "CTC: workspace smaller than miopenGetCTCLossWorkspaceSize's")?;
+    let half = probs.dtype == miopenHalf;
+    let s = 2 * p.max_label + 1;
+    let lb_prime_offset = 4 * p.n + p.total_label;
+    let problog_offset = (lb_prime_offset + p.n * s) * if half { 2 } else { 1 };
+    let alpha_offset = problog_offset + p.a * p.n * p.t;
+    let beta_offset = alpha_offset + p.t * p.n * s;
+    let bytes: Vec<u8> = p.dims.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    h.upload(ws, &bytes)?;
+    let elem = if half { 2 } else { 4 };
+    let (log_probs, ps0, ps1) = if c.apply_softmax {
+        // A packed (T*N, A, 1, 1) view of the probabilities, whatever their strides.
+        let d = TensorDesc::packed(probs.dtype, &[p.t * p.n, p.a, 1, 1])?;
+        let out = ws + (problog_offset * elem) as u64;
+        softmax_forward(h, 1.0, &d, pp, 0.0, &d, out, MIOPEN_SOFTMAX_LOG, MIOPEN_SOFTMAX_MODE_CHANNEL, None)?;
+        (out, p.n * p.a, p.a)
+    } else if probs.is_packed() {
+        (pp, p.n * p.a, p.a)
     } else {
-        own = h.scratch(need)?;
-        own.ptr
+        (pp, probs.strides[0], probs.strides[1])
     };
-    let (pk, pd) = packed(probs)?;
-    let bytes = pk.bytes();
-    let (input, grad, lengths) = (h.scratch(bytes)?, h.scratch(bytes)?, h.scratch(l.input_lengths.len() * 4)?);
-    let lb: Vec<u8> = l.input_lengths.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    h.upload(lengths.ptr, &lb)?;
-    h.zero(grad.ptr, bytes)?;
-    let (pi, gi) = (TensorInfo::of(probs)?, TensorInfo::of(grads)?);
-    let (blank, of_probs) = (c.blank, c_int::from(!c.apply_softmax));
-    // SAFETY: the probabilities' device memory and a packed buffer of their size.
-    unsafe {
-        launch(&CTC, h, "ctc_in", linear(pi.numel()), &zlocm_kernels::args![pi, pp, input.ptr, blank, of_probs])
-    }?;
-    let d = cudnn_ctc()?;
-    let f = d.0;
-    let ch = h.cudnn()?;
-    call!(f.cudnnCTCLoss(
-        ch,
-        pd.0,
-        input.ptr as *const c_void,
-        l.labels.as_ptr(),
-        l.label_lengths.as_ptr(),
-        l.input_lengths.as_ptr(),
-        losses as *mut c_void,
-        pd.0,
-        grad.ptr as *mut c_void,
-        0,
-        d.1,
-        ws as *mut c_void,
-        need
-    ))?;
-    // SAFETY: the gradients' device memory, cuDNN's packed gradient and the device input lengths.
-    unsafe {
-        launch(
-            &CTC,
-            h,
-            "ctc_out",
-            linear(gi.numel()),
-            &zlocm_kernels::args![gi, gp, grad.ptr, pi, pp, blank, of_probs, lengths.ptr],
-        )
-    }?;
-    // The temporaries are freed in stream order; the host label arrays must outlive cuDNN's reading them, which
-    // happens before cudnnCTCLoss returns.
-    Ok(())
+    let (gs0, gs1) = if grads.is_packed() { (p.n * p.a, p.a) } else { (grads.strides[0], grads.strides[1]) };
+    let wpg: u32 = if p.n <= 64 {
+        256
+    } else if p.n <= 128 {
+        128
+    } else {
+        64
+    };
+    let glb = if p.n < 16384 / wpg as usize { p.n * wpg as usize } else { 16384 };
+    let grp = (glb / wpg as usize) as u32;
+    let blank = c.blank.clamp(0, p.a as c_int - 1);
+    let u = |v: usize| v as u64;
+    let args = Args {
+        probs: log_probs,
+        ws,
+        dim: ws,
+        losses,
+        grads: gp,
+        batch: p.n as u32,
+        classes: p.a as u32,
+        max_t: p.t as u32,
+        max_s: s as u32,
+        lb_prime_offset: u(lb_prime_offset),
+        alpha_offset: u(alpha_offset),
+        beta_offset: u(beta_offset),
+        ps0: u(ps0),
+        ps1: u(ps1),
+        gs0: u(gs0),
+        gs1: u(gs1),
+        blank,
+        softmax: i32::from(c.apply_softmax),
+    };
+    if grp == 0 {
+        return Ok(());
+    }
+    let name = if half { "ctc_loss_f16" } else { "ctc_loss_f32" };
+    let shape = Shape { grid: (grp, 1, 1), block: (wpg, 1, 1), shared: 0 };
+    // SAFETY: the tensors' device memory and a workspace of MIOpen's size, laid out as above.
+    unsafe { launch(&CTC, h, name, shape, &zlocm_kernels::args![args]) }
 }
 
 pub fn miopenCreateCTCLossDescriptor(d: Option<&mut miopenCTCLossDescriptor_t>) -> Status {
@@ -256,7 +274,6 @@ pub unsafe fn miopenSetCTCLossDescriptor(
     apply_softmax: bool,
 ) -> Status {
     status((|| {
-        check(blank >= 0, "CTC: negative blank label")?;
         *object::get_mut::<Ctc, _>(d)? = Ctc { dtype, blank, apply_softmax };
         Ok(())
     })())
@@ -285,21 +302,22 @@ pub unsafe fn miopenGetCTCLossWorkspaceSize(
     labels_p: *const c_int,
     label_lengths: *const c_int,
     input_lengths: *const c_int,
-    algo: miopenCTCLossAlgo_t::Type,
+    _algo: miopenCTCLossAlgo_t::Type,
     d: miopenCTCLossDescriptor_t,
     size: Option<&mut usize>,
 ) -> Status {
     status((|| {
-        let (h, c, pd, gd) = (handle(h)?, ctc(d)?, tensor(probs_desc)?, tensor(grads_desc)?);
-        check(algo == 0, "CTC: algorithm")?;
-        check(gd.lens == pd.lens, "CTC: gradients differ from probabilities")?;
+        let (h, _, pd, gd) = (handle(h)?, ctc(d)?, tensor(probs_desc)?, tensor(grads_desc)?);
         // SAFETY: the arrays hold the batch's labels and lengths (the API's contract).
-        let l = unsafe { labels(h, c, pd, labels_p, label_lengths, input_lengths)? };
-        *deref(size)? = cudnn_workspace(h, pd, &l)?;
+        let p = unsafe { problem(h, pd, gd, labels_p, label_lengths, input_lengths, BAD_PARM)? };
+        let total = p.workspace();
+        throw(total <= max_alloc()?, BAD_PARM, "Error: Workspace size exceeds GPU memory capacity")?;
+        *deref(size)? = total;
         Ok(())
     })())
 }
 
+/// bfloat16 is `miopenStatusNotImplemented`, other types than float and half `miopenStatusBadParm`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn miopenCTCLoss(
     h: miopenHandle_t,
@@ -311,16 +329,20 @@ pub unsafe fn miopenCTCLoss(
     losses: *mut c_void,
     grads_desc: miopenTensorDescriptor_t,
     grads: *mut c_void,
-    algo: miopenCTCLossAlgo_t::Type,
+    _algo: miopenCTCLossAlgo_t::Type,
     d: miopenCTCLossDescriptor_t,
     ws: *mut c_void,
     ws_size: usize,
 ) -> Status {
     status((|| {
-        let (h, c, pd, gd) = (handle(h)?, ctc(d)?, tensor(probs_desc)?, tensor(grads_desc)?);
-        check(algo == 0, "CTC: algorithm")?;
+        let (pd, gd) = (tensor(probs_desc)?, tensor(grads_desc)?);
+        if pd.dtype == miopenBFloat16 || gd.dtype == miopenBFloat16 {
+            return Err(miopenStatusNotImplemented);
+        }
+        let (h, c) = (handle(h)?, ctc(d)?);
+        check(pd.dtype == miopenFloat || pd.dtype == miopenHalf, "CTC: float or half")?;
         // SAFETY: as `miopenGetCTCLossWorkspaceSize`.
-        let l = unsafe { labels(h, c, pd, labels_p, label_lengths, input_lengths)? };
-        h.timed(|h| ctc_loss(h, c, pd, addr(probs), &l, addr(losses), gd, addr(grads), addr(ws), ws_size))
+        let p = unsafe { problem(h, pd, gd, labels_p, label_lengths, input_lengths, miopenStatusUnknownError)? };
+        h.timed(|h| ctc_loss(h, c, pd, addr(probs), &p, addr(losses), gd, addr(grads), addr(ws), ws_size))
     })())
 }

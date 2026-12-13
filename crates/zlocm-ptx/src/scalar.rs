@@ -20,10 +20,19 @@ use zlocm_isa::gfx9::{EXEC, Format, Inst, M0, Operand};
 const MODE: &str = "%s128";
 const TRAP: &str = "%s129";
 
+/// The MODE bits whose value is followed through the code (`dataflow`): rounding and denormal modes, DX10 clamp,
+/// IEEE and FP16_OVFL.
+const TRACKED: u32 = 0x8003FF;
+
+/// MODE.EXCP_EN (GFX9): invalid, input denormal, divide by zero, overflow, underflow, inexact, integer divide by
+/// zero, as TRAPSTS.EXCP's bits 6:0.
+const EXCP_EN: u32 = 0x7F000;
+
 /// What the kernel's code does with the hardware registers, over all its functions.
 pub(crate) struct Plan {
     family: Family,
-    /// MODE at the start: rounding and denormal modes, DX10 clamp and IEEE (GFX9) from COMPUTE_PGM_RSRC1.
+    /// MODE at the start: rounding and denormal modes, DX10 clamp and IEEE (GFX9) and FP16_OVFL from
+    /// COMPUTE_PGM_RSRC1.
     initial: u32,
     /// Whether any code writes MODE, so that it is kept at run time.
     writes_mode: bool,
@@ -32,16 +41,21 @@ pub(crate) struct Plan {
     /// run time everywhere, whatever path led there.
     msb_reg: bool,
     idx_reg: bool,
+    /// Whether float exceptions are detected (`exceptions`): GFX9 code that enables them (COMPUTE_PGM_RSRC2's
+    /// EXCP_EN or a MODE write to bits 18:12) or reads TRAPSTS, whose flags accumulate whatever EXCP_EN says.
+    excp: bool,
 }
 
 impl Plan {
     /// The plan of a kernel's code `insts`, from its descriptor's COMPUTE_PGM_RSRC1 `rsrc1`.
-    pub(crate) fn new<'a>(insts: impl Iterator<Item = &'a Inst>, family: Family, rsrc1: u32) -> Plan {
-        let mut initial = rsrc1 >> 12 & 0xFF;
+    pub(crate) fn new<'a>(insts: impl Iterator<Item = &'a Inst>, family: Family, rsrc1: u32, rsrc2: u32) -> Plan {
+        let mut initial = (rsrc1 >> 12 & 0xFF) | (rsrc1 >> 26 & 1) << 23;
         if family == Family::Gfx9 {
-            initial |= (rsrc1 >> 21 & 1) << 8 | (rsrc1 >> 23 & 1) << 9;
+            // EXCP_EN from COMPUTE_PGM_RSRC2 bits 30:24 (LLVM's `.amdhsa_exception_fp_ieee_*`).
+            initial |= (rsrc1 >> 21 & 1) << 8 | (rsrc1 >> 23 & 1) << 9 | (rsrc2 >> 24 & 0x7F) << 12;
         }
         let (mut writes_mode, mut writes_trap, mut msb_reg, mut idx_reg) = (false, false, false, false);
+        let mut excp = family == Family::Gfx9 && initial & EXCP_EN != 0;
         for i in insts {
             // Forks and joins keep the control stack pointer in MODE.CSP.
             writes_mode |= matches!(
@@ -55,9 +69,18 @@ impl Plan {
                 writes_trap |= id == trap_id(family);
                 msb_reg |= from_register && id == 1 && field & msb_bits(family) != 0;
                 idx_reg |= from_register && id == 1 && family == Family::Gfx9 && field & 1 << 27 != 0;
+                if family == Family::Gfx9 && id == 1 {
+                    let (_, offset, _, _) = hwreg(i.imm);
+                    excp |= match (i.name, i.src[0]) {
+                        ("s_setreg_imm32_b32", Operand::Lit(x)) => x << offset & field & EXCP_EN != 0,
+                        _ => field & EXCP_EN != 0,
+                    };
+                }
             }
+            excp |= family == Family::Gfx9 && i.name == "s_getreg_b32" && hwreg(i.imm).0 == 3;
         }
-        Plan { family, initial, writes_mode, writes_trap, msb_reg, idx_reg }
+        writes_trap |= excp;
+        Plan { family, initial, writes_mode, writes_trap, msb_reg, idx_reg, excp }
     }
 }
 
@@ -82,7 +105,7 @@ pub(crate) struct State {
     /// MODE is kept in `%s128`, TRAPSTS in `%s129`.
     mode_reg: bool,
     trap_reg: bool,
-    /// MODE's bits 7:0 before each instruction, by address: (the bits known, their value).
+    /// MODE's `TRACKED` bits before each instruction, by address: (the bits known, their value).
     modes: HashMap<u32, (u32, u32)>,
     /// The bits of `Em::mode` known at the instruction being translated.
     known: u32,
@@ -94,6 +117,7 @@ pub(crate) struct State {
     /// in the whole unit.
     msb_dynamic: bool,
     idx_dynamic: bool,
+    excp: bool,
 }
 
 /// Sets up the translation of a function's (or the kernel's, `kernel`) code `insts`: MODE in `%s128` at the
@@ -123,12 +147,13 @@ pub(crate) fn start(em: &mut Em, plan: &Plan, insts: &[Inst], kernel: bool) {
         family: Some(plan.family),
         mode_reg: plan.writes_mode,
         trap_reg: plan.writes_trap,
-        known: 0xFF,
+        known: TRACKED,
         m0_mode: kernel.then_some(0),
         joins,
         modes: HashMap::new(),
         msb_dynamic: plan.msb_reg,
         idx_dynamic: plan.idx_reg,
+        excp: plan.excp,
     };
     if plan.msb_reg {
         // MODE[19:12] holds them (a kernel starts with 0, a function with its caller's).
@@ -139,9 +164,20 @@ pub(crate) fn start(em: &mut Em, plan: &Plan, insts: &[Inst], kernel: bool) {
     }
     if plan.writes_mode {
         // A function starts with its caller's MODE.
-        let entry = if kernel { (0xFF, plan.initial & 0xFF) } else { (0, 0) };
+        let entry = if kernel { (TRACKED, plan.initial & TRACKED) } else { (0, 0) };
         em.scalar.modes = dataflow(em, insts, entry);
     }
+}
+
+/// A predicate (or, MODE known here, a constant "1" / "0") whether MODE has every bit of `bits` set to its value in
+/// `value`.
+pub(crate) fn mode_is(em: &mut Em, bits: u32, value: u32) -> String {
+    if !em.scalar.mode_reg || em.scalar.known & bits == bits {
+        return if em.mode & bits == value { "1" } else { "0" }.to_string();
+    }
+    let (t, p) = (em.t(), em.p());
+    em.line(format!("and.b32 {t}, {MODE}, {bits:#x}; setp.eq.u32 {p}, {t}, {value:#x}"));
+    p
 }
 
 /// Before instruction `i`: MODE as known there.
@@ -149,7 +185,7 @@ pub(crate) fn before(em: &mut Em, i: &Inst) {
     if em.scalar.mode_reg {
         let (known, value) = em.scalar.modes.get(&i.offset).copied().unwrap_or((0, 0));
         em.scalar.known = known;
-        em.mode = (em.mode & !0xFF) | (value & known);
+        em.mode = (em.mode & !TRACKED) | (value & known);
     }
 }
 
@@ -164,7 +200,39 @@ pub(crate) fn after(em: &mut Em, i: &Inst, start: usize) {
             em.gpr_idx = Some(m | M0_MODE);
         }
     }
-    let Some(class) = class(i) else { return };
+    let checked = if em.scalar.excp { super::excp::checked(i) } else { None };
+    if let Some(class) = class(i) {
+        if em.scalar.excp && checked.is_none() {
+            let text = em.body.split_off(start);
+            let en = if em.scalar.mode_reg { None } else { Some(em.mode >> 12 & 0x7F) };
+            em.body.push_str(&exceptions(&text, em.halves, en));
+        }
+        follow_mode(em, i, start, class);
+    }
+    if let Some(c) = checked {
+        super::excp::wrap(em, i, start, c);
+    }
+}
+
+/// Exception flags `f` (TRAPSTS.EXCP's bits) of the lanes of a thread's half: into TRAPSTS, and a trap where
+/// MODE.EXCP_EN (known, or read at run time) enables one.
+pub(super) fn raise(em: &mut Em, f: &str) {
+    em.line(format!("or.b32 {TRAP}, {TRAP}, {f}"));
+    let (e, q) = (em.t(), em.p());
+    if em.scalar.mode_reg {
+        em.line(format!("shr.u32 {e}, {MODE}, 12; and.b32 {e}, {e}, {f}"));
+    } else {
+        let en = em.mode >> 12 & 0x7F;
+        if en == 0 {
+            return;
+        }
+        em.line(format!("and.b32 {e}, {f}, {en:#x}"));
+    }
+    em.line(format!("setp.ne.u32 {q}, {e}, 0; @{q} trap"));
+}
+
+/// Instruction `i` of float `class`, whose code starts at byte `start` of the body, made to follow MODE.
+fn follow_mode(em: &mut Em, i: &Inst, start: usize, class: Class) {
     let needed = class.mode_bits();
     if em.scalar.known & needed == needed || !em.scalar.mode_reg {
         let text = em.body.split_off(start);
@@ -175,7 +243,9 @@ pub(crate) fn after(em: &mut Em, i: &Inst, start: usize) {
     // MODE not known here: each form the instruction takes, chosen by MODE at run time.
     let text = em.body.split_off(start);
     let mut forms: Vec<(String, Vec<u32>)> = Vec::new();
-    for m in (0..=0xFFu32).filter(|m| m & !needed == 0) {
+    // Every value of the needed bits (the subsets of `needed`).
+    let values = std::iter::successors(Some(0u32), |m| (*m != needed).then(|| m.wrapping_sub(needed) & needed));
+    for m in values {
         let t = rewrite(&text, class, m);
         match forms.iter_mut().find(|f| f.0 == t) {
             Some(f) => f.1.push(m),
@@ -214,12 +284,13 @@ fn stops(i: &Inst) -> bool {
     matches!(
         i.name,
         "s_endpgm" | "s_branch" | "s_setpc_b64" | "s_trap" | "s_rfe_b64" | "s_rfe_restore_b64" | "s_add_pc_i64"
-    ) || i.name.starts_with("s_endpgm")
+    ) && !super::debugtrap(i)
+        || i.name.starts_with("s_endpgm")
         || i.name == "s_code_end"
         || i.name == "v_illegal"
 }
 
-/// MODE's bits 7:0 before each of `insts` (from `entry` at the first), where every path there agrees on them:
+/// MODE's `TRACKED` bits before each of `insts` (from `entry` at the first), where every path there agrees on them:
 /// (known bits, value). Calls may change them; code reached by computed jumps starts unknown.
 fn dataflow(em: &Em, insts: &[Inst], entry: (u32, u32)) -> HashMap<u32, (u32, u32)> {
     let index: HashMap<u32, usize> = insts.iter().enumerate().map(|(k, i)| (i.offset, k)).collect();
@@ -247,7 +318,7 @@ fn dataflow(em: &Em, insts: &[Inst], entry: (u32, u32)) -> HashMap<u32, (u32, u3
         let i = &insts[k];
         let (mut m, mut v) = state[k].unwrap();
         let mut set = |f: u32, val: Option<u32>| {
-            let f = f & 0xFF;
+            let f = f & TRACKED;
             match val {
                 Some(x) => (m, v) = (m | f, (v & !f) | (x & f)),
                 None => (m, v) = (m & !f, v & !f),
@@ -263,7 +334,7 @@ fn dataflow(em: &Em, insts: &[Inst], entry: (u32, u32)) -> HashMap<u32, (u32, u3
                     _ => set(field, None),
                 }
             }
-            _ if em.calls.contains_key(&i.offset) => set(0xFF, None),
+            _ if em.calls.contains_key(&i.offset) => set(TRACKED, None),
             _ => {}
         }
         let s = (m, v);
@@ -298,12 +369,12 @@ enum Class {
 }
 
 impl Class {
-    /// The MODE bits the instruction's PTX depends on: its rounding and denormal fields.
+    /// The MODE bits the instruction's PTX depends on: its rounding and denormal fields, FP16_OVFL for f16.
     fn mode_bits(self) -> u32 {
         match self {
             Class::F32 => 0x33,
-            Class::F64 => 0x0C,
-            Class::F16 => 0xCC,
+            Class::F64 => 0xCC,
+            Class::F16 => 0x8000CC,
         }
     }
 }
@@ -330,8 +401,9 @@ fn class(i: &Inst) -> Option<Class> {
     })
 }
 
-/// PTX `text` of a `class` instruction as MODE (bits 7:0 of `mode`) has it: its round-to-nearest operations to
-/// the mode's rounding where PTX has it, `.ftz` on its operations where the denormal mode flushes.
+/// PTX `text` of a `class` instruction as MODE (`mode`) has it: its round-to-nearest operations to the mode's
+/// rounding where PTX has it, `.ftz` on its operations where the denormal mode flushes; with FP16_OVFL, f16 results
+/// that overflowed clamped (`overflow16`).
 fn rewrite(text: &str, class: Class, mode: u32) -> String {
     let round = match class {
         Class::F32 => mode & 3,
@@ -342,11 +414,24 @@ fn rewrite(text: &str, class: Class, mode: u32) -> String {
         Class::F16 => mode >> 6 & 3 == 0,
         Class::F64 => false,
     };
-    if round == 0 && !ftz {
+    let partial = match class {
+        Class::F32 => mode >> 4 & 3,
+        _ => mode >> 6 & 3,
+    } != 3
+        && !ftz;
+    let ovfl = class == Class::F16 && mode & 1 << 23 != 0;
+    if round == 0 && !ftz && !partial && !(class == Class::F64 && mode >> 6 & 3 == 0) && !ovfl {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
+        if ovfl && let Some((open, line, srcs)) = overflow16(line) {
+            // The statement, made as the mode says, between the checks of its sources and of its result.
+            out.push_str(&open);
+            out.push_str(&rewrite(&line, class, mode & !(1 << 23)));
+            out.push_str(&srcs);
+            continue;
+        }
         // The operation: after a block's brace and a predicate.
         let mut at = line.len() - line.trim_start().len();
         if line[at..].starts_with('{') {
@@ -357,6 +442,10 @@ fn rewrite(text: &str, class: Class, mode: u32) -> String {
             at += line[at..].find(' ').map_or(0, |e| e + 1);
         }
         let end = line[at..].find([' ', ';', '\n']).map_or(line.len(), |e| at + e);
+        if let Some(text) = emulate(line, at, end, class, mode) {
+            out.push_str(&text);
+            continue;
+        }
         match operation(&line[at..end], class, round, ftz) {
             Some(op) => {
                 out.push_str(&line[..at]);
@@ -367,6 +456,378 @@ fn rewrite(text: &str, class: Class, mode: u32) -> String {
         }
     }
     out
+}
+
+/// The statement `line` (its operation from `at` to `end`) of a `class` instruction made in PTX where MODE (bits 7:0
+/// of `mode`) asks what PTX has no modifier for: denormals flushed on input only or on output only (modes 2 and 1),
+/// f64 denormals flushed, and f16 arithmetic rounded up, down or toward zero. Sources are flushed and the result
+/// rounded and flushed by hand around the operation; f16's directed rounding comes from the exact result (f64, the
+/// fma's rounded to odd) truncated to f16 and stepped away from zero when inexact in the mode's direction. None when
+/// PTX's own operation (with `.ftz` and its rounding, `operation`) does.
+fn emulate(line: &str, at: usize, end: usize, class: Class, mode: u32) -> Option<String> {
+    let op = &line[at..end];
+    let parts: Vec<&str> = op.split('.').collect();
+    let (base, ty) = (parts[0], *parts.last()?);
+    let want = match class {
+        Class::F32 => "f32",
+        Class::F64 => "f64",
+        Class::F16 => "f16",
+    };
+    if ty != want || !matches!(base, "add" | "sub" | "mul" | "fma" | "mad" | "div" | "sqrt" | "rcp") {
+        return None;
+    }
+    let (round, den) = match class {
+        Class::F32 => (mode & 3, mode >> 4 & 3),
+        _ => (mode >> 2 & 3, mode >> 6 & 3),
+    };
+    let directed16 = class == Class::F16 && round != 0 && matches!(base, "add" | "sub" | "mul" | "fma");
+    let by_hand = den == 1 || den == 2 || class == Class::F64 && den == 0;
+    if !directed16 && !by_hand {
+        return None;
+    }
+    let (flush_in, flush_out) = (den == 0 || den == 2, den == 0 || den == 1);
+    let pred = line[..at].trim().trim_start_matches('{').trim();
+    let pred = pred.strip_prefix('@').map(|p| p.trim());
+    let args: Vec<&str> = line[end..].trim().trim_end_matches(';').split(',').map(str::trim).collect();
+    let (d, srcs) = args.split_first()?;
+    let (b, exp, sign) = match ty {
+        "f16" => ("b16", "0x7C00", "0x8000"),
+        "f32" => ("b32", "0x7F800000", "0x80000000"),
+        _ => ("b64", "0x7FF0000000000000", "0x8000000000000000"),
+    };
+    let u = format!("u{}", &b[1..]);
+    let mut t = format!("\t{{ .reg .{b} %zs<4>, %zr, %zx, %zg; .reg .pred %zp;\n");
+    let flush = |t: &mut String, x: &str, into: &str| {
+        t.push_str(&format!(
+            "\tand.{b} %zx, {x}, {exp};\n\tsetp.eq.{u} %zp, %zx, 0;\n\tand.{b} %zg, {x}, {sign};\n\
+             \tselp.{b} {into}, %zg, {x}, %zp;\n"
+        ));
+    };
+    let mut names = Vec::new();
+    for (k, s) in srcs.iter().enumerate() {
+        let n = format!("%zs{k}");
+        if flush_in && s.starts_with('%') {
+            flush(&mut t, s, &n);
+        } else {
+            t.push_str(&format!("\tmov.{b} {n}, {s};\n"));
+        }
+        names.push(n);
+    }
+    if directed16 {
+        // Exact in f64 (sums and products of f16s), the fma to odd; then to odd at f32 precision, truncated to f16.
+        t.push_str("\t{ .reg .f32 %za<3>, %zo, %zh; .reg .f64 %zd<3>, %zz, %zu, %zv; .reg .b64 %zw; .reg .b32 %zi; .reg .pred %zq, %zn;\n");
+        for (k, n) in names.iter().enumerate() {
+            t.push_str(&format!("\tcvt.f32.f16 %za{k}, {n};\n\tcvt.f64.f32 %zd{k}, %za{k};\n"));
+        }
+        let rest = (0..names.len()).map(|k| format!("%zd{k}")).collect::<Vec<_>>().join(", ");
+        let f = if base == "mad" { "fma" } else { base };
+        t.push_str(&format!(
+            "\t{f}.rz.f64 %zz, {rest};\n\t{f}.rm.f64 %zu, {rest};\n\t{f}.rp.f64 %zv, {rest};\n\tsetp.ne.f64 %zq, %zu, %zv;\n\
+             \tmov.b64 %zw, %zz;\n\t@%zq or.b64 %zw, %zw, 1;\n\tmov.b64 %zz, %zw;\n\
+             \tcvt.rz.f32.f64 %zo, %zz;\n\tcvt.f64.f32 %zu, %zo;\n\tsetp.ne.f64 %zq, %zu, %zz;\n\
+             \tmov.b32 %zi, %zo;\n\t@%zq or.b32 %zi, %zi, 1;\n\tmov.b32 %zo, %zi;\n\
+             \tcvt.rz.f16.f32 %zr, %zo;\n\tcvt.f32.f16 %zh, %zr;\n\tsetp.neu.f32 %zq, %zh, %zo;\n\
+             \tsetp.num.and.f32 %zq, %zo, %zo, %zq;\n"
+        ));
+        match round {
+            1 => t.push_str("\tsetp.gt.and.f32 %zq, %zo, 0f00000000, %zq;\n"),
+            2 => t.push_str("\tsetp.lt.and.f32 %zq, %zo, 0f00000000, %zq;\n"),
+            _ => t.push_str("\tsetp.ne.and.f32 %zq, %zo, %zo, %zq;\n"),
+        }
+        t.push_str("\t@%zq add.u16 %zr, %zr, 1;\n\t}\n");
+    } else {
+        let mut p: Vec<&str> = parts.iter().copied().filter(|p| *p != "ftz").collect();
+        if let Some(k) = p.iter().position(|p| *p == "rn") {
+            p[k] = ["rn", "rp", "rm", "rz"][round as usize];
+        }
+        t.push_str(&format!("\t{} %zr, {};\n", p.join("."), names.join(", ")));
+    }
+    if flush_out {
+        flush(&mut t, "%zr", "%zr");
+    }
+    match pred {
+        Some(p) if !p.is_empty() => t.push_str(&format!("\t@{p} mov.{b} {d}, %zr;\n\t}}\n")),
+        _ => t.push_str(&format!("\tmov.{b} {d}, %zr;\n\t}}\n")),
+    }
+    // A brace opening the line stays before the statement.
+    Some(match line[..at].trim_start().starts_with('{') {
+        true => format!("\t{{\n{t}"),
+        false => t,
+    })
+}
+
+/// MODE.FP16_OVFL on the PTX statement `line`, if it makes an f16 by arithmetic or conversion: "an overflowed FP16
+/// result is clamped to +/- MAX_FP16, regardless of round mode, while still preserving true INF values" (CDNA 4
+/// ISA, MODE). Returns the text before the statement (whether every source is finite), the statement alone and the
+/// text after it (an infinite result of finite sources made 0x7BFF with its sign).
+fn overflow16(line: &str) -> Option<(String, String, String)> {
+    let mut at = line.len() - line.trim_start().len();
+    let brace = line[at..].starts_with('{');
+    if brace {
+        at += 1;
+        at += line[at..].len() - line[at..].trim_start().len();
+    }
+    let pred = line[at..].starts_with('@').then(|| {
+        let e = line[at..].find(' ').map_or(line.len(), |e| at + e);
+        let p = line[at + 1..e].to_string();
+        at = e + 1;
+        p
+    });
+    let end = line[at..].find([' ', ';', '\n']).map_or(line.len(), |e| at + e);
+    let parts: Vec<&str> = line[at..end].split('.').collect();
+    let (base, ty) = (parts[0], *parts.last()?);
+    let arith = ty == "f16" && matches!(base, "add" | "sub" | "mul" | "fma" | "mad" | "div" | "sqrt" | "rcp");
+    let convert = base == "cvt" && parts.len() >= 3 && parts[parts.len() - 2] == "f16" && matches!(ty, "f32" | "f64");
+    if !arith && !convert {
+        return None;
+    }
+    let args: Vec<&str> = line[end..].trim().trim_end_matches(';').split(',').map(str::trim).collect();
+    let (d, srcs) = args.split_first()?;
+    let (b, mag, inf) = match ty {
+        "f16" => ("b16", "0x7FFF", "0x7C00"),
+        "f32" => ("b32", "0x7FFFFFFF", "0x7F800000"),
+        _ => ("b64", "0x7FFFFFFFFFFFFFFF", "0x7FF0000000000000"),
+    };
+    let u = format!("u{}", &b[1..]);
+    let mut open = String::from(if brace { "\t{\n" } else { "" });
+    open.push_str(&format!("\t{{ .reg .{b} %zf; .reg .b16 %zv; .reg .pred %zc, %zk;\n\tsetp.eq.u32 %zc, 0, 0;\n"));
+    for s in srcs.iter().filter(|s| s.starts_with('%')) {
+        open.push_str(&format!(
+            "\tand.{b} %zf, {s}, {mag};\n\tsetp.ne.{u} %zk, %zf, {inf};\n\tand.pred %zc, %zc, %zk;\n"
+        ));
+    }
+    if let Some(p) = &pred {
+        open.push_str(&format!("\tand.pred %zc, %zc, {p};\n"));
+    }
+    let stmt = format!("\t{}{}", pred.map_or(String::new(), |p| format!("@{p} ")), &line[at..]);
+    let close = format!(
+        "\tand.b16 %zv, {d}, 0x7FFF;\n\tsetp.eq.and.u16 %zc, %zv, 0x7C00, %zc;\n\
+         \t@%zc and.b16 %zv, {d}, 0x8000;\n\t@%zc or.b16 {d}, %zv, 0x7BFF;\n\t}}\n"
+    );
+    Some((open, stmt, close))
+}
+
+/// The float-format constants of a `bits`-wide float, as hex: the magnitude mask, the exponent field (infinity),
+/// the quiet bit and the smallest normal.
+fn format_bits(bits: u32) -> (&'static str, &'static str, &'static str, &'static str) {
+    match bits {
+        16 => ("0x7FFF", "0x7C00", "0x0200", "0x0400"),
+        32 => ("0x7FFFFFFF", "0x7F800000", "0x00400000", "0x00800000"),
+        _ => ("0x7FFFFFFFFFFFFFFF", "0x7FF0000000000000", "0x0008000000000000", "0x0010000000000000"),
+    }
+}
+
+/// A float statement whose exceptions `exceptions` detects: its operation's parts, the destination and sources,
+/// the source and result widths, and the text before the operation (indent, brace) and its predicate.
+struct FloatOp<'a> {
+    parts: Vec<&'a str>,
+    d: &'a str,
+    srcs: Vec<&'a str>,
+    ws: u32,
+    wd: u32,
+    brace: bool,
+    pred: Option<&'a str>,
+    rest: &'a str,
+}
+
+fn float_op(line: &str) -> Option<FloatOp<'_>> {
+    let mut at = line.len() - line.trim_start().len();
+    let brace = line[at..].starts_with('{');
+    if brace {
+        at += 1;
+        at += line[at..].len() - line[at..].trim_start().len();
+    }
+    let mut pred = None;
+    if line[at..].starts_with('@') {
+        let e = line[at..].find(' ').map(|e| at + e)?;
+        pred = Some(&line[at + 1..e]);
+        at = e + 1;
+    }
+    let end = line[at..].find([' ', ';', '\n']).map(|e| at + e)?;
+    let parts: Vec<&str> = line[at..end].split('.').collect();
+    let width = |t: &str| match t {
+        "f16" => Some(16),
+        "f32" => Some(32),
+        "f64" => Some(64),
+        _ => None,
+    };
+    let (ws, wd) = match parts[0] {
+        "add" | "sub" | "mul" | "fma" | "mad" | "div" | "sqrt" | "rcp" => {
+            let w = width(parts.last()?)?;
+            parts.iter().any(|p| matches!(*p, "rn" | "rz" | "rm" | "rp")).then_some((w, w))?
+        }
+        "cvt" if parts.len() >= 3 => {
+            let (wd, ws) = (width(parts[parts.len() - 2])?, width(parts[parts.len() - 1])?);
+            (wd < ws).then_some((ws, wd))?
+        }
+        _ => return None,
+    };
+    let args: Vec<&str> = line[end..].trim().trim_end_matches(';').split(',').map(str::trim).collect();
+    let (d, srcs) = args.split_first()?;
+    Some(FloatOp { parts, d, srcs: srcs.to_vec(), ws, wd, brace, pred, rest: &line[at..] })
+}
+
+/// The float statements of instruction text `text` checked for IEEE exceptions as GFX9 reports them (CDNA 4 ISA
+/// 3.10: TRAPSTS.EXCP, sticky, "accumulated regardless of the setting of EXCP_EN"; a trap where MODE.EXCP_EN
+/// enables the exception, which ROCm's trap handler makes a fatal error of the dispatch): invalid (a NaN from
+/// non-NaN sources, or a signaling NaN source), input denormal, divide by zero (a finite nonzero over zero), overflow
+/// (an infinity from finite sources otherwise), inexact (the result rounded toward -infinity and toward +infinity
+/// differ; for a conversion, the result widened back differs from the source; f16 arithmetic against f64) and
+/// underflow (tiny and inexact). Flags count where the lane is active: a statement's half of a wave64 is the first
+/// or second half of its statements (each half's code is made alike, in turn), else the last VGPR named. They go
+/// into TRAPSTS (`%s129`); `en` is EXCP_EN where known (else read from MODE at run time).
+fn exceptions(text: &str, halves: usize, en: Option<u32>) -> String {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let ops: Vec<usize> = (0..lines.len()).filter(|&k| float_op(lines[k]).is_some()).collect();
+    if ops.is_empty() {
+        return text.to_string();
+    }
+    // The half each statement computes for.
+    let last_half = |k: usize| -> usize {
+        for l in lines[..=k].iter().rev() {
+            for (pos, _) in l.match_indices("%v").chain(l.match_indices("%ex")) {
+                let rest = &l[pos..];
+                let digits = rest.trim_start_matches("%ex").trim_start_matches("%v");
+                if rest.starts_with("%ex") {
+                    if let Some(h) = digits.chars().next().and_then(|c| c.to_digit(10)) {
+                        return h as usize;
+                    }
+                } else if let Some((_, h)) = digits.split_once('_')
+                    && let Some(h) = h.chars().next().and_then(|c| c.to_digit(10))
+                {
+                    return h as usize;
+                }
+            }
+        }
+        0
+    };
+    let half_of = |n: usize, k: usize| -> usize {
+        if halves == 1 {
+            0
+        } else if ops.len().is_multiple_of(2) {
+            usize::from(n >= ops.len() / 2)
+        } else {
+            last_half(k).min(halves - 1)
+        }
+    };
+    let mut out = String::with_capacity(text.len() * 3);
+    let mut n = 0;
+    for (k, line) in lines.iter().enumerate() {
+        let Some(op) = float_op(line).filter(|_| ops.contains(&k)) else {
+            out.push_str(line);
+            continue;
+        };
+        let h = half_of(n, k);
+        n += 1;
+        out.push_str(&check(&op, h, en));
+    }
+    out
+}
+
+/// One float statement `op` of half `h`, with the checks of `exceptions`.
+fn check(op: &FloatOp, h: usize, en: Option<u32>) -> String {
+    let (ws, wd) = (op.ws, op.wd);
+    let base = op.parts[0];
+    let mut t = String::from(if op.brace { "\t{\n" } else { "" });
+    let _ = writeln!(
+        t,
+        "\t{{ .reg .b{ws} %xa<3>, %xt; .reg .b{wd} %xr, %xz, %xu, %xs; .reg .f64 %xd<4>; .reg .b32 %xf, %xe;"
+    );
+    t.push_str("\t.reg .pred %xn, %xi, %xs0, %xdn, %xq, %xp, %xy<3>, %xo<3>, %xrn, %xri, %xrt, %xx;\n");
+    t.push_str("\tmov.b32 %xf, 0;\n\tsetp.ne.u32 %xn, 0, 0;\n\tsetp.ne.u32 %xi, 0, 0;\n");
+    t.push_str("\tsetp.ne.u32 %xs0, 0, 0;\n\tsetp.ne.u32 %xdn, 0, 0;\n");
+    let (mag, inf, quiet, min) = format_bits(ws);
+    // Sources: saved (the statement may overwrite one) and classified.
+    for (k, s) in op.srcs.iter().enumerate() {
+        let _ = writeln!(t, "\tmov.b{ws} %xa{k}, {s};");
+        let _ = write!(
+            t,
+            "\tand.b{ws} %xt, %xa{k}, {mag};\n\tsetp.gt.u{ws} %xq, %xt, {inf};\n\tor.pred %xn, %xn, %xq;\n\
+             \tand.b{ws} %xt, %xa{k}, {quiet};\n\tsetp.eq.and.u{ws} %xq, %xt, 0, %xq;\n\tor.pred %xs0, %xs0, %xq;\n\
+             \tand.b{ws} %xt, %xa{k}, {mag};\n\tsetp.eq.u{ws} %xq, %xt, {inf};\n\tor.pred %xi, %xi, %xq;\n\
+             \tsetp.eq.u{ws} %xy{k}, %xt, 0;\n\tsetp.lt.u{ws} %xq, %xt, {min};\n\tsetp.ne.and.u{ws} %xq, %xt, 0, %xq;\n\
+             \tor.pred %xdn, %xdn, %xq;\n\tsetp.lt.u{ws} %xo{k}, %xt, {inf};\n\tsetp.ne.and.u{ws} %xo{k}, %xt, 0, %xo{k};\n"
+        );
+    }
+    // The statement.
+    let _ = writeln!(t, "\t{}{}", op.pred.map_or(String::new(), |p| format!("@{p} ")), op.rest.trim_end());
+    let _ = writeln!(t, "\tmov.b{wd} %xr, {};", op.d);
+    let (dmag, dinf, _, dmin) = format_bits(wd);
+    let _ = write!(
+        t,
+        "\tand.b{wd} %xs, %xr, {dmag};\n\tsetp.gt.u{wd} %xrn, %xs, {dinf};\n\tsetp.eq.u{wd} %xri, %xs, {dinf};\n\
+         \tsetp.lt.u{wd} %xrt, %xs, {dmin};\n"
+    );
+    // Inexact into %xx.
+    let srcs: Vec<String> = (0..op.srcs.len()).map(|k| format!("%xa{k}")).collect();
+    let fty = |w: u32| format!("f{w}");
+    if base == "cvt" {
+        let _ = writeln!(t, "\tcvt.{}.{} %xa2, %xr;\n\tsetp.neu.{} %xx, %xa2, %xa0;", fty(ws), fty(wd), fty(ws));
+    } else if ws == 16 {
+        // f16 arithmetic: against its value in f64 (exact but for an fma's sum).
+        for k in 0..srcs.len() {
+            let _ = writeln!(t, "\t{{ .reg .f32 %xh; cvt.f32.f16 %xh, %xa{k}; cvt.f64.f32 %xd{k}, %xh; }}");
+        }
+        let f = if base == "mad" { "fma" } else { base };
+        let args: Vec<String> = (0..srcs.len()).map(|k| format!("%xd{k}")).collect();
+        let _ = writeln!(
+            t,
+            "\t{f}.rn.f64 %xd3, {};\n\t{{ .reg .f32 %xh; cvt.f32.f16 %xh, %xr; cvt.f64.f32 %xd0, %xh; }}\n\tsetp.neu.f64 %xx, %xd0, %xd3;",
+            args.join(", ")
+        );
+    } else {
+        let with = |r: &str| {
+            op.parts
+                .iter()
+                .map(|p| if matches!(*p, "rn" | "rz" | "rm" | "rp") { r } else { p })
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        let _ = writeln!(
+            t,
+            "\t{} %xz, {};\n\t{} %xu, {};\n\tsetp.neu.f{wd} %xx, %xz, %xu;",
+            with("rm"),
+            srcs.join(", "),
+            with("rp"),
+            srcs.join(", ")
+        );
+    }
+    t.push_str("\tnot.pred %xq, %xrn;\n\tand.pred %xx, %xx, %xq;\n\tnot.pred %xq, %xn;\n\tand.pred %xx, %xx, %xq;\n");
+    // Divide by zero: a finite nonzero dividend (1 for rcp) over zero.
+    let div0 = match (base, op.srcs.len()) {
+        ("div", 2) => "\tand.pred %xp, %xo0, %xy1;\n",
+        ("rcp", 1) => "\tmov.pred %xp, %xy0;\n",
+        _ => "\tsetp.ne.u32 %xp, 0, 0;\n",
+    };
+    t.push_str(div0);
+    // Flags: invalid 1, input denormal 2, divide by zero 4, overflow 8, underflow 16, inexact 32.
+    t.push_str(
+        "\tnot.pred %xq, %xn;\n\tand.pred %xq, %xq, %xrn;\n\tor.pred %xq, %xq, %xs0;\n\t@%xq or.b32 %xf, %xf, 1;\n\
+         \t@%xdn or.b32 %xf, %xf, 2;\n\t@%xp or.b32 %xf, %xf, 4;\n\
+         \tnot.pred %xq, %xi;\n\tand.pred %xq, %xq, %xri;\n\tnot.pred %xy2, %xp;\n\tand.pred %xq, %xq, %xy2;\n\
+         \t@%xq or.b32 %xf, %xf, 8;\n\tand.pred %xq, %xrt, %xx;\n\t@%xq or.b32 %xf, %xf, 16;\n\
+         \t@%xx or.b32 %xf, %xf, 32;\n",
+    );
+    // Only where the lane is active (and the statement ran).
+    let _ = writeln!(t, "\t@!%ex{h} mov.b32 %xf, 0;");
+    if let Some(p) = op.pred {
+        let _ = writeln!(t, "\t@!{p} mov.b32 %xf, 0;");
+    }
+    let _ = writeln!(t, "\tor.b32 {TRAP}, {TRAP}, %xf;");
+    match en {
+        Some(0) => {}
+        Some(e) => {
+            let _ = writeln!(t, "\tand.b32 %xe, %xf, {e:#x};\n\tsetp.ne.u32 %xq, %xe, 0;\n\t@%xq trap;");
+        }
+        None => {
+            let _ = writeln!(
+                t,
+                "\tshr.u32 %xe, {MODE}, 12;\n\tand.b32 %xe, %xe, %xf;\n\tsetp.ne.u32 %xq, %xe, 0;\n\t@%xq trap;"
+            );
+        }
+    }
+    t.push_str("\t}\n");
+    t
 }
 
 fn is_type(p: &str) -> bool {
@@ -678,8 +1139,10 @@ fn raw_code(o: Operand) -> u32 {
 }
 
 /// `s_sendmsg_rtn`: GET_REALTIME (131) returns the 100 MHz constant clock, as `s_memrealtime` reads it; the
-/// doorbell (128), dispatch (129) and SE / AID ids (135) are 0, as the user SGPRs and HW_ID read here; the trap
-/// handler's addresses (130, 133, 134) are 0, there being none (STATUS.TRAP_EN reads 0); others return 0.
+/// doorbell (128) and dispatch (129) ids are 0, as the dispatch-id and queue user SGPRs read here: zlocm has no
+/// HSA queue whose doorbell or packet counter they would name; SE / AID ids (135) are 0; the trap handler's
+/// addresses (130, 133, 134) are 0, the handler (whose traps abort the dispatch) being zlocm's own code; others
+/// return 0.
 fn message(em: &mut Em, i: &Inst) -> Result<()> {
     let d = em.d();
     if raw_code(i.src[0]) == 131 {
@@ -973,6 +1436,9 @@ fn getreg(em: &mut Em, i: &Inst) -> Option<Result<()>> {
         } else {
             em.line(format!("mov.b32 {v}, {:#x}", em.mode | msb));
         }
+    } else if id == trap_id(family) && em.scalar.excp {
+        // The wave's: every lane's exception flags (each thread keeps its own).
+        em.line(format!("redux.sync.or.b32 {v}, {TRAP}, 0xffffffff"));
     } else if id == trap_id(family) {
         em.line(format!("mov.b32 {v}, {}", if em.scalar.trap_reg { TRAP } else { "0" }));
     } else {
@@ -986,9 +1452,9 @@ fn getreg(em: &mut Em, i: &Inst) -> Option<Result<()>> {
 /// A hardware register write, `s_setreg_imm32_b32` from its literal or `s_setreg_b32` from an SGPR, of the bits
 /// the hardware lets a wave outside a trap handler write. MODE (all its bits are the shader's, the ISA says) is
 /// kept and its rounding and denormal fields apply to later float instructions; its GPR_IDX_EN and VSKIP (GFX9)
-/// switch GPR indexing and the skipping of vector instructions; its exception enables, DEBUG, DX10 clamp, IEEE
-/// and FP16 overflow fields are kept for `s_getreg` but change nothing translated: traps are not taken (STATUS.TRAP_EN
-/// reads 0) and VALU NaN handling is PTX's. TRAPSTS (GFX9, read/write) and EXCP_FLAG_USER (GFX12, writable by all)
+/// switch GPR indexing and the skipping of vector instructions; DX10 clamp and IEEE select the clamp, minimum and
+/// maximum rules, FP16_OVFL f16, FP8 and MFMA overflows; its exception enables and DEBUG are kept for `s_getreg` but change nothing
+/// translated: no float exception is detected. TRAPSTS (GFX9, read/write) and EXCP_FLAG_USER (GFX12, writable by all)
 /// are kept for `s_getreg`. The others are read-only or privileged (HW_ID, GPR_ALLOC, TBA, TMA, XCC_ID, the
 /// performance snapshots, GFX12's STATE_PRIV, EXCP_FLAG_PRIV, TRAP_CTRL, XNACK registers...): the write changes
 /// nothing, as on the hardware.
@@ -1032,7 +1498,7 @@ pub(crate) fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
     match imm {
         Some(v) => {
             em.mode = (em.mode & !field) | (v << offset & field);
-            em.scalar.known |= field & 0xFF;
+            em.scalar.known |= field & TRACKED;
         }
         None => em.scalar.known &= !field,
     }

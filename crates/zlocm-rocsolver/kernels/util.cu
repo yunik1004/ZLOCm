@@ -95,13 +95,40 @@ INST(trsm, (int upper, int trans, int unit, i64 n, i64 nrhs, Buf A, i64 lda, Buf
 
 // LAPACK's gels for a full-rank A: the least squares solution of op(A) X = B (m >= n for 'N', or the minimum norm
 // solution otherwise) into B. A rank-deficient A (a zero on the triangular factor's diagonal, 1-based index into
-// info) leaves B unchanged. work: max(m, n) + min(m, n).
+// info) leaves B unchanged. work: max(m, n, nrhs) + min(m, n).
+// B := op(A) B with A n x n triangular (upper or lower, trans 'N' or 'C'), not unit. work: n elements of T.
+template <class T>
+__device__ void trmm(int upper, int trans, i64 n, i64 nrhs, Buf A, i64 lda, Buf B, i64 ldb, Buf work, i64 batch) {
+    BATCH {
+        const T *a = ptr<T>(A, bj);
+        T *b = ptr<T>(B, bj), *w = ptr<T>(work, bj);
+        for (i64 c = 0; c < nrhs; c++) {
+            T *x = b + c * ldb;
+            for (i64 i = TID; i < n; i += NT) w[i] = x[i];
+            __syncthreads();
+            for (i64 i = TID; i < n; i += NT) {
+                T s = zero<T>();
+                if (trans == 'N') {
+                    for (i64 k = upper ? i : 0; k < (upper ? n : i + 1); k++) s += a[i + k * lda] * w[k];
+                } else {
+                    for (i64 k = upper ? 0 : i; k < (upper ? i + 1 : n); k++) s += conj(a[k + i * lda]) * w[k];
+                }
+                x[i] = s;
+            }
+            __syncthreads();
+        }
+    }
+}
+INST(trmm, (int upper, int trans, i64 n, i64 nrhs, Buf A, i64 lda, Buf B, i64 ldb, Buf work, i64 batch),
+     (upper, trans, n, nrhs, A, lda, B, ldb, work, batch))
+
 template <class T>
 __device__ void gels(int trans, i64 m, i64 n, i64 nrhs, Buf Ab, i64 lda, Buf Bb, i64 ldb, Buf info, Buf work,
                      i64 batch) {
     BATCH {
         T *A = ptr<T>(Ab, bj), *B = ptr<T>(Bb, bj), *w = ptr<T>(work, bj);
-        T *tau = w + (m > n ? m : n);
+        i64 mx = m > n ? m : n;
+        T *tau = w + (mx > nrhs ? mx : nrhs);
         bool notrans = trans == 'N';
         char ct = tr<T>::cx ? 'C' : 'T';
         i64 r;
@@ -140,3 +167,16 @@ __device__ void gels(int trans, i64 m, i64 n, i64 nrhs, Buf Ab, i64 lda, Buf Bb,
 }
 INST(gels, (int trans, i64 m, i64 n, i64 nrhs, Buf A, i64 lda, Buf B, i64 ldb, Buf info, Buf work, i64 batch),
      (trans, m, n, nrhs, A, lda, B, ldb, info, work, batch))
+
+// Swaps the n elements of x and y (strides incx, incy).
+template <class T> __device__ void swap(i64 n, Buf X, i64 incx, Buf Y, i64 incy, i64 batch) {
+    BATCH {
+        T *x = ptr<T>(X, bj), *y = ptr<T>(Y, bj);
+        for (i64 i = TID; i < n; i += NT) {
+            T t = x[i * incx];
+            x[i * incx] = y[i * incy];
+            y[i * incy] = t;
+        }
+    }
+}
+INST(swap, (i64 n, Buf X, i64 incx, Buf Y, i64 incy, i64 batch), (n, X, incx, Y, incy, batch))

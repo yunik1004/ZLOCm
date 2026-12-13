@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_rocsolver"
-# Linked by tools/build-math.sh into librocsolver.so.0, exporting exactly exports-rocsolver.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into librocsolver.so.0, exporting exactly exports-rocsolver.txt.
 
 [dependencies]
 zlocm-rocsolver-sys = { path = "../zlocm-rocsolver-sys" }
@@ -48,8 +47,24 @@ name = "rocsolver_svd"
 path = "../../tests/integration/rocsolver_svd.rs"
 
 [[test]]
+name = "rocsolver_hybrid"
+path = "../../tests/integration/rocsolver_hybrid.rs"
+
+[[test]]
+name = "rocsolver_batched"
+path = "../../tests/integration/rocsolver_batched.rs"
+
+[[test]]
+name = "rocsolver_capture"
+path = "../../tests/integration/rocsolver_capture.rs"
+
+[[test]]
 name = "rocsolver_aux"
 path = "../../tests/integration/rocsolver_aux.rs"
+
+[[test]]
+name = "rocsolver_rf"
+path = "../../tests/integration/rocsolver_rf.rs"
 
 [[test]]
 name = "rocsolver_on_rocblas"

@@ -1,0 +1,29 @@
+[package]
+name = "zlocm-cli"
+description = "zlocm's programs: zlocm-run (ROCm images on zlocm), zlocm-install, zlocm-check-compat, rocminfo, offload-arch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_cli"
+
+[dependencies]
+zlocm-libs = { path = "../zlocm-libs" }
+
+[lints]
+workspace = true
+
+# Tests live under the repository's tests/ (see tests/README.md).
+[[test]]
+name = "exports"
+path = "../../tests/integration/exports.rs"
+
+[[test]]
+name = "image"
+path = "../../tests/integration/image.rs"
+
+[[test]]
+name = "sanitizer"
+path = "../../tests/integration/sanitizer.rs"

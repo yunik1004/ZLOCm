@@ -1,8 +1,12 @@
-//! RCCL's all-reduce with bias over NCCL: NCCL's all-reduce, then `recvbuff[i] = op(acc[i], recvbuff[i])` on the
-//! same stream, as RCCL's kernels combine the bias with the reduced value when they store it (`prims_ll.h`,
-//! `reduceCopy<useAcc>`: `applyReduce(redOp, acc, data)`). Average and pre-multiplied sums reduce by adding, so
-//! their bias is added. The bias kernels are PTX this writes, loaded once into each context that runs them.
-//! Inside a group the kernels wait for the outermost `ncclGroupEnd`, which is when NCCL enqueues the collectives.
+//! RCCL's all-reduce with bias over NCCL: NCCL's all-reduce, then `recvbuff[i] = op(recvbuff[i], acc[i])` on the
+//! same stream. RCCL's kernels combine the reduced value with the bias as they store it, after the post-operation
+//! (`reduceCopyPacksWithBias`, `src/device/common_kernel.h:420-600`: `applyReduce(redFn, acc, bias)` once
+//! `applyPostOp` has run), so an average is divided before its bias is added and a pre-multiplied sum adds the
+//! bias unscaled: both reduce by adding. The bias kernels are PTX this writes (fp8's are `fp8`'s reductions),
+//! loaded once into each context that runs them. The fp8 reductions NCCL refuses (`fp8`) wait for the group's end
+//! the same way, as kernels after their collective. Inside a group the kernels wait for the outermost `ncclGroupEnd`, which is when NCCL enqueues the
+//! collectives; a nonblocking communicator's wait until the program sees its operations enqueued
+//! (`ncclCommGetAsyncError` no longer in progress), so no call waits for NCCL.
 
 use crate::{Stream, ncclComm_t, ncclResult_t, result};
 use std::cell::RefCell;
@@ -13,14 +17,15 @@ use zlocm_cuda::{CUcontext, CUfunction, driver};
 
 const BLOCK: u32 = 256;
 
-/// A bias to apply once its all-reduce is on the stream.
+/// A kernel to run once its collective is on the stream: a bias (`dst, acc, n`, or `fp8`'s parameters for fp8)
+/// or `fp8`'s reduction of the ranks' slices.
 #[derive(Clone, Copy)]
 pub struct Bias {
-    pub recv: *mut c_void,
-    pub acc: *const c_void,
+    /// The kernel's parameters, the first `nparams` of them.
+    pub params: [u64; 8],
+    pub nparams: usize,
+    /// The number of elements, by which the grid is sized (nothing runs for none).
     pub count: usize,
-    pub datatype: c_int,
-    pub op: c_int,
     pub comm: ncclComm_t,
     pub stream: Stream,
     /// The stream's context, where the kernel runs.
@@ -51,34 +56,15 @@ fn arith(op: &str, ty: &str, a: &str, x: &str) -> String {
     }
 }
 
-/// The kernel body for `ncclDataType_t` `t` and `op`: the bias at `[%rd9]`, the value at `[%rd8]`, stored back
-/// there, or None for a type without a kernel here. Narrow integers wrap as RCCL's do (they are stored truncated);
-/// half precision computes in it (`__hadd`, `__hmax`), bfloat16 in single precision rounded to nearest even
-/// (`hip_bfloat16`'s operators), fp8 in half (sums, RCCL's `hadd` on gfx950) or single precision, converted back
-/// saturating to the finite range (`__hip_fp8_e4m3`'s default, `__HIP_SATFINITE`).
+/// The kernel body for `ncclDataType_t` `t` and `op`: the value at `[%rd8]` combined with the bias at `[%rd9]`
+/// (in that order, as RCCL's `applyReduce`), stored back at `[%rd8]`, or None for a type without a kernel here
+/// (fp8's are `fp8`'s). Narrow integers wrap as RCCL's do (they are stored truncated); half precision computes in
+/// it (`__hadd`, `__hmax`), bfloat16 in single precision rounded to nearest even (`hip_bfloat16`'s operators).
 fn body(t: c_int, op: &str) -> Option<String> {
     let ints = |ld: &str, st: &str, ty: &str, r: &str| {
-        format!("  ld.global.{ld} {r}5, [%rd9];\n  ld.global.{ld} {r}6, [%rd8];\n{}  st.global.{st} [%rd8], {r}5;\n", {
+        format!("  ld.global.{ld} {r}5, [%rd8];\n  ld.global.{ld} {r}6, [%rd9];\n{}  st.global.{st} [%rd8], {r}5;\n", {
             arith(op, ty, &format!("{r}5"), &format!("{r}6"))
         })
-    };
-    let fp8 = |kind: &str| {
-        let load = |at: &str, h: &str, f: &str| {
-            format!(
-                "  ld.global.u8 %rs7, [{at}];\n  cvt.rn.f16x2.{kind}x2 %r7, %rs7;\n  mov.b32 {{{h}, %rs8}}, %r7;\n  \
-                 cvt.f32.f16 {f}, {h};\n"
-            )
-        };
-        let mut s = load("%rd9", "%rs1", "%f1") + &load("%rd8", "%rs2", "%f2");
-        if op == "sum" {
-            s += &format!("{}  mov.b32 %r7, {{%rs1, %rs1}};\n  cvt.rn.satfinite.{kind}x2.f16x2 %rs3, %r7;\n", {
-                arith("sum", "f16", "%rs1", "%rs2")
-            });
-        } else {
-            s += &arith(op, "f32", "%f1", "%f2");
-            s += &format!("  cvt.rn.satfinite.{kind}x2.f32 %rs3, %f1, %f1;\n");
-        }
-        s + "  st.global.u8 [%rd8], %rs3;\n"
     };
     Some(match t {
         0 => ints("s8", "u8", "s32", "%r"),
@@ -88,24 +74,22 @@ fn body(t: c_int, op: &str) -> Option<String> {
         4 => ints("s64", "u64", "s64", "%rd1"),
         5 => ints("u64", "u64", "u64", "%rd1"),
         6 => format!(
-            "  ld.global.b16 %rs1, [%rd9];\n  ld.global.b16 %rs2, [%rd8];\n{}  st.global.b16 [%rd8], %rs1;\n",
+            "  ld.global.b16 %rs1, [%rd8];\n  ld.global.b16 %rs2, [%rd9];\n{}  st.global.b16 [%rd8], %rs1;\n",
             { arith(op, "f16", "%rs1", "%rs2") }
         ),
-        7 => format!("  ld.global.f32 %f1, [%rd9];\n  ld.global.f32 %f2, [%rd8];\n{}  st.global.f32 [%rd8], %f1;\n", {
+        7 => format!("  ld.global.f32 %f1, [%rd8];\n  ld.global.f32 %f2, [%rd9];\n{}  st.global.f32 [%rd8], %f1;\n", {
             arith(op, "f32", "%f1", "%f2")
         }),
         8 => format!(
-            "  ld.global.f64 %fd1, [%rd9];\n  ld.global.f64 %fd2, [%rd8];\n{}  st.global.f64 [%rd8], %fd1;\n",
+            "  ld.global.f64 %fd1, [%rd8];\n  ld.global.f64 %fd2, [%rd9];\n{}  st.global.f64 [%rd8], %fd1;\n",
             { arith(op, "f64", "%fd1", "%fd2") }
         ),
         9 => format!(
-            "  ld.global.u16 %r5, [%rd9];\n  ld.global.u16 %r6, [%rd8];\n  shl.b32 %r5, %r5, 16;\n  \
+            "  ld.global.u16 %r5, [%rd8];\n  ld.global.u16 %r6, [%rd9];\n  shl.b32 %r5, %r5, 16;\n  \
              shl.b32 %r6, %r6, 16;\n  mov.b32 %f1, %r5;\n  mov.b32 %f2, %r6;\n{}  cvt.rn.bf16.f32 %rs1, %f1;\n  \
              st.global.b16 [%rd8], %rs1;\n",
             arith(op, "f32", "%f1", "%f2")
         ),
-        10 => fp8("e4m3"),
-        11 => fp8("e5m2"),
         _ => return None,
     })
 }
@@ -115,10 +99,9 @@ fn name(t: c_int, op: &str) -> String {
     format!("bias_{t}_{op}")
 }
 
-/// The PTX module of the kernels of the types in `types`, for `target` (fp8 conversions need PTX 8.1 there).
+/// The PTX module of the kernels of the types in `types` (fp8's aside), for `target`.
 pub fn ptx(types: std::ops::RangeInclusive<c_int>, target: &str) -> String {
-    let version = if target == "sm_89" { "8.1" } else { "7.0" };
-    let mut s = format!(".version {version}\n.target {target}\n.address_size 64\n");
+    let mut s = format!(".version 7.0\n.target {target}\n.address_size 64\n");
     for t in types {
         for op in ["sum", "prod", "max", "min"] {
             let body = body(t, op).expect("every type of the range has kernels");
@@ -140,14 +123,14 @@ pub fn ptx(types: std::ops::RangeInclusive<c_int>, target: &str) -> String {
     s
 }
 
-/// The modules: every type but fp8 for sm_80 (half-precision maximum and bfloat16 conversion), fp8 for sm_89
-/// (its conversions), which only GPUs that have them load.
-fn module_of(datatype: c_int) -> (usize, std::ops::RangeInclusive<c_int>, &'static str) {
-    if datatype >= 10 { (1, 10..=11, "sm_89") } else { (0, 0..=9, "sm_80") }
+/// The modules: every type but fp8 for sm_80 (half-precision maximum and bfloat16 conversion), and `fp8`'s.
+fn module_of(datatype: c_int) -> (usize, String, &'static str) {
+    if datatype >= 10 { (1, crate::fp8::ptx(), "sm_70") } else { (0, ptx(0..=9, "sm_80"), "sm_80") }
 }
 
-/// The bias kernel for `datatype` and `op` in the current context.
-fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResult_t> {
+/// The bias kernel for `datatype` and `op` in the current context (for fp8 `fp8`'s reduction, `combine(op)`
+/// naming its operation).
+pub(crate) fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResult_t> {
     static LOADED: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(None);
     let d = driver().map_err(|_| result::SYSTEM_ERROR)?;
     let mut ctx = std::ptr::null_mut();
@@ -155,13 +138,13 @@ fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResult_t> {
     if unsafe { (d.cuCtxGetCurrent)(&mut ctx) } != 0 || ctx.is_null() {
         return Err(result::INVALID_USAGE);
     }
-    let (which, types, target) = module_of(datatype);
+    let (which, text, target) = module_of(datatype);
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     let loaded = loaded.get_or_insert_with(HashMap::new);
     let module = match loaded.get(&(ctx as usize, which)) {
         Some(&m) => m,
         None => {
-            let text = CString::new(ptx(types, target)).map_err(|_| result::INTERNAL_ERROR)?;
+            let text = CString::new(text).map_err(|_| result::INTERNAL_ERROR)?;
             let mut module = std::ptr::null_mut();
             // SAFETY: PTX text, which the driver compiles into the current context.
             let r = unsafe {
@@ -175,7 +158,8 @@ fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResult_t> {
             module as usize
         }
     };
-    let name = CString::new(name(datatype, combine(op))).map_err(|_| result::INTERNAL_ERROR)?;
+    let name = if datatype >= 10 { crate::fp8::name(datatype, combine(op)) } else { name(datatype, combine(op)) };
+    let name = CString::new(name).map_err(|_| result::INTERNAL_ERROR)?;
     let mut f = std::ptr::null_mut();
     // SAFETY: a function of a module loaded into this context.
     match unsafe { (d.cuModuleGetFunction)(&mut f, module as *mut c_void, name.as_ptr()) } {
@@ -214,35 +198,12 @@ pub(crate) fn resolve(ctx: CUcontext, datatype: c_int, op: c_int) -> Result<CUfu
     f
 }
 
-/// Waits while `comm`'s operations are in progress (a nonblocking communicator's), as NCCL asks before using
-/// what they enqueue: its asynchronous error then.
-fn settle(comm: ncclComm_t) -> ncclResult_t {
-    loop {
-        let mut e = result::SUCCESS;
-        // SAFETY: the caller's communicator; the error is written.
-        let r = unsafe { crate::ncclCommGetAsyncError(comm, &mut e) };
-        if r != result::SUCCESS {
-            return r;
-        }
-        if e != result::IN_PROGRESS {
-            return e;
-        }
-        std::thread::yield_now();
-    }
-}
-
 impl Bias {
-    /// Launches the bias kernel on the stream, in its context, once the communicator's operations are enqueued.
+    /// Launches the bias kernel on the stream, in its context, once the all-reduce is enqueued there.
     ///
     /// # Safety
     /// The buffers hold `count` elements of `datatype` on the stream's device, as the API requires.
-    pub unsafe fn launch(&self, in_progress: bool) -> ncclResult_t {
-        if in_progress {
-            let r = settle(self.comm);
-            if r != result::SUCCESS {
-                return r;
-            }
-        }
+    pub unsafe fn launch(&self) -> ncclResult_t {
         if self.count == 0 {
             return result::SUCCESS;
         }
@@ -251,8 +212,8 @@ impl Bias {
         if unsafe { (d.cuCtxPushCurrent_v2)(self.ctx) } != 0 {
             return result::INTERNAL_ERROR;
         }
-        let (dst, acc, n) = (self.recv as u64, self.acc as u64, self.count as u64);
-        let params = &mut [&raw const dst, &raw const acc, &raw const n].map(|p| p.cast_mut().cast());
+        let mut params: Vec<*mut c_void> =
+            self.params[..self.nparams].iter().map(|p| (p as *const u64).cast_mut().cast()).collect();
         let grid = self.count.div_ceil(BLOCK as usize).min(65535) as u32;
         // SAFETY: the kernel's parameters: the caller's buffers of `n` elements; the stream is CUDA's.
         let launched = unsafe {
@@ -278,9 +239,137 @@ impl Bias {
     }
 }
 
+/// Joins `acc` into `recv` by `op` on `stream` at once, the bias kernel of `datatype` (`fp8`'s for fp8): what an
+/// all-reduce with bias runs after its all-reduce.
+///
+/// # Safety
+/// `recv` and `acc` hold `count` elements of `datatype` on the stream's device.
+pub unsafe fn apply(
+    recv: *mut c_void,
+    acc: *const c_void,
+    count: usize,
+    datatype: c_int,
+    op: c_int,
+    stream: Stream,
+) -> ncclResult_t {
+    let (ctx, kernel) = match context_of(stream).and_then(|c| Ok((c, resolve(c, datatype, op)?))) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (params, nparams) = if datatype >= 10 {
+        ([recv as u64, acc as u64, 0, 1, count as u64, 1, 0, 0], 8)
+    } else {
+        ([recv as u64, acc as u64, count as u64, 0, 0, 0, 0, 0], 3)
+    };
+    let b = Bias { params, nparams, count, comm: std::ptr::null_mut(), stream, ctx, kernel };
+    // SAFETY: as the caller promises.
+    unsafe { b.launch() }
+}
+
 thread_local! {
     /// This thread's group depth and the biases waiting for its end (NCCL's groups are per thread).
     static GROUP: RefCell<(u32, Vec<Bias>)> = const { RefCell::new((0, Vec::new())) };
+    /// A communicator this thread's open group used, and the error RCCL would find at its end (`fail_group`).
+    static NOTES: RefCell<(usize, Option<ncclResult_t>)> = const { RefCell::new((0, None)) };
+}
+
+/// Notes that the open group, if any, has an operation on `comm`.
+pub fn note_comm(comm: ncclComm_t) {
+    if GROUP.with_borrow(|g| g.0 > 0) && !comm.is_null() {
+        NOTES.with_borrow_mut(|n| n.0 = comm as usize);
+    }
+}
+
+/// A communicator the open group used, if any.
+pub fn group_comm() -> Option<ncclComm_t> {
+    NOTES.with_borrow(|n| (n.0 != 0).then_some(n.0 as ncclComm_t))
+}
+
+/// Makes the open group's end return `r` (the first such error), as RCCL's checks at the end of a group do.
+pub fn fail_group(r: ncclResult_t) {
+    NOTES.with_borrow_mut(|n| {
+        n.1.get_or_insert(r);
+    });
+}
+
+/// A bias waiting for its nonblocking communicator, which may be polled from any thread.
+struct Waiting(Bias);
+
+// SAFETY: the pointers are device addresses and CUDA handles, which any thread may use.
+unsafe impl Send for Waiting {}
+
+/// The biases of all-reduces a nonblocking communicator is still enqueuing, by communicator.
+static WAITING: Mutex<Vec<(usize, Waiting)>> = Mutex::new(Vec::new());
+
+/// Keeps `b` until its communicator's operations are enqueued (`settled`).
+fn wait(b: Bias) {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).push((b.comm as usize, Waiting(b)));
+}
+
+/// Takes the biases waiting for `comm`.
+fn take(comm: ncclComm_t) -> Vec<Bias> {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let (mine, rest) = std::mem::take(&mut *waiting).into_iter().partition(|(c, _)| *c == comm as usize);
+    *waiting = rest;
+    mine.into_iter().map(|(_, w)| w.0).collect::<Vec<_>>()
+}
+
+/// Launches `biases` in order: the first failure, else success.
+///
+/// # Safety
+/// As `Bias::launch`, for each.
+unsafe fn launch_all(biases: Vec<Bias>) -> ncclResult_t {
+    let mut first = result::SUCCESS;
+    for b in biases {
+        // SAFETY: the caller's.
+        let r = unsafe { b.launch() };
+        if first == result::SUCCESS {
+            first = r;
+        }
+    }
+    first
+}
+
+/// `comm`'s asynchronous state `state` as the program polls it: once its operations are enqueued (success), the
+/// waiting biases are launched behind them, and a launch failure is the state; a failure drops them.
+pub fn settled(comm: ncclComm_t, state: ncclResult_t) -> ncclResult_t {
+    match state {
+        result::IN_PROGRESS => state,
+        // SAFETY: the buffers were the caller's of `ncclAllReduceWithBias`, valid until its work is done.
+        result::SUCCESS => unsafe { launch_all(take(comm)) },
+        _ => {
+            drop(take(comm));
+            state
+        }
+    }
+}
+
+/// Polls `comm` once if biases wait for it, as `settled`: `IN_PROGRESS` while NCCL still enqueues.
+///
+/// # Safety
+/// `comm` is a communicator NCCL made, not yet destroyed.
+pub unsafe fn flush(comm: ncclComm_t) -> ncclResult_t {
+    let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(c, _)| *c == comm as usize);
+    if !waiting {
+        return result::SUCCESS;
+    }
+    let mut state = result::SUCCESS;
+    // SAFETY: the caller's communicator; the state is written.
+    let r = unsafe { crate::async_error(comm, &mut state) };
+    if r != result::SUCCESS {
+        return r;
+    }
+    settled(comm, state)
+}
+
+/// Drops the biases waiting for `comm` (destroyed or aborted).
+pub fn forget(comm: ncclComm_t) {
+    drop(take(comm));
+}
+
+/// The number of biases waiting for `comm`.
+pub fn waiting(comm: ncclComm_t) -> usize {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(c, _)| *c == comm as usize).count()
 }
 
 /// Notes a `ncclGroupStart` that succeeded.
@@ -288,30 +377,40 @@ pub fn group_started() {
     GROUP.with_borrow_mut(|g| g.0 += 1);
 }
 
-/// One group fewer; at the outermost, the biases that waited for it.
-fn group_closed() -> Vec<Bias> {
-    GROUP.with_borrow_mut(|g| {
+/// One group fewer; at the outermost, the biases that waited for it and the error noted for its end.
+fn group_closed() -> (Vec<Bias>, Option<ncclResult_t>) {
+    let pending = GROUP.with_borrow_mut(|g| {
+        let was = g.0;
         g.0 = g.0.saturating_sub(1);
-        if g.0 == 0 { std::mem::take(&mut g.1) } else { Vec::new() }
-    })
+        (g.0 == 0 && was > 0).then(|| std::mem::take(&mut g.1))
+    });
+    match pending {
+        Some(pending) => (pending, NOTES.with_borrow_mut(std::mem::take).1),
+        None => (Vec::new(), None),
+    }
 }
 
 /// Notes a `ncclGroupEnd` that returned `r`: at the outermost, every waiting bias is launched if the group's
-/// collectives were enqueued (or are being, `IN_PROGRESS`), else dropped. Returns the first launch failure, else `r`.
+/// collectives were enqueued, kept for its communicator if they are being (`IN_PROGRESS`, nonblocking), else
+/// dropped. Returns the first launch failure, else `r`; at the outermost, an error noted for its end
+/// (`fail_group`) instead, NCCL's group having been made to fail with it (unless it failed earlier).
 pub fn group_ended(r: ncclResult_t) -> ncclResult_t {
-    let pending = group_closed();
-    if r != result::SUCCESS && r != result::IN_PROGRESS {
-        return r;
+    let (pending, failed) = group_closed();
+    if let Some(failed) = failed {
+        return if r == result::SUCCESS || r == result::INVALID_ARGUMENT { failed } else { r };
     }
-    let mut first = result::SUCCESS;
-    for b in pending {
-        // SAFETY: the buffers were the caller's of `ncclAllReduceWithBias`, valid until its work is done.
-        let launched = unsafe { b.launch(r == result::IN_PROGRESS) };
-        if first == result::SUCCESS {
-            first = launched;
+    match r {
+        result::SUCCESS => {
+            // SAFETY: the buffers were the caller's of `ncclAllReduceWithBias`, valid until its work is done.
+            let launched = unsafe { launch_all(pending) };
+            if launched != result::SUCCESS { launched } else { r }
         }
+        result::IN_PROGRESS => {
+            pending.into_iter().for_each(wait);
+            r
+        }
+        _ => r,
     }
-    if first != result::SUCCESS { first } else { r }
 }
 
 /// Notes a `ncclGroupSimulateEnd` that returned `r`: it ends the group as `ncclGroupEnd` does but runs nothing, so
@@ -319,8 +418,11 @@ pub fn group_ended(r: ncclResult_t) -> ncclResult_t {
 /// error, a `simInfo` not initialized), so the group is closed whatever `r` is; outside a group NCCL changes
 /// nothing, and neither does the closing at depth 0.
 pub fn group_simulated(r: ncclResult_t) -> ncclResult_t {
-    drop(group_closed());
-    r
+    let (_, failed) = group_closed();
+    match failed {
+        Some(failed) if r == result::SUCCESS || r == result::INVALID_ARGUMENT => failed,
+        _ => r,
+    }
 }
 
 /// This thread's group depth and number of waiting biases.
@@ -328,7 +430,8 @@ pub fn group_state() -> (u32, usize) {
     GROUP.with_borrow(|g| (g.0, g.1.len()))
 }
 
-/// Applies `b` after its all-reduce, which returned `r`: now outside a group, at the group's end inside one.
+/// Applies `b` after its all-reduce, which returned `r`: at once outside a group, at the group's end inside one,
+/// and once its nonblocking communicator has enqueued it when it is in progress.
 ///
 /// # Safety
 /// As `Bias::launch`.
@@ -345,9 +448,12 @@ pub unsafe fn after(b: Bias, r: ncclResult_t) -> ncclResult_t {
     if grouped {
         return r;
     }
+    if r == result::IN_PROGRESS {
+        wait(b);
+        return r;
+    }
     // SAFETY: as the caller promises.
-    let launched = unsafe { b.launch(r == result::IN_PROGRESS) };
-    if launched != result::SUCCESS { launched } else { result::SUCCESS }
+    unsafe { b.launch() }
 }
 
 #[cfg(test)]

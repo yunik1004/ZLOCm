@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_sparselt"
-# Linked by tools/build-math.sh into libhipsparselt.so.0, exporting exactly exports-hipsparselt.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into libhipsparselt.so.0, exporting exactly exports-hipsparselt.txt.
 
 [dependencies]
 zlocm-sparse-sys = { path = "../zlocm-sparse-sys" }
@@ -21,6 +20,7 @@ libloading = "0.8"
 
 [build-dependencies]
 zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+cc = "1"
 
 [lints]
 workspace = true

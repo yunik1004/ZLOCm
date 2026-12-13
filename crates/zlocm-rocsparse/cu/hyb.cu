@@ -31,23 +31,36 @@ template <class T> __device__ void csr2hyb(CSR2HYB_P(T)) {
 }
 INST_T(csr2hyb, CSR2HYB_P, (m, val, ptr, ind, width, ell_col, ell_val, coo_row, coo_col, coo_val, coo_off, base))
 
-// counts[row] = the row's ELL entries (slots up to the first column out of range).
-extern "C" __global__ void hyb_ell_count(int64_t m, int64_t n, int64_t width, const int32_t* ell_col, int32_t* counts,
-                                         uint32_t base) {
+// coo_ptr[r] for r in 0..=m: the first COO entry of row r or a later row (the COO rows sorted), 0-based.
+extern "C" __global__ void hyb_coo_ptr(int64_t m, int64_t nnz, const int32_t* coo_row, int32_t* coo_ptr,
+                                       uint32_t base) {
+    GRID_LOOP(r, m + 1) {
+        int64_t lo = 0, hi = nnz;
+        while (lo < hi) {
+            int64_t mid = (lo + hi) / 2;
+            if ((int64_t)coo_row[mid] - base < r)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        coo_ptr[r] = (int32_t)lo;
+    }
+}
+
+// csr_ptr[row + 1] = the row's ELL entries (slots up to the first column out of range) plus its COO entries,
+// csr_ptr[0] = base: an inclusive scan then makes the row offsets.
+extern "C" __global__ void hyb_row_nnz(int64_t m, int64_t n, int64_t width, const int32_t* ell_col,
+                                       const int32_t* coo_ptr, int32_t* csr_ptr, uint32_t base) {
     GRID_LOOP(row, m) {
-        int32_t k = 0;
+        int32_t k = coo_ptr ? coo_ptr[row + 1] - coo_ptr[row] : 0;
         for (int64_t p = 0; p < width; p++) {
             int64_t col = (int64_t)ell_col[p * m + row] - base;
             if (col < 0 || col >= n) break;
             k++;
         }
-        counts[row] = k;
+        csr_ptr[row + 1] = k;
+        if (row == 0) csr_ptr[0] = (int32_t)base;
     }
-}
-
-// counts[row] += the row's COO entries.
-extern "C" __global__ void hyb_coo_count(int64_t nnz, const int32_t* coo_row, int32_t* counts, uint32_t base) {
-    GRID_LOOP(k, nnz) atomicAdd(&counts[coo_row[k] - base], 1);
 }
 
 // Each CSR row: its ELL entries, then its COO entries (from `coo_ptr[row]`, 0-based).

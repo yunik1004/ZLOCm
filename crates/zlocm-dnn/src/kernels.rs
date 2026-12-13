@@ -12,6 +12,40 @@ use zlocm_kernels::{Kernels, Shape};
 /// `kernels/util.cu`.
 pub static UTIL: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/util.fatbin")));
 
+/// Loads every kernel module into the current context, at handle creation (`miopenCreate`), so that no later call
+/// loads one (a wait on the device MIOpen's calls do not make, and impossible while a stream is being captured).
+/// Modules that fail to load fail when launched.
+pub fn ready() {
+    use crate::ops::*;
+    for k in [
+        &UTIL,
+        &crate::adam::ADAM,
+        &crate::norm::NORM,
+        &crate::mha::MHA,
+        &crate::loss::LOSS,
+        &crate::misc::MISC,
+        &crate::conv::algo::CONV,
+        &crate::conv::gemm::GEMM,
+        &crate::conv::ck::CK,
+        &crate::rnn::prim::RNN,
+        &ACTIV,
+        &TENSOR,
+        &OPTENSOR,
+        &REDUCE,
+        &SOFTMAX,
+        &POOL,
+        &LRN,
+        &DROPOUT,
+        &CTC,
+        &BN,
+    ] {
+        let _ = k.ready("zlocm_ready");
+    }
+    for k in crate::conv::fft::MODULES {
+        let _ = k.ready("MIOpenConvFFT_fwd_in");
+    }
+}
+
 /// The most dimensions a kernel's tensor has.
 pub const MAX_DIMS: usize = 8;
 

@@ -119,15 +119,20 @@ pub unsafe fn hipGraphDestroy(graph: hipGraph_t) -> hipError_t {
     let mut n = 0;
     cu!((d.cuGraphGetNodes)(graph.cast(), std::ptr::null_mut(), &mut n));
     let mut nodes = vec![std::ptr::null_mut(); n];
-    cu!((d.cuGraphGetNodes)(graph.cast(), nodes.as_mut_ptr(), &mut n));
+    // CUDA refuses a buffer for no nodes.
+    if n > 0 {
+        cu!((d.cuGraphGetNodes)(graph.cast(), nodes.as_mut_ptr(), &mut n));
+    }
     cu!((d.cuGraphDestroy)(graph.cast()));
     forget(&nodes[..n]);
+    super::graphmem::graph_destroyed(graph);
     hipSuccess
 }
 
 pub unsafe fn hipGraphClone(pGraphClone: *mut hipGraph_t, originalGraph: hipGraph_t) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphClone)(pGraphClone.cast(), originalGraph.cast()));
+    super::graphmem::graph_cloned(originalGraph, unsafe { *pGraphClone });
     // Kernel and memcpy nodes of the clone have the originals' HIP parameters.
     let mut n = 0;
     cu!((d.cuGraphGetNodes)(originalGraph.cast(), std::ptr::null_mut(), &mut n));
@@ -160,8 +165,8 @@ pub unsafe fn hipGraphAddKernelNode(
     hipSuccess
 }
 
-/// The parameters given for the node; for a node HIP did not make (a captured launch), CUDA's dimensions with no
-/// function.
+/// The parameters given for the node; for a node HIP did not make (a captured launch), those of the launch, as
+/// CLR's captured node keeps them: its function (host stub or function handle), sizes and explicit arguments.
 pub unsafe fn hipGraphKernelNodeGetParams(
     node: hipGraphNode_t,
     pNodeParams: Option<&mut hipKernelNodeParams>,
@@ -175,17 +180,49 @@ pub unsafe fn hipGraphKernelNodeGetParams(
     // SAFETY: CUDA fills the struct; zero is a valid value of every field.
     let mut c: KernelNodeParams = unsafe { std::mem::zeroed() };
     cu!((d.cuGraphKernelNodeGetParams)(node.cast(), &mut c));
+    let (func, kernel) = kernel::handle_of(c.func).map_or((std::ptr::null(), None), |(f, k)| (f, Some(k)));
+    // The explicit arguments in CUDA's copy of the translation's kernarg bytes (its first parameter), which lives
+    // as long as the node's parameters (as CLR's node keeps its copies).
+    let mut kernel_params = std::ptr::null_mut();
+    let mut grid = dim3 { x: c.grid_dim_x, y: c.grid_dim_y, z: c.grid_dim_z };
+    let mut block = dim3 { x: c.block_dim_x, y: c.block_dim_y, z: c.block_dim_z };
+    let mut shared = c.shared_mem_bytes;
+    if let (Some(k), false) = (kernel, c.kernel_params.is_null()) {
+        // SAFETY: CUDA's parameter list starts with the kernarg bytes and the dispatch packet, whose workgroup size,
+        // grid size in work-items and LDS bytes are the launch's (the CUDA block is the translation's).
+        let (kernarg, packet) = unsafe { (*c.kernel_params as *mut u8, *c.kernel_params.add(1) as *const u8) };
+        let u16_at = |o: usize| unsafe { packet.add(o).cast::<u16>().read_unaligned() } as u32;
+        let u32_at = |o: usize| unsafe { packet.add(o).cast::<u32>().read_unaligned() };
+        block = dim3 { x: u16_at(4), y: u16_at(6), z: u16_at(8) };
+        grid = dim3 {
+            x: u32_at(12).div_ceil(block.x.max(1)),
+            y: u32_at(16).div_ceil(block.y.max(1)),
+            z: u32_at(20).div_ceil(block.z.max(1)),
+        };
+        shared = u32_at(28).saturating_sub(k.group_segment_fixed_size);
+        let args: Vec<usize> =
+            k.args.iter().filter(|a| !a.hidden()).map(|a| unsafe { kernarg.add(a.offset as usize) } as usize).collect();
+        let mut all = ARG_POINTERS.lock().unwrap();
+        let list = all.entry(node as usize).or_default();
+        *list = args;
+        // Addresses as pointers, which they have the layout of.
+        kernel_params = list.as_mut_ptr().cast();
+    }
     let p = hipKernelNodeParams {
-        blockDim: dim3 { x: c.block_dim_x, y: c.block_dim_y, z: c.block_dim_z },
+        blockDim: block,
         extra: std::ptr::null_mut(),
-        func: std::ptr::null_mut(),
-        gridDim: dim3 { x: c.grid_dim_x, y: c.grid_dim_y, z: c.grid_dim_z },
-        kernelParams: std::ptr::null_mut(),
-        sharedMemBytes: c.shared_mem_bytes,
+        func: func as *mut c_void,
+        gridDim: grid,
+        kernelParams: kernel_params,
+        sharedMemBytes: shared,
     };
     *pNodeParams = p;
     hipSuccess
 }
+
+/// The lists of argument pointers handed out for kernel nodes HIP did not make, by node.
+static ARG_POINTERS: Mutex<std::collections::BTreeMap<usize, Vec<usize>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 pub unsafe fn hipGraphKernelNodeSetParams(
     node: hipGraphNode_t,
@@ -210,6 +247,7 @@ pub unsafe fn hipGraphExecKernelNodeSetParams(
     let d = tri!(ctx::bind());
     let c = k.cuda();
     cu!((d.cuGraphExecKernelNodeSetParams)(hGraphExec.cast(), node.cast(), &c));
+    super::cumask::exec_changed(d, hGraphExec, node, |n| unsafe { hipGraphKernelNodeSetParams(n, Some(p)) });
     hipSuccess
 }
 
@@ -315,8 +353,67 @@ pub unsafe fn hipGraphMemcpyNodeGetParams(
             *pNodeParams = p;
             hipSuccess
         }
-        // A captured copy: HIP cannot say which of its arguments were arrays.
-        _ => hipErrorInvalidValue,
+        // A captured copy: CUDA's description of it, as HIP's parameters (CLR's captured copy keeps the kind it
+        // was given; this one is hipMemcpyDefault, which copies the same).
+        _ => {
+            let d = tri!(ctx::bind());
+            // SAFETY: CUDA fills the struct; zero is a valid value of every field.
+            let mut c: zlocm_cuda::Memcpy3D = unsafe { std::mem::zeroed() };
+            cu!((d.cuGraphMemcpyNodeGetParams)(node.cast(), &mut c));
+            *pNodeParams = hip_parms_3d(&c);
+            hipSuccess
+        }
+    }
+}
+
+/// HIP's parameters of CUDA's 3D copy: arrays with positions and widths in their elements, memory with positions
+/// in bytes.
+fn hip_parms_3d(c: &zlocm_cuda::Memcpy3D) -> hipMemcpy3DParms {
+    use zlocm_cuda::memory_type::{ARRAY, HOST};
+    let element = |array: zlocm_cuda::CUarray| {
+        super::arrays::descriptor(array.cast()).map_or(1, |a| super::arrays::element_bytes(&a))
+    };
+    let side = |kind, host: *const c_void, device: u64, array, x, y, z, pitch, height| {
+        if kind == ARRAY {
+            let e = element(array);
+            (array as hipArray_t, hipPos { x: x / e, y, z }, hipPitchedPtr::default(), e)
+        } else {
+            let ptr = if kind == HOST { host as *mut c_void } else { device as *mut c_void };
+            let width = pitch;
+            (std::ptr::null_mut(), hipPos { x, y, z }, hipPitchedPtr { ptr, pitch, xsize: width, ysize: height }, 1)
+        }
+    };
+    let (src_array, src_pos, src_ptr, se) = side(
+        c.src_memory_type,
+        c.src_host,
+        c.src_device,
+        c.src_array,
+        c.src_x_in_bytes,
+        c.src_y,
+        c.src_z,
+        c.src_pitch,
+        c.src_height,
+    );
+    let (dst_array, dst_pos, dst_ptr, de) = side(
+        c.dst_memory_type,
+        c.dst_host,
+        c.dst_device,
+        c.dst_array,
+        c.dst_x_in_bytes,
+        c.dst_y,
+        c.dst_z,
+        c.dst_pitch,
+        c.dst_height,
+    );
+    hipMemcpy3DParms {
+        srcArray: src_array,
+        srcPos: src_pos,
+        srcPtr: src_ptr,
+        dstArray: dst_array,
+        dstPos: dst_pos,
+        dstPtr: dst_ptr,
+        extent: hipExtent { width: c.width_in_bytes / se.max(de), height: c.height, depth: c.depth },
+        kind: hipMemcpyDefault,
     }
 }
 
@@ -372,6 +469,7 @@ pub unsafe fn hipGraphExecMemcpyNodeSetParams(
     let d = tri!(ctx::bind());
     let c = tri!(node_context(d, std::ptr::null_mut()));
     cu!((d.cuGraphExecMemcpyNodeSetParams)(hGraphExec.cast(), node.cast(), &parms_3d(p), c));
+    super::cumask::exec_changed(d, hGraphExec, node, |n| unsafe { hipGraphMemcpyNodeSetParams(n, Some(p)) });
     hipSuccess
 }
 
@@ -538,6 +636,7 @@ pub unsafe fn hipDrvGraphExecMemsetNodeSetParams(
     let d = tri!(ctx::bind());
     let c = tri!(node_context(d, ctx));
     cu!((d.cuGraphExecMemsetNodeSetParams)(hGraphExec.cast(), hNode.cast(), &memset_params(p), c));
+    super::cumask::exec_changed(d, hGraphExec, hNode, |n| unsafe { hipGraphMemsetNodeSetParams(n, Some(p)) });
     hipSuccess
 }
 
@@ -565,12 +664,18 @@ pub unsafe fn hipGraphAddHostNode(
 
 pub unsafe fn hipGraphHostNodeGetParams(node: hipGraphNode_t, pNodeParams: *mut hipHostNodeParams) -> hipError_t {
     let d = tri!(ctx::bind());
+    if super::graphmem::marker(d, node).is_some() {
+        return hipErrorInvalidValue;
+    }
     cu!((d.cuGraphHostNodeGetParams)(node.cast(), pNodeParams.cast()));
     hipSuccess
 }
 
 pub unsafe fn hipGraphHostNodeSetParams(node: hipGraphNode_t, pNodeParams: *const hipHostNodeParams) -> hipError_t {
     let d = tri!(ctx::bind());
+    if super::graphmem::marker(d, node).is_some() {
+        return hipErrorInvalidValue;
+    }
     cu!((d.cuGraphHostNodeSetParams)(node.cast(), pNodeParams.cast()));
     hipSuccess
 }
@@ -581,7 +686,11 @@ pub unsafe fn hipGraphExecHostNodeSetParams(
     pNodeParams: *const hipHostNodeParams,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
+    if super::graphmem::marker(d, node).is_some() {
+        return hipErrorInvalidValue;
+    }
     cu!((d.cuGraphExecHostNodeSetParams)(hGraphExec.cast(), node.cast(), pNodeParams.cast()));
+    super::cumask::exec_changed(d, hGraphExec, node, |n| unsafe { hipGraphHostNodeSetParams(n, pNodeParams) });
     hipSuccess
 }
 
@@ -600,6 +709,7 @@ pub unsafe fn hipGraphAddChildGraphNode(
         numDependencies,
         childGraph.cast()
     ));
+    super::graphmem::graph_nested(graph, childGraph);
     hipSuccess
 }
 
@@ -616,6 +726,8 @@ pub unsafe fn hipGraphExecChildGraphNodeSetParams(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecChildGraphNodeSetParams)(hGraphExec.cast(), node.cast(), childGraph.cast()));
+    super::graphmem::exec_nested(hGraphExec, childGraph);
+    super::cumask::exec_child_changed(d, hGraphExec, node, childGraph);
     hipSuccess
 }
 
@@ -667,6 +779,7 @@ pub unsafe fn hipGraphExecEventRecordNodeSetEvent(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecEventRecordNodeSetEvent)(hGraphExec.cast(), hNode.cast(), event.cast()));
+    super::cumask::exec_changed(d, hGraphExec, hNode, |n| unsafe { hipGraphEventRecordNodeSetEvent(n, event) });
     hipSuccess
 }
 
@@ -707,11 +820,11 @@ pub unsafe fn hipGraphExecEventWaitNodeSetEvent(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecEventWaitNodeSetEvent)(hGraphExec.cast(), hNode.cast(), event.cast()));
+    super::cumask::exec_changed(d, hGraphExec, hNode, |n| unsafe { hipGraphEventWaitNodeSetEvent(n, event) });
     hipSuccess
 }
 
-/// `hipMemAllocNodeParams` is `CUDA_MEM_ALLOC_NODE_PARAMS`: pool properties of the same size (HIP's reserved
-/// bytes are CUDA's usage and reserved, zero), access descriptors, size and the address CUDA writes.
+/// Memory nodes are zlocm's (`imp::graphmem`), as CLR's: the address is reserved when the node is made.
 pub unsafe fn hipGraphAddMemAllocNode(
     pGraphNode: *mut hipGraphNode_t,
     graph: hipGraph_t,
@@ -719,16 +832,7 @@ pub unsafe fn hipGraphAddMemAllocNode(
     numDependencies: usize,
     pNodeParams: Option<&mut hipMemAllocNodeParams>,
 ) -> hipError_t {
-    let Some(pNodeParams) = pNodeParams else { return hipErrorInvalidValue };
-    let d = tri!(ctx::bind());
-    cu!((d.cuGraphAddMemAllocNode)(
-        pGraphNode.cast(),
-        graph.cast(),
-        pDependencies.cast(),
-        numDependencies,
-        std::ptr::from_mut(pNodeParams).cast()
-    ));
-    hipSuccess
+    unsafe { super::graphmem::add_alloc_node(pGraphNode, graph, pDependencies, numDependencies, pNodeParams) }
 }
 
 pub unsafe fn hipGraphMemAllocNodeGetParams(
@@ -736,8 +840,7 @@ pub unsafe fn hipGraphMemAllocNodeGetParams(
     pNodeParams: *mut hipMemAllocNodeParams,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphMemAllocNodeGetParams)(node.cast(), pNodeParams.cast()));
-    hipSuccess
+    super::graphmem::alloc_params(d, node, pNodeParams)
 }
 
 pub unsafe fn hipGraphAddMemFreeNode(
@@ -747,15 +850,7 @@ pub unsafe fn hipGraphAddMemFreeNode(
     numDependencies: usize,
     dev_ptr: *mut c_void,
 ) -> hipError_t {
-    let d = tri!(ctx::bind());
-    cu!((d.cuGraphAddMemFreeNode)(
-        pGraphNode.cast(),
-        graph.cast(),
-        pDependencies.cast(),
-        numDependencies,
-        dptr(dev_ptr)
-    ));
-    hipSuccess
+    unsafe { super::graphmem::add_free_node(pGraphNode, graph, pDependencies, numDependencies, dev_ptr, false) }
 }
 
 pub unsafe fn hipDrvGraphAddMemFreeNode(
@@ -765,17 +860,13 @@ pub unsafe fn hipDrvGraphAddMemFreeNode(
     numDependencies: usize,
     dptr: hipDeviceptr_t,
 ) -> hipError_t {
-    unsafe { hipGraphAddMemFreeNode(phGraphNode, hGraph, dependencies, numDependencies, dptr) }
+    unsafe { super::graphmem::add_free_node(phGraphNode, hGraph, dependencies, numDependencies, dptr, true) }
 }
 
 /// Writes the address the node frees to `dev_ptr`, which points at a pointer.
 pub unsafe fn hipGraphMemFreeNodeGetParams(node: hipGraphNode_t, dev_ptr: *mut c_void) -> hipError_t {
-    if dev_ptr.is_null() {
-        return hipErrorInvalidValue;
-    }
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphMemFreeNodeGetParams)(node.cast(), dev_ptr.cast()));
-    hipSuccess
+    super::graphmem::free_params(d, node, dev_ptr)
 }
 
 /// `hipBatchMemOpNodeParams` is `CUDA_BATCH_MEM_OP_NODE_PARAMS`.
@@ -822,6 +913,9 @@ pub unsafe fn hipGraphExecBatchMemOpNodeSetParams(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecBatchMemOpNodeSetParams)(hGraphExec.cast(), hNode.cast(), nodeParams.cast()));
+    super::cumask::exec_changed(d, hGraphExec, hNode, |n| unsafe {
+        hipGraphBatchMemOpNodeSetParams(n, nodeParams.cast_mut())
+    });
     hipSuccess
 }
 
@@ -860,8 +954,14 @@ pub unsafe fn hipGraphAddNode(
     }
 }
 
+/// As CLR's `ihipGraphNodeSetParams`: a host node needs a function and user data, an event node an event; a child
+/// graph node takes another graph; memory allocation and free nodes are
+/// `hipErrorNotSupported`.
 pub unsafe fn hipGraphNodeSetParams(node: hipGraphNode_t, nodeParams: *mut hipGraphNodeParams) -> hipError_t {
     let Some(p) = (unsafe { nodeParams.as_mut() }) else { return hipErrorInvalidValue };
+    if node.is_null() {
+        return hipErrorInvalidValue;
+    }
     // SAFETY: the type says which member of the union is set.
     unsafe {
         let u = &mut p.__bindgen_anon_1;
@@ -869,7 +969,13 @@ pub unsafe fn hipGraphNodeSetParams(node: hipGraphNode_t, nodeParams: *mut hipGr
             hipGraphNodeTypeKernel => hipGraphKernelNodeSetParams(node, Some(&u.kernel)),
             hipGraphNodeTypeMemcpy => hipGraphMemcpyNodeSetParams(node, Some(&u.memcpy.copyParams)),
             hipGraphNodeTypeMemset => hipGraphMemsetNodeSetParams(node, Some(&u.memset)),
+            hipGraphNodeTypeHost if u.host.fn_.is_none() || u.host.userData.is_null() => hipErrorInvalidValue,
             hipGraphNodeTypeHost => hipGraphHostNodeSetParams(node, &u.host),
+            hipGraphNodeTypeGraph => child_graph_set(node, u.graph.graph),
+            hipGraphNodeTypeWaitEvent | hipGraphNodeTypeEventRecord if u.eventWait.event.is_null() => {
+                hipErrorInvalidValue
+            }
+            hipGraphNodeTypeMemAlloc | hipGraphNodeTypeMemFree => hipErrorNotSupported,
             hipGraphNodeTypeWaitEvent => hipGraphEventWaitNodeSetEvent(node, u.eventWait.event),
             hipGraphNodeTypeEventRecord => hipGraphEventRecordNodeSetEvent(node, u.eventRecord.event),
             hipGraphNodeTypeExtSemaphoreSignal => {
@@ -879,6 +985,27 @@ pub unsafe fn hipGraphNodeSetParams(node: hipGraphNode_t, nodeParams: *mut hipGr
             _ => hipErrorInvalidValue,
         }
     }
+}
+
+/// Gives child graph node `node` the graph `graph` (CUDA's generic node parameters, `CUgraphNodeParams`: the type
+/// at 0, the child graph at 16), as CLR's `ChildGraphNode::SetParams` (CUDA refuses its own parent graph, which CLR
+/// reports as `hipErrorUnknown`).
+unsafe fn child_graph_set(node: hipGraphNode_t, graph: hipGraph_t) -> hipError_t {
+    if graph.is_null() {
+        return hipErrorInvalidValue;
+    }
+    let d = tri!(ctx::bind());
+    let mut kind = 0;
+    cu!((d.cuGraphNodeGetType)(node.cast(), &mut kind));
+    if kind != hipGraphNodeTypeGraph as c_int {
+        return hipErrorInvalidValue;
+    }
+    let mut params = [0u64; 32];
+    params[0] = hipGraphNodeTypeGraph as u64;
+    params[2] = graph as u64;
+    cu!((d.cuGraphNodeSetParams)(node.cast(), params.as_mut_ptr().cast()));
+    super::graphmem::child_set(graph);
+    hipSuccess
 }
 
 pub unsafe fn hipGraphExecNodeSetParams(
@@ -1012,6 +1139,10 @@ pub unsafe fn hipGraphNodeFindInClone(
 pub unsafe fn hipGraphNodeGetType(node: hipGraphNode_t, pType: Option<&mut hipGraphNodeType>) -> hipError_t {
     let Some(pType) = pType else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
+    if let Some((alloc, _)) = super::graphmem::marker(d, node) {
+        *pType = if alloc { hipGraphNodeTypeMemAlloc } else { hipGraphNodeTypeMemFree };
+        return hipSuccess;
+    }
     let mut t = 0;
     cu!((d.cuGraphNodeGetType)(node.cast(), &mut t));
     let t = match t {
@@ -1030,6 +1161,7 @@ pub unsafe fn hipGraphNodeSetEnabled(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphNodeSetEnabled)(hGraphExec.cast(), hNode.cast(), isEnabled));
+    super::cumask::exec_enabled(d, hGraphExec, hNode, isEnabled != 0);
     hipSuccess
 }
 
@@ -1066,7 +1198,12 @@ pub unsafe fn hipGraphInstantiateWithFlags(
 ) -> hipError_t {
     let Some(pGraphExec) = pGraphExec else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphInstantiateWithFlags)(std::ptr::from_mut(pGraphExec).cast(), graph.cast(), flags));
+    tri!(super::graphmem::may_instantiate(graph));
+    // CUDA's auto-free flag is for its own memory nodes; zlocm's are host nodes.
+    let cuda_flags = flags & !(hipGraphInstantiateFlagAutoFreeOnLaunch as c_ulonglong);
+    cu!((d.cuGraphInstantiateWithFlags)(std::ptr::from_mut(pGraphExec).cast(), graph.cast(), cuda_flags));
+    super::graphmem::instantiated(*pGraphExec, graph, flags);
+    super::cumask::exec_instantiated(d, *pGraphExec, graph, cuda_flags);
     hipSuccess
 }
 
@@ -1077,8 +1214,9 @@ pub unsafe fn hipGraphInstantiateWithParams(
 ) -> hipError_t {
     let Some(p) = (unsafe { instantiateParams.as_mut() }) else { return hipErrorInvalidValue };
     let d = tri!(ctx::bind());
+    tri!(super::graphmem::may_instantiate(graph));
     let mut c = InstantiateParams {
-        flags: p.flags,
+        flags: p.flags & !(hipGraphInstantiateFlagAutoFreeOnLaunch as u64),
         upload_stream: p.uploadStream.cast(),
         err_node_out: std::ptr::null_mut(),
         result_out: 0,
@@ -1086,12 +1224,17 @@ pub unsafe fn hipGraphInstantiateWithParams(
     let r = unsafe { (d.cuGraphInstantiateWithParams)(pGraphExec.cast(), graph.cast(), &mut c) };
     p.errNode_out = c.err_node_out.cast();
     p.result_out = c.result_out as hipGraphInstantiateResult;
+    if r == 0 {
+        super::graphmem::instantiated(unsafe { *pGraphExec }, graph, p.flags);
+        super::cumask::exec_instantiated(d, unsafe { *pGraphExec }, graph, c.flags);
+    }
     ctx::hip(r)
 }
 
 pub unsafe fn hipGraphExecGetFlags(graphExec: hipGraphExec_t, flags: *mut c_ulonglong) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecGetFlags)(graphExec.cast(), flags.cast()));
+    unsafe { *flags |= super::graphmem::exec_flags(graphExec) as c_ulonglong };
     hipSuccess
 }
 
@@ -1111,18 +1254,36 @@ pub unsafe fn hipGraphExecUpdate(
     if !updateResult_out.is_null() {
         unsafe { updateResult_out.write(info.result as hipGraphExecUpdateResult) };
     }
+    if r == 0 {
+        super::graphmem::updated(hGraphExec, hGraph);
+        super::cumask::exec_instantiated(d, hGraphExec, hGraph, 0);
+    }
     ctx::hip(r)
 }
 
 pub unsafe fn hipGraphExecDestroy(graphExec: hipGraphExec_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    super::cumask::exec_destroyed(d, graphExec);
+    super::graphmem::exec_destroyed(graphExec);
     cu!((d.cuGraphExecDestroy)(graphExec.cast()));
     hipSuccess
 }
 
+/// A graph launched on a CU-masked stream (or with `ROC_GLOBAL_CU_MASK` set) runs its kernels on the stream's SM
+/// partition, as CLR runs a graph's kernels on the launching stream's queue: an execution made with its kernels on
+/// that partition (`imp::cumask::exec_for`). A launch into a capture is a node of the execution itself.
 pub unsafe fn hipGraphLaunch(graphExec: hipGraphExec_t, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuGraphLaunch)(graphExec.cast(), stream.cast()));
+    let mut capturing = 0;
+    // SAFETY: a stream of the current context, or a null or special one, which CUDA answers for.
+    let captured = unsafe { (d.cuStreamIsCapturing)(stream.cast(), &mut capturing) } != 0 || capturing != 0;
+    if captured {
+        cu!((d.cuGraphLaunch)(graphExec.cast(), stream.cast()));
+        super::graphmem::exec_captured(d, graphExec, stream.cast());
+    } else {
+        tri!(super::graphmem::before_launch(d, graphExec));
+        tri!(ctx::check(super::cumask::launch(d, graphExec, stream.cast())));
+    }
     hipSuccess
 }
 

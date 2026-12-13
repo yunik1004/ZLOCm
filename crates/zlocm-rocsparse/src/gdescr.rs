@@ -1303,6 +1303,8 @@ unsafe fn csr_set_pointers(
     ptr!(row_ptr);
     ensure!(m.nnz == 0 || !(col_ind.is_null() || val.is_null()), INVALID_POINTER);
     (m.row, m.col, m.val) = (row_ptr, col_ind, val);
+    // The sparsity pattern may differ: SpMV analyses again (rocsparse_auxiliary.cpp:3820).
+    m.analysed = false;
     Ok(())
 }
 
@@ -1317,6 +1319,7 @@ unsafe fn csc_set_pointers(
     ptr!(col_ptr);
     ensure!(m.nnz == 0 || !(row_ind.is_null() || val.is_null()), INVALID_POINTER);
     (m.col, m.row, m.val) = (col_ptr, row_ind, val);
+    m.analysed = false;
     Ok(())
 }
 
@@ -1339,6 +1342,7 @@ unsafe fn bsr_set_pointers(
     ptr!(row_ptr);
     ensure!(m.nnz == 0 || !(col_ind.is_null() || val.is_null()), INVALID_POINTER);
     (m.row, m.col, m.val) = (row_ptr, col_ind, val);
+    m.analysed = false;
     Ok(())
 }
 

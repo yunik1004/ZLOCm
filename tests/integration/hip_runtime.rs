@@ -1,6 +1,6 @@
 //! The HIP runtime beyond plain allocation and launches, on this machine's CUDA driver: strided and array copies,
 //! managed and virtual memory, pools, stream operations, capture and graphs, cooperative launches, function
-//! queries. Each test returns early, passing, when no CUDA device is present.
+//! queries. Each test fails when no CUDA device is present.
 
 #![allow(clippy::macro_metavars_in_unsafe)]
 
@@ -47,12 +47,12 @@ fn lock() -> RwLockReadGuard<'static, ()> {
     LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LOCK` held shared, or `None` without a device (the test returns, passing).
+/// `LOCK` held shared; the test fails without a device.
 fn shared() -> Option<RwLockReadGuard<'static, ()>> {
     have_device().then(lock)
 }
 
-/// `LOCK` held exclusively, or `None` without a device (the test returns, passing).
+/// `LOCK` held exclusively; the test fails without a device.
 fn exclusive() -> Option<RwLockWriteGuard<'static, ()>> {
     have_device().then(|| LOCK.write().unwrap_or_else(|e| e.into_inner()))
 }
@@ -481,6 +481,36 @@ fn function_queries() {
     assert_eq!(status, HIP_GET_PROC_ADDRESS_SUCCESS);
 }
 
+/// Cache and bank configurations as AMD's runtime has them: checked, changing nothing; the `hipCtx` setters and cache
+/// query not supported.
+#[test]
+fn cache_and_bank_configurations_change_nothing() {
+    use amdhip64::{
+        hipCtxGetCacheConfig, hipCtxGetSharedMemConfig, hipCtxSetCacheConfig, hipCtxSetSharedMemConfig,
+        hipDeviceGetSharedMemConfig, hipDeviceSetCacheConfig, hipDeviceSetSharedMemConfig,
+    };
+    let Some(_guard) = shared() else { return };
+    ok!(hipDeviceSetCacheConfig(hipFuncCachePreferL1));
+    let mut cfg = hipFuncCachePreferEqual;
+    ok!(hipDeviceGetCacheConfig(&mut cfg));
+    assert_eq!(cfg, hipFuncCachePreferNone);
+    assert_eq!(unsafe { hipDeviceSetCacheConfig(4) }, hipErrorInvalidValue);
+    assert_eq!(unsafe { hipDeviceGetCacheConfig(null_mut()) }, hipErrorInvalidValue);
+    ok!(hipDeviceSetSharedMemConfig(hipSharedMemBankSizeEightByte));
+    let mut bank = hipSharedMemBankSizeDefault;
+    ok!(hipDeviceGetSharedMemConfig(&mut bank));
+    assert_eq!(bank, hipSharedMemBankSizeFourByte);
+    assert_eq!(unsafe { hipDeviceSetSharedMemConfig(3) }, hipErrorInvalidValue);
+    assert_eq!(unsafe { hipCtxGetCacheConfig(&mut cfg) }, hipErrorNotSupported);
+    assert_eq!(unsafe { hipCtxSetCacheConfig(hipFuncCachePreferShared) }, hipErrorNotSupported);
+    assert_eq!(unsafe { hipCtxSetCacheConfig(4) }, hipErrorInvalidValue);
+    assert_eq!(unsafe { hipCtxSetSharedMemConfig(hipSharedMemBankSizeFourByte) }, hipErrorNotSupported);
+    bank = hipSharedMemBankSizeDefault;
+    ok!(hipCtxGetSharedMemConfig(&mut bank));
+    assert_eq!(bank, hipSharedMemBankSizeFourByte);
+    assert_eq!(unsafe { hipCtxGetSharedMemConfig(null_mut()) }, hipErrorInvalidValue);
+}
+
 #[test]
 fn peer_and_limit_queries() {
     let Some(_guard) = shared() else { return };
@@ -560,10 +590,18 @@ fn device_attributes_answer_as_amd() {
         hipDeviceAttributeUnused3,
         hipDeviceAttributeUnused4,
         hipDeviceAttributeUnused5,
-        hipDeviceAttributeHdpMemFlushCntl,
-        hipDeviceAttributeHdpRegFlushCntl,
     ];
-    for a in (0..=92).chain(10000..=10020) {
+    // The HDP flush registers' addresses, written over two ints as CLR does.
+    for a in [hipDeviceAttributeHdpMemFlushCntl, hipDeviceAttributeHdpRegFlushCntl] {
+        let mut at: *mut u32 = null_mut();
+        ok!(amdhip64::hipDeviceGetAttribute((&raw mut at).cast(), a, 0));
+        assert!(!at.is_null());
+        unsafe { at.write_volatile(1) };
+    }
+    for a in (0..=92)
+        .chain(10000..=10020)
+        .filter(|&a| a != hipDeviceAttributeHdpMemFlushCntl && a != hipDeviceAttributeHdpRegFlushCntl)
+    {
         let (r, _) = get(a);
         let want = if refused.contains(&a) { hipErrorInvalidValue } else { hipSuccess };
         assert_eq!(r, want, "attribute {a}");
@@ -575,14 +613,22 @@ fn device_attributes_answer_as_amd() {
     let arch = unsafe { CStr::from_ptr(p.gcnArchName.as_ptr()) }.to_str().unwrap();
     let profile = zlocm_isa::profile(arch).unwrap();
     assert_eq!(get(hipDeviceAttributeMaxAvailableVgprsPerThread), (hipSuccess, profile.vgprs as c_int));
-    assert_eq!(p.regsPerBlock, (profile.vgprs * 4 * profile.wave_size) as c_int);
-    assert_eq!(p.maxBlocksPerMultiProcessor, p.maxThreadsPerMultiProcessor / p.warpSize);
     assert_eq!(get(hipDeviceAttributeWallClockRate), (hipSuccess, 100_000));
     assert_eq!(get(hipDeviceAttributeTotalGlobalMem).1 as usize, p.totalGlobalMem.min(i32::MAX as usize));
-    let xccs = profile.device.xccs.unwrap_or(1) as c_int;
-    assert_eq!(get(hipDeviceAttributeNumberOfXccs), (hipSuccess, xccs));
-    let chip = profile.device.pci_chip_id.unwrap_or(0) as c_int;
-    assert_eq!(get(hipDeviceAttributePciChipId), (hipSuccess, chip));
+    // Registers, XCCs and the chip are the profile's with ZLOCM_ARCH set, the real GPU's (an NVIDIA GPU: one XCC,
+    // no AMD chip ID) without; tests/integration/hip_device.rs checks the rest of both.
+    if std::env::var("ZLOCM_ARCH").is_ok_and(|a| !a.is_empty()) {
+        assert_eq!(p.regsPerBlock, (profile.vgprs * 4 * profile.wave_size) as c_int);
+        assert_eq!(p.maxBlocksPerMultiProcessor, p.maxThreadsPerMultiProcessor / p.warpSize);
+        let xccs = profile.device.xccs.unwrap_or(1) as c_int;
+        assert_eq!(get(hipDeviceAttributeNumberOfXccs), (hipSuccess, xccs));
+        let chip = profile.device.pci_chip_id.unwrap_or(0) as c_int;
+        assert_eq!(get(hipDeviceAttributePciChipId), (hipSuccess, chip));
+    } else {
+        assert_eq!(get(hipDeviceAttributeMaxRegistersPerBlock), (hipSuccess, p.regsPerBlock));
+        assert_eq!(get(hipDeviceAttributeNumberOfXccs), (hipSuccess, 1));
+        assert_eq!(get(hipDeviceAttributePciChipId), (hipSuccess, 0));
+    }
     assert_eq!(get(hipDeviceAttributeMaxTexture1DWidth), (hipSuccess, 0));
 }
 
@@ -709,19 +755,18 @@ fn graph_kernels_outlive_their_module() {
     ok!(hipFree(inp));
 }
 
-/// A cooperative launch on several devices (here twice on the one device) waits for the work before it on all
-/// its streams, and work after it on any of them waits for all its kernels, unless the flags say otherwise.
+/// A cooperative launch on several devices, as AMD's runtime makes it: grid k on device k (here the one device),
+/// unless the flags say otherwise waiting on the host for the work before it on every stream and for its kernels
+/// after; refusing more entries than devices, a null stream and mismatched sizes.
 #[test]
-fn multi_device_launches_join_their_streams() {
+fn multi_device_launches_wait_on_the_host() {
     // Exclusively: a stream is held back for a while.
     let Some(_guard) = exclusive() else { return };
     let f = function_in(cooperative(), "grid_total");
-    let (mut gate, mut mark): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+    let mut gate: *mut c_void = null_mut();
     ok!(hipHostMalloc(&mut gate, 4, 0));
-    ok!(hipHostMalloc(&mut mark, 4, 0));
-    let (mut a, mut b): (hipStream_t, hipStream_t) = (null_mut(), null_mut());
+    let mut a: hipStream_t = null_mut();
     ok!(hipStreamCreateWithFlags(&mut a, hipStreamNonBlocking));
-    ok!(hipStreamCreateWithFlags(&mut b, hipStreamNonBlocking));
     let (mut counter, mut out) = (upload(&[0i32]), upload(&vec![0i32; 64]));
     let mut args = [arg(&mut counter), arg(&mut out)];
     let params = |s, args: &mut [*mut c_void]| hipFunctionLaunchParams {
@@ -736,35 +781,49 @@ fn multi_device_launches_join_their_streams() {
         hStream: s,
         kernelParams: args.as_mut_ptr(),
     };
-    // Loaded first: loading a kernel waits for the device's work, which the gate holds back.
-    ok!(hipModuleLaunchCooperativeKernel(f, 1, 1, 1, 64, 1, 1, 0, a, args.as_mut_ptr()));
-    ok!(hipStreamSynchronize(a));
-    // Whether `a` gets past the launch while `b` waits on the gate.
-    let mut a_runs_ahead = |flags| {
-        let (gate, mark) = (gate.cast::<u32>(), mark.cast::<u32>());
-        unsafe { (gate.write_volatile(0), mark.write_volatile(0)) };
-        ok!(hipStreamWaitValue32(b, gate.cast(), 1, hipStreamWaitValueEq, u32::MAX));
-        let mut list = [params(a, &mut args), params(b, &mut args)];
-        ok!(hipModuleLaunchCooperativeKernelMultiDevice(list.as_mut_ptr(), 2, flags));
-        ok!(hipStreamWriteValue32(a, mark.cast(), 1, 0));
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let ahead = unsafe { mark.read_volatile() } == 1;
-        unsafe { gate.write_volatile(1) };
+    let mut n = 0;
+    ok!(hipGetDeviceCount(&mut n));
+    let mut list = vec![params(a, &mut args); n as usize + 1];
+    assert_eq!(
+        unsafe { hipModuleLaunchCooperativeKernelMultiDevice(list.as_mut_ptr(), n as u32 + 1, 0) },
+        hipErrorInvalidValue
+    );
+    list[0].hStream = null_mut();
+    assert_eq!(
+        unsafe { hipModuleLaunchCooperativeKernelMultiDevice(list.as_mut_ptr(), 1, 0) },
+        hipErrorInvalidResourceHandle
+    );
+    assert_eq!(unsafe { hipModuleLaunchCooperativeKernelMultiDevice(list.as_mut_ptr(), 1, 4) }, hipErrorInvalidValue);
+    // How long the launch takes when `a` waits on a gate the host opens after 300 ms.
+    let gate_addr = gate as usize;
+    let mut returns_after = |flags| {
+        let g = gate_addr as *mut u32;
+        unsafe { g.write_volatile(0) };
+        ok!(hipStreamWaitValue32(a, g.cast(), 1, hipStreamWaitValueEq, u32::MAX));
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            unsafe { (gate_addr as *mut u32).write_volatile(1) };
+        });
+        let start = std::time::Instant::now();
+        let mut list = [params(a, &mut args)];
+        ok!(hipModuleLaunchCooperativeKernelMultiDevice(list.as_mut_ptr(), 1, flags));
+        let took = start.elapsed();
+        opener.join().unwrap();
         ok!(hipStreamSynchronize(a));
-        ok!(hipStreamSynchronize(b));
-        ahead
+        took
     };
-    assert!(!a_runs_ahead(0), "both joins");
-    assert!(!a_runs_ahead(hipCooperativeLaunchMultiDeviceNoPreSync), "the join after");
-    assert!(!a_runs_ahead(hipCooperativeLaunchMultiDeviceNoPostSync), "the join before");
+    let wait = std::time::Duration::from_millis(250);
+    assert!(returns_after(0) >= wait, "both waits");
+    assert!(returns_after(hipCooperativeLaunchMultiDeviceNoPostSync) >= wait, "the wait before");
+    assert!(returns_after(hipCooperativeLaunchMultiDeviceNoPreSync) >= wait, "the wait after");
     let neither = hipCooperativeLaunchMultiDeviceNoPreSync | hipCooperativeLaunchMultiDeviceNoPostSync;
-    assert!(a_runs_ahead(neither), "no join");
+    assert!(returns_after(neither) < wait, "no wait");
+    // Each of the four launches' one workgroup added 1 before the grid barrier.
+    let got: Vec<i32> = download(out, 64);
+    assert!(got.iter().all(|&v| v == 4), "{:?}", &got[..4]);
     ok!(hipStreamDestroy(a));
-    ok!(hipStreamDestroy(b));
     ok!(hipHostFree(gate));
-    ok!(hipHostFree(mark));
     ok!(hipFree(counter));
-    ok!(hipFree(out));
 }
 
 /// With `hipEnablePerThreadDefaultStream`, a function's address is that of its `_spt` form when it has one.
@@ -817,9 +876,9 @@ fn memcpy_node_parameters_set_by_the_driver_call() {
         ..Default::default()
     };
     ok!(hipDrvGraphMemcpyNodeSetParams(node, &drv));
-    // The runtime-style parameters given before are not the node's any more.
-    assert_eq!(unsafe { hipGraphMemcpyNodeGetParams(node, &mut p) }, hipErrorInvalidValue);
-    unsafe { hipGetLastError() };
+    // The runtime-style parameters given before are not the node's any more: CUDA's are read back.
+    ok!(hipGraphMemcpyNodeGetParams(node, &mut p));
+    assert_eq!((p.extent.width, p.dstPtr.ptr, p.kind), (32, dev, hipMemcpyDefault));
     let mut back = HIP_MEMCPY3D::default();
     ok!(hipDrvGraphMemcpyNodeGetParams(node, &mut back));
     assert_eq!((back.WidthInBytes, back.dstMemoryType), (32, hipMemoryTypeDevice));
@@ -831,4 +890,243 @@ fn memcpy_node_parameters_set_by_the_driver_call() {
     assert_eq!((&got[..32], &got[32..]), (&[7u8; 32][..], &[0u8; 32][..]));
     ok!(hipGraphExecDestroy(exec));
     ok!(hipGraphDestroy(graph));
+}
+
+/// The functions CLR refuses while this thread captures in global or thread-local mode, or any thread in global
+/// mode (`!hip::tls.capture_streams_.empty() || !g_captureStreams.empty()`), each with valid arguments: refused all
+/// (`refused`), or accepted all, with what they made released. Called in relaxed mode, so that `hipMallocManaged` and
+/// `hipMemAdvise` pass the mode-dependent check before this one, which would invalidate the capture
+/// (tests/integration/hip_capture.rs).
+fn all_refused(refused: bool) {
+    use amdhip64::{
+        hipDestroySurfaceObject, hipDeviceSetCacheConfig, hipDeviceSetMemPool, hipDeviceSetSharedMemConfig,
+        hipMemAdvise_v2, hipThreadExchangeStreamCaptureMode,
+    };
+    let mut mode = hipStreamCaptureModeRelaxed;
+    ok!(hipThreadExchangeStreamCaptureMode(&mut mode));
+    let props = hipMemPoolProps {
+        allocType: hipMemAllocationTypePinned,
+        location: hipMemLocation { type_: hipMemLocationTypeDevice, id: 0 },
+        ..Default::default()
+    };
+    let mut pool: hipMemPool_t = null_mut();
+    let mut default_pool: hipMemPool_t = null_mut();
+    ok!(hipDeviceGetDefaultMemPool(&mut default_pool, 0));
+    let mut managed: *mut c_void = null_mut();
+    let device = hipMemLocation { type_: hipMemLocationTypeDevice, id: 0 };
+    // Where a refused call made nothing, the next is given another valid argument, which it does not reach.
+    let advised = |m: *mut c_void| if m.is_null() { default_pool.cast() } else { m };
+    // SAFETY: valid arguments.
+    let results = unsafe {
+        [
+            ("hipDeviceSetCacheConfig", hipDeviceSetCacheConfig(hipFuncCachePreferNone)),
+            ("hipDeviceSetSharedMemConfig", hipDeviceSetSharedMemConfig(hipSharedMemBankSizeFourByte)),
+            ("hipDeviceSetMemPool", hipDeviceSetMemPool(0, default_pool)),
+            ("hipMemPoolCreate", hipMemPoolCreate(&mut pool, &props)),
+            ("hipMemPoolDestroy", hipMemPoolDestroy(if pool.is_null() { default_pool } else { pool })),
+            ("hipMallocManaged", hipMallocManaged(&mut managed, 256, hipMemAttachGlobal)),
+            ("hipMemAdvise", hipMemAdvise(advised(managed), 256, hipMemAdviseSetReadMostly, 0)),
+            ("hipMemAdvise_v2", hipMemAdvise_v2(advised(managed), 256, hipMemAdviseUnsetReadMostly, device)),
+            ("hipDestroySurfaceObject", hipDestroySurfaceObject(8usize as hipSurfaceObject_t)),
+        ]
+    };
+    for (name, r) in results {
+        if refused {
+            assert_eq!(r, hipErrorStreamCaptureUnsupported, "{name}");
+        } else if name == "hipDestroySurfaceObject" {
+            assert_eq!(r, hipErrorInvalidValue, "{name}");
+        } else {
+            assert_eq!(r, hipSuccess, "{name}");
+        }
+    }
+    ok!(hipThreadExchangeStreamCaptureMode(&mut mode));
+    if !managed.is_null() {
+        ok!(hipFree(managed));
+    }
+}
+
+/// `stream` still captures: refusing a call left its capture valid, as CLR's check does.
+fn still_capturing(stream: hipStream_t) {
+    let mut status = 0;
+    ok!(hipStreamIsCapturing(stream, &mut status));
+    assert_eq!(status, hipStreamCaptureStatusActive);
+}
+
+/// As CLR: a capture in global mode refuses the device configuration setters, pool and managed-memory functions on
+/// every thread, whatever its capture mode, and leaves the capture valid; once it ends they are accepted.
+#[test]
+fn global_capture_refuses_device_configuration() {
+    use amdhip64::{hipDeviceSetCacheConfig, hipGraphDestroy, hipThreadExchangeStreamCaptureMode};
+    let Some(_guard) = exclusive() else { return };
+    ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
+    let mut stream: hipStream_t = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut stream, 1));
+    ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    all_refused(true);
+    still_capturing(stream);
+    std::thread::spawn(|| {
+        all_refused(true);
+        let mut mode = hipStreamCaptureModeRelaxed;
+        ok!(hipThreadExchangeStreamCaptureMode(&mut mode));
+        assert_eq!(unsafe { hipDeviceSetCacheConfig(hipFuncCachePreferNone) }, hipErrorStreamCaptureUnsupported);
+        ok!(hipThreadExchangeStreamCaptureMode(&mut mode));
+    })
+    .join()
+    .unwrap();
+    still_capturing(stream);
+    let mut graph: hipGraph_t = null_mut();
+    ok!(hipStreamEndCapture(stream, &mut graph));
+    ok!(hipGraphDestroy(graph));
+    ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
+    ok!(amdhip64::hipDeviceSetSharedMemConfig(hipSharedMemBankSizeFourByte));
+    ok!(hipStreamDestroy(stream));
+}
+
+/// As CLR: a capture in thread-local mode refuses them on its own thread only, a relaxed one on none.
+#[test]
+fn thread_local_and_relaxed_captures_refuse_on_their_thread_only() {
+    use amdhip64::{hipDeviceSetCacheConfig, hipDeviceSetSharedMemConfig, hipGraphDestroy};
+    let Some(_guard) = exclusive() else { return };
+    let mut stream: hipStream_t = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut stream, 1));
+    let mut graph: hipGraph_t = null_mut();
+    ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    assert_eq!(unsafe { hipDeviceSetCacheConfig(hipFuncCachePreferNone) }, hipErrorStreamCaptureUnsupported);
+    assert_eq!(unsafe { hipDeviceSetSharedMemConfig(hipSharedMemBankSizeDefault) }, hipErrorStreamCaptureUnsupported);
+    std::thread::spawn(|| {
+        ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
+        ok!(hipDeviceSetSharedMemConfig(hipSharedMemBankSizeDefault));
+    })
+    .join()
+    .unwrap();
+    still_capturing(stream);
+    ok!(hipStreamEndCapture(stream, &mut graph));
+    ok!(hipGraphDestroy(graph));
+    ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
+    ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed));
+    ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
+    ok!(hipDeviceSetSharedMemConfig(hipSharedMemBankSizeDefault));
+    ok!(hipStreamEndCapture(stream, &mut graph));
+    ok!(hipGraphDestroy(graph));
+    // Invalid arguments come first, as in CLR.
+    ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    assert_eq!(unsafe { hipDeviceSetCacheConfig(4) }, hipErrorInvalidValue);
+    assert_eq!(unsafe { hipDeviceSetSharedMemConfig(3) }, hipErrorInvalidValue);
+    ok!(hipStreamEndCapture(stream, &mut graph));
+    ok!(hipGraphDestroy(graph));
+    all_refused(false);
+    ok!(hipStreamDestroy(stream));
+}
+
+/// A capture another call invalidated (an allocation in global mode) ends with `hipErrorStreamCaptureInvalidated`,
+/// and refuses nothing after.
+#[test]
+fn an_invalidated_capture_ends_too() {
+    use amdhip64::{hipDeviceSetCacheConfig, hipMalloc};
+    let Some(_guard) = exclusive() else { return };
+    let mut stream: hipStream_t = null_mut();
+    ok!(hipStreamCreateWithFlags(&mut stream, 1));
+    ok!(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    let mut p = null_mut();
+    assert_eq!(unsafe { hipMalloc(&mut p, 256) }, hipErrorStreamCaptureUnsupported);
+    let mut status = 0;
+    ok!(hipStreamIsCapturing(stream, &mut status));
+    assert_eq!(status, hipStreamCaptureStatusInvalidated);
+    assert_eq!(unsafe { hipDeviceSetCacheConfig(hipFuncCachePreferNone) }, hipErrorStreamCaptureUnsupported);
+    let mut graph: hipGraph_t = null_mut();
+    assert_eq!(unsafe { hipStreamEndCapture(stream, &mut graph) }, hipErrorStreamCaptureInvalidated);
+    assert!(graph.is_null());
+    ok!(hipDeviceSetCacheConfig(hipFuncCachePreferNone));
+    ok!(hipStreamDestroy(stream));
+}
+
+/// As CLR: one of the three capture modes, exchanged for the thread's.
+#[test]
+fn capture_mode_exchange_checks_the_mode() {
+    use amdhip64::hipThreadExchangeStreamCaptureMode;
+    let Some(_guard) = shared() else { return };
+    assert_eq!(unsafe { hipThreadExchangeStreamCaptureMode(null_mut()) }, hipErrorInvalidValue);
+    let mut mode = 3;
+    assert_eq!(unsafe { hipThreadExchangeStreamCaptureMode(&mut mode) }, hipErrorInvalidValue);
+    mode = hipStreamCaptureModeThreadLocal;
+    ok!(hipThreadExchangeStreamCaptureMode(&mut mode));
+    assert_eq!(mode, hipStreamCaptureModeGlobal);
+    ok!(hipThreadExchangeStreamCaptureMode(&mut mode));
+    assert_eq!(mode, hipStreamCaptureModeThreadLocal);
+}
+
+/// The context API as CLR's hip_context.cpp has it: a per-thread context stack apart from the current device
+/// (`hipCtxCreate` and `hipCtxPopCurrent` leave it), synchronization, flags and API version not supported, peer
+/// access through a context a no-op.
+#[test]
+fn context_api_as_clr() {
+    use amdhip64::{
+        hipCtxCreate, hipCtxDestroy, hipCtxDisablePeerAccess, hipCtxEnablePeerAccess, hipCtxGetApiVersion,
+        hipCtxGetCurrent, hipCtxGetDevice, hipCtxGetFlags, hipCtxPopCurrent, hipCtxPushCurrent, hipCtxSetCurrent,
+        hipCtxSynchronize, hipDevicePrimaryCtxGetState, hipDevicePrimaryCtxRetain, hipGetDeviceCount,
+        hipGetDeviceFlags,
+    };
+    let Some(_guard) = shared() else { return };
+    assert_eq!(unsafe { hipCtxSynchronize() }, hipErrorNotSupported);
+    let mut flags = 7;
+    assert_eq!(unsafe { hipCtxGetFlags(&mut flags) }, hipErrorNotSupported);
+    assert_eq!(flags, 7);
+    let mut version = 0;
+    assert_eq!(unsafe { hipCtxGetApiVersion(null_mut(), &mut version) }, hipErrorNotSupported);
+    assert_eq!(version, 0);
+    ok!(hipCtxEnablePeerAccess(null_mut(), 0));
+    ok!(hipCtxDisablePeerAccess(null_mut()));
+
+    let mut count = 0;
+    ok!(hipGetDeviceCount(&mut count));
+    let mut primary: hipCtx_t = null_mut();
+    assert_eq!(unsafe { hipDevicePrimaryCtxRetain(null_mut(), count) }, hipErrorInvalidDevice);
+    assert_eq!(unsafe { hipDevicePrimaryCtxRetain(null_mut(), 0) }, hipErrorInvalidValue);
+    ok!(hipDevicePrimaryCtxRetain(&mut primary, 0));
+    let (mut state_flags, mut active) = (9, 0);
+    ok!(hipDevicePrimaryCtxGetState(0, &mut state_flags, &mut active));
+    assert_eq!((state_flags, active), (0, 1));
+    ok!(hipDevicePrimaryCtxGetState(0, null_mut(), null_mut()));
+    assert_eq!(unsafe { hipDevicePrimaryCtxGetState(count, null_mut(), null_mut()) }, hipErrorInvalidDevice);
+
+    // The stack starts empty on a new thread.
+    let mut c: hipCtx_t = null_mut();
+    assert_eq!(unsafe { hipCtxPopCurrent(&mut c) }, hipErrorInvalidContext);
+    let mut device_flags = 0;
+    ok!(hipGetDeviceFlags(&mut device_flags));
+    assert_eq!(unsafe { hipCtxCreate(&mut c, device_flags, count) }, hipErrorInvalidValue);
+    assert_eq!(unsafe { hipCtxCreate(&mut c, device_flags, -1) }, hipErrorInvalidValue);
+    ok!(hipCtxCreate(&mut c, device_flags, 0));
+    assert_eq!(c, primary);
+    let mut popped: hipCtx_t = null_mut();
+    ok!(hipCtxPopCurrent(&mut popped));
+    assert_eq!(popped, primary);
+    assert_eq!(unsafe { hipCtxPopCurrent(null_mut()) }, hipErrorInvalidContext);
+
+    assert_eq!(unsafe { hipCtxPushCurrent(null_mut()) }, hipErrorInvalidContext);
+    ok!(hipCtxPushCurrent(primary));
+    let mut current: hipCtx_t = null_mut();
+    ok!(hipCtxGetCurrent(&mut current));
+    assert_eq!(current, primary);
+    let mut device = -1;
+    ok!(hipCtxGetDevice(&mut device));
+    assert_eq!(device, 0);
+    ok!(hipCtxPopCurrent(null_mut()));
+
+    // hipCtxSetCurrent replaces the top, or pushes onto an empty stack; null pops.
+    ok!(hipCtxSetCurrent(primary));
+    ok!(hipCtxSetCurrent(primary));
+    ok!(hipCtxPopCurrent(null_mut()));
+    assert_eq!(unsafe { hipCtxPopCurrent(null_mut()) }, hipErrorInvalidContext);
+    ok!(hipCtxPushCurrent(primary));
+    ok!(hipCtxSetCurrent(null_mut()));
+    assert_eq!(unsafe { hipCtxPopCurrent(null_mut()) }, hipErrorInvalidContext);
+    ok!(hipCtxSetCurrent(null_mut()));
+
+    // hipCtxDestroy pops the context when on top only.
+    assert_eq!(unsafe { hipCtxDestroy(null_mut()) }, hipErrorInvalidValue);
+    ok!(hipCtxCreate(&mut c, device_flags, 0));
+    ok!(hipCtxDestroy(c));
+    assert_eq!(unsafe { hipCtxPopCurrent(null_mut()) }, hipErrorInvalidContext);
+    ok!(hipCtxDestroy(c));
 }

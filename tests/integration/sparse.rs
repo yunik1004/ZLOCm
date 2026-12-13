@@ -1,17 +1,21 @@
-//! zlocm's hipSPARSE on this machine's cuSPARSE, against results computed on the CPU: the handle with its stream and
+//! zlocm's hipSPARSE on zlocm's rocSPARSE, against results computed on the CPU: the handle with its stream and
 //! pointer mode, matrix descriptors, the info objects of the triangular solves, the version and status strings, and the
 //! generic CSR and CSC descriptors; sparse level 1 (axpyi, doti, dotci, gthr, gthrz, roti, sctr); the level 2 and 3
 //! products (csrmv, csrmm, csrmm2, bsrmv, bsrxmv, bsrmm, gemvi, gemmi, and hybmv on csr2hyb's HYB matrices); and the
 //! triangular solves csrsv2, csrsm2, bsrsv2 and bsrsm2 with their zero pivots. Every precision of each family, both
-//! index bases and both pointer modes. Each test returns early, passing, when there is no CUDA device or no cuSPARSE.
+//! index bases and both pointer modes. Each test fails when there is no CUDA device or no rocSPARSE handle.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+#[path = "common/require.rs"]
+mod require;
+#[path = "common/sparse_links.rs"]
+mod sparse_links;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Debug;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::ptr::null_mut;
 use zlocm_cuda::{CUDA_SUCCESS, driver};
-use zlocm_sparse::hipsparse::*;
+use zlocm_sparse::*;
 use zlocm_sparse_sys::hipDataType::*;
 use zlocm_sparse_sys::hipsparseDiagType_t::*;
 use zlocm_sparse_sys::hipsparseDirection_t::*;
@@ -428,7 +432,7 @@ impl Drop for Handle {
 }
 
 /// A hipSPARSE handle with the device's primary context current, or `None` (and the reason printed) without a device
-/// or cuSPARSE.
+/// or rocSPARSE handle.
 fn setup() -> Option<Handle> {
     if !context() {
         return None;
@@ -437,8 +441,7 @@ fn setup() -> Option<Handle> {
     match unsafe { hipsparseCreate(&mut h) } {
         HIPSPARSE_STATUS_SUCCESS => Some(Handle(h)),
         s => {
-            eprintln!("no cuSPARSE (status {s}): skipped");
-            None
+            require::missing(&format!("a rocSPARSE handle (status {s})"), require::TOOLKIT);
         }
     }
 }
@@ -584,7 +587,8 @@ fn handle_stream_pointer_mode_descriptors_and_info_objects() {
     assert_eq!(props(b), defaults);
     ok!(hipsparseCopyMatDescr(b, a));
     assert_eq!(props(b), set);
-    fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseSetMatIndexBase(a, 2));
+    // ROCm's hipSPARSE throws out of a noexcept-less C function (std::terminate); zlocm reports an internal error.
+    fails!(HIPSPARSE_STATUS_INTERNAL_ERROR, hipsparseSetMatIndexBase(a, 2));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseCopyMatDescr(null_mut(), a));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseCopyMatDescr(b, null_mut()));
     ok!(hipsparseDestroyMatDescr(a));
@@ -619,22 +623,24 @@ fn handle_stream_pointer_mode_descriptors_and_info_objects() {
     let mut rev = [0 as c_char; 256];
     ok!(hipsparseGetGitRevision(h, rev.as_mut_ptr()));
     let rev = unsafe { CStr::from_ptr(rev.as_ptr()) }.to_str().unwrap().to_owned();
-    assert!(rev.starts_with("dabb6df2b9 (cuSPARSE 12.") && rev.ends_with(')'), "{rev}");
+    assert!(rev.starts_with("dabb6df2b9 (rocSPARSE ") && rev.ends_with(')'), "{rev}");
     fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, hipsparseGetGitRevision(null_mut(), [0 as c_char; 256].as_mut_ptr()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseGetGitRevision(h, null_mut()));
 
     // Status names and descriptions.
     let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+    let name = |s| text(unsafe { hipsparseGetErrorName(s) });
+    let string = |s| text(unsafe { hipsparseGetErrorString(s) });
     for s in HIPSPARSE_STATUS_SUCCESS..=HIPSPARSE_STATUS_INSUFFICIENT_RESOURCES {
-        let (n, d) = (text(hipsparseGetErrorName(s)), text(hipsparseGetErrorString(s)));
+        let (n, d) = (name(s), string(s));
         assert!(n.starts_with("rocsparse_status_") && !d.is_empty() && d != "Unrecognized status code", "{s}");
     }
-    assert_eq!(text(hipsparseGetErrorName(HIPSPARSE_STATUS_SUCCESS)), "rocsparse_status_success");
-    assert_eq!(text(hipsparseGetErrorName(HIPSPARSE_STATUS_ZERO_PIVOT)), "rocsparse_status_zero_pivot");
-    assert_eq!(text(hipsparseGetErrorString(HIPSPARSE_STATUS_ZERO_PIVOT)), "encountered zero pivot");
-    assert_eq!(text(hipsparseGetErrorName(HIPSPARSE_STATUS_NOT_SUPPORTED)), "rocsparse_status_not_implemented");
-    assert_eq!(text(hipsparseGetErrorName(99)), "Unrecognized status code");
-    assert_eq!(text(hipsparseGetErrorString(99)), "Unrecognized status code");
+    assert_eq!(name(HIPSPARSE_STATUS_SUCCESS), "rocsparse_status_success");
+    assert_eq!(name(HIPSPARSE_STATUS_ZERO_PIVOT), "rocsparse_status_zero_pivot");
+    assert_eq!(string(HIPSPARSE_STATUS_ZERO_PIVOT), "encountered zero pivot");
+    assert_eq!(name(HIPSPARSE_STATUS_NOT_SUPPORTED), "rocsparse_status_not_implemented");
+    assert_eq!(name(99), "Unrecognized status code");
+    assert_eq!(string(99), "Unrecognized status code");
 }
 
 #[test]
@@ -670,12 +676,12 @@ fn generic_csr_and_csc_descriptors_keep_their_arrays() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Level 1
 
-type Axpyi<T> = unsafe fn(H, c_int, *const T, *const T, CI, *mut T, Base) -> u32;
-type Doti<T> = unsafe fn(H, c_int, *const T, CI, *const T, *mut T, Base) -> u32;
-type Gthr<T> = unsafe fn(H, c_int, *const T, *mut T, CI, Base) -> u32;
-type Gthrz<T> = unsafe fn(H, c_int, *mut T, *mut T, CI, Base) -> u32;
-type Sctr<T> = unsafe fn(H, c_int, *const T, CI, *mut T, Base) -> u32;
-type Roti<T> = unsafe fn(H, c_int, *mut T, CI, *mut T, *const T, *const T, Base) -> u32;
+type Axpyi<T> = unsafe extern "C" fn(H, c_int, *const T, *const T, CI, *mut T, Base) -> u32;
+type Doti<T> = unsafe extern "C" fn(H, c_int, *const T, CI, *const T, *mut T, Base) -> u32;
+type Gthr<T> = unsafe extern "C" fn(H, c_int, *const T, *mut T, CI, Base) -> u32;
+type Gthrz<T> = unsafe extern "C" fn(H, c_int, *mut T, *mut T, CI, Base) -> u32;
+type Sctr<T> = unsafe extern "C" fn(H, c_int, *const T, CI, *mut T, Base) -> u32;
+type Roti<T> = unsafe extern "C" fn(H, c_int, *mut T, CI, *mut T, *const T, *const T, Base) -> u32;
 
 fn level1<T: Num>(
     h: H,
@@ -768,13 +774,14 @@ fn level1<T: Num>(
     let mut r = one;
     ok!(doti(h, 0, dx.p(), di.p(), dy.p(), &mut r, zero));
     assert_eq!(r, T::default(), "the dot product of nothing");
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, axpyi(null_mut(), 1, &one, dx.p(), di.p(), dy.p(), zero));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, axpyi(null_mut(), 1, &one, dx.p(), di.p(), dy.p(), zero));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, axpyi(h, -1, &one, dx.p(), di.p(), dy.p(), zero));
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, doti(null_mut(), 1, dx.p(), di.p(), dy.p(), &mut r, zero));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, doti(null_mut(), 1, dx.p(), di.p(), dy.p(), &mut r, zero));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, doti(h, -1, dx.p(), di.p(), dy.p(), &mut r, zero));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, gthr(h, -1, dy.p(), dx.p(), di.p(), zero));
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, gthrz(null_mut(), 1, dy.p(), dx.p(), di.p(), zero));
-    fails!(HIPSPARSE_STATUS_INVALID_VALUE, sctr(h, 1, dx.p(), di.p(), dy.p(), 2));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, gthrz(null_mut(), 1, dy.p(), dx.p(), di.p(), zero));
+    // An index base hipSPARSE cannot convert: ROCm's throws (std::terminate), zlocm reports an internal error.
+    fails!(HIPSPARSE_STATUS_INTERNAL_ERROR, sctr(h, 1, dx.p(), di.p(), dy.p(), 2));
     if let Some(roti) = roti {
         fails!(HIPSPARSE_STATUS_INVALID_VALUE, roti(h, -1, dx.p(), di.p(), dy.p(), &one, &one, zero));
     }
@@ -830,8 +837,8 @@ fn level1_matches_the_cpu() {
 // CSR products
 
 type Csrmv<T> =
-    unsafe fn(H, Op, c_int, c_int, c_int, *const T, MD, *const T, CI, CI, *const T, *const T, *mut T) -> u32;
-type Csrmm<T> = unsafe fn(
+    unsafe extern "C" fn(H, Op, c_int, c_int, c_int, *const T, MD, *const T, CI, CI, *const T, *const T, *mut T) -> u32;
+type Csrmm<T> = unsafe extern "C" fn(
     H,
     Op,
     c_int,
@@ -849,7 +856,7 @@ type Csrmm<T> = unsafe fn(
     *mut T,
     c_int,
 ) -> u32;
-type Csrmm2<T> = unsafe fn(
+type Csrmm2<T> = unsafe extern "C" fn(
     H,
     Op,
     Op,
@@ -932,10 +939,7 @@ fn csr_products<T: Num>(h: H, csrmv: Csrmv<T>, csrmm: Csrmm<T>, csrmm2: Csrmm2<T
     let (dx, dy, dc) = (Dev::zeroed::<T>(m.max(k)), Dev::zeroed::<T>(m.max(k)), Dev::zeroed::<T>(m * n));
     let (al, be) = (&alpha as *const T, &beta as *const T);
     let nnz = ma.nnz;
-    fails!(
-        HIPSPARSE_STATUS_NOT_INITIALIZED,
-        csrmv(null_mut(), OP_N, mi, ki, nnz, al, d.0, v, p, q, dx.p(), be, dy.p())
-    );
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, csrmv(null_mut(), OP_N, mi, ki, nnz, al, d.0, v, p, q, dx.p(), be, dy.p()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, csrmv(h, OP_N, -1, ki, nnz, al, d.0, v, p, q, dx.p(), be, dy.p()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, csrmv(h, OP_N, mi, ki, nnz, al, null_mut(), v, p, q, dx.p(), be, dy.p()));
     fails!(
@@ -952,11 +956,16 @@ fn csr_products<T: Num>(h: H, csrmv: Csrmv<T>, csrmm: Csrmm<T>, csrmm2: Csrmm2<T
         csrmm2(h, OP_N, OP_N, mi, ni, ki, nnz, al, d.0, v, p, q, dx.p(), ki, be, dc.p(), mi - 1)
     );
     fails!(
-        HIPSPARSE_STATUS_NOT_INITIALIZED,
+        HIPSPARSE_STATUS_INVALID_VALUE,
         csrmm2(null_mut(), OP_N, OP_N, mi, ni, ki, nnz, al, d.0, v, p, q, dx.p(), ki, be, dc.p(), mi)
     );
+    // rocSPARSE's csrmv takes general, triangular and symmetric matrices, the last two square
+    // (rocsparse_csrmv_impl.cpp:337-349); its csrmm general ones only.
     ok!(hipsparseSetMatType(d.0, HIPSPARSE_MATRIX_TYPE_SYMMETRIC));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, csrmv(h, OP_N, mi, ki, nnz, al, d.0, v, p, q, dx.p(), be, dy.p()));
+    ok!(hipsparseSetMatType(d.0, HIPSPARSE_MATRIX_TYPE_HERMITIAN));
     fails!(HIPSPARSE_STATUS_NOT_SUPPORTED, csrmv(h, OP_N, mi, ki, nnz, al, d.0, v, p, q, dx.p(), be, dy.p()));
+    ok!(hipsparseSetMatType(d.0, HIPSPARSE_MATRIX_TYPE_SYMMETRIC));
     fails!(
         HIPSPARSE_STATUS_NOT_SUPPORTED,
         csrmm(h, OP_N, mi, ni, ki, nnz, al, d.0, v, p, q, dx.p(), ki, be, dc.p(), mi)
@@ -976,7 +985,7 @@ fn csrmv_csrmm_and_csrmm2_match_the_cpu() {
 // ---------------------------------------------------------------------------------------------------------------------
 // BSR products
 
-type Bsrmv<T> = unsafe fn(
+type Bsrmv<T> = unsafe extern "C" fn(
     H,
     Dir,
     Op,
@@ -993,7 +1002,7 @@ type Bsrmv<T> = unsafe fn(
     *const T,
     *mut T,
 ) -> u32;
-type Bsrxmv<T> = unsafe fn(
+type Bsrxmv<T> = unsafe extern "C" fn(
     H,
     Dir,
     Op,
@@ -1013,7 +1022,7 @@ type Bsrxmv<T> = unsafe fn(
     *const T,
     *mut T,
 ) -> u32;
-type Bsrmm<T> = unsafe fn(
+type Bsrmm<T> = unsafe extern "C" fn(
     H,
     Dir,
     Op,
@@ -1142,8 +1151,8 @@ fn bsrmv_bsrxmv_and_bsrmm_match_the_cpu() {
 // ---------------------------------------------------------------------------------------------------------------------
 // Dense-sparse products
 
-type GemviSize = unsafe fn(H, Op, c_int, c_int, c_int, *mut c_int) -> u32;
-type Gemvi<T> = unsafe fn(
+type GemviSize = unsafe extern "C" fn(H, Op, c_int, c_int, c_int, *mut c_int) -> u32;
+type Gemvi<T> = unsafe extern "C" fn(
     H,
     Op,
     c_int,
@@ -1159,7 +1168,7 @@ type Gemvi<T> = unsafe fn(
     Base,
     *mut c_void,
 ) -> u32;
-type Gemmi<T> = unsafe fn(
+type Gemmi<T> = unsafe extern "C" fn(
     H,
     c_int,
     c_int,
@@ -1237,7 +1246,7 @@ fn dense_sparse_products<T: Num>(h: H, size: GemviSize, gemvi: Gemvi<T>, gemmi: 
     let (al, be, dc) = (&alpha as *const T, &beta as *const T, Dev::new(&cm));
     let nnz = mb.nnz;
     fails!(
-        HIPSPARSE_STATUS_NOT_INITIALIZED,
+        HIPSPARSE_STATUS_INVALID_VALUE,
         gemmi(null_mut(), mi, ni, ki, nnz, al, da.p(), ldai, v, cp, ri, be, dc.p(), ldci)
     );
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, gemmi(h, -1, ni, ki, nnz, al, da.p(), ldai, v, cp, ri, be, dc.p(), ldci));
@@ -1258,8 +1267,9 @@ fn gemvi_and_gemmi_match_the_cpu() {
 // ---------------------------------------------------------------------------------------------------------------------
 // HYB
 
-type Csr2hyb<T> = unsafe fn(H, c_int, c_int, MD, *const T, CI, CI, hipsparseHybMat_t, c_int, Partition) -> u32;
-type Hybmv<T> = unsafe fn(H, Op, *const T, MD, hipsparseHybMat_t, *const T, *const T, *mut T) -> u32;
+type Csr2hyb<T> =
+    unsafe extern "C" fn(H, c_int, c_int, MD, *const T, CI, CI, hipsparseHybMat_t, c_int, Partition) -> u32;
+type Hybmv<T> = unsafe extern "C" fn(H, Op, *const T, MD, hipsparseHybMat_t, *const T, *const T, *mut T) -> u32;
 
 fn hyb_products<T: Num>(h: H, csr2hyb: Csr2hyb<T>, hybmv: Hybmv<T>) {
     let (m, n) = (8usize, 6usize);
@@ -1273,6 +1283,8 @@ fn hyb_products<T: Num>(h: H, csr2hyb: Csr2hyb<T>, hybmv: Hybmv<T>) {
     let (x, y) = (vals::<T>(n, 52), vals::<T>(m, 53));
     let (alpha, beta) = (T::of(c(1.5, 0.5)), T::of(c(-0.5, 0.25)));
     let want = gemv(&az, m, n, alpha.z(), &zs(&x), beta.z(), &zs(&y));
+    let (xt, yt) = (vals::<T>(m, 54), vals::<T>(n, 55));
+    let want_t = gemv(&transpose(&az, m, n), n, m, alpha.z(), &zs(&xt), beta.z(), &zs(&yt));
     let (mi, ni) = (m as c_int, n as c_int);
     for (base, device) in CASES {
         let ma = DCsr::new(&csr(&a, m, n, base));
@@ -1289,8 +1301,11 @@ fn hyb_products<T: Num>(h: H, csr2hyb: Csr2hyb<T>, hybmv: Hybmv<T>) {
             let dy = Dev::new(&y);
             ok!(hybmv(h, OP_N, s.p(0), d.0, hyb, dx.p(), s.p(1), dy.p()), "{tag}");
             close(&dy.get::<T>(m), &want, &format!("hybmv {tag}"));
-            fails!(HIPSPARSE_STATUS_NOT_SUPPORTED, hybmv(h, OP_T, s.p(0), d.0, hyb, dx.p(), s.p(1), dy.p()));
-            fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, hybmv(null_mut(), OP_N, s.p(0), d.0, hyb, dx.p(), s.p(1), dy.p()));
+            // rocSPARSE's hybmv takes a transpose too (rocsparse_hybmv.cpp:137).
+            let (dxt, dyt) = (Dev::new(&xt), Dev::new(&yt));
+            ok!(hybmv(h, OP_T, s.p(0), d.0, hyb, dxt.p(), s.p(1), dyt.p()), "{tag}");
+            close(&dyt.get::<T>(n), &want_t, &format!("hybmv transposed {tag}"));
+            fails!(HIPSPARSE_STATUS_INVALID_VALUE, hybmv(null_mut(), OP_N, s.p(0), d.0, hyb, dx.p(), s.p(1), dy.p()));
             ok!(hipsparseDestroyHybMat(hyb));
         }
     }
@@ -1324,10 +1339,11 @@ fn set_rhs_column(b: &mut [C], ld: usize, trans: Op, j: usize, x: &[C]) {
     }
 }
 
-type SvSize<T> = unsafe fn(H, Op, c_int, c_int, MD, *mut T, CI, CI, csrsv2Info_t, *mut c_int) -> u32;
-type SvSizeExt<T> = unsafe fn(H, Op, c_int, c_int, MD, *mut T, CI, CI, csrsv2Info_t, *mut usize) -> u32;
-type SvAnalysis<T> = unsafe fn(H, Op, c_int, c_int, MD, *const T, CI, CI, csrsv2Info_t, Policy, *mut c_void) -> u32;
-type SvSolve<T> = unsafe fn(
+type SvSize<T> = unsafe extern "C" fn(H, Op, c_int, c_int, MD, *mut T, CI, CI, csrsv2Info_t, *mut c_int) -> u32;
+type SvSizeExt<T> = unsafe extern "C" fn(H, Op, c_int, c_int, MD, *mut T, CI, CI, csrsv2Info_t, *mut usize) -> u32;
+type SvAnalysis<T> =
+    unsafe extern "C" fn(H, Op, c_int, c_int, MD, *const T, CI, CI, csrsv2Info_t, Policy, *mut c_void) -> u32;
+type SvSolve<T> = unsafe extern "C" fn(
     H,
     Op,
     c_int,
@@ -1355,7 +1371,7 @@ fn run_csrsv2<T: Num>(
     alpha: *const T,
     f: &[T],
     device: bool,
-    pivot_want: c_int,
+    pivot_want: (c_int, c_int),
     tag: &str,
 ) -> Vec<T> {
     let (size, size_ext, analysis, solve) = fns;
@@ -1370,10 +1386,10 @@ fn run_csrsv2<T: Num>(
     let policy = HIPSPARSE_SOLVE_POLICY_USE_LEVEL;
     ok!(analysis(h, trans, mi, nnz, d.0, v, p, q, info, policy, buffer.p()), "{tag}");
     let zp = |p| unsafe { hipsparseXcsrsv2_zeroPivot(h, info, p) };
-    assert_eq!(pivot(device, zp), pivot_status(pivot_want), "analysis pivot {tag}");
+    assert_eq!(pivot(device, zp), pivot_status(pivot_want.0), "analysis pivot {tag}");
     let (df, dx) = (Dev::new(f), Dev::zeroed::<T>(m));
     ok!(solve(h, trans, mi, nnz, alpha, d.0, v, p, q, info, df.p(), dx.p(), policy, buffer.p()), "{tag}");
-    assert_eq!(pivot(device, zp), pivot_status(pivot_want), "solve pivot {tag}");
+    assert_eq!(pivot(device, zp), pivot_status(pivot_want.1), "solve pivot {tag}");
     let x = dx.get::<T>(m);
     ok!(hipsparseDestroyCsrsv2Info(info));
     x
@@ -1397,7 +1413,7 @@ fn csrsv2<T: Num>(h: H, fns: (SvSize<T>, SvSizeExt<T>, SvAnalysis<T>, SvSolve<T>
                 for trans in ops::<T>() {
                     let tag =
                         format!("{} base {base} device {device} fill {fill} diag {diag} trans {trans}", name::<T>());
-                    let x = run_csrsv2(h, fns, trans, m, &ma, &d, s.p(0), &f, device, -1, &tag);
+                    let x = run_csrsv2(h, fns, trans, m, &ma, &d, s.p(0), &f, device, (-1, -1), &tag);
                     let lower = fill == HIPSPARSE_FILL_MODE_LOWER;
                     close(&x, &tri_solve(&az, m, lower, unit, trans, alpha.z(), &zs(&f)), &format!("csrsv2 {tag}"));
                 }
@@ -1405,8 +1421,8 @@ fn csrsv2<T: Num>(h: H, fns: (SvSize<T>, SvSizeExt<T>, SvAnalysis<T>, SvSolve<T>
         }
     }
 
-    // Zero pivots: row 3's diagonal missing (structural) and row 6's zero (numerical), or row 6's alone; none for a
-    // unit diagonal.
+    // Zero pivots: row 3's diagonal missing (structural, found by the analysis) and row 6's zero (numerical, found by
+    // the solve), or row 6's alone; none for a unit diagonal.
     let mut a = a;
     a[6 * m + 6] = T::default();
     for (base, device) in CASES {
@@ -1417,7 +1433,12 @@ fn csrsv2<T: Num>(h: H, fns: (SvSize<T>, SvSizeExt<T>, SvAnalysis<T>, SvSolve<T>
             for diag in DIAGS {
                 for fill in FILLS {
                     let d = Descr::new(base, fill, diag);
-                    let want = if diag == HIPSPARSE_DIAG_TYPE_UNIT { -1 } else { first + base };
+                    // rocSPARSE's analysis finds a missing diagonal, the solve a zero one too (csrsv_device.h).
+                    let want = if diag == HIPSPARSE_DIAG_TYPE_UNIT {
+                        (-1, -1)
+                    } else {
+                        (if missing { first + base } else { -1 }, first + base)
+                    };
                     let tag = format!("{} pivot base {base} device {device} diag {diag} fill {fill}", name::<T>());
                     run_csrsv2(h, fns, OP_N, m, &ma, &d, s.p(0), &f, device, want, &tag);
                 }
@@ -1434,17 +1455,17 @@ fn csrsv2<T: Num>(h: H, fns: (SvSize<T>, SvSizeExt<T>, SvAnalysis<T>, SvSolve<T>
     let mut info = null_mut();
     ok!(hipsparseCreateCsrsv2Info(&mut info));
     let (mut s32, mut s64) = (0, 0usize);
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, size(null_mut(), OP_N, mi, nnz, d.0, v, p, q, info, &mut s32));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, size(null_mut(), OP_N, mi, nnz, d.0, v, p, q, info, &mut s32));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, size(h, OP_N, mi, nnz, d.0, v, p, q, info, null_mut()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, size_ext(h, OP_N, -1, nnz, d.0, v, p, q, info, &mut s64));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, size_ext(h, OP_N, mi, -1, d.0, v, p, q, info, &mut s64));
     let (policy, buf) = (HIPSPARSE_SOLVE_POLICY_NO_LEVEL, Dev::bytes(4));
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, analysis(null_mut(), OP_N, mi, nnz, d.0, v, p, q, info, policy, buf.p()));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, analysis(null_mut(), OP_N, mi, nnz, d.0, v, p, q, info, policy, buf.p()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, analysis(h, OP_N, mi, nnz, d.0, v, p, q, null_mut(), policy, buf.p()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, analysis(h, OP_N, -1, nnz, d.0, v, p, q, info, policy, buf.p()));
     let (one, df) = (T::of(ONE), Dev::zeroed::<T>(m));
     fails!(
-        HIPSPARSE_STATUS_NOT_INITIALIZED,
+        HIPSPARSE_STATUS_INVALID_VALUE,
         solve(null_mut(), OP_N, mi, nnz, &one, d.0, v, p, q, info, df.p(), df.p(), policy, buf.p())
     );
     fails!(
@@ -1452,7 +1473,7 @@ fn csrsv2<T: Num>(h: H, fns: (SvSize<T>, SvSizeExt<T>, SvAnalysis<T>, SvSolve<T>
         solve(h, OP_N, -1, nnz, &one, d.0, v, p, q, info, df.p(), df.p(), policy, buf.p())
     );
     let mut position = 0;
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, hipsparseXcsrsv2_zeroPivot(null_mut(), info, &mut position));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseXcsrsv2_zeroPivot(null_mut(), info, &mut position));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseXcsrsv2_zeroPivot(h, info, null_mut()));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseXcsrsv2_zeroPivot(h, null_mut(), &mut position));
     ok!(hipsparseDestroyCsrsv2Info(info));
@@ -1500,7 +1521,7 @@ fn csrsv2_solves_triangular_systems_and_finds_zero_pivots() {
     );
 }
 
-type SmSize<T> = unsafe fn(
+type SmSize<T> = unsafe extern "C" fn(
     H,
     c_int,
     Op,
@@ -1519,7 +1540,7 @@ type SmSize<T> = unsafe fn(
     Policy,
     *mut usize,
 ) -> u32;
-type SmAnalysis<T> = unsafe fn(
+type SmAnalysis<T> = unsafe extern "C" fn(
     H,
     c_int,
     Op,
@@ -1538,7 +1559,7 @@ type SmAnalysis<T> = unsafe fn(
     Policy,
     *mut c_void,
 ) -> u32;
-type SmSolve<T> = unsafe fn(
+type SmSolve<T> = unsafe extern "C" fn(
     H,
     c_int,
     Op,
@@ -1571,7 +1592,7 @@ fn run_csrsm2<T: Num>(
     b: &[T],
     ldb: usize,
     device: bool,
-    pivot_want: c_int,
+    pivot_want: (c_int, c_int),
     tag: &str,
 ) -> Vec<T> {
     let (size, analysis, solve) = fns;
@@ -1587,9 +1608,9 @@ fn run_csrsm2<T: Num>(
     let buffer = Dev::bytes(bytes);
     ok!(analysis(h, 0, ta, tb, mi, ri, nnz, alpha, d.0, v, p, q, db.p(), lb, info, policy, buffer.p()), "{tag}");
     let zp = |p| unsafe { hipsparseXcsrsm2_zeroPivot(h, info, p) };
-    assert_eq!(pivot(device, zp), pivot_status(pivot_want), "analysis pivot {tag}");
+    assert_eq!(pivot(device, zp), pivot_status(pivot_want.0), "analysis pivot {tag}");
     ok!(solve(h, 0, ta, tb, mi, ri, nnz, alpha, d.0, v, p, q, db.p(), lb, info, policy, buffer.p()), "{tag}");
-    assert_eq!(pivot(device, zp), pivot_status(pivot_want), "solve pivot {tag}");
+    assert_eq!(pivot(device, zp), pivot_status(pivot_want.1), "solve pivot {tag}");
     let x = db.get::<T>(b.len());
     ok!(hipsparseDestroyCsrsm2Info(info));
     x
@@ -1609,18 +1630,21 @@ fn csrsm2<T: Num>(h: H, fns: (SmSize<T>, SmAnalysis<T>, SmSolve<T>)) {
                 let d = Descr::new(base, fill, diag);
                 let s = Scalars::new(h, device, &[alpha]);
                 for ta in ops::<T>() {
-                    for tb in [OP_N, OP_T] {
+                    let tbs = if T::COMPLEX { vec![OP_N, OP_T, OP_C] } else { vec![OP_N, OP_T] };
+                    for tb in tbs {
                         let tag = format!(
                             "{} base {base} device {device} fill {fill} diag {diag} transA {ta} transB {tb}",
                             name::<T>()
                         );
                         let ldb = if tb == OP_N { m + 1 } else { nrhs + 1 };
                         let b = vals::<T>(ldb * if tb == OP_N { nrhs } else { m }, 72);
-                        let x = run_csrsm2(h, fns, (ta, tb), m, nrhs, &ma, &d, s.p(0), &b, ldb, device, -1, &tag);
+                        let x = run_csrsm2(h, fns, (ta, tb), m, nrhs, &ma, &d, s.p(0), &b, ldb, device, (-1, -1), &tag);
                         let mut want = zs(&b);
                         let lower = fill == HIPSPARSE_FILL_MODE_LOWER;
                         for j in 0..nrhs {
+                            // A conjugate-transposed B is read conjugated.
                             let col = rhs_column(&zs(&b), ldb, tb, m, j);
+                            let col = if tb == OP_C { col.iter().map(|v| v.conj()).collect() } else { col };
                             set_rhs_column(&mut want, ldb, tb, j, &tri_solve(&az, m, lower, unit, ta, alpha.z(), &col));
                         }
                         close(&x, &want, &format!("csrsm2 {tag}"));
@@ -1628,6 +1652,21 @@ fn csrsm2<T: Num>(h: H, fns: (SmSize<T>, SmAnalysis<T>, SmSolve<T>)) {
                 }
             }
         }
+    }
+
+    // One conjugate-transposed right-hand side is read conjugated, as several are (rocSPARSE 7.2.4's csrsv path
+    // takes it unconjugated).
+    if T::COMPLEX {
+        let ma = DCsr::new(&csr(&a, m, m, 0));
+        let d = Descr::new(0, HIPSPARSE_FILL_MODE_LOWER, HIPSPARSE_DIAG_TYPE_NON_UNIT);
+        let s = Scalars::new(h, false, &[alpha]);
+        let ldb = 2;
+        let b = vals::<T>(ldb * m, 74);
+        let x = run_csrsm2(h, fns, (OP_N, OP_C), m, 1, &ma, &d, s.p(0), &b, ldb, false, (-1, -1), "one column C");
+        let mut want = zs(&b);
+        let col: Vec<_> = rhs_column(&zs(&b), ldb, OP_C, m, 0).iter().map(|v| v.conj()).collect();
+        set_rhs_column(&mut want, ldb, OP_C, 0, &tri_solve(&az, m, true, false, OP_N, alpha.z(), &col));
+        close(&x, &want, &format!("csrsm2 {} one column C", name::<T>()));
     }
 
     // Zero pivots, as for csrsv2.
@@ -1640,7 +1679,12 @@ fn csrsm2<T: Num>(h: H, fns: (SmSize<T>, SmAnalysis<T>, SmSolve<T>)) {
             let ma = DCsr::new(&csr_where(&a, m, m, base, keep));
             for diag in DIAGS {
                 let d = Descr::new(base, HIPSPARSE_FILL_MODE_UPPER, diag);
-                let want = if diag == HIPSPARSE_DIAG_TYPE_UNIT { -1 } else { first + base };
+                // rocSPARSE's analysis finds a missing diagonal, the solve a zero one too (csrsv_device.h).
+                let want = if diag == HIPSPARSE_DIAG_TYPE_UNIT {
+                    (-1, -1)
+                } else {
+                    (if missing { first + base } else { -1 }, first + base)
+                };
                 let tag = format!("{} pivot base {base} device {device} diag {diag}", name::<T>());
                 let b = vals::<T>((m + 1) * nrhs, 73);
                 run_csrsm2(h, fns, (OP_T, OP_N), m, nrhs, &ma, &d, s.p(0), &b, m + 1, device, want, &tag);
@@ -1648,7 +1692,7 @@ fn csrsm2<T: Num>(h: H, fns: (SmSize<T>, SmAnalysis<T>, SmSolve<T>)) {
         }
     }
 
-    // Invalid arguments, and conjugate-transposed right-hand sides, which are not supported.
+    // Invalid arguments.
     mode(h, false);
     let (size, analysis, solve) = fns;
     let ma = DCsr::new(&csr(&a, m, m, 0));
@@ -1660,7 +1704,7 @@ fn csrsm2<T: Num>(h: H, fns: (SmSize<T>, SmAnalysis<T>, SmSolve<T>)) {
     ok!(hipsparseCreateCsrsm2Info(&mut info));
     let mut bytes = 0usize;
     fails!(
-        HIPSPARSE_STATUS_NOT_INITIALIZED,
+        HIPSPARSE_STATUS_INVALID_VALUE,
         size(null_mut(), 0, OP_N, OP_N, mi, ri, nnz, &one, d.0, v, p, q, b, lb, info, policy, &mut bytes)
     );
     fails!(
@@ -1684,17 +1728,15 @@ fn csrsm2<T: Num>(h: H, fns: (SmSize<T>, SmAnalysis<T>, SmSolve<T>)) {
         analysis(h, 0, OP_N, OP_N, mi, ri, nnz, &one, d.0, v, p, q, b, lb, null_mut(), policy, buf.p())
     );
     fails!(
-        HIPSPARSE_STATUS_NOT_INITIALIZED,
+        HIPSPARSE_STATUS_INVALID_VALUE,
         solve(null_mut(), 0, OP_N, OP_N, mi, ri, nnz, &one, d.0, v, p, q, b, lb, info, policy, buf.p())
     );
-    if T::COMPLEX {
-        fails!(
-            HIPSPARSE_STATUS_NOT_SUPPORTED,
-            size(h, 0, OP_N, OP_C, mi, ri, nnz, &one, d.0, v, p, q, b, ri, info, policy, &mut bytes)
-        );
-    }
+    fails!(
+        HIPSPARSE_STATUS_INVALID_VALUE,
+        size(h, 0, OP_N, OP_C, mi, ri, nnz, &one, d.0, v, p, q, b, ri - 1, info, policy, &mut bytes)
+    );
     let mut position = 0;
-    fails!(HIPSPARSE_STATUS_NOT_INITIALIZED, hipsparseXcsrsm2_zeroPivot(null_mut(), info, &mut position));
+    fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseXcsrsm2_zeroPivot(null_mut(), info, &mut position));
     fails!(HIPSPARSE_STATUS_INVALID_VALUE, hipsparseXcsrsm2_zeroPivot(h, info, null_mut()));
     ok!(hipsparseDestroyCsrsm2Info(info));
 }
@@ -1720,11 +1762,26 @@ fn bsr_cases() -> Vec<(i32, bool, Dir, usize)> {
     CASES.iter().enumerate().map(|(i, &(base, device))| (base, device, dirs[i % 2], [2, 3][i / 2])).collect()
 }
 
-type BsvSize<T> = unsafe fn(H, Dir, Op, c_int, c_int, MD, *mut T, CI, CI, c_int, bsrsv2Info_t, *mut c_int) -> u32;
-type BsvSizeExt<T> = unsafe fn(H, Dir, Op, c_int, c_int, MD, *mut T, CI, CI, c_int, bsrsv2Info_t, *mut usize) -> u32;
-type BsvAnalysis<T> =
-    unsafe fn(H, Dir, Op, c_int, c_int, MD, *const T, CI, CI, c_int, bsrsv2Info_t, Policy, *mut c_void) -> u32;
-type BsvSolve<T> = unsafe fn(
+type BsvSize<T> =
+    unsafe extern "C" fn(H, Dir, Op, c_int, c_int, MD, *mut T, CI, CI, c_int, bsrsv2Info_t, *mut c_int) -> u32;
+type BsvSizeExt<T> =
+    unsafe extern "C" fn(H, Dir, Op, c_int, c_int, MD, *mut T, CI, CI, c_int, bsrsv2Info_t, *mut usize) -> u32;
+type BsvAnalysis<T> = unsafe extern "C" fn(
+    H,
+    Dir,
+    Op,
+    c_int,
+    c_int,
+    MD,
+    *const T,
+    CI,
+    CI,
+    c_int,
+    bsrsv2Info_t,
+    Policy,
+    *mut c_void,
+) -> u32;
+type BsvSolve<T> = unsafe extern "C" fn(
     H,
     Dir,
     Op,
@@ -1802,6 +1859,24 @@ fn bsrsv2<T: Num>(h: H, fns: (BsvSize<T>, BsvSizeExt<T>, BsvAnalysis<T>, BsvSolv
                         "{} block {bd} dir {dir} base {base} device {device} fill {fill} diag {diag} trans {trans}",
                         name::<T>()
                     );
+                    if trans == OP_C {
+                        // rocSPARSE's bsrsv takes no conjugate transpose (rocsparse_bsrsv_analysis.cpp:88-91 of
+                        // ROCm 7.2.4).
+                        let (size, _, analysis, _) = fns;
+                        let (mbi, bdi, nnzb, v, p, q) =
+                            (mb as c_int, bd as c_int, ma.nnz, ma.val(), ma.ptr(), ma.col());
+                        let mut info = null_mut();
+                        ok!(hipsparseCreateBsrsv2Info(&mut info));
+                        let mut s32 = -1;
+                        ok!(size(h, dir, trans, mbi, nnzb, d.0, v, p, q, bdi, info, &mut s32), "{tag}");
+                        let buffer = Dev::bytes(s32 as usize);
+                        let policy = HIPSPARSE_SOLVE_POLICY_USE_LEVEL;
+                        let st =
+                            unsafe { analysis(h, dir, trans, mbi, nnzb, d.0, v, p, q, bdi, info, policy, buffer.p()) };
+                        assert_eq!(st, HIPSPARSE_STATUS_NOT_SUPPORTED, "{tag}");
+                        ok!(hipsparseDestroyBsrsv2Info(info));
+                        continue;
+                    }
                     let pivots = (Some(-1), Some(-1));
                     let x = run_bsrsv2(h, fns, (dir, trans), (mb, bd), &ma, &d, s.p(0), &f, device, pivots, &tag);
                     let lower = fill == HIPSPARSE_FILL_MODE_LOWER;
@@ -1877,9 +1952,23 @@ fn bsrsv2_solves_triangular_systems_and_finds_zero_pivots() {
     );
 }
 
-type BsmSize<T> =
-    unsafe fn(H, Dir, Op, Op, c_int, c_int, c_int, MD, *mut T, CI, CI, c_int, bsrsm2Info_t, *mut c_int) -> u32;
-type BsmAnalysis<T> = unsafe fn(
+type BsmSize<T> = unsafe extern "C" fn(
+    H,
+    Dir,
+    Op,
+    Op,
+    c_int,
+    c_int,
+    c_int,
+    MD,
+    *mut T,
+    CI,
+    CI,
+    c_int,
+    bsrsm2Info_t,
+    *mut c_int,
+) -> u32;
+type BsmAnalysis<T> = unsafe extern "C" fn(
     H,
     Dir,
     Op,
@@ -1896,7 +1985,7 @@ type BsmAnalysis<T> = unsafe fn(
     Policy,
     *mut c_void,
 ) -> u32;
-type BsmSolve<T> = unsafe fn(
+type BsmSolve<T> = unsafe extern "C" fn(
     H,
     Dir,
     Op,
@@ -2002,7 +2091,11 @@ fn bsrsm2<T: Num>(h: H, fns: (BsmSize<T>, BsmAnalysis<T>, BsmSolve<T>)) {
                         let lower = fill == HIPSPARSE_FILL_MODE_LOWER;
                         let (bz, xz) = (zs(&b), zs(&x));
                         for j in 0..nrhs {
-                            let want = tri_solve(&az, m, lower, unit, ta, alpha.z(), &rhs_column(&bz, ldb, tx, m, j));
+                            // rocSPARSE solves the conjugate transpose of A as A itself
+                            // (rocsparse_bsrsm_template_large.cpp:204-218 of ROCm 7.2.4).
+                            let solved = if ta == OP_C { OP_N } else { ta };
+                            let col = rhs_column(&bz, ldb, tx, m, j);
+                            let want = tri_solve(&az, m, lower, unit, solved, alpha.z(), &col);
                             let got: Vec<T> = rhs_column(&xz, ldx, tx, m, j).into_iter().map(T::of).collect();
                             close(&got, &want, &format!("bsrsm2 column {j} {tag}"));
                         }

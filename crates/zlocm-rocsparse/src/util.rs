@@ -58,7 +58,7 @@ const LOWER: rocsparse_fill_mode = rocsparse_fill_mode_::rocsparse_fill_mode_low
 const UPPER: rocsparse_fill_mode = rocsparse_fill_mode_::rocsparse_fill_mode_upper;
 
 /// The bytes the matrix checks use of a temporary buffer: the device copy of the data status.
-const CHECK_BUFFER: usize = 256;
+pub(crate) const CHECK_BUFFER: usize = 256;
 
 /// A launch of one block of 1024 threads.
 ///
@@ -104,10 +104,50 @@ pub(crate) fn nnz_result(h: &Handle, m: i64, row_ptr: *const i32, dst: *mut i32)
 
 /// The entries of a CSR matrix of `m` rows, `row_ptr[m] - row_ptr[0]`, read to the host.
 pub(crate) fn nnz_of(h: &Handle, m: i64, row_ptr: *const i32) -> Result<i64> {
-    let first = download1(h.stream, row_ptr)?;
-    // SAFETY: within the m + 1 offsets, the API's contract.
-    let last = download1(h.stream, unsafe { row_ptr.add(m as usize) })?;
-    Ok(last as i64 - first as i64)
+    nnz_of_ix(h, m, row_ptr.cast(), false)
+}
+
+/// `nnz_of` for offsets of 64-bit integers (`wide`) or 32-bit ones.
+pub(crate) fn nnz_of_ix(h: &Handle, m: i64, row_ptr: *const c_void, wide: bool) -> Result<i64> {
+    if wide {
+        let p = row_ptr.cast::<i64>();
+        let first = download1(h.stream, p)?;
+        // SAFETY: within the m + 1 offsets, the API's contract.
+        Ok(download1(h.stream, unsafe { p.add(m as usize) })? - first)
+    } else {
+        let p = row_ptr.cast::<i32>();
+        let first = download1(h.stream, p)?;
+        // SAFETY: within the m + 1 offsets, the API's contract.
+        Ok(download1(h.stream, unsafe { p.add(m as usize) })? as i64 - first as i64)
+    }
+}
+
+/// The index types of a matrix the checks take: offsets (`ptr`) and indices (`ind`) of 64-bit integers or 32-bit
+/// ones. The kernels of `cu/util.cu` have the pairs rocSPARSE's checks have: both 32-bit, 64-bit offsets with
+/// either.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ix {
+    pub ptr: bool,
+    pub ind: bool,
+}
+
+impl Ix {
+    /// rocSPARSE's `rocsparse_int` arrays.
+    pub const I32: Ix = Ix { ptr: false, ind: false };
+
+    /// The suffix of a kernel over offsets and indices.
+    fn ij(self) -> &'static str {
+        match (self.ptr, self.ind) {
+            (false, false) => "ii",
+            (true, false) => "li",
+            _ => "ll",
+        }
+    }
+
+    /// The suffix of a kernel over one index type (the offsets').
+    fn i(self) -> &'static str {
+        if self.ptr { "i64" } else { "i32" }
+    }
 }
 
 /// `counts[i]`: the entries of row `i` of a CSR matrix whose magnitude exceeds the real part of `tol`.
@@ -331,13 +371,36 @@ unsafe fn check_coo<T: Scalar>(
     if nnz == 0 {
         return report(data_status, 0);
     }
-    let (m, n, nnz, base) = (m as i64, n as i64, nnz as i64, base as i32);
-    let st = run_check(h, temp_buffer, |status| {
-        let a = args![m, n, nnz, val, row_ind, col_ind, base, mtype, uplo, storage, status];
-        // SAFETY: the COO arrays hold nnz entries, the API's contract.
-        unsafe { h.launch(&kernels::util, &format!("check_coo_{}", T::T), nnz as u64, &a) }
-    })?;
+    let (m, n, nnz) = (m as i64, n as i64, nnz as i64);
+    let (rows, cols) = (row_ind.cast(), col_ind.cast());
+    // SAFETY: the API's contract.
+    let st = unsafe { coo_core(h, Ix::I32, m, n, nnz, val, rows, cols, base, mtype, uplo, storage, temp_buffer) }?;
     report(data_status, st)
+}
+
+/// The COO check after its argument checks (`nnz` > 0): the fault found, entries in order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn coo_core<T: Scalar>(
+    h: &Handle,
+    ix: Ix,
+    m: i64,
+    n: i64,
+    nnz: i64,
+    val: *const T,
+    row_ind: *const c_void,
+    col_ind: *const c_void,
+    base: rocsparse_index_base,
+    mtype: rocsparse_matrix_type,
+    uplo: rocsparse_fill_mode,
+    storage: rocsparse_storage_mode,
+    temp_buffer: *mut c_void,
+) -> Result<i32> {
+    let base = base as i32;
+    run_check(h, temp_buffer, |status| {
+        let a = args![m, n, nnz, val, row_ind, col_ind, base, mtype, uplo, storage, status];
+        // SAFETY: the COO arrays hold nnz entries, the caller's.
+        unsafe { h.launch(&kernels::util, &format!("check_coo_{}_{}", T::T, ix.i()), nnz as u64, &a) }
+    })
 }
 
 /// The argument checks common to the CSR and CSC checks (`m` rows of the compressed dimension `outer`).
@@ -387,24 +450,25 @@ unsafe fn check_csr_buffer_size<T: Scalar>(
 /// The CSR check of an `m`×`n` matrix after its argument checks: `INVALID_VALUE` when the offsets do not span `nnz`
 /// entries, else the fault found (offsets first, then the entries of each row in order).
 #[allow(clippy::too_many_arguments)]
-unsafe fn csr_core<T: Scalar>(
+pub(crate) unsafe fn csr_core<T: Scalar>(
     h: &Handle,
+    ix: Ix,
     m: i64,
     n: i64,
     nnz: i64,
     val: *const T,
-    row_ptr: *const i32,
-    col_ind: *const i32,
+    row_ptr: *const c_void,
+    col_ind: *const c_void,
     base: rocsparse_index_base,
     mtype: rocsparse_matrix_type,
     uplo: rocsparse_fill_mode,
     storage: rocsparse_storage_mode,
     temp_buffer: *mut c_void,
 ) -> Result<i32> {
-    ensure!(nnz_of(h, m, row_ptr)? == nnz, INVALID_VALUE);
+    ensure!(nnz_of_ix(h, m, row_ptr, ix.ptr)? == nnz, INVALID_VALUE);
     let st = run_check(h, temp_buffer, |status| {
         // SAFETY: m + 1 offsets, the API's contract.
-        unsafe { h.launch(&kernels::util, "check_row_ptr", m as u64, &args![m, row_ptr, status]) }
+        unsafe { h.launch(&kernels::util, &format!("check_row_ptr_{}", ix.i()), m as u64, &args![m, row_ptr, status]) }
     })?;
     if st != 0 {
         return Ok(st);
@@ -413,7 +477,7 @@ unsafe fn csr_core<T: Scalar>(
     run_check(h, temp_buffer, |status| {
         let a = args![m, n, val, row_ptr, col_ind, base, mtype, uplo, storage, status];
         // SAFETY: the offsets span nnz entries of the arrays, the API's contract.
-        unsafe { h.launch(&kernels::util, &format!("check_csr_{}", T::T), m as u64, &a) }
+        unsafe { h.launch(&kernels::util, &format!("check_csr_{}_{}", T::T, ix.ij()), m as u64, &a) }
     })
 }
 
@@ -445,7 +509,8 @@ unsafe fn check_csr<T: Scalar>(
     }
     // SAFETY: the API's contract.
     let st = unsafe {
-        csr_core(h, m as i64, n as i64, nnz as i64, val, row_ptr, col_ind, base, mtype, uplo, storage, temp_buffer)
+        let (p, i) = (row_ptr.cast(), col_ind.cast());
+        csr_core(h, Ix::I32, m as i64, n as i64, nnz as i64, val, p, i, base, mtype, uplo, storage, temp_buffer)
     }?;
     report(data_status, st)
 }
@@ -508,7 +573,8 @@ unsafe fn check_csc<T: Scalar>(
     let uplo = transposed_fill(uplo);
     // SAFETY: the API's contract.
     let st = unsafe {
-        csr_core(h, n as i64, m as i64, nnz as i64, val, col_ptr, row_ind, base, mtype, uplo, storage, temp_buffer)
+        let (p, i) = (col_ptr.cast(), row_ind.cast());
+        csr_core(h, Ix::I32, n as i64, m as i64, nnz as i64, val, p, i, base, mtype, uplo, storage, temp_buffer)
     }?;
     report(data_status, st)
 }
@@ -583,13 +649,32 @@ unsafe fn check_ell<T: Scalar>(
     if m as i64 * width as i64 == 0 {
         return report(data_status, 0);
     }
-    let (m, n, width, base) = (m as i64, n as i64, width as i64, base as i32);
-    let st = run_check(h, temp_buffer, |status| {
-        let a = args![m, n, width, val, col_ind, base, storage, status];
-        // SAFETY: the ELL arrays hold m * width entries, the API's contract.
-        unsafe { h.launch(&kernels::util, &format!("check_ell_{}", T::T), m as u64, &a) }
-    })?;
+    let (m, n, width) = (m as i64, n as i64, width as i64);
+    // SAFETY: the API's contract.
+    let st = unsafe { ell_core(h, Ix::I32, m, n, width, val, col_ind.cast(), base, storage, temp_buffer) }?;
     report(data_status, st)
+}
+
+/// The ELL check after its argument checks (`m * width` > 0): the fault found.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn ell_core<T: Scalar>(
+    h: &Handle,
+    ix: Ix,
+    m: i64,
+    n: i64,
+    width: i64,
+    val: *const T,
+    col_ind: *const c_void,
+    base: rocsparse_index_base,
+    storage: rocsparse_storage_mode,
+    temp_buffer: *mut c_void,
+) -> Result<i32> {
+    let base = base as i32;
+    run_check(h, temp_buffer, |status| {
+        let a = args![m, n, width, val, col_ind, base, storage, status];
+        // SAFETY: the ELL arrays hold m * width entries, the caller's.
+        unsafe { h.launch(&kernels::util, &format!("check_ell_{}_{}", T::T, ix.i()), m as u64, &a) }
+    })
 }
 
 /// The argument checks of the GEBSR and GEBSC checks (`outer` block rows or columns).
@@ -621,8 +706,9 @@ fn block_args<T>(
 
 /// The GEBSR check after its argument checks, as `csr_core` over block rows, every value of a block checked.
 #[allow(clippy::too_many_arguments)]
-unsafe fn gebsr_core<T: Scalar>(
+pub(crate) unsafe fn gebsr_core<T: Scalar>(
     h: &Handle,
+    ix: Ix,
     dir: rocsparse_direction,
     mb: i64,
     nb: i64,
@@ -630,8 +716,8 @@ unsafe fn gebsr_core<T: Scalar>(
     rbd: i64,
     cbd: i64,
     val: *const T,
-    row_ptr: *const i32,
-    col_ind: *const i32,
+    row_ptr: *const c_void,
+    col_ind: *const c_void,
     base: rocsparse_index_base,
     mtype: rocsparse_matrix_type,
     uplo: rocsparse_fill_mode,
@@ -642,10 +728,11 @@ unsafe fn gebsr_core<T: Scalar>(
         ensure!(nnzb == 0, INVALID_VALUE);
         return Ok(0);
     }
-    ensure!(nnz_of(h, mb, row_ptr)? == nnzb, INVALID_VALUE);
+    ensure!(nnz_of_ix(h, mb, row_ptr, ix.ptr)? == nnzb, INVALID_VALUE);
     let st = run_check(h, temp_buffer, |status| {
+        let name = format!("check_row_ptr_{}", ix.i());
         // SAFETY: mb + 1 offsets, the API's contract.
-        unsafe { h.launch(&kernels::util, "check_row_ptr", mb as u64, &args![mb, row_ptr, status]) }
+        unsafe { h.launch(&kernels::util, &name, mb as u64, &args![mb, row_ptr, status]) }
     })?;
     if st != 0 {
         return Ok(st);
@@ -654,7 +741,7 @@ unsafe fn gebsr_core<T: Scalar>(
     run_check(h, temp_buffer, |status| {
         let a = args![dir, mb, nb, rbd, cbd, val, row_ptr, col_ind, base, mtype, uplo, storage, status];
         // SAFETY: the offsets span nnzb blocks of the arrays, the API's contract.
-        unsafe { h.launch(&kernels::util, &format!("check_gebsr_{}", T::T), mb as u64, &a) }
+        unsafe { h.launch(&kernels::util, &format!("check_gebsr_{}_{}", T::T, ix.ij()), mb as u64, &a) }
     })
 }
 
@@ -713,7 +800,8 @@ unsafe fn check_gebsr<T: Scalar>(
     let (mb, nb, nnzb, rbd, cbd) = (mb as i64, nb as i64, nnzb as i64, rbd as i64, cbd as i64);
     // SAFETY: the API's contract.
     let st = unsafe {
-        gebsr_core(h, dir, mb, nb, nnzb, rbd, cbd, val, row_ptr, col_ind, base, mtype, uplo, storage, temp_buffer)
+        let (p, i) = (row_ptr.cast(), col_ind.cast());
+        gebsr_core(h, Ix::I32, dir, mb, nb, nnzb, rbd, cbd, val, p, i, base, mtype, uplo, storage, temp_buffer)
     }?;
     report(data_status, st)
 }
@@ -774,7 +862,8 @@ unsafe fn check_gebsc<T: Scalar>(
     let uplo = transposed_fill(uplo);
     // SAFETY: the API's contract.
     let st = unsafe {
-        gebsr_core(h, dir, nb, mb, nnzb, rbd, cbd, val, col_ptr, row_ind, base, mtype, uplo, storage, temp_buffer)
+        let (p, i) = (col_ptr.cast(), row_ind.cast());
+        gebsr_core(h, Ix::I32, dir, nb, mb, nnzb, rbd, cbd, val, p, i, base, mtype, uplo, storage, temp_buffer)
     }?;
     report(data_status, st)
 }

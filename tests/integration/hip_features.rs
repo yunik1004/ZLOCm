@@ -510,8 +510,9 @@ fn hardware_registers() {
     }
     let a = vec![0u32; 64];
     let got = run_kernel(features(), "hardware_registers", 1, 64, &a, &a, 128);
+    // The XCC (of the profile's 8) and the wave's slot, the same for the wave's lanes.
     for l in 0..64 {
-        assert_eq!(got[2 * l], 0, "lane {l}: XCC");
+        assert!(got[2 * l] < 8 && got[2 * l] == got[0], "lane {l}: XCC {}", got[2 * l]);
         assert!(got[2 * l + 1] < 64, "lane {l}: HW_ID wave and SIMD {}", got[2 * l + 1]);
     }
 }

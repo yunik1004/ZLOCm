@@ -1,16 +1,13 @@
 //! MIOpen's backend (graph) API: descriptors of tensors, operations and operation graphs, engines, heuristics,
 //! execution plans and variant packs, with MIOpen 3.5.1's attributes and statuses (`desc`). A finalized graph's
-//! engines are cuDNN's for the same graph built with cuDNN's backend API (`cudnn`, its values translated by name in
-//! `names`), then zlocm's, which runs the graph one operation at a time (`interp`); MIOpen's attention patterns have
-//! only zlocm's, which runs them as MHA problems (`mha`). Plans serialize to zlocm's own bytes in MIOpen's envelope
-//! (`serial`), which also reads MIOpen's own plans (`crate::miopen_ser`).
+//! engines are MIOpen's: those of the first of its three patterns the graph matches (`pattern`, `mha`), run by
+//! MIOpen's executors (`crate::miopen_ser`); a graph matching none has none. Plans serialize to MIOpen's bytes and
+//! read them (`serial`).
 
-mod cudnn;
 mod desc;
 mod graph;
-mod interp;
 mod mha;
-mod names;
+mod pattern;
 mod serial;
 
 use crate::entry::{BAD_PARM, Status, status};

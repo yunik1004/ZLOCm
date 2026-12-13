@@ -1,4 +1,4 @@
-//! zlocm's rocSPARSE format conversions, sorts and permutations against the CPU. Each test returns early, passing,
+//! zlocm's rocSPARSE format conversions, sorts and permutations against the CPU. Each test fails
 //! when there is no CUDA device or no cuSPARSE.
 #![allow(clippy::macro_metavars_in_unsafe)] // ok! wraps the call it checks
 
@@ -724,7 +724,13 @@ fn sorts_match_the_cpu() {
             assert_eq!(gathered, ind, "csr/csc sort perm (csr {is_csr})");
             // Without a permutation.
             let di = dev(&add(&shuffled, base));
-            let buf = dev(&[0u8; 256]);
+            let mut size = 0usize;
+            if is_csr {
+                ok!(rocsparse_csrsort_buffer_size(h, mi, ni, nnz as i32, dp, di, &mut size));
+            } else {
+                ok!(rocsparse_cscsort_buffer_size(h, mi, ni, nnz as i32, dp, di, &mut size));
+            }
+            let buf = dev(&vec![0u8; size]);
             if is_csr {
                 ok!(rocsparse_csrsort(h, mi, ni, nnz as i32, d, dp, di, null_mut(), buf.cast()));
             } else {

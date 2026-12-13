@@ -66,13 +66,13 @@ pub struct Vector<T> {
 }
 
 impl<T: Copy> Vector<T> {
-    const EMPTY: Self = Self { begin: null_mut(), end: null_mut(), cap: null_mut() };
+    pub(crate) const EMPTY: Self = Self { begin: null_mut(), end: null_mut(), cap: null_mut() };
 
     /// The elements.
     ///
     /// # Safety
     /// `self` is a live vector.
-    unsafe fn items<'a>(&self) -> &'a [T] {
+    pub(crate) unsafe fn items<'a>(&self) -> &'a [T] {
         if self.begin.is_null() {
             return &[];
         }
@@ -84,7 +84,7 @@ impl<T: Copy> Vector<T> {
     ///
     /// # Safety
     /// `self` is a live vector, or uninitialized memory for one when `fresh`.
-    unsafe fn assign(this: *mut Self, items: &[T], fresh: bool) {
+    pub(crate) unsafe fn assign(this: *mut Self, items: &[T], fresh: bool) {
         // SAFETY: as the caller promises.
         let v = unsafe { &mut *this };
         if fresh {
@@ -108,12 +108,46 @@ impl<T: Copy> Vector<T> {
     }
 }
 
+impl<T> Vector<T> {
+    /// Frees the storage, leaving the vector empty.
+    ///
+    /// # Safety
+    /// `self` is a live vector whose storage is from `operator new`.
+    pub(crate) unsafe fn free(&mut self) {
+        if !self.begin.is_null() {
+            // SAFETY: as the caller promises.
+            unsafe { (cxx().delete)(self.begin.cast()) };
+        }
+        self.begin = null_mut();
+        self.end = null_mut();
+        self.cap = null_mut();
+    }
+}
+
 /// `std::string` (the C++11 ABI's).
 #[repr(C)]
 pub struct CxxString {
     p: *mut u8,
     len: usize,
     buf: [u8; 16],
+}
+
+impl CxxString {
+    /// The text of the string at `this`, which is destroyed.
+    ///
+    /// # Safety
+    /// A live string, where it was constructed, whose storage, when not its own buffer, is from `operator new`.
+    pub(crate) unsafe fn take(this: *mut CxxString) -> String {
+        // SAFETY: as the caller promises; a short string's text is in its own buffer, where it was constructed.
+        unsafe {
+            let (p, len) = ((*this).p, (*this).len);
+            let text = String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).into_owned();
+            if p != (&raw mut (*this).buf).cast::<u8>() {
+                (cxx().delete)(p.cast());
+            }
+            text
+        }
+    }
 }
 
 /// Constructs the string `s` at `out` (uninitialized), as a function returning a `std::string` does.
@@ -598,8 +632,14 @@ unsafe fn set_layout<T>(layout: hipblasLtMatrixLayout_t, attr: u32, v: T) -> Res
 /// The descriptors of an extension problem.
 unsafe fn build(s: &Sizes, t: &ProblemType, e: &Epilogue, i: &Inputs) -> Result<Built, Status> {
     let Some((scale_ty, scale_size)) = scale_type(t.compute) else { return Err(refused_compute(t.compute)) };
-    if !i.scale_alpha_vec.is_null() || e.scaling_a != 0 || e.scaling_b != 0 {
-        return Err(HIPBLAS_STATUS_NOT_SUPPORTED);
+    // Scalar and outer-vector scales of A and B (hipBLASLt's `setScalingAType` takes no other).
+    use zlocm_blas_sys::hipblasLtMatmulMatrixScale_t::*;
+    let modes = [e.scaling_a, e.scaling_b];
+    if modes
+        .iter()
+        .any(|&m| m != HIPBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F && m != HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F)
+    {
+        return Err(HIPBLAS_STATUS_INVALID_VALUE);
     }
     let mut b = Built {
         desc: null_mut(),
@@ -627,6 +667,19 @@ unsafe fn build(s: &Sizes, t: &ProblemType, e: &Epilogue, i: &Inputs) -> Result<
         set_desc(b.desc, HIPBLASLT_MATMUL_DESC_TRANSB, t.op_b)?;
         if e.mode != hipblasLtEpilogue_t::HIPBLASLT_EPILOGUE_DEFAULT {
             set_desc(b.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, e.mode)?;
+        }
+        // The activation's arguments and the scale modes, as hipBLASLt passes them to its kernels; the alpha vector
+        // beside the descriptor (zlocm's kernel reads it).
+        set_desc(b.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE_ACT_ARG0_EXT, e.act0)?;
+        set_desc(b.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE_ACT_ARG1_EXT, e.act1)?;
+        if e.scaling_a != 0 {
+            set_desc(b.desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, e.scaling_a)?;
+        }
+        if e.scaling_b != 0 {
+            set_desc(b.desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, e.scaling_b)?;
+        }
+        if !i.scale_alpha_vec.is_null() {
+            crate::own::update(b.desc, |x| x.alpha_vec = i.scale_alpha_vec as usize);
         }
         if e.bias_type != UNSET {
             set_desc(b.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, e.bias_type)?;
@@ -698,7 +751,7 @@ unsafe fn described(p: &Problem) -> Result<Described, Status> {
 /// Runs a problem.
 unsafe fn matmul(
     handle: hipblasLtHandle_t,
-    p: &Problem,
+    p: &Described,
     algo: Option<&hipblasLtMatmulAlgo_t>,
     workspace: *mut c_void,
     workspace_size: usize,
@@ -707,7 +760,7 @@ unsafe fn matmul(
     let algo = algo.map_or(null(), std::ptr::from_ref);
     let workspace_size = if workspace.is_null() { 0 } else { workspace_size };
     // SAFETY: descriptors from values or the caller's.
-    let Described { desc, layouts: l, alpha, beta, data: [a, b, c, d], _built } = or_return!(unsafe { described(p) });
+    let &Described { desc, layouts: l, alpha, beta, data: [a, b, c, d], .. } = p;
     // SAFETY: the caller's data, described by the descriptors.
     unsafe {
         hipblasLtMatmul(
@@ -734,12 +787,12 @@ unsafe fn matmul(
 /// Up to `requested` algorithms for a problem within `max_workspace` bytes of workspace.
 unsafe fn heuristics(
     handle: hipblasLtHandle_t,
-    p: &Problem,
+    p: &Described,
     requested: c_int,
     max_workspace: usize,
 ) -> Result<Vec<hipblasLtMatmulHeuristicResult_t>, Status> {
     // SAFETY: descriptors from values or the caller's.
-    let Described { desc, layouts: [la, lb, lc, ld], _built, .. } = unsafe { described(p) }?;
+    let &Described { desc, layouts: [la, lb, lc, ld], .. } = p;
     let mut pref = null_mut();
     // SAFETY: a preference this makes and destroys.
     unsafe {
@@ -775,13 +828,11 @@ unsafe fn heuristics(
 /// The workspace `algo` needs for every problem, or the status saying it cannot run one.
 unsafe fn workspace_for(
     handle: hipblasLtHandle_t,
-    problems: &[Problem],
+    problems: &[Described],
     algo: &hipblasLtMatmulAlgo_t,
 ) -> Result<usize, Status> {
     let mut need = 0;
-    for p in problems {
-        // SAFETY: descriptors from values or the caller's.
-        let d = unsafe { described(p) }?;
+    for d in problems {
         need = need.max(unsafe { algo_check(handle, d.desc, d.layouts, algo) }?);
     }
     Ok(need)
@@ -794,9 +845,39 @@ unsafe fn workspace_for(
 struct State {
     ty: ProblemType,
     problems: Vec<Problem>,
+    /// The problems' descriptors, built when the problems are set.
+    described: Vec<Described>,
     algo: Option<hipblasLtMatmulAlgo_t>,
+    /// The tuning `initialize` was given (split-K, workgroup mapping), for AMD's library.
+    tuning: Option<(u16, i16)>,
     workspace: *mut c_void,
     workspace_size: usize,
+}
+
+/// The instance's problems as AMD's library takes them (`real`).
+fn amd_problems(s: &State) -> Vec<crate::real::Problem> {
+    s.described
+        .iter()
+        .map(|d| crate::real::Problem {
+            desc: d.desc.cast(),
+            layouts: d.layouts.map(|l| l.cast()),
+            alpha: d.alpha,
+            beta: d.beta,
+            data: d.data,
+        })
+        .collect()
+}
+
+/// AMD's `Gemm` or `GroupedGemm` of the instance's problems, built from their shadows.
+///
+/// # Safety
+/// A live instance.
+unsafe fn amd_instance(l: &crate::real::Lib, this: *mut Instance) -> Result<crate::real::RealInstance<'_>, Status> {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let problems = amd_problems(state(this));
+        crate::real::RealInstance::new(l, (*this).handle, &problems, (*this).gemm_type == GROUPED_GEMM)
+    }
 }
 
 /// `GemmInstance`'s layout.
@@ -879,7 +960,15 @@ fn ctrl_vptr() -> *const c_void {
 
 /// Constructs an instance at `this`.
 unsafe fn instance_new(this: *mut Instance, handle: hipblasLtHandle_t, gemm_type: u32, ty: ProblemType) {
-    let state = boxed(State { ty, problems: Vec::new(), algo: None, workspace: null_mut(), workspace_size: 0 });
+    let state = boxed(State {
+        ty,
+        problems: Vec::new(),
+        described: Vec::new(),
+        algo: None,
+        tuning: None,
+        workspace: null_mut(),
+        workspace_size: 0,
+    });
     let ctrl = boxed(Ctrl { vptr: ctrl_vptr(), uses: 1, weak: 1, state });
     let inst = Instance {
         vptr: instance_vptr(),
@@ -1032,12 +1121,27 @@ typed_ctors!("4Gemm" => GEMM, "11GroupedGemm" => GROUPED_GEMM);
 
 /// Sets an instance's problems.
 unsafe fn set_problems(this: *mut Instance, problems: Vec<Problem>) -> Status {
-    // SAFETY: a live instance.
+    // SAFETY: a live instance; descriptors built from values or the caller's.
     unsafe {
+        let s = state(this);
+        s.described.clear();
+        let mut status = HIPBLAS_STATUS_SUCCESS;
+        for p in &problems {
+            match described(p) {
+                Ok(d) => s.described.push(d),
+                Err(e) => {
+                    status = e;
+                    break;
+                }
+            }
+        }
+        if status != HIPBLAS_STATUS_SUCCESS {
+            s.described.clear();
+        }
         (*this).gemm_count = problems.len();
-        state(this).problems = problems;
+        s.problems = problems;
+        status
     }
-    HIPBLAS_STATUS_SUCCESS
 }
 
 /// A problem given by descriptors.
@@ -1360,9 +1464,24 @@ fn instance_heuristic(
     out: *mut Vector<hipblasLtMatmulHeuristicResult_t>,
 ) -> Status {
     let s = state(this);
-    let Some(p) = s.problems.first() else { return HIPBLAS_STATUS_INVALID_VALUE };
+    let Some(p) = s.described.first() else { return HIPBLAS_STATUS_INVALID_VALUE };
+    // AMD's instance's heuristic, on gfx950.
+    match crate::real::amd() {
+        Err(e) => return e,
+        Ok(Some(l)) => {
+            let mut inst = or_return!(amd_instance(l, this));
+            let (st, found) = inst.heuristic(requested, imp(pref).max_workspace);
+            Vector::assign(out, &found, false);
+            return st;
+        }
+        Ok(None) => {}
+    }
     match heuristics((*this).handle, p, requested, imp(pref).max_workspace) {
-        Ok(found) => {
+        Ok(mut found) => {
+            // The algorithms that run every problem of a group, as hipBLASLt's grouped solutions do.
+            if s.described.len() > 1 {
+                found.retain(|r| workspace_for((*this).handle, &s.described, &r.algo).is_ok());
+            }
             Vector::assign(out, &found, false);
             if found.is_empty() { HIPBLAS_STATUS_NOT_SUPPORTED } else { HIPBLAS_STATUS_SUCCESS }
         }
@@ -1370,11 +1489,45 @@ fn instance_heuristic(
     }
 }}
 
+/// The workspace `algo` (with a tuning, if any) needs for the instance's problems: AMD's library's answer on
+/// gfx950, else cuBLASLt's for the configuration.
+///
+/// # Safety
+/// A live instance.
+unsafe fn workspace_of(
+    this: *mut Instance,
+    algo: &hipblasLtMatmulAlgo_t,
+    tuning: Option<(u16, i16)>,
+) -> Result<usize, Status> {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match crate::real::amd()? {
+            Some(l) => {
+                let mut inst = amd_instance(l, this)?;
+                let mut t = tuning.map(|(k, w)| crate::real::Tuning::new(l, k, w));
+                inst.supported(algo, t.as_mut())
+            }
+            None => {
+                let algo = match tuning {
+                    Some(t) => tuned(algo, t),
+                    None => *algo,
+                };
+                workspace_for((*this).handle, &state(this).described, &algo)
+            }
+        }
+    }
+}
+
 /// Writes the workspace `algo` needs for the instance's problems to `size`.
-unsafe fn supported(this: *mut Instance, algo: *const hipblasLtMatmulAlgo_t, size: *mut usize) -> Status {
+unsafe fn supported(
+    this: *mut Instance,
+    algo: *const hipblasLtMatmulAlgo_t,
+    tuning: Option<(u16, i16)>,
+    size: *mut usize,
+) -> Status {
     // SAFETY: a live instance; the caller's algorithm and size.
     unsafe {
-        match workspace_for((*this).handle, &state(this).problems, &*algo) {
+        match workspace_of(this, &*algo, tuning) {
             Ok(n) => {
                 size.write(n);
                 HIPBLAS_STATUS_SUCCESS
@@ -1386,28 +1539,55 @@ unsafe fn supported(this: *mut Instance, algo: *const hipblasLtMatmulAlgo_t, siz
 
 export! { "_ZN13hipblaslt_ext12GemmInstance15isAlgoSupportedER22_hipblasLtMatmulAlgo_tRm"
 fn instance_supported(this: *mut Instance, algo: *mut hipblasLtMatmulAlgo_t, size: *mut usize) -> Status {
-    supported(this, algo, size)
+    supported(this, algo, None, size)
 }}
+
+/// zlocm's configuration `algo` (`algo.rs`, where ROCm has no library) with a tuning's split-K count and workgroup mapping as cuBLASLt's split-K count (reduced in the compute
+/// type in the workspace, as hipBLASLt's global split-U is, unless the algorithm names a reduction) and CTA swizzling
+/// (on for a mapping of more than one workgroup); 0 keeps the algorithm's own, as in hipBLASLt.
+///
+fn tuned(algo: &hipblasLtMatmulAlgo_t, (split_k, wgm): (u16, i16)) -> hipblasLtMatmulAlgo_t {
+    let mut a = *algo;
+    let t = Tuning { split_k, wgm };
+    if t.split_k != 0 {
+        a.data[4..6].copy_from_slice(&t.split_k.to_le_bytes());
+        if t.split_k > 1 && a.data[6] == 0 {
+            a.data[6] = 2; // CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+        }
+    }
+    if t.wgm != 0 {
+        a.data[7] = u8::from(t.wgm.unsigned_abs() > 1);
+    }
+    a
+}
 
 export! { "_ZN13hipblaslt_ext12GemmInstance15isAlgoSupportedER22_hipblasLtMatmulAlgo_tRNS_10GemmTuningERm"
 fn instance_supported_tuned(
     this: *mut Instance,
     algo: *mut hipblasLtMatmulAlgo_t,
-    _tuning: Pimpl<Tuning>,
+    tuning: Pimpl<Tuning>,
     size: *mut usize,
 ) -> Status {
-    supported(this, algo, size)
+    let t = &**tuning;
+    supported(this, algo, Some((t.split_k, t.wgm)), size)
 }}
 
-/// Chooses the algorithm and workspace the instance runs with.
-unsafe fn initialize(this: *mut Instance, algo: *const hipblasLtMatmulAlgo_t, workspace: *mut c_void) -> Status {
+/// Chooses the algorithm (an AMD solution on gfx950, checked by AMD's library), tuning and workspace the instance
+/// runs with.
+unsafe fn initialize(
+    this: *mut Instance,
+    algo: *const hipblasLtMatmulAlgo_t,
+    tuning: Option<(u16, i16)>,
+    workspace: *mut c_void,
+) -> Status {
     // SAFETY: a live instance and the caller's algorithm.
     unsafe {
         let algo = *algo;
-        let s = state(this);
-        match workspace_for((*this).handle, &s.problems, &algo) {
+        match workspace_of(this, &algo, tuning) {
             Ok(n) => {
+                let s = state(this);
                 s.algo = Some(algo);
+                s.tuning = tuning;
                 s.workspace = workspace;
                 s.workspace_size = n;
                 HIPBLAS_STATUS_SUCCESS
@@ -1425,31 +1605,63 @@ fn instance_initialize(
     _user_args: bool,
     _stream: Stream,
 ) -> Status {
-    initialize(this, algo, workspace)
+    initialize(this, algo, None, workspace)
 }}
 
 export! { "_ZN13hipblaslt_ext12GemmInstance10initializeERK22_hipblasLtMatmulAlgo_tRNS_10GemmTuningEPvbP12ihipStream_t"
 fn instance_initialize_tuned(
     this: *mut Instance,
     algo: *const hipblasLtMatmulAlgo_t,
-    _tuning: Pimpl<Tuning>,
+    tuning: Pimpl<Tuning>,
     workspace: *mut c_void,
     _user_args: bool,
     _stream: Stream,
 ) -> Status {
-    initialize(this, algo, workspace)
+    let t = &**tuning;
+    initialize(this, algo, Some((t.split_k, t.wgm)), workspace)
 }}
 
-/// Runs problems with the instance's algorithm and workspace.
-unsafe fn run_all(this: *mut Instance, problems: &[Problem], stream: Stream) -> Status {
+/// Runs the instance's problems with its algorithm and workspace.
+unsafe fn run_all(this: *mut Instance, stream: Stream) -> Status {
     // SAFETY: a live instance; the problems' data are the caller's.
     unsafe {
         let s = state(this);
-        for p in problems {
-            or_return!(ok(matmul((*this).handle, p, s.algo.as_ref(), s.workspace, s.workspace_size, stream)));
+        // AMD's solution names the product; cuBLASLt (or zlocm's kernel) picks how to compute it. Where ROCm has no
+        // library, the algorithm is zlocm's cuBLASLt configuration.
+        let algo = match crate::real::amd() {
+            Ok(None) => s.algo.map(|a| match s.tuning {
+                Some(t) => tuned(&a, t),
+                None => a,
+            }),
+            _ => None,
+        };
+        for p in &s.described {
+            or_return!(ok(matmul((*this).handle, p, algo.as_ref(), s.workspace, s.workspace_size, stream)));
         }
     }
     HIPBLAS_STATUS_SUCCESS
+}
+
+/// Runs the instance on AMD's library and Tensile's kernels (`ZLOCM_TENSILE=1`): its `Gemm` or `GroupedGemm`
+/// initialized with the instance's algorithm and tuning, then run (with the device arguments of a grouped run).
+///
+/// # Safety
+/// A live, initialized instance; the problems' data, workspace and arguments are the caller's.
+unsafe fn exact_run(
+    l: &crate::real::Lib,
+    this: *mut Instance,
+    device_args: Option<*mut c_void>,
+    stream: Stream,
+    events: [*mut c_void; 2],
+) -> Status {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let s = state(this);
+        let Some(algo) = s.algo else { return HIPBLAS_STATUS_INVALID_VALUE };
+        let mut inst = or_return!(amd_instance(l, this));
+        let mut t = s.tuning.map(|(k, w)| crate::real::Tuning::new(l, k, w));
+        inst.run(&algo, t.as_mut(), s.workspace, device_args, stream.cast(), events)
+    }
 }
 
 /// Records `event` on `stream`, if there is one.
@@ -1467,9 +1679,15 @@ unsafe fn record(event: *mut c_void, stream: Stream) -> Result<(), Status> {
 
 export! { "_ZN13hipblaslt_ext12GemmInstance3runEP12ihipStream_tP11ihipEvent_tS4_"
 fn instance_run(this: *mut Instance, stream: Stream, start: *mut c_void, stop: *mut c_void) -> Status {
+    let s = state(this);
+    if s.described.len() != s.problems.len() {
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    }
+    if let Some(l) = crate::real::exact() {
+        return exact_run(l, this, None, stream, [start, stop]);
+    }
     or_return!(record(start, stream));
-    let problems = state(this).problems.clone();
-    or_return!(ok(run_all(this, &problems, stream)));
+    or_return!(ok(run_all(this, stream)));
     or_return!(record(stop, stream));
     HIPBLAS_STATUS_SUCCESS
 }}
@@ -1502,86 +1720,71 @@ struct UserArguments {
 
 const _: () = assert!(size_of::<UserArguments>() == 196);
 
+// Each problem's arguments as the group's kernel reads them (TensileLite's `DeviceUserArguments<float>`): sizes, data,
+// leading dimensions and strides, alpha and beta, scales, bias, aux, the activation of the epilogue and its arguments.
 export! { "_ZN13hipblaslt_ext11GroupedGemm37getDefaultValueForDeviceUserArgumentsEPv"
 fn grouped_defaults(this: *mut Instance, out: *mut c_void) -> Status {
+    let s = state(this);
+    if s.described.is_empty() {
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    }
     let out = out.cast::<UserArguments>();
-    for (x, p) in state(this).problems.iter().enumerate() {
-        let Problem::Ext { sizes: s, ty, epilogue: e, inputs: i } = p else { return HIPBLAS_STATUS_NOT_SUPPORTED };
-        let Some((scale_ty, size)) = scale_type(ty.compute) else { return refused_compute(ty.compute) };
+    for (x, d) in s.described.iter().enumerate() {
+        let (p, kind) = or_return!(crate::own::describe(d.desc, d.layouts, d.alpha, d.beta, d.data));
+        let size = match kind.scale_type as u32 {
+            HIP_R_16F => 2,
+            HIP_R_64F => 8,
+            _ => 4,
+        };
         let args = UserArguments {
-            m: s.m as u32,
-            n: s.n as u32,
-            batch: s.batch as u32,
-            k: s.k as u32,
-            d: i.d.cast_mut(),
-            c: i.c.cast_mut(),
-            a: i.a.cast_mut(),
-            b: i.b.cast_mut(),
-            stride: [s.ld[3], s.stride[3], s.ld[2], s.stride[2], s.ld[0], s.stride[0], s.ld[1], s.stride[1]]
+            m: p.m as u32,
+            n: p.n as u32,
+            batch: p.batch as u32,
+            k: p.k as u32,
+            d: p.d,
+            c: p.c.cast_mut(),
+            a: p.a.cast_mut(),
+            b: p.b.cast_mut(),
+            stride: [p.ld[3], p.stride[3], p.ld[2], p.stride[2], p.ld[0], p.stride[0], p.ld[1], p.stride[1]]
                 .map(|v| v as u32),
-            alpha: scale(i.alpha, size, one(scale_ty)),
-            beta: scale(i.beta, size, [0; 16]),
-            scale: [i.scale_a, i.scale_b, i.scale_c, i.scale_d].map(<*const c_void>::cast_mut),
-            scale_alpha_vec: i.scale_alpha_vec.cast_mut(),
-            bias: i.bias.cast_mut(),
-            bias_type: if e.bias_type == UNSET { 0 } else { e.bias_type as c_int },
+            alpha: scale(d.alpha, size, [0; 16]),
+            beta: scale(d.beta, size, [0; 16]),
+            scale: [p.scale_a, p.scale_b, p.scale_c, p.scale_d].map(|v| v.cast_mut().cast()),
+            scale_alpha_vec: p.alpha_vec.cast_mut().cast(),
+            bias: p.bias,
+            bias_type: p.bias_type,
             reserved: 0,
-            e: i.aux.cast_mut(),
-            stride_e: [e.aux_ld as u32, e.aux_stride as u32],
-            act: [e.act0, e.act1],
-            activation: 0,
+            e: p.e,
+            stride_e: [p.ld[4] as u32, p.stride[4] as u32],
+            act: [p.act0, p.act1],
+            activation: p.act,
         };
         out.add(x).write_unaligned(args);
     }
     HIPBLAS_STATUS_SUCCESS
 }}
 
+// The group in one launch of zlocm's kernel, which reads the arguments where they are, in device memory, when the
+// stream reaches it (no copy to the host, no synchronization); the types, operations and epilogue are the problems'
+// as set (a group shares them), the sizes and pointers the arguments'.
 export! { "_ZN13hipblaslt_ext11GroupedGemm3runEPvP12ihipStream_t"
 fn grouped_run(this: *mut Instance, device_args: *mut c_void, stream: Stream) -> Status {
-    let problems = state(this).problems.clone();
-    let n = problems.len();
-    let Some(d) = crate::hipblas::driver() else { return HIPBLAS_STATUS_NOT_INITIALIZED };
-    // The arguments as the work before on the stream leaves them.
-    let mut args = vec![0u8; n * size_of::<UserArguments>()];
-    if (d.cuMemcpyDtoHAsync_v2)(args.as_mut_ptr().cast(), device_args as u64, args.len(), stream) != 0 || (d.cuStreamSynchronize)(stream) != 0 {
-        return HIPBLAS_STATUS_EXECUTION_FAILED;
+    if let Some(l) = crate::real::exact() {
+        return exact_run(l, this, Some(device_args), stream, [null_mut(); 2]);
     }
-    let mut run = Vec::with_capacity(n);
-    for (x, p) in problems.iter().enumerate() {
-        let Problem::Ext { ty, epilogue, inputs, .. } = p else { return HIPBLAS_STATUS_NOT_SUPPORTED };
-        let u = args.as_ptr().cast::<UserArguments>().add(x);
-        let v = u.read_unaligned();
-        let st = v.stride.map(i64::from);
-        let sizes = Sizes {
-            m: v.m.into(),
-            n: v.n.into(),
-            k: v.k.into(),
-            batch: v.batch.into(),
-            ld: [st[4], st[6], st[2], st[0]],
-            stride: [st[5], st[7], st[3], st[1]],
-        };
-        let mut epilogue = *epilogue;
-        epilogue.aux_ld = v.stride_e[0] as c_int;
-        epilogue.aux_stride = v.stride_e[1] as c_int;
-        let inputs = Inputs {
-            a: v.a,
-            b: v.b,
-            c: v.c,
-            d: v.d,
-            alpha: (&raw const (*u).alpha).cast(),
-            beta: (&raw const (*u).beta).cast(),
-            bias: v.bias,
-            scale_a: v.scale[0],
-            scale_b: v.scale[1],
-            scale_c: v.scale[2],
-            scale_d: v.scale[3],
-            scale_alpha_vec: v.scale_alpha_vec,
-            aux: v.e,
-            ..*inputs
-        };
-        run.push(Problem::Ext { sizes, ty: *ty, epilogue, inputs });
+    let s = state(this);
+    let Some(first) = s.described.first() else { return HIPBLAS_STATUS_INVALID_VALUE };
+    let (_, mut kind) = or_return!(crate::own::describe(first.desc, first.layouts, null(), null(), [null(); 4]));
+    kind.amax_d = null_mut();
+    let mut tiles = 0;
+    for d in &s.described {
+        let (p, _) = or_return!(crate::own::describe(d.desc, d.layouts, null(), null(), [null(); 4]));
+        tiles += crate::own::tiles(p.m, p.n, p.batch);
     }
-    run_all(this, &run, stream)
+    match crate::own::run_grouped(device_args, s.described.len() as i32, tiles, &kind, stream.cast()) {
+        Ok(()) => HIPBLAS_STATUS_SUCCESS,
+        Err(e) => e,
+    }
 }}
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext12GemmInstance11getGemmTypeEv")]
@@ -1608,39 +1811,57 @@ unsafe extern "C" fn instance_workspace(this: *mut Instance) -> usize {
     unsafe { (*this).workspace_bytes }
 }
 
-/// The name of every solution and kernel: cuBLASLt chooses them.
-const SOLUTION: &str = "cublasLt";
+/// The name of an algorithm's solution or kernel: AMD's library's on gfx950 ("" without the library); else, for
+/// zlocm's cuBLASLt configurations, its static fields (which its index stands for), with the runtime fields too for
+/// the kernel. "" for a negative index, as in hipBLASLt.
+fn algo_name(h: hipblasLtHandle_t, a: Option<&hipblasLtMatmulAlgo_t>, kernel: bool) -> String {
+    if a.is_none_or(|a| algo_index(a) < 0) {
+        return String::new();
+    }
+    match crate::real::amd() {
+        Err(_) => return String::new(),
+        Ok(Some(l)) => return a.map_or_else(String::new, |a| l.name(h, a, kernel)),
+        Ok(None) => {}
+    }
+    let Some(c) = a.and_then(crate::algo::Config::of_hip) else { return String::new() };
+    let mut name =
+        format!("cublasLt_algo{}_tile{}_stages{}_inner{}_cluster{}", c.id, c.tile, c.stages, c.inner, c.cluster);
+    if kernel {
+        name += &format!("_splitk{}_reduction{}_swizzle{}_custom{}", c.splitk, c.reduction, c.swizzle, c.custom);
+    }
+    name
+}
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext12GemmInstance15getSolutionNameB5cxx11Ev")]
-unsafe extern "C" fn instance_solution(out: *mut CxxString, _this: *mut Instance) -> *mut CxxString {
-    // SAFETY: memory for the returned string.
-    unsafe { string(out, SOLUTION) }
+unsafe extern "C" fn instance_solution(out: *mut CxxString, this: *mut Instance) -> *mut CxxString {
+    // SAFETY: a live instance; memory for the returned string.
+    unsafe { string(out, &algo_name((*this).handle, state(this).algo.as_ref(), false)) }
 }
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext12GemmInstance13getKernelNameB5cxx11Ev")]
-unsafe extern "C" fn instance_kernel(out: *mut CxxString, _this: *mut Instance) -> *mut CxxString {
-    // SAFETY: memory for the returned string.
-    unsafe { string(out, SOLUTION) }
+unsafe extern "C" fn instance_kernel(out: *mut CxxString, this: *mut Instance) -> *mut CxxString {
+    // SAFETY: a live instance; memory for the returned string.
+    unsafe { string(out, &algo_name((*this).handle, state(this).algo.as_ref(), true)) }
 }
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext23getSolutionNameFromAlgoB5cxx11EPvR22_hipblasLtMatmulAlgo_t")]
 unsafe extern "C" fn solution_of(
     out: *mut CxxString,
-    _h: hipblasLtHandle_t,
-    _a: *mut hipblasLtMatmulAlgo_t,
+    h: hipblasLtHandle_t,
+    a: *mut hipblasLtMatmulAlgo_t,
 ) -> *mut CxxString {
-    // SAFETY: memory for the returned string.
-    unsafe { string(out, SOLUTION) }
+    // SAFETY: the caller's algorithm; memory for the returned string.
+    unsafe { string(out, &algo_name(h, a.as_ref(), false)) }
 }
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext21getKernelNameFromAlgoB5cxx11EPvR22_hipblasLtMatmulAlgo_t")]
 unsafe extern "C" fn kernel_of(
     out: *mut CxxString,
-    _h: hipblasLtHandle_t,
-    _a: *mut hipblasLtMatmulAlgo_t,
+    h: hipblasLtHandle_t,
+    a: *mut hipblasLtMatmulAlgo_t,
 ) -> *mut CxxString {
-    // SAFETY: memory for the returned string.
-    unsafe { string(out, SOLUTION) }
+    // SAFETY: the caller's algorithm; memory for the returned string.
+    unsafe { string(out, &algo_name(h, a.as_ref(), true)) }
 }
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext15gemmType2StringB5cxx11ENS_8GemmTypeE")]
@@ -1657,15 +1878,14 @@ unsafe extern "C" fn gemm_type_name(out: *mut CxxString, ty: u32) -> *mut CxxStr
 // ---------------------------------------------------------------------------------------------------------------
 // Algorithms
 
-/// The size of the problem `getAllAlgos` asks heuristics about, and the workspace it allows.
-const ALL_ALGOS_SIZE: i64 = 1024;
-const ALL_ALGOS_WORKSPACE: usize = 64 << 20;
-const ALL_ALGOS_COUNT: c_int = 64;
-
+// Every solution of AMD's gfx950 library for the gemm type, operations and types (AMD's library's answer). Where ROCm
+// has no library: every configuration cuBLASLt has for the types (`algo::all`), the gemm type and operations not
+// narrowing the list, the algorithms being checked against each problem (`matmulIsAlgoSupported`); the workspace
+// allowed is hipBLASLt's for an index (`SIZE_MAX`), the size needed 0 until checked.
 export! { "_ZN13hipblaslt_ext11getAllAlgosEPvNS_8GemmTypeE18hipblasOperation_tS2_11hipDataTypeS3_S3_S3_20hipblasComputeType_tRSt6vectorI33_hipblasLtMatmulHeuristicResult_tSaIS6_EE"
 fn all_algos(
     h: hipblasLtHandle_t,
-    _gemm_type: u32,
+    gemm_type: u32,
     op_a: u32,
     op_b: u32,
     a: u32,
@@ -1675,46 +1895,73 @@ fn all_algos(
     compute: u32,
     out: *mut Vector<hipblasLtMatmulHeuristicResult_t>,
 ) -> Status {
-    // cuBLASLt lists algorithms for a problem: these are a square one's, which callers check against theirs.
-    let ty = problem_type(op_a, op_b, a, b, c, d, compute);
-    let n = ALL_ALGOS_SIZE;
-    let sizes = Sizes::packed(&ty, n, n, n, 1);
-    let p = Problem::Ext { sizes, ty, epilogue: Epilogue::default(), inputs: Inputs::default() };
-    match heuristics(h, &p, ALL_ALGOS_COUNT, ALL_ALGOS_WORKSPACE) {
-        Ok(found) => {
+    match crate::real::amd() {
+        Err(e) => return e,
+        Ok(Some(l)) => {
+            let (st, found) = l.all(h, gemm_type, [op_a, op_b], [a, b, c, d], compute);
             Vector::assign(out, &found, false);
-            HIPBLAS_STATUS_SUCCESS
+            return st;
         }
-        Err(s) => s,
+        Ok(None) => {}
     }
+    let Ok(lt) = crate::nv::lt() else { return HIPBLAS_STATUS_NOT_INITIALIZED };
+    let types = [a, b, c, d].map(crate::convert::data_type);
+    let (Some(compute), [Some(a), Some(b), Some(c), Some(d)]) = (crate::convert::compute_type(compute), types) else {
+        Vector::assign(out, &[], false);
+        return HIPBLAS_STATUS_INVALID_VALUE;
+    };
+    let found: Vec<_> = crate::algo::all(lt, h.cast(), [compute, crate::algo::scale_of(compute), a, b, c, d])
+        .iter()
+        .filter_map(|config| config.to_hip(usize::MAX))
+        .map(|algo| hipblasLtMatmulHeuristicResult_t {
+            algo,
+            workspaceSize: 0,
+            state: HIPBLAS_STATUS_SUCCESS,
+            wavesCount: 0.0,
+            reserved: [0; 4],
+        })
+        .collect();
+    Vector::assign(out, &found, false);
+    HIPBLAS_STATUS_SUCCESS
 }}
 
 #[unsafe(export_name = "_ZN13hipblaslt_ext16getIndexFromAlgoER22_hipblasLtMatmulAlgo_t")]
 unsafe extern "C" fn index_of(algo: *mut hipblasLtMatmulAlgo_t) -> c_int {
     // SAFETY: the caller's algorithm.
-    unsafe { algo_index(&*algo) }.map_or(-1, |k| k as c_int)
+    unsafe { algo_index(&*algo) }
 }
 
 export! { "_ZN13hipblaslt_ext17getAlgosFromIndexEPvRSt6vectorIiSaIiEERS1_I33_hipblasLtMatmulHeuristicResult_tSaIS5_EE"
 fn algos_of(
-    _h: hipblasLtHandle_t,
+    h: hipblasLtHandle_t,
     index: *const Vector<c_int>,
     out: *mut Vector<hipblasLtMatmulHeuristicResult_t>,
 ) -> Status {
-    let found: Vec<_> = (*index)
-        .items()
+    match crate::real::amd() {
+        Err(e) => return e,
+        Ok(Some(l)) => {
+            let (st, found) = l.from_index(h, (*index).items());
+            Vector::assign(out, &found, false);
+            return st;
+        }
+        Ok(None) => {}
+    }
+    // hipBLASLt's: each index's algorithm with the workspace allowed `SIZE_MAX` and needed 0; an index with no
+    // solution (a negative one here) is left out and makes the status INVALID_VALUE.
+    let items = (*index).items();
+    let found: Vec<_> = items
         .iter()
-        .filter_map(|&k| algo_of_index(u32::try_from(k).ok()?))
+        .filter_map(|&k| crate::algo::Config::of_index(k)?.to_hip(usize::MAX))
         .map(|algo| hipblasLtMatmulHeuristicResult_t {
             algo,
-            workspaceSize: algo.max_workspace_bytes,
+            workspaceSize: 0,
             state: HIPBLAS_STATUS_SUCCESS,
-            wavesCount: 1.0,
+            wavesCount: 0.0,
             reserved: [0; 4],
         })
         .collect();
     Vector::assign(out, &found, false);
-    if found.is_empty() { HIPBLAS_STATUS_INVALID_VALUE } else { HIPBLAS_STATUS_SUCCESS }
+    if found.len() < items.len() { HIPBLAS_STATUS_INVALID_VALUE } else { HIPBLAS_STATUS_SUCCESS }
 }}
 
 export! { "_ZN13hipblaslt_ext21matmulIsAlgoSupportedEPvP27hipblasLtMatmulDescOpaque_tPKvP29hipblasLtMatrixLayoutOpaque_tS6_S4_S6_S6_R22_hipblasLtMatmulAlgo_tRm"
@@ -1730,7 +1977,12 @@ fn matmul_supported(
     algo: *mut hipblasLtMatmulAlgo_t,
     size: *mut usize,
 ) -> Status {
-    match algo_check(h, desc, [la, lb, lc, ld], &*algo) {
+    let need = match crate::real::amd() {
+        Err(e) => return e,
+        Ok(Some(l)) => l.supported(h, desc.cast(), [la, lb, lc, ld].map(|x| x.cast()), &*algo),
+        Ok(None) => algo_check(h, desc, [la, lb, lc, ld], &*algo),
+    };
+    match need {
         Ok(n) => {
             size.write(n);
             HIPBLAS_STATUS_SUCCESS
@@ -1739,8 +1991,8 @@ fn matmul_supported(
     }
 }}
 
-// Whether the problem has a solution tuned for exactly its sizes (hipBLASLt's `MatchingTag::Equal`): -1 for a null
-// argument, else 0, cuBLASLt's heuristics having no table of tuned sizes.
+// Whether the problem has a solution tuned for exactly its sizes: -1 for a null argument, else AMD's gfx950 library's
+// answer; 0 where ROCm has no library.
 export! { "_ZN13hipblaslt_ext13matmulIsTunedEPvP27hipblasLtMatmulDescOpaque_tP29hipblasLtMatrixLayoutOpaque_tS4_S4_S4_"
 fn matmul_is_tuned(
     h: hipblasLtHandle_t,
@@ -1750,7 +2002,14 @@ fn matmul_is_tuned(
     lc: hipblasLtMatrixLayout_t,
     ld: hipblasLtMatrixLayout_t,
 ) -> c_int {
-    if h.is_null() || desc.is_null() || [la, lb, lc, ld].iter().any(|l| l.is_null()) { -1 } else { 0 }
+    if h.is_null() || desc.is_null() || [la, lb, lc, ld].iter().any(|l| l.is_null()) {
+        return -1;
+    }
+    match crate::real::amd() {
+        Err(_) => 0,
+        Ok(Some(l)) => l.tuned(h, desc.cast(), [la, lb, lc, ld].map(|x| x.cast())),
+        Ok(None) => 0,
+    }
 }}
 
 // `GemmProblemType::GemmProblemTypeImpl` is `ProblemType`.
@@ -1768,7 +2027,7 @@ unsafe extern "C" fn problem_type_assign(this: Pimpl<ProblemType>, t: *const Pro
 export! { "_ZN13hipblaslt_ext10copyMatmulEP27hipblasLtMatmulDescOpaque_tS1_"
 fn copy_matmul(src: hipblasLtMatmulDesc_t, dst: hipblasLtMatmulDesc_t) -> Status {
     // Every attribute both libraries have (`convert::desc_attribute`) that this cuBLASLt reads back, as `src` holds
-    // it (8 bytes at most).
+    // it (8 bytes at most, as every one is).
     for attr in (0..=HIPBLASLT_MATMUL_DESC_MAX).filter(|a| crate::convert::desc_attribute(*a).is_some()) {
         // cuBLASLt reads back an attribute into a buffer of exactly its size, which a query with none gives.
         let (mut buf, mut n) = ([0u8; 8], 0usize);
@@ -1780,5 +2039,9 @@ fn copy_matmul(src: hipblasLtMatmulDesc_t, dst: hipblasLtMatmulDesc_t) -> Status
         }
         or_return!(ok(hipblasLtMatmulDescSetAttribute(dst, attr, buf.as_ptr().cast(), n)));
     }
+    // And what is kept beside the descriptor (the `_EXT` attributes and epilogue, the alpha vector).
+    let x = crate::own::ext(src);
+    crate::own::update(dst, |d| *d = x);
+    crate::real::desc_copied(src.cast(), dst.cast());
     HIPBLAS_STATUS_SUCCESS
 }}

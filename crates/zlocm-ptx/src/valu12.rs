@@ -429,27 +429,16 @@ fn float(em: &mut Em, op: &str, s: &[String], fk: Fk) -> Result<String> {
             ));
             r
         }
-        "tanh" | "rcp" | "sqrt" | "rsq" | "log" | "exp" | "sin" | "cos" => {
+        "tanh" => {
             let x = value(em, &s[0], fk);
-            let r = match op {
-                "tanh" => tanh(em, &x),
-                _ => {
-                    let r = em.t();
-                    let text = match op {
-                        "rcp" => format!("rcp.rn.f32 {r}, {x}"),
-                        "sqrt" => format!("sqrt.rn.f32 {r}, {x}"),
-                        "rsq" => format!("rsqrt.approx.f32 {r}, {x}"),
-                        "log" => format!("lg2.approx.f32 {r}, {x}"),
-                        "exp" => format!("ex2.approx.f32 {r}, {x}"),
-                        // The input counts turns.
-                        "sin" => format!("mul.rn.f32 {r}, {x}, 0f40C90FDB; sin.approx.f32 {r}, {r}"),
-                        _ => format!("mul.rn.f32 {r}, {x}, 0f40C90FDB; cos.approx.f32 {r}, {r}"),
-                    };
-                    em.line(text);
-                    r
-                }
-            };
+            let r = tanh(em, &x);
             round(em, &r, fk)
+        }
+        // Only bf16 reaches here (f16's and f32's are gfx9.rs's VALU entries).
+        op if super::trans::is_op(op) && fk == Fk::Bf16 => {
+            let (x, d) = (value(em, &s[0], fk), em.t());
+            em.line(super::trans::bf16(op, &x, &s[0], &d));
+            d
         }
         // V_FMA_LEGACY_F32 renamed: src2 + 0.0 when src0 or src1 is zero (as LLVM folds int_amdgcn_fma_legacy: -0
         // gives +0, a signaling NaN is quieted), else the fma.
@@ -941,7 +930,8 @@ fn pseudo_scalar(em: &mut Em, i: &Inst) -> Result<()> {
     let x = src32(em, i.src[0], 0, ty)?;
     let x = super::modify(em, i, 0, x, ty);
     let d = em.t();
-    let text = super::fill(em, tmpl, &super::Fill { srcs: &[x], d: &d, cur: None, imm: 0, lt: ("%lmasklt", "0") });
+    let tmpl = super::template(em, &name, tmpl);
+    let text = super::fill(em, &tmpl, &super::Fill { srcs: &[x], d: &d, cur: None, imm: 0, lt: ("%lmasklt", "0") });
     em.line(text);
     let d = if ty == Ty::F16 { out16(em, i, d, Fk::F16) } else { output_mods(em, i, d, Ty::F32)? };
     super::put_scalar(em, i.dst, &d, Ty::B32)

@@ -2,7 +2,7 @@
 //! operations, reductions, dropout, CTC) share: their kernels (`kernels/ops_*.cu`), the scaling factors MIOpen passes
 //! as pointers to floats, and cuDNN descriptors of MIOpen tensors.
 
-use crate::cudnn::{self, Scale};
+use crate::cudnn;
 use crate::entry::R;
 use crate::tensor::TensorDesc;
 use std::ffi::c_void;
@@ -12,6 +12,12 @@ use zlocm_kernels::Kernels;
 pub static ACTIV: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/ops_activ.fatbin")));
 /// `kernels/ops_tensor.cu`.
 pub static TENSOR: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/ops_tensor.fatbin")));
+/// `kernels/ops_optensor.cu`.
+pub static OPTENSOR: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/ops_optensor.fatbin")));
+/// `kernels/ops_reduce.cu`.
+pub static REDUCE: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/ops_reduce.fatbin")));
+/// `kernels/ops_softmax.cu`.
+pub static SOFTMAX: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/ops_softmax.fatbin")));
 /// `kernels/ops_pool.cu`.
 pub static POOL: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/ops_pool.fatbin")));
 /// `kernels/ops_lrn.cu`.
@@ -25,11 +31,6 @@ pub static CTC: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "
 pub fn factor(p: *const c_void, default: f32) -> f32 {
     // SAFETY: a non-null scaling factor points at a float (MIOpen reads them as floats).
     unsafe { p.cast::<f32>().as_ref() }.copied().unwrap_or(default)
-}
-
-/// `v` as cuDNN takes a scaling factor for data of the MIOpen type `t`.
-pub fn scale(v: f32, t: u32) -> Scale {
-    Scale::new(f64::from(v), cudnn::data_type(t).unwrap_or(cudnn::dt::FLOAT))
 }
 
 /// A cuDNN descriptor of `t` with at least 4 dimensions.

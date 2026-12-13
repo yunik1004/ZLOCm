@@ -74,6 +74,12 @@ macro_rules! arr {
     };
 }
 
+/// Whether any of `arrays` is null: rocSPARSE reads a matrix's number of entries from its offsets (a wait) to check
+/// the arrays of that length only then.
+fn any_null(arrays: &[*const c_void]) -> bool {
+    arrays.iter().any(|p| p.is_null())
+}
+
 /// Calls cuSPARSE's function of value type `T` among the four named (single, double, complex, double complex),
 /// the value pointers given as `.cast()` to the single precision function's.
 macro_rules! nvt {
@@ -192,8 +198,12 @@ unsafe fn bsr2csr<T: Scalar>(
         return Ok(());
     }
     arr!(mb, bsr_row_ptr, csr_row_ptr);
-    let nnzb = (at(h, bsr_row_ptr, mb as i64)? - at(h, bsr_row_ptr, 0)?) as i64;
-    arr!(nnzb, bsr_val, bsr_col_ind, csr_val, csr_col_ind);
+    // rocsparse_bsr2csr.cpp:291-308 of ROCm 7.2.4.
+    if any_null(&[csr_val.cast(), csr_col_ind.cast()]) {
+        let nnzb = (at(h, bsr_row_ptr, mb as i64)? - at(h, bsr_row_ptr, 0)?) as i64;
+        arr!(nnzb, csr_val, csr_col_ind);
+    }
+    ptr!(bsr_val, bsr_col_ind);
     ensure!(block_dim <= 256, NOT_IMPLEMENTED);
     let (bdc, cdc) = (cu_descr(bd)?, cu_descr(cd)?);
     let nvh = h.nv()?;
@@ -249,8 +259,11 @@ unsafe fn gebsr2csr<T: Scalar>(
         return Ok(());
     }
     arr!(mb, bsr_row_ptr, csr_row_ptr);
-    let nnzb = (at(h, bsr_row_ptr, mb as i64)? - at(h, bsr_row_ptr, 0)?) as i64;
-    arr!(nnzb, bsr_val, bsr_col_ind, csr_val, csr_col_ind);
+    // rocsparse_gebsr2csr.cpp:461-470 of ROCm 7.2.4.
+    if any_null(&[bsr_val.cast(), bsr_col_ind.cast(), csr_val.cast(), csr_col_ind.cast()]) {
+        let nnzb = (at(h, bsr_row_ptr, mb as i64)? - at(h, bsr_row_ptr, 0)?) as i64;
+        arr!(nnzb, bsr_val, bsr_col_ind, csr_val, csr_col_ind);
+    }
     let (bdc, cdc) = (cu_descr(bd)?, cu_descr(cd)?);
     let nvh = h.nv()?;
     nvt!(
@@ -608,8 +621,34 @@ unsafe fn nnz<T: Scalar>(
     )
 }
 
-/// The buffer size every sort reports: rocSPARSE's sorts take one; zlocm's allocate cuSPARSE's and use none.
-const SORT_BUFFER: usize = 256;
+/// The parts of a sort's buffer: cuSPARSE's sort buffer of `bytes`, then an identity permutation of `nnz` entries
+/// for a sort given no permutation (made when `run` gives the handle).
+fn sort_parts(
+    run: Option<&Handle>,
+    temp: *mut c_void,
+    bytes: usize,
+    perm: *mut i32,
+    nnz: i32,
+) -> Result<(*mut c_void, *mut i32)> {
+    let mut ws = if run.is_some() { Ws::new(temp) } else { Ws::sizing() };
+    let buf = ws.take::<u8>(bytes).cast::<c_void>();
+    let own = ws.take::<i32>(nnz as usize);
+    if perm.is_null() {
+        if let Some(h) = run {
+            nv!(cusparseCreateIdentityPermutation(h.nv()?, nnz, own))?;
+        }
+        return Ok((buf, own));
+    }
+    Ok((buf, perm))
+}
+
+/// A sort's buffer size: cuSPARSE's (`bytes`) and an identity permutation.
+fn sort_bytes(bytes: usize, nnz: i32) -> usize {
+    let mut ws = Ws::sizing();
+    ws.take::<u8>(bytes);
+    ws.take::<i32>(nnz as usize);
+    ws.size()
+}
 
 unsafe fn coosort_buffer_size(
     handle: rocsparse_handle,
@@ -621,26 +660,16 @@ unsafe fn coosort_buffer_size(
     buffer_size: *mut usize,
 ) -> Result {
     // SAFETY: the API's contract.
-    unsafe { Handle::get(handle) }?;
+    let h = unsafe { Handle::get(handle) }?;
     size!(m, n, nnz);
     arr!(nnz, coo_row_ind, coo_col_ind);
-    // SAFETY: the API's contract.
-    unsafe { put(buffer_size, if m == 0 || n == 0 || nnz == 0 { 0 } else { SORT_BUFFER }) }
-}
-
-/// The permutation a sort composes with: `perm`, or the identity in memory of its own.
-fn perm_or_identity(h: &Handle, perm: *mut i32, nnz: i32) -> Result<(*mut i32, Option<DevMem>)> {
-    if !perm.is_null() {
-        return Ok((perm, None));
+    let mut bytes = 0;
+    if m > 0 && n > 0 && nnz > 0 {
+        nv!(cusparseXcoosort_bufferSizeExt(h.nv()?, m, n, nnz, coo_row_ind, coo_col_ind, &mut bytes))?;
+        bytes = sort_bytes(bytes, nnz);
     }
-    let own = DevMem::new(h.stream, 4 * nnz as usize)?;
-    nv!(cusparseCreateIdentityPermutation(h.nv()?, nnz, own.as_ptr()))?;
-    Ok((own.as_ptr(), Some(own)))
-}
-
-/// cuSPARSE's sort buffer of `bytes`.
-fn sort_buffer(h: &Handle, bytes: usize) -> Result<DevMem> {
-    DevMem::new(h.stream, bytes)
+    // SAFETY: the API's contract.
+    unsafe { put(buffer_size, bytes) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -666,12 +695,11 @@ unsafe fn coosort(
     let nvh = h.nv()?;
     let mut bytes = 0;
     nv!(cusparseXcoosort_bufferSizeExt(nvh, m, n, nnz, coo_row_ind, coo_col_ind, &mut bytes))?;
-    let buf = sort_buffer(h, bytes)?;
-    let (p, _own) = perm_or_identity(h, perm, nnz)?;
+    let (buf, p) = sort_parts(Some(h), temp_buffer, bytes, perm, nnz)?;
     if by_row {
-        nv!(cusparseXcoosortByRow(nvh, m, n, nnz, coo_row_ind, coo_col_ind, p, buf.as_ptr()))
+        nv!(cusparseXcoosortByRow(nvh, m, n, nnz, coo_row_ind, coo_col_ind, p, buf))
     } else {
-        nv!(cusparseXcoosortByColumn(nvh, m, n, nnz, coo_row_ind, coo_col_ind, p, buf.as_ptr()))
+        nv!(cusparseXcoosortByColumn(nvh, m, n, nnz, coo_row_ind, coo_col_ind, p, buf))
     }
 }
 
@@ -719,8 +747,15 @@ unsafe fn csrsort_buffer_size(
     size!(m, n, nnz);
     arr!(m, csr_row_ptr);
     arr!(nnz, csr_col_ind);
+    let mut bytes = 0;
+    if m > 0 && n > 0 && nnz > 0 {
+        // SAFETY: the API's contract.
+        let h = unsafe { Handle::get(handle) }?;
+        nv!(cusparseXcsrsort_bufferSizeExt(h.nv()?, m, n, nnz, csr_row_ptr, csr_col_ind, &mut bytes))?;
+        bytes = sort_bytes(bytes, nnz);
+    }
     // SAFETY: the API's contract.
-    unsafe { put(buffer_size, if m == 0 || n == 0 || nnz == 0 { 0 } else { SORT_BUFFER }) }
+    unsafe { put(buffer_size, bytes) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -749,10 +784,9 @@ unsafe fn csrsort(
     let nvh = h.nv()?;
     let mut bytes = 0;
     nv!(cusparseXcsrsort_bufferSizeExt(nvh, m, n, nnz, csr_row_ptr, csr_col_ind, &mut bytes))?;
-    let buf = sort_buffer(h, bytes)?;
-    let (p, _own) = perm_or_identity(h, perm, nnz)?;
+    let (buf, p) = sort_parts(Some(h), temp_buffer, bytes, perm, nnz)?;
     let dc = cu_descr(d)?;
-    nv!(cusparseXcsrsort(nvh, m, n, nnz, dc.0, csr_row_ptr, csr_col_ind, p, buf.as_ptr()))
+    nv!(cusparseXcsrsort(nvh, m, n, nnz, dc.0, csr_row_ptr, csr_col_ind, p, buf))
 }
 
 unsafe fn cscsort_buffer_size(
@@ -769,8 +803,15 @@ unsafe fn cscsort_buffer_size(
     size!(m, n, nnz);
     arr!(n, csc_col_ptr);
     arr!(nnz, csc_row_ind);
+    let mut bytes = 0;
+    if m > 0 && n > 0 && nnz > 0 {
+        // SAFETY: the API's contract.
+        let h = unsafe { Handle::get(handle) }?;
+        nv!(cusparseXcscsort_bufferSizeExt(h.nv()?, m, n, nnz, csc_col_ptr, csc_row_ind, &mut bytes))?;
+        bytes = sort_bytes(bytes, nnz);
+    }
     // SAFETY: the API's contract.
-    unsafe { put(buffer_size, if m == 0 || n == 0 || nnz == 0 { 0 } else { SORT_BUFFER }) }
+    unsafe { put(buffer_size, bytes) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -799,10 +840,9 @@ unsafe fn cscsort(
     let nvh = h.nv()?;
     let mut bytes = 0;
     nv!(cusparseXcscsort_bufferSizeExt(nvh, m, n, nnz, csc_col_ptr, csc_row_ind, &mut bytes))?;
-    let buf = sort_buffer(h, bytes)?;
-    let (p, _own) = perm_or_identity(h, perm, nnz)?;
+    let (buf, p) = sort_parts(Some(h), temp_buffer, bytes, perm, nnz)?;
     let dc = cu_descr(d)?;
-    nv!(cusparseXcscsort(nvh, m, n, nnz, dc.0, csc_col_ptr, csc_row_ind, p, buf.as_ptr()))
+    nv!(cusparseXcscsort(nvh, m, n, nnz, dc.0, csc_col_ptr, csc_row_ind, p, buf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -822,12 +862,40 @@ unsafe fn csr2csc_buffer_size(
     arr!(m, csr_row_ptr);
     arr!(nnz, csr_col_ind);
     ensure!(copy_values <= rocsparse_action_::rocsparse_action_numeric, INVALID_VALUE);
-    let bytes = if m == 0 || n == 0 || nnz == 0 { 0 } else { bytes_of::<i32>(nnz as usize) };
+    let bytes = if m == 0 || n == 0 || nnz == 0 {
+        0
+    } else {
+        // SAFETY: the API's contract.
+        let h = unsafe { Handle::get(handle) }?;
+        // cuSPARSE's buffer for the largest value type, as the size takes none.
+        let c64 = nv::cudaDataType_t::CUDA_C_64F;
+        csr2csc_nv_bytes(h, m, n, nnz, csr_row_ptr, csr_col_ind, c64)?.max(256)
+    };
     // SAFETY: the API's contract.
     unsafe { put(buffer_size, bytes) }
 }
 
-/// cuSPARSE's CSR to CSC (or BSR to BSC on the block structure) of `nnz` values of CUDA type `cuda`.
+/// cuSPARSE's buffer size of a CSR to CSC of `nnz` values of CUDA type `cuda` (the arrays only give addresses).
+fn csr2csc_nv_bytes(
+    h: &Handle,
+    m: i32,
+    n: i32,
+    nnz: i32,
+    ptr: *const i32,
+    ind: *const i32,
+    cuda: u32,
+) -> Result<usize> {
+    let alg = nv::cusparseCsr2CscAlg_t::CUSPARSE_CSR2CSC_ALG1;
+    let numeric = rocsparse_action_::rocsparse_action_numeric;
+    let (v, w) = (ind.cast::<c_void>(), ind.cast_mut().cast::<c_void>());
+    let (p, i) = (ptr.cast_mut(), ind.cast_mut());
+    let mut bytes = 0;
+    nv!(cusparseCsr2cscEx2_bufferSize(h.nv()?, m, n, nnz, v, ptr, ind, w, p, i, cuda, numeric, 0, alg, &mut bytes))?;
+    Ok(bytes)
+}
+
+/// cuSPARSE's CSR to CSC (or BSR to BSC on the block structure) of `nnz` values of CUDA type `cuda`, in the
+/// buffer `temp` (of `csr2csc_nv_bytes`).
 #[allow(clippy::too_many_arguments)]
 fn csr2csc_nv(
     h: &Handle,
@@ -843,31 +911,11 @@ fn csr2csc_nv(
     cuda: u32,
     action: u32,
     base: u32,
+    temp: *mut c_void,
 ) -> Result {
     let nvh = h.nv()?;
     let alg = nv::cusparseCsr2CscAlg_t::CUSPARSE_CSR2CSC_ALG1;
-    let mut bytes = 0;
-    nv!(cusparseCsr2cscEx2_bufferSize(
-        nvh, m, n, nnz, val, ptr, ind, out_val, out_ptr, out_ind, cuda, action, base, alg, &mut bytes
-    ))?;
-    let buf = DevMem::new(h.stream, bytes)?;
-    nv!(cusparseCsr2cscEx2(
-        nvh,
-        m,
-        n,
-        nnz,
-        val,
-        ptr,
-        ind,
-        out_val,
-        out_ptr,
-        out_ind,
-        cuda,
-        action,
-        base,
-        alg,
-        buf.as_ptr()
-    ))
+    nv!(cusparseCsr2cscEx2(nvh, m, n, nnz, val, ptr, ind, out_val, out_ptr, out_ind, cuda, action, base, alg, temp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,6 +967,7 @@ unsafe fn csr2csc<T: Scalar>(
         T::CUDA,
         copy_values,
         base,
+        temp_buffer,
     )
 }
 
@@ -1009,10 +1058,12 @@ unsafe fn csr2bsr<T: Scalar>(
     }
     arr!(m, csr_row_ptr);
     arr!(mb, bsr_row_ptr);
-    let nnz = at(h, csr_row_ptr, m as i64)? - at(h, csr_row_ptr, 0)?;
-    arr!(nnz, csr_val, csr_col_ind);
-    let nnzb = at(h, bsr_row_ptr, mb as i64)? - at(h, bsr_row_ptr, 0)?;
-    arr!(nnzb, bsr_val, bsr_col_ind);
+    // rocsparse_csr2bsr.cpp:405-417 of ROCm 7.2.4.
+    ptr!(bsr_val, bsr_col_ind);
+    if any_null(&[csr_val.cast(), csr_col_ind.cast()]) {
+        let nnz = at(h, csr_row_ptr, m as i64)? - at(h, csr_row_ptr, 0)?;
+        arr!(nnz, csr_val, csr_col_ind);
+    }
     let (cdc, bdc) = (cu_descr(cd)?, cu_descr(bd)?);
     let nvh = h.nv()?;
     nvt!(
@@ -1191,8 +1242,11 @@ unsafe fn csr2gebsr<T: Scalar>(
     arr!(m, csr_row_ptr);
     arr!(mb, bsr_row_ptr);
     ptr!(temp_buffer);
-    let nnz = at(h, csr_row_ptr, m as i64)? - at(h, csr_row_ptr, 0)?;
-    arr!(nnz, csr_val, csr_col_ind);
+    // rocsparse_csr2gebsr.cpp:280-336 of ROCm 7.2.4: the CSR arrays checked as they are null, the blocks always.
+    if any_null(&[csr_val.cast(), csr_col_ind.cast()]) {
+        let nnz = at(h, csr_row_ptr, m as i64)? - at(h, csr_row_ptr, 0)?;
+        arr!(nnz, csr_val, csr_col_ind);
+    }
     let nnzb = at(h, bsr_row_ptr, mb as i64)? - at(h, bsr_row_ptr, 0)?;
     arr!(nnzb, bsr_val, bsr_col_ind);
     let (cdc, bdc) = (cu_descr(cd)?, cu_descr(bd)?);
@@ -1238,9 +1292,33 @@ unsafe fn gebsr2gebsc_buffer_size<T: Scalar>(
     arr!(mb, bsr_row_ptr);
     arr!(nnzb, bsr_col_ind, bsr_val);
     block_dims(&[row_block_dim, col_block_dim])?;
-    let bytes = if mb == 0 || nb == 0 || nnzb == 0 { 0 } else { 3 * bytes_of::<i32>(nnzb as usize) };
+    let bytes = if mb == 0 || nb == 0 || nnzb == 0 {
+        0
+    } else {
+        // SAFETY: the API's contract.
+        let h = unsafe { Handle::get(handle) }?;
+        let mut ws = Ws::sizing();
+        bsc_parts(h, &mut ws, mb, nb, nnzb, bsr_row_ptr, bsr_col_ind)?;
+        ws.size()
+    };
     // SAFETY: the API's contract.
     unsafe { put(buffer_size, bytes) }
+}
+
+/// The parts of gebsr2gebsc's buffer: the block positions, where they move, and cuSPARSE's buffer.
+fn bsc_parts(
+    h: &Handle,
+    ws: &mut Ws,
+    mb: i32,
+    nb: i32,
+    nnzb: i32,
+    ptr: *const i32,
+    ind: *const i32,
+) -> Result<(*mut i32, *mut i32, *mut c_void)> {
+    let (ids, map) = (ws.take::<i32>(nnzb as usize), ws.take::<i32>(nnzb as usize));
+    let r32 = nv::cudaDataType_t::CUDA_R_32F;
+    let buf = ws.take::<u8>(csr2csc_nv_bytes(h, mb, nb, nnzb, ptr, ind, r32)?).cast();
+    Ok((ids, map, buf))
 }
 
 /// BSR to BSC: the block structure transposed by cuSPARSE with each block's position as its value, then the blocks
@@ -1287,30 +1365,30 @@ unsafe fn gebsr2gebsc<T: Scalar>(
         let none = std::ptr::null_mut();
         let symbolic = rocsparse_action_::rocsparse_action_symbolic;
         let (ptr, ind) = (bsr_row_ptr, bsr_col_ind);
-        return csr2csc_nv(h, mb, nb, nnzb, none, ptr, ind, none, bsc_row_ind, bsc_col_ptr, 0, symbolic, base);
+        let (_, _, buf) = bsc_parts(h, &mut Ws::new(temp_buffer), mb, nb, nnzb, ptr, ind)?;
+        return csr2csc_nv(h, mb, nb, nnzb, none, ptr, ind, none, bsc_row_ind, bsc_col_ptr, 0, symbolic, base, buf);
     }
     // Block positions 0.. as 32-bit values, moved bit for bit as floats.
-    let ids = DevMem::new(h.stream, 4 * nnzb as usize)?;
-    let map = DevMem::new(h.stream, 4 * nnzb as usize)?;
-    nv!(cusparseCreateIdentityPermutation(h.nv()?, nnzb, ids.as_ptr()))?;
+    let (ids, map, buf) = bsc_parts(h, &mut Ws::new(temp_buffer), mb, nb, nnzb, bsr_row_ptr, bsr_col_ind)?;
+    nv!(cusparseCreateIdentityPermutation(h.nv()?, nnzb, ids))?;
     let numeric_action = rocsparse_action_::rocsparse_action_numeric;
     csr2csc_nv(
         h,
         mb,
         nb,
         nnzb,
-        ids.as_ptr(),
+        ids.cast(),
         bsr_row_ptr,
         bsr_col_ind,
-        map.as_ptr(),
+        map.cast(),
         bsc_row_ind,
         bsc_col_ptr,
         0,
         numeric_action,
         base,
+        buf,
     )?;
     let (n, block) = (nnzb as i64, row_block_dim as i64 * col_block_dim as i64);
-    let map = map.as_ptr::<i32>();
     let name = format!("permute_blocks_{}", T::T);
     // SAFETY: `map` holds `nnzb` block positions of `bsr_val`, and `bsc_val` as many blocks.
     unsafe { h.launch(&kernels::conversion, &name, (n * block) as u64, &args![n, block, map, bsr_val, bsc_val]) }
@@ -1552,10 +1630,9 @@ unsafe fn csr2ell<T: Scalar>(
     if m == 0 || ell_width == 0 {
         return Ok(());
     }
+    // rocsparse_csr2ell.cpp:109-113 of ROCm 7.2.4: every array checked against the ELL width.
     arr!(m, csr_row_ptr);
-    let nnz = at(h, csr_row_ptr, m as i64)? - at(h, csr_row_ptr, 0)?;
-    arr!(nnz, csr_val, csr_col_ind);
-    ptr!(ell_val, ell_col_ind);
+    ptr!(csr_val, csr_col_ind, ell_val, ell_col_ind);
     let (m, width, cb, eb) = (m as i64, ell_width as i64, cd.base as i32, ed.base as i32);
     let name = format!("csr2ell_{}", T::T);
     // SAFETY: the ELL arrays hold `m * ell_width` entries, the API's contract.
@@ -1639,8 +1716,8 @@ unsafe fn ell2csr<T: Scalar>(
     if m == 0 || n == 0 || ell_width == 0 {
         return Ok(());
     }
-    let nnz = at(h, csr_row_ptr, m as i64)? - at(h, csr_row_ptr, 0)?;
-    arr!(nnz, csr_val, csr_col_ind);
+    // rocsparse_ell2csr.cpp:109-117 of ROCm 7.2.4: the CSR arrays are checked without their length.
+    ptr!(csr_val, csr_col_ind);
     let (m, n, width, eb, cb) = (m as i64, n as i64, ell_width as i64, ed.base as i32, cd.base as i32);
     let name = format!("ell2csr_{}", T::T);
     // SAFETY: the arrays hold the matrices, the API's contract.

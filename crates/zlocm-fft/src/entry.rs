@@ -59,9 +59,9 @@ macro_rules! library_entry {
     ($lib:ty) => {
         pub use crate::entry::FromC;
 
-        /// Runs an implemented entry point.
+        /// Runs an implemented entry point in the HIP device's context (`zlocm_kernels::device::entry`).
         pub fn call<R: zlocm_entry::Ret<$lib>>(name: &str, f: impl FnOnce() -> R) -> R {
-            zlocm_entry::call::<$lib, R>(name, f)
+            zlocm_entry::call::<$lib, R>(name, || zlocm_kernels::device::entry(f))
         }
 
         /// An entry point zlocm does not implement: logged once.

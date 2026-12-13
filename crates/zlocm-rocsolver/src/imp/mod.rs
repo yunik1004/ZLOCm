@@ -8,17 +8,27 @@
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc, non_snake_case)]
 
 pub mod aux;
+pub mod bat;
+pub mod blk;
 pub mod common;
 pub mod eig;
 pub mod fact;
+pub mod hybrid;
+pub mod jacobi;
+pub mod l3;
 pub mod nvx;
 pub mod qr;
 pub mod rf;
+pub mod stedc;
+pub mod stedcj;
+pub mod stedcx;
 pub mod svd;
+pub mod trace;
 
 pub use aux::*;
 pub use eig::*;
 pub use fact::*;
+pub use jacobi::*;
 pub use qr::*;
 pub use rf::*;
 pub use svd::*;

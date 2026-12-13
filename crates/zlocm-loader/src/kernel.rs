@@ -126,6 +126,11 @@ pub struct Kernel {
     pub group_segment_fixed_size: u32,
     pub private_segment_fixed_size: u32,
     pub max_flat_workgroup_size: u32,
+    /// VGPRs a work-item uses (`.vgpr_count`).
+    pub vgpr_count: u32,
+    /// Whether every workgroup must be whole (`.uniform_work_group_size`): a grid size that is not a multiple
+    /// of the workgroup size is then refused.
+    pub uniform_work_group_size: bool,
 }
 
 /// The kernel named `name` in the code object `elf`.
@@ -217,6 +222,8 @@ pub fn kernels(elf: &[u8]) -> Result<Vec<Kernel>> {
             group_segment_fixed_size: n(".group_segment_fixed_size"),
             private_segment_fixed_size: n(".private_segment_fixed_size"),
             max_flat_workgroup_size: n(".max_flat_workgroup_size"),
+            vgpr_count: n(".vgpr_count"),
+            uniform_work_group_size: n(".uniform_work_group_size") != 0,
             name,
         });
     }
@@ -231,14 +238,53 @@ pub struct Image {
     pub size: u64,
     /// (virtual address, file bytes); the rest of each segment's memory is zero.
     pub segments: Vec<(u64, Vec<u8>)>,
-    /// `R_AMDGPU_RELATIVE64`: the 64-bit word at the offset becomes load address + addend.
+    /// The executable segments' address ranges (start, end): where code is.
+    pub executable: Vec<(u64, u64)>,
+    /// `R_AMDGPU_RELATIVE64`, and `R_AMDGPU_ABS64` to a symbol of the image (its value folded into the addend): the
+    /// 64-bit word at the offset becomes load address + addend.
     pub relative: Vec<(u64, i64)>,
-    /// Other dynamic relocation types present, which a loader cannot apply.
+    /// The other relocations to a symbol ROCr's loader applies (`ExecutableImpl::ApplyDynamicRelocation`).
+    pub symbolic: Vec<Symbolic>,
+    /// Other dynamic relocation types present, which ROCr's loader refuses (`HSA_STATUS_ERROR_INVALID_CODE_OBJECT`),
+    /// and relocations to a symbol of a kind it does not take.
     pub unsupported_relocations: Vec<u32>,
     /// Symbols: (name, virtual address, size) of every defined data or function symbol.
     pub symbols: Vec<(String, u64, u64)>,
     /// Virtual addresses of the defined function symbols (kernels among them).
     pub functions: Vec<u64>,
+    /// Ranges (start, end) of another code object's image placed in this one for translation, each with the
+    /// distance (`delta`) of its code in device memory from where it lies here: code at `a` there runs at the code
+    /// base + `a` + `delta` (its own image's copy, wherever that is). Empty for a code object's own image.
+    pub displaced: Vec<(u64, u64, i64)>,
+}
+
+impl Image {
+    /// The distance in device memory of the code at `offset` from its place in the image (`displaced`).
+    pub fn delta(&self, offset: u64) -> i64 {
+        self.displaced.iter().find(|&&(s, e, _)| s <= offset && offset < e).map_or(0, |&(_, _, d)| d)
+    }
+}
+
+/// A relocation to a symbol: the word at `offset` gets the symbol's address plus `addend` (its low or high half, or
+/// all 64 bits, by `kind`).
+#[derive(Clone, Copy, Debug)]
+pub struct Symbolic {
+    pub offset: u64,
+    pub kind: SymbolicKind,
+    /// The symbol's virtual address in the image; None for an external symbol (`STT_NOTYPE`), which only HSA's
+    /// agent variables define and is undefined for HIP's modules.
+    pub target: Option<u64>,
+    pub addend: i64,
+}
+
+/// What a symbolic relocation writes: `R_AMDGPU_ABS32_LO` (the address's low 32 bits), `R_AMDGPU_ABS32_HI` (its
+/// high 32 bits), `R_AMDGPU_ABS64` (all of it), `R_AMDGPU_ABS32` (its low 32 bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolicKind {
+    Abs32Lo,
+    Abs32Hi,
+    Abs64,
+    Abs32,
 }
 
 /// `elf` laid out for loading.
@@ -247,6 +293,7 @@ pub fn image(elf: &[u8]) -> Result<Image> {
     let elf = aligned(elf, &mut copy);
     let file = object::read::elf::ElfFile64::<object::LittleEndian>::parse(elf)
         .map_err(|e| Error::Format(format!("code object: {e}")))?;
+    use object::ObjectSymbolTable;
     use object::read::elf::ProgramHeader;
     let mut img = Image::default();
     let endian = object::LittleEndian;
@@ -257,6 +304,9 @@ pub fn image(elf: &[u8]) -> Result<Image> {
         let data = ph.data(endian, elf).map_err(|_| Error::Format("segment data".into()))?;
         let vaddr = ph.p_vaddr(endian);
         img.size = img.size.max(vaddr + ph.p_memsz(endian));
+        if ph.p_flags(endian) & object::elf::PF_X != 0 {
+            img.executable.push((vaddr, vaddr + data.len() as u64));
+        }
         img.segments.push((vaddr, data.to_vec()));
     }
     for s in file.sections() {
@@ -268,10 +318,38 @@ pub fn image(elf: &[u8]) -> Result<Image> {
             let off = u64::from_le_bytes(r[0..8].try_into().unwrap());
             let ty = u64::from_le_bytes(r[8..16].try_into().unwrap()) as u32;
             let addend = i64::from_le_bytes(r[16..24].try_into().unwrap());
-            match ty {
-                13 => img.relative.push((off, addend)),
-                0 => {}
-                t => img.unsupported_relocations.push(t),
+            let symbol = u64::from_le_bytes(r[8..16].try_into().unwrap()) >> 32;
+            let kind = match ty {
+                13 => {
+                    img.relative.push((off, addend));
+                    continue;
+                }
+                0 => continue,
+                1 => SymbolicKind::Abs32Lo,
+                2 => SymbolicKind::Abs32Hi,
+                3 => SymbolicKind::Abs64,
+                6 => SymbolicKind::Abs32,
+                t => {
+                    img.unsupported_relocations.push(t);
+                    continue;
+                }
+            };
+            // The symbol: an object, function or kernel of this image, or an external one (STT_NOTYPE).
+            let sym =
+                file.dynamic_symbol_table().and_then(|t| t.symbol_by_index(object::SymbolIndex(symbol as usize)).ok());
+            let target = match sym.map(|y| (y.elf_symbol().st_type(), y.address())) {
+                Some((object::elf::STT_OBJECT | object::elf::STT_FUNC | 10, a)) => Some(a),
+                Some((object::elf::STT_NOTYPE, _)) => None,
+                _ => {
+                    img.unsupported_relocations.push(ty);
+                    continue;
+                }
+            };
+            match (kind, target) {
+                // A defined symbol's full address is load address + its value + addend: what a relative
+                // relocation writes, which the translator also reads (function addresses, jump tables, GOT entries).
+                (SymbolicKind::Abs64, Some(t)) => img.relative.push((off, (t as i64).wrapping_add(addend))),
+                _ => img.symbolic.push(Symbolic { offset: off, kind, target, addend }),
             }
         }
     }

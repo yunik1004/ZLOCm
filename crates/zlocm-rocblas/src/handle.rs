@@ -1,11 +1,12 @@
 //! rocBLAS handles: each is zlocm's [`Handle`], boxed, with a cuBLAS handle and the state rocBLAS keeps (stream,
-//! pointer, atomics and math modes, performance metric, events, device memory). A handle belongs to the device
-//! current when it was made (HIP's, asked of libamdhip64 when the process has it, else the CUDA context's device,
-//! else device 0); its calls run with that device's primary context current and the thread's restored after, as
-//! rocBLAS switches the thread's device for them.
+//! pointer, atomics and math modes, performance metric, events, device memory). Its cuBLAS handle keeps cuBLAS's own
+//! default workspace, which cuBLAS allocates when the handle is made and which works in a stream being captured; its
+//! device memory is allocated when first borrowed (see `memory`). A handle belongs to the device
+//! current when it was made (HIP's, `zlocm_kernels::device::current`); its calls run with that device's primary
+//! context current and the thread's restored after, as rocBLAS switches the thread's device for them.
 
 use crate::cublas::{self, Cu, cublas};
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
 use std::sync::OnceLock;
 use zlocm_cuda::{CUDA_SUCCESS, CUcontext, CUdeviceptr, CUevent, CUstream, Driver};
 use zlocm_rocblas_sys::rocblas_status_::*;
@@ -22,10 +23,6 @@ pub enum Owner {
     UserOwned,
 }
 
-/// Bytes of the workspace each handle gives cuBLAS, which makes cuBLAS allocate nothing itself (so it works in a
-/// stream being captured).
-const CUBLAS_WORKSPACE: usize = 32 << 20;
-
 /// A rocBLAS handle.
 pub struct Handle {
     pub cublas: Cu,
@@ -40,7 +37,11 @@ pub struct Handle {
     pub fitness: *mut f64,
     pub start_event: CUevent,
     pub stop_event: CUevent,
+    /// The device memory, null until first borrowed when rocBLAS-managed or of the size the environment gave.
     pub mem: CUdeviceptr,
+    /// Whether the handle's allocation is stream-ordered.
+    pub mem_async: bool,
+    /// The device memory's size: what `rocblas_get_device_memory_size` reports, allocated or not.
     pub mem_size: usize,
     pub mem_in_use: usize,
     pub owner: Owner,
@@ -48,7 +49,13 @@ pub struct Handle {
     pub query_size: usize,
     /// Device memory comes from the stream's pool per allocation (`ROCBLAS_STREAM_ORDER_ALLOC`).
     pub stream_order: bool,
-    workspace: CUdeviceptr,
+    /// The numerics checks' four flags on the device, allocated by the first check.
+    pub numerics_flags: std::cell::Cell<CUdeviceptr>,
+    /// The workspace cuBLAS was last given (address, bytes); `None` while it has its default pool.
+    pub lent: std::cell::Cell<Option<(CUdeviceptr, usize)>>,
+    /// ROCm's own rocBLAS handle beside this one (`real`), null until first used, and the stream it was last given.
+    pub real: std::cell::Cell<*mut std::ffi::c_void>,
+    pub real_stream: std::cell::Cell<*mut std::ffi::c_void>,
 }
 
 /// The CUDA driver, initialized.
@@ -82,44 +89,18 @@ pub fn ok(s: rocblas_status) -> Result<(), rocblas_status> {
     if s == rocblas_status_success { Ok(()) } else { Err(s) }
 }
 
-/// The device the thread is on: HIP's current device when libamdhip64 is in the process, else that of the current
-/// CUDA context, else 0.
-fn current_device(d: &Driver) -> c_int {
-    type GetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
-    static HIP: OnceLock<Option<GetDevice>> = OnceLock::new();
-    let hip = *HIP.get_or_init(|| {
-        let this = libloading::os::unix::Library::this();
-        // SAFETY: hipGetDevice's signature, from hip_runtime_api.h.
-        unsafe { this.get::<GetDevice>(b"hipGetDevice\0").ok().map(|f| *f) }
-    });
-    let mut device = 0;
-    // SAFETY: writes the device.
-    if let Some(f) = hip
-        && unsafe { f(&mut device) } == 0
-    {
-        return device;
+/// The default size of a handle's device memory: the size `rocblas_device_malloc_set_default_memory_size` set on
+/// this thread for the next handle, else [`arch_memory_size`].
+fn default_memory_size() -> usize {
+    match crate::memory::take_default_size() {
+        0 => arch_memory_size(),
+        next => next,
     }
-    let mut ctx = std::ptr::null_mut();
-    // SAFETY: writes the current context, then its device.
-    unsafe {
-        if (d.cuCtxGetCurrent)(&mut ctx) == CUDA_SUCCESS
-            && !ctx.is_null()
-            && (d.cuCtxGetDevice)(&mut device) == CUDA_SUCCESS
-        {
-            return device;
-        }
-    }
-    0
 }
 
-/// The default size of a handle's device memory: rocBLAS's for the architecture zlocm reports (128 MiB on gfx950,
-/// 32 MiB on others), or the size `rocblas_device_malloc_set_default_memory_size` set on this thread for the next
-/// handle.
-fn default_memory_size() -> usize {
-    let next = crate::memory::take_default_size();
-    if next != 0 {
-        return next;
-    }
+/// rocBLAS's default device memory size for the architecture zlocm reports (128 MiB on gfx950, 32 MiB on others),
+/// which it also adds to a size it grows its memory to.
+pub fn arch_memory_size() -> usize {
     match std::env::var("ZLOCM_ARCH").as_deref() {
         Ok("gfx1250") => 32 << 20,
         _ => 128 << 20,
@@ -141,32 +122,14 @@ pub fn env_number(name: &str) -> Option<u64> {
     Some(u64::from_str_radix(&digits[..end], radix).unwrap_or(0))
 }
 
-/// Pushes `ctx` on the thread while alive, when it is not current already.
-pub struct Current(Option<&'static Driver>);
+/// A context current while alive (`zlocm_kernels::device::Scope`).
+pub struct Current(#[allow(dead_code)] zlocm_kernels::device::Scope);
 
 impl Current {
     /// # Safety
     /// `ctx` is a live context.
-    pub unsafe fn push(d: &'static Driver, ctx: CUcontext) -> Result<Self, rocblas_status> {
-        let mut now = std::ptr::null_mut();
-        // SAFETY: writes the current context.
-        cu_ok(unsafe { (d.cuCtxGetCurrent)(&mut now) })?;
-        if now == ctx {
-            return Ok(Self(None));
-        }
-        // SAFETY: the caller's live context.
-        cu_ok(unsafe { (d.cuCtxPushCurrent_v2)(ctx) })?;
-        Ok(Self(Some(d)))
-    }
-}
-
-impl Drop for Current {
-    fn drop(&mut self) {
-        if let Some(d) = self.0 {
-            let mut popped = std::ptr::null_mut();
-            // SAFETY: pops the context pushed.
-            unsafe { (d.cuCtxPopCurrent_v2)(&mut popped) };
-        }
+    pub unsafe fn push(_: &'static Driver, ctx: CUcontext) -> Result<Self, rocblas_status> {
+        zlocm_kernels::device::Scope::context(ctx).map(Self).map_err(cuda_status)
     }
 }
 
@@ -174,10 +137,8 @@ impl Handle {
     /// A handle on the current device.
     pub fn create() -> Result<Box<Self>, rocblas_status> {
         let d = driver()?;
-        let device = current_device(d);
-        let mut ctx = std::ptr::null_mut();
-        // SAFETY: writes the device's primary context, retained for the life of the process.
-        cu_ok(unsafe { (d.cuDevicePrimaryCtxRetain)(&mut ctx, device) }).map_err(|_| rocblas_status_invalid_handle)?;
+        let device = zlocm_kernels::device::current();
+        let ctx = zlocm_kernels::device::primary(device).map_err(|_| rocblas_status_invalid_handle)?;
         // SAFETY: the primary context, retained.
         let _current = unsafe { Current::push(d, ctx) }?;
         let mut cu = std::ptr::null_mut();
@@ -200,24 +161,25 @@ impl Handle {
             start_event: std::ptr::null_mut(),
             stop_event: std::ptr::null_mut(),
             mem: 0,
+            mem_async: false,
             mem_size: 0,
             mem_in_use: 0,
             owner: Owner::Rocblas,
             query: false,
             query_size: 0,
             stream_order: env_number("ROCBLAS_STREAM_ORDER_ALLOC").is_some_and(|v| v != 0),
-            workspace: 0,
+            numerics_flags: std::cell::Cell::new(0),
+            lent: std::cell::Cell::new(None),
+            real: std::cell::Cell::new(std::ptr::null_mut()),
+            real_stream: std::cell::Cell::new(std::ptr::null_mut()),
         });
         if let Some(v) = env_number("ROCBLAS_DEFAULT_ATOMICS_MODE") {
             h.atomics_mode = u32::from(v != 0);
         }
         ok(h.apply_atomics())?;
-        // SAFETY: device memory for cuBLAS's workspace, freed with the handle.
-        if unsafe { (d.cuMemAlloc_v2)(&mut h.workspace, CUBLAS_WORKSPACE) } != CUDA_SUCCESS {
-            h.workspace = 0;
-        }
-        ok(h.apply_workspace())?;
-        // Device memory as rocBLAS's constructor has it.
+        // Device memory of the size rocBLAS's constructor gives it, allocated when first borrowed: rocBLAS allocates
+        // it here, which costs every handle (hipBLAS and hipSOLVER make one per handle, torch one per thread) its
+        // default size whether or not it ever borrows.
         let env = env_number("ROCBLAS_DEVICE_MEMORY_SIZE");
         match env {
             Some(size) if size != 0 => {
@@ -227,18 +189,26 @@ impl Handle {
             Some(_) => {}
             None => h.mem_size = default_memory_size(),
         }
-        if !h.stream_order && h.mem_size != 0 {
-            // SAFETY: the handle's device memory, freed with it.
-            cu_ok(unsafe { (d.cuMemAlloc_v2)(&mut h.mem, h.mem_size) })?;
-        }
         Ok(h)
     }
 
-    /// The handle behind `handle`, or `rocblas_status_invalid_handle` for null.
+    /// The handle behind `handle`, or `rocblas_status_invalid_handle` for null; its context is current until the
+    /// entry point returns.
     ///
     /// # Safety
     /// `handle` is null or a live handle of `rocblas_create_handle`, used by no other thread during the call.
     pub unsafe fn of<'a>(handle: rocblas_handle) -> Result<&'a mut Self, rocblas_status> {
+        // SAFETY: the caller's.
+        let h = unsafe { Self::peek(handle) }?;
+        zlocm_kernels::device::bind(h.ctx).map_err(cuda_status)?;
+        Ok(h)
+    }
+
+    /// The handle behind `handle`, as [`Handle::of`] but leaving the thread's context alone (for reading its state).
+    ///
+    /// # Safety
+    /// As [`Handle::of`].
+    pub unsafe fn peek<'a>(handle: rocblas_handle) -> Result<&'a mut Self, rocblas_status> {
         // SAFETY: the caller's.
         unsafe { handle.cast::<Self>().as_mut() }.ok_or(rocblas_status_invalid_handle)
     }
@@ -262,6 +232,7 @@ impl Handle {
             Ok(c) => c,
             Err(s) => return s,
         };
+        h.lend_cublas();
         f(h)
     }
 
@@ -283,8 +254,31 @@ impl Handle {
         }
     }
 
-    /// Runs `f` between the handle's start and stop events, when set.
+    /// As [`Handle::blas`], but `f` also runs in a device memory size query (untimed), which it answers itself
+    /// (`query::report`).
+    ///
+    /// # Safety
+    /// As [`Handle::of`].
+    pub unsafe fn blas_answering(
+        handle: rocblas_handle,
+        f: impl FnOnce(&mut Self) -> rocblas_status,
+    ) -> rocblas_status {
+        // SAFETY: the caller's.
+        unsafe { Self::with(handle, |h| if h.query { f(h) } else { h.timed(f) }) }
+    }
+
+    /// Whether a result for the host (host pointer mode) cannot be written: reading it back waits for the stream,
+    /// which a capture of it forbids (and which would invalidate the capture). rocBLAS's hipStreamSynchronize is
+    /// refused there and it returns `rocblas_status_internal_error`, as the caller then does, the capture going on.
+    pub fn host_result_in_capture(&self) -> bool {
+        self.pointer_mode == 0 && self.capturing() != Ok(false)
+    }
+
+    /// Runs `f` between the handle's start and stop events, when set, the handle's device memory allocated (as
+    /// rocBLAS has it from the handle's creation, outside a capture of its stream) and its free part cuBLAS's
+    /// workspace.
     pub fn timed(&mut self, f: impl FnOnce(&mut Self) -> rocblas_status) -> rocblas_status {
+        self.ensure_memory();
         let d = driver().ok();
         if let Some(d) = d
             && !self.start_event.is_null()
@@ -307,33 +301,34 @@ impl Handle {
         cublas!(cublasSetAtomicsMode(self.cublas, u32::from(self.atomics_mode != 0)) as fn(Cu, u32))
     }
 
-    /// Gives cuBLAS the handle's workspace (cuBLAS forgets it when its stream changes).
-    pub fn apply_workspace(&self) -> rocblas_status {
-        if self.workspace == 0 {
-            return rocblas_status_success;
+    /// Whether the handle's stream is being captured (actively, or invalidated), as rocBLAS's
+    /// `is_stream_in_capture_mode`; `Err` when CUDA cannot tell (the legacy stream while another is captured).
+    pub fn capturing(&self) -> Result<bool, rocblas_status> {
+        if self.stream.is_null() {
+            return Ok(false);
         }
-        let ws = self.workspace as *mut c_void;
-        cublas!(cublasSetWorkspace_v2(self.cublas, ws, CUBLAS_WORKSPACE) as fn(Cu, *mut c_void, usize))
+        let d = driver()?;
+        let mut status = 0;
+        // SAFETY: the handle's stream; writes its capture status.
+        cu_ok(unsafe { (d.cuStreamIsCapturing)(self.stream, &mut status) })?;
+        Ok(status != 0)
     }
 
     /// Frees what the handle holds.
     pub fn destroy(self) -> rocblas_status {
+        crate::real::destroyed(&self);
         let Ok(d) = driver() else { return rocblas_status_internal_error };
         // SAFETY: as above.
         let Ok(_current) = (unsafe { Current::push(d, self.ctx) }) else { return rocblas_status_internal_error };
         let s = cublas!(cublasDestroy_v2(self.cublas) as fn(Cu));
         // SAFETY: memory the handle allocated.
         unsafe {
-            if self.workspace != 0 {
-                (d.cuMemFree_v2)(self.workspace);
+            if self.numerics_flags.get() != 0 {
+                (d.cuMemFree_v2)(self.numerics_flags.get());
             }
-            if self.mem != 0 && self.owner != Owner::UserOwned {
-                if self.stream_order {
-                    (d.cuMemFreeAsync)(self.mem, self.stream);
-                } else {
-                    (d.cuMemFree_v2)(self.mem);
-                }
-            }
+        }
+        if self.mem != 0 && self.owner != Owner::UserOwned {
+            self.release(d, self.mem);
         }
         s
     }

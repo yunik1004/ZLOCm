@@ -44,6 +44,30 @@ fn to_f16(x: f64) -> u16 {
     if e > 15 { s | 0x7C00 } else { s | ((e + 15) as u16) << 10 | frac }
 }
 
+/// v_div_fixup_f16's pseudocode (CDNA 4 ISA): q's magnitude with the sign of n / d, or the special quotient.
+fn fixup16(q: u32, d: u32, n: u32) -> u32 {
+    let (ad, an, sign) = (d & 0x7FFF, n & 0x7FFF, (d ^ n) & 0x8000);
+    if an > 0x7C00 {
+        n | 0x200
+    } else if ad > 0x7C00 {
+        d | 0x200
+    } else if ad == 0 && an == 0 || ad == 0x7C00 && an == 0x7C00 {
+        0xFE00
+    } else if ad == 0 || an == 0x7C00 {
+        sign | 0x7C00
+    } else if ad == 0x7C00 || an == 0 {
+        sign
+    } else {
+        sign | q & 0x7FFF
+    }
+}
+
+/// The factor of a `mul:2` output modifier: 1 in IEEE mode, which gfx950 kernels run in (the CDNA 4 ISA: "Output
+/// modifiers are ignored if the IEEE mode bit is set"), 2 on GFX12, which has no IEEE mode.
+fn omod2() -> f32 {
+    if gfx1250() { 2.0 } else { 1.0 }
+}
+
 fn h(b: u32) -> f64 {
     from_f16(b as u16) as f64
 }
@@ -139,7 +163,7 @@ fn sad_prng_lerp_and_offsets() {
             z.wrapping_add(absdiff(x, y)),
             z.wrapping_add(sad8(x, y, true)),
             z.saturating_add(absdiff(x, y)),
-            (cvt_off(x) * 2.0).to_bits(),
+            (cvt_off(x) * omod2()).to_bits(),
             prng(y),
             w,
             w,
@@ -153,8 +177,16 @@ fn sad_prng_lerp_and_offsets() {
             want[15] = z.saturating_add(sad8(x, y, true));
             let e = f32::from_bits(w) as f64;
             assert!(close(g[12], if e < -126.0 { 0.0 } else { e.exp2() }), "lane {k} exp_legacy({e}): {:#x}", g[12]);
-            let l = f32::from_bits(y) as f64;
-            let lw = if l < 0.0 { f64::NAN } else { l.log2() };
+            // Denormal inputs flush to zero.
+            let l = f32::from_bits(y);
+            let l = if l.is_subnormal() { 0.0 * l.signum() } else { l } as f64;
+            let lw = if l == 0.0 {
+                f64::NEG_INFINITY
+            } else if l < 0.0 {
+                f64::NAN
+            } else {
+                l.log2()
+            };
             assert!(close(g[13], lw), "lane {k} log_legacy({l}): {}", f32::from_bits(g[13]));
             want[12] = g[12];
             want[13] = g[13];
@@ -195,7 +227,8 @@ fn cube_map() {
         let mut want = [0; 16];
         want[..4].copy_from_slice(&c.map(f32::to_bits));
         want[4] = cube(-fx, fy.abs(), fz)[3].to_bits();
-        want[5] = (cube(fx, -fy, fz)[1] * 2.0).to_bits();
+        // OMOD: ignored in IEEE mode (gfx950 kernels run with MODE.IEEE set), applied on GFX12, which has no such mode.
+        want[5] = (cube(fx, -fy, fz)[1] * omod2()).to_bits();
         want[6] = c[0].clamp(0.0, 1.0).to_bits();
         want[7] = cube(fx, fy, -fz.abs())[2].to_bits();
         want[8..].fill(w);
@@ -319,6 +352,47 @@ fn med3(a: f64, b: f64, c: f64) -> f64 {
     a.min(b).max(a.max(b).min(c))
 }
 
+/// v_min_f16 / v_max_f16 of f16 bits in IEEE mode (CDNA 4 ISA pseudocode): a signaling NaN quieted (src0's first),
+/// else a NaN gives the other source, -0 below +0.
+fn minmax16(a: u32, b: u32, max: bool) -> u32 {
+    let (a, b) = (a & 0xFFFF, b & 0xFFFF);
+    let nan = |x: u32| x & 0x7FFF > 0x7C00;
+    let snan = |x: u32| nan(x) && x & 0x200 == 0;
+    if snan(a) {
+        return a | 0x200;
+    }
+    if snan(b) {
+        return b | 0x200;
+    }
+    if nan(a) {
+        return b;
+    }
+    if nan(b) {
+        return a;
+    }
+    let (x, y) = (h(a), h(b));
+    if x == y {
+        return if max { a & b } else { a | b };
+    }
+    if (x < y) != max { a } else { b }
+}
+
+/// v_med3_f16 of f16 bits (CDNA 4 ISA pseudocode): v_min3_f16 with a NaN among them, else the median.
+fn med3_16(a: u32, b: u32, c: u32) -> u32 {
+    let nan = |x: u32| x & 0x7FFF > 0x7C00;
+    if nan(a) || nan(b) || nan(c) {
+        return minmax16(minmax16(a, b, false), c, false);
+    }
+    let max3 = h(minmax16(minmax16(a, b, true), c, true));
+    if max3 == h(a) {
+        minmax16(b, c, true)
+    } else if max3 == h(b) {
+        minmax16(a, c, true)
+    } else {
+        minmax16(a, b, true)
+    }
+}
+
 /// frexp of an f16: (significand, exponent), the value itself and 0 for zeros, infinities and NaN.
 fn frexp16(b: u32) -> (u32, u32) {
     let v = h(b);
@@ -360,8 +434,13 @@ fn sixteen_bit_ops() {
         want[0] = keep(x.wrapping_add(y));
         want[1] = high(hi(x).wrapping_add(lo(y)));
         want[2] = keep((i16v(x) - i16v(y)).clamp(-32768, 32767) as u32);
-        want[3] = keep(f(med3(h(x), h(y), h(z))));
-        want[4] = high(f(med3(-h(hi(x)), h(hi(y)), h(z).abs())));
+        if gfx9 {
+            want[3] = keep(med3_16(x, y, z));
+            want[4] = high(med3_16(hi(x) ^ 0x8000, hi(y), z & 0x7FFF));
+        } else {
+            want[3] = keep(f(med3(h(x), h(y), h(z))));
+            want[4] = high(f(med3(-h(hi(x)), h(hi(y)), h(z).abs())));
+        }
         let (mant, exp) = frexp16(lo(x));
         want[8] = vop1(mant);
         want[9] = vop1(exp);
@@ -371,7 +450,7 @@ fn sixteen_bit_ops() {
         if gfx9 {
             want[5] = f(h(f(h(x) * h(y))) + h(z));
             want[6] = f(clamp01(h(f((-h(x)).mul_add(h(y), h(z))))));
-            want[7] = f(((h(x) as f32) / (h(y) as f32)) as f64);
+            want[7] = fixup16(lo(z), lo(y), lo(x));
             want[12] = high(frexp16(hi(x)).0);
             want[13] = f(h(f(h(x) * 1.5)) + h(y));
             want[14] = f(h(f(h(x) * h(y))) - 1.0);
@@ -514,7 +593,7 @@ fn sgpr_sources_of_f16_ops() {
         let s = inputs[l / lanes() * lanes()][2];
         let f = |v: f64| to_f16(v) as u32;
         let mut want = [w; 16];
-        want[0] = w & 0xFFFF0000 | f(med3(h(s), h(x), h(y)));
+        want[0] = w & 0xFFFF0000 | if gfx1250() { f(med3(h(s), h(x), h(y))) } else { med3_16(s, x, y) };
         if gfx1250() {
             want[3] = w & 0xFFFF0000 | fma16(s, x, 0x3c00);
             want[4] = w & 0xFFFF0000 | fma16(s, 0x3e00, x);

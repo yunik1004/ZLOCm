@@ -15,4 +15,6 @@ fn the_kernels_poll_each_width() {
     let p = ptx();
     assert!(p.contains(".entry wait32(") && p.contains(".entry wait64("));
     assert!(p.contains("ld.relaxed.sys.global.u64"));
+    // Writes to managed memory, which CUDA's stream writes refuse.
+    assert!(p.contains(".entry write32(") && p.contains(".entry write64(") && p.contains("st.relaxed.sys.global.u64"));
 }

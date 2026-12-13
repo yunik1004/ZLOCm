@@ -1,51 +1,56 @@
-//! MIOpen's batch normalization (spatial and per-activation, 3 to 5 dimensions, any layout) on cuDNN's: both keep
-//! an unbiased running variance and save the mean and 1 / sqrt(variance + epsilon). The kernels of `ops_bn.cu` run
-//! what cuDNN refuses (and double data with float parameters, as `miopenDeriveBNTensorDescriptor` gives). The
-//! `*Activation` variants compose batch normalization with an activation.
+//! MIOpen 7.2.4's batch normalization (spatial and per-activation) on zlocm's ports of the kernels MIOpen runs on
+//! gfx950 (`kernels/ops_bn.cu`), chosen as MIOpen's solvers choose them (`bn_select.rs` for the spatial heuristics):
+//! the same sums in the same order, the same fused multiply-adds, roundings and reciprocal square roots, so results
+//! match MIOpen's bit for bit up to v_rsq / v_rcp, taken as the exact value rounded once. Fusion plans run MIOpen's
+//! fused kernels instead (`bn_fused.rs`). No workspace and no allocation, as MIOpen's; the kernels index packed NCHW
+//! or NHWC memory as MIOpen's do.
+//!
+//! The checks are MIOpen's (`projects/miopen/src/ocl/batchnormocl.cpp`): null buffers, dimension counts and types
+//! that differ, an unpacked x in training, fewer than 3 dimensions and scaling factors other than 1 and 0 are
+//! `miopenStatusBadParm` (training's factors `miopenStatusUnknownError`, a message-only throw); then MIOpen's solvers
+//! decide (`projects/miopen/src/solver/batchnorm/*.cpp`), and no applicable solver is `miopenStatusNotImplemented`:
+//! x and y float, half or bfloat16 alike with float parameters (`IsOCL*TypeValid`), 4 dimensions (5 are reshaped to
+//! 4 by the API) except for per-activation training, and an activation, where the kernel applies one (spatial
+//! training, backward and inference), of PASTHRU, RELU, CLIPPEDRELU or CLAMP; per-activation kernels apply none.
 
-use crate::activation::{Activation, activation, activation_backward, activation_forward};
-use crate::cudnn::{self, CudnnStatus, Desc, call, cudnn_fns};
-use crate::entry::{BAD_PARM, R, Status, check, status};
+use crate::activation::{Activation, activation};
+use crate::bn_select::{Kid, Problem};
+use crate::entry::{R, Status, check, status};
 use crate::handle::{Handle, handle};
-use crate::kernels::{TensorInfo, launch, linear, suffix};
-use crate::ops::{BN, addr, desc, factor};
+use crate::kernels::{launch, linear, suffix};
+use crate::ops::{BN, addr, factor};
 use crate::tensor::{TensorDesc, tensor, tensor_mut};
 use std::ffi::c_void;
+use zlocm_dnn_sys::miopenActivationMode_t::*;
 use zlocm_dnn_sys::miopenBatchNormMode_t::*;
 use zlocm_dnn_sys::miopenDataType_t::*;
 use zlocm_dnn_sys::miopenStatus_t::*;
+use zlocm_dnn_sys::miopenTensorLayout_t::*;
 use zlocm_dnn_sys::*;
 use zlocm_kernels::Shape;
 
-cudnn_fns! {
-    pub struct Fns {
-        fn cudnnBatchNormalizationForwardTraining(h: cudnn::Handle, mode: u32, alpha: *const c_void,
-            beta: *const c_void, xd: Desc, x: *const c_void, yd: Desc, y: *mut c_void, pd: Desc,
-            scale: *const c_void, bias: *const c_void, factor: f64, rmean: *mut c_void, rvar: *mut c_void,
-            eps: f64, smean: *mut c_void, sinv: *mut c_void) -> CudnnStatus;
-        fn cudnnBatchNormalizationForwardInference(h: cudnn::Handle, mode: u32, alpha: *const c_void,
-            beta: *const c_void, xd: Desc, x: *const c_void, yd: Desc, y: *mut c_void, pd: Desc,
-            scale: *const c_void, bias: *const c_void, mean: *const c_void, var: *const c_void, eps: f64)
-            -> CudnnStatus;
-        fn cudnnBatchNormalizationBackward(h: cudnn::Handle, mode: u32, ad: *const c_void, bd: *const c_void,
-            ap: *const c_void, bp: *const c_void, xd: Desc, x: *const c_void, dyd: Desc, dy: *const c_void,
-            dxd: Desc, dx: *mut c_void, pd: Desc, scale: *const c_void, dscale: *mut c_void, dbias: *mut c_void,
-            eps: f64, smean: *const c_void, sinv: *const c_void) -> CudnnStatus;
+/// `struct BnAct` of `ops_bn.cu`: an activation applied after the normalization (mode 0, PASTHRU, for none).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BnAct {
+    mode: i32,
+    a: f32,
+    b: f32,
+    g: f32,
+}
+
+impl BnAct {
+    /// No activation.
+    pub const NONE: Self = Self { mode: 0, a: 0.0, b: 0.0, g: 0.0 };
+
+    /// The activation `a`, its parameters as the kernels' floats.
+    pub fn of(a: &Activation) -> Self {
+        Self { mode: a.mode as i32, a: a.alpha as f32, b: a.beta as f32, g: a.gamma as f32 }
     }
 }
 
-/// `struct Bn` of `ops_bn.cu`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BnShape {
-    n: i64,
-    c: i64,
-    s: i64,
-    spatial: i32,
-}
-
-/// A batch normalization's input, output and parameters (scale and bias, and the statistics, described by
-/// `param`); device addresses as `u64`.
+/// A batch normalization's input and output and its scale and bias (device addresses as `u64`), epsilon, the
+/// activation after it.
 #[derive(Clone, Copy)]
 pub struct BnForward<'a> {
     pub mode: u32,
@@ -53,15 +58,15 @@ pub struct BnForward<'a> {
     pub xp: u64,
     pub y: &'a TensorDesc,
     pub yp: u64,
-    pub param: &'a TensorDesc,
     pub scale: u64,
     pub bias: u64,
     pub eps: f64,
+    pub act: BnAct,
 }
 
-/// A batch normalization's backward: `x`, `dy` and `dx`, the scale and the gradients of scale and bias (described by
-/// `param`), the saved statistics (0 for none: recomputed), and the blending factors of the data gradient and the
-/// parameter gradients.
+/// A batch normalization's backward: `x`, `dy` and `dx`, the scale and bias (the bias read only for an activation),
+/// the gradients of scale and bias, the saved statistics (0 for none: recomputed), and the activation whose
+/// derivative is taken first.
 #[derive(Clone, Copy)]
 pub struct BnBackward<'a> {
     pub mode: u32,
@@ -71,17 +76,14 @@ pub struct BnBackward<'a> {
     pub dyp: u64,
     pub dx: &'a TensorDesc,
     pub dxp: u64,
-    pub param: &'a TensorDesc,
     pub scale: u64,
+    pub bias: u64,
     pub dscale: u64,
     pub dbias: u64,
     pub eps: f64,
     pub saved_mean: u64,
     pub saved_inv_var: u64,
-    pub alpha_data: f32,
-    pub beta_data: f32,
-    pub alpha_param: f32,
-    pub beta_param: f32,
+    pub act: BnAct,
 }
 
 /// The parameter tensor's lengths for `x` in `mode` (MIOpen's `DeriveBNTensorDescriptor`).
@@ -94,48 +96,140 @@ pub fn param_lens(x: &TensorDesc, mode: u32) -> Vec<usize> {
     l
 }
 
-fn check_tensors(mode: u32, x: &TensorDesc, y: &TensorDesc, param: &TensorDesc) -> R {
-    check(mode <= miopenBNSpatial, "batch norm mode")?;
-    check((3..=5).contains(&x.lens.len()), "batch norm: 3 to 5 dimensions")?;
-    check(x.lens == y.lens && x.dtype == y.dtype, "batch norm: x and y differ")?;
-    let want: usize = param_lens(x, mode).iter().product();
-    check(param.elements() == want, "batch norm: parameter tensor")?;
-    check(
-        param.dtype == miopenFloat || (param.dtype == miopenDouble && x.dtype == miopenDouble),
-        "batch norm: parameters must be float (or double for double data)",
-    )
+/// `struct BnCfg` of `ops_bn.cu`: the MIO_BN_* defines of one kernel build.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BnCfg {
+    pub(crate) n: u32,
+    pub(crate) c: u32,
+    pub(crate) hw: u32,
+    pub(crate) nhw: u32,
+    pub(crate) chw: u32,
+    pub(crate) nchw: u32,
+    pub(crate) grp: [u32; 3],
+    pub(crate) fgrp: [u32; 3],
+    pub(crate) ngrps: u32,
+    pub(crate) ngrps2: u32,
+    pub(crate) nelem: u32,
+    pub(crate) ldsgcn: u32,
+    pub(crate) nhwc: i32,
+    pub(crate) vx: i32,
+    pub(crate) vy: i32,
+    pub(crate) stash: i32,
+    pub(crate) gcn: i32,
+    pub(crate) act: i32,
+    pub(crate) alpha: f32,
+    pub(crate) beta: f32,
+    pub(crate) inhw: f32,
+    pub(crate) eps: f64,
+    pub(crate) factor: f64,
 }
 
-/// Whether cuDNN's batch normalization takes these types (parameters float for half, bfloat16 and float data,
-/// double for double).
-fn cudnn_types(x: &TensorDesc, param: &TensorDesc) -> bool {
-    (x.dtype == miopenDouble) == (param.dtype == miopenDouble)
-}
+impl BnCfg {
+    /// The lengths of `x` as MIOpen's kernels take them (5 dimensions reshaped to 4: the spatial ones as one),
+    /// `inhw` = `float(1.0 / (N * HW))`, the activation and epsilon.
+    fn of(x: &TensorDesc, act: &BnAct, eps: f64) -> Self {
+        let (n, c) = (x.lens[0] as u32, x.lens[1] as u32);
+        let hw = x.lens[2..].iter().product::<usize>() as u32;
+        let nhw = n.wrapping_mul(hw);
+        Self {
+            n,
+            c,
+            hw,
+            nhw,
+            chw: c.wrapping_mul(hw),
+            nchw: nhw.wrapping_mul(c),
+            act: act.mode,
+            alpha: act.a,
+            beta: act.b,
+            inhw: (1.0 / f64::from(nhw.max(1))) as f32,
+            eps,
+            ldsgcn: 1,
+            nelem: 1,
+            vx: 1,
+            vy: 1,
+            ..Self::default()
+        }
+    }
 
-/// A cuDNN descriptor of the parameters: packed, with x's dimensions.
-fn param_desc(x: &TensorDesc, mode: u32, param: &TensorDesc) -> R<cudnn::Tensor> {
-    let mut lens = param_lens(x, mode);
-    lens.resize(lens.len().max(4), 1);
-    let strides = crate::tensor::packed_strides(&lens, 1);
-    cudnn::Tensor::with(&lens, &strides, cudnn::data_type(param.dtype)?)
-}
-
-/// Whether to fall back from cuDNN's result to the kernels.
-fn refused(r: R) -> bool {
-    matches!(r, Err(miopenStatusUnsupportedOp | miopenStatusBadParm))
-}
-
-fn shape(x: &TensorDesc, mode: u32) -> BnShape {
-    BnShape {
-        n: x.lens[0] as i64,
-        c: x.lens[1] as i64,
-        s: x.lens[2..].iter().product::<usize>() as i64,
-        spatial: i32::from(mode == miopenBNSpatial),
+    /// One work-group of `threads` per channel (variants 0, 1 and 3), `gcn_reduce2`'s waves.
+    fn single(mut self, threads: u32) -> (Self, Shape) {
+        self.grp = [threads, 1, 1];
+        self.ldsgcn = threads / 64;
+        (self, Shape { grid: (self.c, 1, 1), block: (threads, 1, 1), shared: 2 * threads * 4 })
     }
 }
 
-/// Training: `y` from the batch statistics; the running mean and variance (`rmean`, `rvar`, 0 for none) updated by
-/// `factor`, the batch mean and 1 / sqrt(variance + eps) saved (`smean`, `sinv`, 0 for none).
+/// Variant 2's kernels of `kid` for problem `p` with `stash_values` (forward_spatial.cpp:257-297,
+/// backward_spatial.cpp:248-288): the config, the launch of the per-group kernels and that of the final ones, and the
+/// shared memory the per-group kernels' parameter copies take before their reduction.
+fn multiple(mut k: BnCfg, p: &Problem, kid: Kid, stash_values: usize) -> (BnCfg, Shape, Shape) {
+    let Kid::Multiple { vec, xl, yl, zl, nelem } = kid else { unreachable!("a variant 2 kernel id") };
+    let (n, c, hw) = (p.n, p.c, p.hw);
+    let (xg, yg) = if p.nhwc {
+        (xl * (c / vec).div_ceil(xl), yl * hw.div_ceil(yl))
+    } else {
+        (xl * c.div_ceil(xl), yl * (hw / vec).div_ceil(yl))
+    };
+    let zg = zl * (n / nelem).div_ceil(zl);
+    let (mut xf, mut yf, mut zf) = (xl, yl, zl);
+    if p.nhwc && c.is_multiple_of(2) && xl.is_multiple_of(2) {
+        xf = 2;
+        zf = zg / zl * zl;
+        yf = xl * yl * zl / xf / zf;
+    }
+    k.grp = [xl as u32, yl as u32, zl as u32];
+    k.fgrp = [xf as u32, yf as u32, zf as u32];
+    k.ngrps = (yg / yl) as u32;
+    k.ngrps2 = (zg / zl) as u32;
+    k.nelem = nelem as u32;
+    k.ldsgcn = (xl * yl * zl / 64) as u32;
+    k.nhwc = i32::from(p.nhwc);
+    (k.vx, k.vy) = if p.nhwc { (vec as i32, 1) } else { (1, vec as i32) };
+    k.stash = p.stash_method(stash_values, yl, zl, nelem);
+    // `#if !MIOPEN_USE_AMDGCN || MIO_BN_GRP0 > 1 || MIO_BN_LDSGCN_SIZE == 1 || VEC_SIZE_X > 1` picks lds_reduce2_2d.
+    k.gcn = i32::from(xl == 1 && k.ldsgcn != 1 && k.vx == 1);
+    let red = |t: usize| (2 * t * vec * 4) as u32;
+    let main = Shape {
+        grid: ((xg / xl) as u32, (yg / yl) as u32, (zg / zl) as u32),
+        block: (xl as u32, yl as u32, zl as u32),
+        shared: red(xl * yl * zl) + (6 * xl * vec * 4) as u32,
+    };
+    let fin =
+        Shape { grid: ((xg / xf) as u32, 1, 1), block: (xf as u32, yf as u32, zf as u32), shared: red(xf * yf * zf) };
+    (k, main, fin)
+}
+
+/// What MIOpen's spatial heuristics read of a problem over `data` (x, y or dy, dx), `min_workgroups` asked of the
+/// device only for NHWC, the one layout that reads it.
+fn problem(h: &mut Handle, k: &BnCfg, data: &[&TensorDesc], backward: bool) -> R<Problem> {
+    let nhwc = data.iter().all(|d| d.layout_is_nhwc());
+    let min_wg = if nhwc { (0.6f32 * crate::newop::compute_units(h)? as f32) as usize } else { 0 };
+    let t = data[0].dtype;
+    Ok(Problem {
+        n: k.n as usize,
+        c: k.c as usize,
+        hw: k.hw as usize,
+        nhwc,
+        float: t == miopenFloat,
+        half: t == miopenHalf,
+        backward,
+        min_wg,
+    })
+}
+
+/// Launches `name` (with the data type's suffix of `x`) of the batch normalization kernels.
+///
+/// # Safety
+/// As `launch`'s.
+pub(crate) unsafe fn run(h: &Handle, x: &TensorDesc, name: &str, shape: Shape, args: &[*const c_void]) -> R {
+    // SAFETY: the caller's.
+    unsafe { launch(&BN, h, &format!("{name}{}", suffix(x.dtype)?), shape, args) }
+}
+
+/// Training: `y` from the batch statistics; the running mean and variance (`rmean`, `rvar`, both or neither)
+/// updated by `factor`, the batch mean and 1 / sqrt(variance + eps) saved (`smean`, `sinv`, both or neither). The
+/// kernels are those MIOpen's solver picks by default (`BnFwdTrainingSpatial`, `BnFwdTrainingPerActivation`).
 pub fn bn_forward_training(
     h: &mut Handle,
     b: &BnForward,
@@ -145,209 +239,153 @@ pub fn bn_forward_training(
     smean: u64,
     sinv: u64,
 ) -> R {
-    check_tensors(b.mode, b.x, b.y, b.param)?;
-    check(b.xp != 0 && b.yp != 0 && b.scale != 0 && b.bias != 0, "batch norm: null data")?;
-    check((rmean == 0) == (rvar == 0) && (smean == 0) == (sinv == 0), "batch norm: half the statistics")?;
-    if cudnn_types(b.x, b.param) {
-        let f = Fns::get()?;
-        let (xd, yd, pd) = (desc(b.x)?, desc(b.y)?, param_desc(b.x, b.mode, b.param)?);
-        let dt = cudnn::data_type(b.x.dtype)?;
-        let (one, zero) = (cudnn::Scale::new(1.0, dt), cudnn::Scale::new(0.0, dt));
-        let ch = h.cudnn()?;
-        let r = call!(f.cudnnBatchNormalizationForwardTraining(
-            ch,
-            b.mode,
-            one.ptr(),
-            zero.ptr(),
-            xd.0,
-            b.xp as _,
-            yd.0,
-            b.yp as _,
-            pd.0,
-            b.scale as _,
-            b.bias as _,
-            factor,
-            rmean as _,
-            rvar as _,
-            b.eps,
-            smean as _,
-            sinv as _
-        ));
-        if !refused(r) || b.param.dtype != miopenFloat {
-            return r;
-        }
+    let (rmean, rvar) = if rmean != 0 && rvar != 0 { (rmean, rvar) } else { (0, 0) };
+    let (smean, sinv) = if smean != 0 && sinv != 0 { (smean, sinv) } else { (0, 0) };
+    let mut k = BnCfg::of(b.x, &b.act, b.eps);
+    k.factor = factor;
+    let (x, y, scale, bias) = (b.xp, b.yp, b.scale, b.bias);
+    if b.mode != miopenBNSpatial {
+        let shape = Shape { grid: (k.hw.div_ceil(256), k.c, 1), block: (256, 1, 1), shared: 0 };
+        // SAFETY: packed x and y of the problem's lengths; parameters and statistics a float per feature.
+        return unsafe {
+            run(h, b.x, "bn_fwd_pa", shape, &zlocm_kernels::args![k, x, y, scale, bias, rmean, rvar, smean, sinv])
+        };
     }
-    let s = shape(b.x, b.mode);
-    let (xi, yi) = (TensorInfo::of(b.x)?, TensorInfo::of(b.y)?);
-    let features = if s.spatial != 0 { s.c } else { s.c * s.s } as u32;
-    let name = format!("bn_train{}", suffix(b.x.dtype)?);
-    let (scale, bias, eps) = (b.scale, b.bias, b.eps);
-    // SAFETY: the tensors' device memory; the parameters hold a float per feature.
-    unsafe {
-        launch(
-            &BN,
-            h,
-            &name,
-            Shape { grid: (features, 1, 1), block: (256, 1, 1), shared: 0 },
-            &zlocm_kernels::args![s, xi, b.xp, yi, b.yp, scale, bias, factor, rmean, rvar, eps, smean, sinv],
-        )
+    let p = problem(h, &k, &[b.x, b.y], false)?;
+    let kid = p.default_kid(2);
+    match kid {
+        Kid::Single(v) => {
+            let small = (k.hw < 256 && k.n < 256) || (k.hw < 100 && k.n <= 256);
+            let (k, shape) = BnCfg { nhwc: i32::from(p.nhwc), ..k }.single(if small { 256 } else { 1024 });
+            // SAFETY: as above, a float per channel.
+            unsafe {
+                run(
+                    h,
+                    b.x,
+                    &format!("bn_fwd{v}"),
+                    shape,
+                    &zlocm_kernels::args![k, x, y, scale, bias, rmean, rvar, smean, sinv],
+                )
+            }
+        }
+        Kid::Multiple { .. } => {
+            let (k, main, fin) = multiple(k, &p, kid, 2);
+            // SAFETY: as above; y holds the stash between the kernels.
+            unsafe {
+                run(h, b.x, "bn_mv", main, &zlocm_kernels::args![k, x, y])?;
+                run(h, b.x, "bn_final_mv", fin, &zlocm_kernels::args![k, y, rmean, rvar, smean, sinv])?;
+                run(h, b.x, "bn_norm", main, &zlocm_kernels::args![k, x, y, scale, bias])
+            }
+        }
     }
 }
 
-/// Inference with the estimated mean and variance; with neither (0), from the batch's statistics.
+/// Inference with the estimated mean and variance (`BnFwdInference`): per element, as MIOpenBatchNormFwdInfer*.cl.
 pub fn bn_inference(h: &mut Handle, b: &BnForward, mean: u64, var: u64) -> R {
-    if mean == 0 || var == 0 {
-        return bn_forward_training(h, b, 0.0, 0, 0, 0, 0);
-    }
-    check_tensors(b.mode, b.x, b.y, b.param)?;
-    check(b.xp != 0 && b.yp != 0 && b.scale != 0 && b.bias != 0, "batch norm: null data")?;
-    if cudnn_types(b.x, b.param) {
-        let f = Fns::get()?;
-        let (xd, yd, pd) = (desc(b.x)?, desc(b.y)?, param_desc(b.x, b.mode, b.param)?);
-        let dt = cudnn::data_type(b.x.dtype)?;
-        let (one, zero) = (cudnn::Scale::new(1.0, dt), cudnn::Scale::new(0.0, dt));
-        let ch = h.cudnn()?;
-        let r = call!(f.cudnnBatchNormalizationForwardInference(
-            ch,
-            b.mode,
-            one.ptr(),
-            zero.ptr(),
-            xd.0,
-            b.xp as _,
-            yd.0,
-            b.yp as _,
-            pd.0,
-            b.scale as _,
-            b.bias as _,
-            mean as _,
-            var as _,
-            b.eps
-        ));
-        if !refused(r) || b.param.dtype != miopenFloat {
-            return r;
-        }
-    }
-    infer_kernel(h, b, mean, var, false)
+    // The kernel's strides follow x's `GetLayout_t` (forward_inference.cpp:204), of the API's 4-D reshape for 5-D x.
+    let k = BnCfg {
+        nhwc: i32::from(matches!(b.x.layout_enum(), Some(miopenTensorNHWC | miopenTensorNDHWC))),
+        ..BnCfg::of(b.x, &b.act, b.eps)
+    };
+    let (x, y, scale, bias, spatial) = (b.xp, b.yp, b.scale, b.bias, i32::from(b.mode == miopenBNSpatial));
+    let shape = linear(u64::from(k.c) * u64::from(k.hw));
+    // SAFETY: packed x and y of the problem's lengths; the parameters a float per channel or feature.
+    unsafe { run(h, b.x, "bn_infer", shape, &zlocm_kernels::args![k, x, y, mean, var, scale, bias, spatial]) }
 }
 
-/// `bn_inference` by `ops_bn.cu` (float parameters); `var` holds the saved 1 / sqrt(variance + eps) when `is_inv`.
-fn infer_kernel(h: &Handle, b: &BnForward, mean: u64, var: u64, is_inv: bool) -> R {
-    let s = shape(b.x, b.mode);
-    let (xi, yi) = (TensorInfo::of(b.x)?, TensorInfo::of(b.y)?);
-    let name = format!("bn_infer{}", suffix(b.x.dtype)?);
-    let (scale, bias, eps, is_inv) = (b.scale, b.bias, b.eps, i32::from(is_inv));
-    // SAFETY: as `bn_forward_training`.
-    unsafe {
-        launch(
-            &BN,
-            h,
-            &name,
-            linear(xi.numel()),
-            &zlocm_kernels::args![s, xi, b.xp, yi, b.yp, scale, bias, mean, var, eps, is_inv],
-        )
-    }
-}
-
-/// The gradients of x, scale and bias.
+/// The gradients of x, scale and bias, dy first taken through the activation's derivative (`BnBwdTrainingSpatial`,
+/// `BnBwdTrainingPerActivation`).
 pub fn bn_backward(h: &mut Handle, b: &BnBackward) -> R {
-    check_tensors(b.mode, b.x, b.dx, b.param)?;
-    check(b.dy.lens == b.x.lens && b.dy.dtype == b.x.dtype, "batch norm: dy and x differ")?;
-    check(b.xp != 0 && b.dyp != 0 && b.dxp != 0 && b.scale != 0, "batch norm: null data")?;
-    check(b.dscale != 0 && b.dbias != 0, "batch norm: null parameter gradients")?;
-    check((b.saved_mean == 0) == (b.saved_inv_var == 0), "batch norm: half the saved statistics")?;
-    if cudnn_types(b.x, b.param) {
-        let f = Fns::get()?;
-        let (xd, dyd, dxd) = (desc(b.x)?, desc(b.dy)?, desc(b.dx)?);
-        let pd = param_desc(b.x, b.mode, b.param)?;
-        let dt = cudnn::data_type(b.x.dtype)?;
-        let ad = cudnn::Scale::new(f64::from(b.alpha_data), dt);
-        let bd = cudnn::Scale::new(f64::from(b.beta_data), dt);
-        let ap = cudnn::Scale::new(f64::from(b.alpha_param), dt);
-        let bp = cudnn::Scale::new(f64::from(b.beta_param), dt);
-        let ch = h.cudnn()?;
-        let r = call!(f.cudnnBatchNormalizationBackward(
-            ch,
-            b.mode,
-            ad.ptr(),
-            bd.ptr(),
-            ap.ptr(),
-            bp.ptr(),
-            xd.0,
-            b.xp as _,
-            dyd.0,
-            b.dyp as _,
-            dxd.0,
-            b.dxp as _,
-            pd.0,
-            b.scale as _,
-            b.dscale as _,
-            b.dbias as _,
-            b.eps,
-            b.saved_mean as _,
-            b.saved_inv_var as _
-        ));
-        if !refused(r) || b.param.dtype != miopenFloat {
-            return r;
+    let (smean, sinv) =
+        if b.saved_mean != 0 && b.saved_inv_var != 0 { (b.saved_mean, b.saved_inv_var) } else { (0, 0) };
+    let k = BnCfg::of(b.x, &b.act, b.eps);
+    let (x, dy, dx, scale, bias, dscale, dbias) = (b.xp, b.dyp, b.dxp, b.scale, b.bias, b.dscale, b.dbias);
+    if b.mode != miopenBNSpatial || !spatial_backward(&b.act) {
+        let threads = if k.hw <= 64 { 64 } else { 256 };
+        let shape = Shape { grid: (k.hw.div_ceil(threads), k.c, 1), block: (threads, 1, 1), shared: 0 };
+        // SAFETY: packed tensors of the problem's lengths; parameters and gradients a float per feature.
+        return unsafe {
+            run(h, b.x, "bn_bwd_pa", shape, &zlocm_kernels::args![k, x, dy, dx, scale, dscale, dbias, smean, sinv])
+        };
+    }
+    let p = problem(h, &k, &[b.x, b.dy, b.dx], true)?;
+    let saved = smean != 0;
+    let stash_values = if saved { 2 } else { 4 };
+    match p.default_kid(stash_values) {
+        Kid::Single(v) => {
+            let (k, shape) = BnCfg { nhwc: i32::from(p.nhwc), ..k }.single(1024);
+            // SAFETY: as above, a float per channel.
+            unsafe {
+                run(
+                    h,
+                    b.x,
+                    &format!("bn_bwd{v}"),
+                    shape,
+                    &zlocm_kernels::args![k, x, dy, dx, scale, bias, dscale, dbias, smean, sinv],
+                )
+            }
+        }
+        kid => {
+            let (k, main, fin) = multiple(k, &p, kid, stash_values);
+            let (none, saved_i) = (0u64, i32::from(saved));
+            // SAFETY: as above; dx holds the stash between the kernels.
+            unsafe {
+                if !saved {
+                    run(h, b.x, "bn_mv", main, &zlocm_kernels::args![k, x, dx])?;
+                    run(h, b.x, "bn_final_mv", fin, &zlocm_kernels::args![k, dx, none, none, none, none])?;
+                }
+                run(h, b.x, "bn_dsdb", main, &zlocm_kernels::args![k, x, dy, dx, scale, bias, smean, sinv])?;
+                run(h, b.x, "bn_final_dsdb", fin, &zlocm_kernels::args![k, dx, dscale, dbias, saved_i])?;
+                run(h, b.x, "bn_dx", main, &zlocm_kernels::args![k, x, dy, dx, scale, bias, dscale, dbias, smean, sinv])
+            }
         }
     }
-    let s = shape(b.x, b.mode);
-    let (xi, dyi, dxi) = (TensorInfo::of(b.x)?, TensorInfo::of(b.dy)?, TensorInfo::of(b.dx)?);
-    let features = if s.spatial != 0 { s.c } else { s.c * s.s } as u32;
-    let name = format!("bn_bwd{}", suffix(b.x.dtype)?);
-    let (scale, dscale, dbias, smean, sinv, eps) = (b.scale, b.dscale, b.dbias, b.saved_mean, b.saved_inv_var, b.eps);
-    let (ad, bd, ap, bp) = (b.alpha_data, b.beta_data, b.alpha_param, b.beta_param);
-    // SAFETY: as `bn_forward_training`.
-    unsafe {
-        launch(
-            &BN,
-            h,
-            &name,
-            Shape { grid: (features, 1, 1), block: (256, 1, 1), shared: 0 },
-            &zlocm_kernels::args![
-                s, xi, b.xp, dyi, b.dyp, dxi, b.dxp, scale, dscale, dbias, smean, sinv, eps, ad, bd, ap, bp
-            ],
-        )
-    }
 }
 
-/// The backward of batch normalization followed by `act`: the normalized `z` recomputed (with the saved statistics,
-/// or the batch's), the activation's gradient taken to dz, then `bn_backward` of dz.
-pub fn bn_backward_activation(h: &mut Handle, b: &BnBackward, bias: u64, act: &Activation) -> R {
-    check(bias != 0, "batch norm: null bias")?;
-    let x = b.x;
-    let packed = TensorDesc::packed(x.dtype, &x.lens)?;
-    let bytes = packed.bytes();
-    let (z, ya, dz) = (h.scratch(bytes)?, h.scratch(bytes)?, h.scratch(bytes)?);
-    let fwd = BnForward {
-        mode: b.mode,
-        x,
-        xp: b.xp,
-        y: &packed,
-        yp: z.ptr,
-        param: b.param,
-        scale: b.scale,
-        bias,
-        eps: b.eps,
-    };
-    let stats;
-    let (smean, sinv) = if b.saved_mean != 0 && b.param.dtype == miopenFloat {
-        check_tensors(b.mode, x, &packed, b.param)?;
-        infer_kernel(h, &fwd, b.saved_mean, b.saved_inv_var, true)?;
-        (b.saved_mean, b.saved_inv_var)
-    } else {
-        let n = b.param.elements() * b.param.type_size();
-        stats = (h.scratch(n)?, h.scratch(n)?);
-        bn_forward_training(h, &fwd, 0.0, 0, 0, stats.0.ptr, stats.1.ptr)?;
-        (stats.0.ptr, stats.1.ptr)
-    };
-    activation_forward(h, act, 1.0, &packed, z.ptr, 0.0, &packed, ya.ptr)?;
-    activation_backward(h, act, 1.0, &packed, ya.ptr, b.dy, b.dyp, &packed, z.ptr, 0.0, &packed, dz.ptr)?;
-    bn_backward(h, &BnBackward { dy: &packed, dyp: dz.ptr, saved_mean: smean, saved_inv_var: sinv, ..*b })
+/// Whether `BnBwdTrainingSpatial` takes an activation (else MIOpen falls to `BnBwdTrainingPerActivation`).
+fn spatial_backward(act: &BnAct) -> bool {
+    [miopenActivationPASTHRU, miopenActivationRELU, miopenActivationCLIPPEDRELU, miopenActivationCLAMP]
+        .contains(&(act.mode as u32))
 }
 
-/// MIOpen's check that the forward scaling factors are 1 and 0.
-fn unit(alpha: *const c_void, beta: *const c_void) -> R {
-    check(factor(alpha, 1.0) == 1.0 && factor(beta, 0.0) == 0.0, "batch norm: only alpha 1 and beta 0")
+/// Whether a type is one of MIOpen's batch normalization data types (`IsOCL*TypeValid`): float, half, bfloat16.
+fn data_type(t: u32) -> bool {
+    matches!(t, miopenFloat | miopenHalf | miopenBFloat16)
+}
+
+/// MIOpen's checks of a problem's solvers: the data types of `data` alike and supported, the parameters float, 4
+/// dimensions (or 5, reshaped) unless `any_dims`, and the activation one the kernel has when it applies one.
+fn solvable(data: &[&TensorDesc], params: &[&TensorDesc; 4], any_dims: bool, act: Option<&BnAct>) -> R {
+    let t = data[0].dtype;
+    let ok = data_type(t)
+        && data.iter().all(|d| d.dtype == t)
+        && params.iter().all(|p| p.dtype == miopenFloat)
+        && (any_dims || matches!(data[0].lens.len(), 4 | 5))
+        && act.is_none_or(|a| {
+            [miopenActivationPASTHRU, miopenActivationRELU, miopenActivationCLIPPEDRELU, miopenActivationCLAMP]
+                .contains(&(a.mode as u32))
+        });
+    if ok { Ok(()) } else { Err(miopenStatusNotImplemented) }
+}
+
+/// The dimension counts MIOpen compares: every descriptor's as x's.
+fn same_dims(x: &TensorDesc, others: &[&TensorDesc]) -> R {
+    check(others.iter().all(|d| d.lens.len() == x.lens.len()), "batch norm: dimension counts differ")
+}
+
+/// The scaling factors, checked to be 1 and 0 (`miopenStatusBadParm` otherwise, `err` for training).
+fn unit(alpha: *const c_void, beta: *const c_void, err: u32) -> R {
+    if factor(alpha, 1.0) == 1.0 && factor(beta, 0.0) == 0.0 { Ok(()) } else { Err(err) }
+}
+
+/// An activation descriptor, PASTHRU for null (MIOpen's API).
+fn act_of(d: miopenActivationDescriptor_t) -> R<BnAct> {
+    if d.is_null() { Ok(BnAct::NONE) } else { activation(d).map(BnAct::of) }
+}
+
+/// The four parameter descriptors (scale, bias, mean, variance).
+fn params(ds: [miopenTensorDescriptor_t; 4]) -> R<[&'static TensorDesc; 4]> {
+    Ok([tensor(ds[0])?, tensor(ds[1])?, tensor(ds[2])?, tensor(ds[3])?])
 }
 
 pub unsafe fn miopenDeriveBNTensorDescriptor(
@@ -375,7 +413,7 @@ unsafe fn forward_training(
     x: *const c_void,
     y_desc: miopenTensorDescriptor_t,
     y: *mut c_void,
-    param_desc: miopenTensorDescriptor_t,
+    param_descs: [miopenTensorDescriptor_t; 4],
     scale: *mut c_void,
     bias: *mut c_void,
     exp_avg: f64,
@@ -387,27 +425,35 @@ unsafe fn forward_training(
     act: miopenActivationDescriptor_t,
 ) -> Status {
     status((|| {
+        let (xd, yd, pd) = (tensor(x_desc)?, tensor(y_desc)?, params(param_descs)?);
+        let act = act_of(act)?;
         let h = handle(h)?;
-        unit(alpha, beta)?;
-        let (xd, yd, pd) = (tensor(x_desc)?, tensor(y_desc)?, tensor(param_desc)?);
-        let act = if act.is_null() { None } else { Some(activation(act)?) };
+        check(!x.is_null() && !y.is_null() && !scale.is_null() && !bias.is_null(), "batch norm: null data")?;
+        same_dims(xd, &[yd, pd[0], pd[1], pd[2], pd[3]])?;
+        check(xd.dtype == yd.dtype, "batch norm: x and y types differ")?;
+        check(xd.is_packed(), "batch norm: only fully packed tensors")?;
+        check(xd.lens.len() >= 3, "batch norm: 3 or more dimensions")?;
+        unit(alpha, beta, miopenStatusUnknownError)?;
+        let spatial = mode == miopenBNSpatial;
+        check(mode <= miopenBNSpatial, "batch norm mode").map_err(|_| miopenStatusNotImplemented)?;
+        solvable(&[xd, yd], &pd, !spatial, spatial.then_some(&act))?;
         let b = BnForward {
             mode,
             x: xd,
             xp: addr(x),
             y: yd,
             yp: addr(y),
-            param: pd,
             scale: addr(scale),
             bias: addr(bias),
             eps,
+            act: if spatial { act } else { BnAct::NONE },
         };
-        h.timed(|h| {
-            bn_forward_training(h, &b, exp_avg, addr(rmean), addr(rvar), addr(smean), addr(sinv))?;
-            match act {
-                Some(a) => activation_forward(h, a, 1.0, yd, addr(y), 0.0, yd, addr(y)),
-                None => Ok(()),
-            }
+        // `BatchNormForwardTraining`'s numerics checks (`batchnormocl.cpp:111-170`).
+        let inputs = [(xd, addr(x)), (pd[0], addr(scale)), (pd[1], addr(bias))];
+        let outputs =
+            [(yd, addr(y)), (pd[2], addr(rmean)), (pd[3], addr(rvar)), (pd[2], addr(smean)), (pd[3], addr(sinv))];
+        crate::check_numerics::around(h, &inputs, &outputs, |h| {
+            h.timed(|h| bn_forward_training(h, &b, exp_avg, addr(rmean), addr(rvar), addr(smean), addr(sinv)))
         })
     })())
 }
@@ -422,7 +468,7 @@ unsafe fn forward_inference(
     x: *const c_void,
     y_desc: miopenTensorDescriptor_t,
     y: *mut c_void,
-    param_desc: miopenTensorDescriptor_t,
+    param_descs: [miopenTensorDescriptor_t; 4],
     scale: *mut c_void,
     bias: *mut c_void,
     mean: *mut c_void,
@@ -430,28 +476,60 @@ unsafe fn forward_inference(
     eps: f64,
     act: miopenActivationDescriptor_t,
 ) -> Status {
+    if mean.is_null() || var.is_null() {
+        // MIOpen recomputes the statistics with its training kernels.
+        // SAFETY: the caller's arguments, passed on.
+        return unsafe {
+            forward_training(
+                h,
+                mode,
+                alpha,
+                beta,
+                x_desc,
+                x,
+                y_desc,
+                y,
+                param_descs,
+                scale,
+                bias,
+                0.0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                eps,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                act,
+            )
+        };
+    }
     status((|| {
+        let (xd, yd, pd) = (tensor(x_desc)?, tensor(y_desc)?, params(param_descs)?);
+        let act = act_of(act)?;
         let h = handle(h)?;
-        unit(alpha, beta)?;
-        let (xd, yd, pd) = (tensor(x_desc)?, tensor(y_desc)?, tensor(param_desc)?);
-        let act = if act.is_null() { None } else { Some(activation(act)?) };
+        check(!x.is_null() && !y.is_null() && !scale.is_null() && !bias.is_null(), "batch norm: null data")?;
+        same_dims(xd, &[yd, pd[0], pd[1], pd[2], pd[3]])?;
+        check(xd.dtype == yd.dtype, "batch norm: x and y types differ")?;
+        check(xd.lens.len() >= 3, "batch norm: 3 or more dimensions")?;
+        unit(alpha, beta, miopenStatusBadParm)?;
+        check(mode <= miopenBNSpatial, "batch norm mode").map_err(|_| miopenStatusNotImplemented)?;
+        solvable(&[xd, yd], &pd, false, Some(&act))?;
         let b = BnForward {
             mode,
             x: xd,
             xp: addr(x),
             y: yd,
             yp: addr(y),
-            param: pd,
             scale: addr(scale),
             bias: addr(bias),
             eps,
+            // MIOpenBatchNormFwdInferPerAct.cl has no activation.
+            act: if mode == miopenBNSpatial { act } else { BnAct::NONE },
         };
-        h.timed(|h| {
-            bn_inference(h, &b, addr(mean), addr(var))?;
-            match act {
-                Some(a) => activation_forward(h, a, 1.0, yd, addr(y), 0.0, yd, addr(y)),
-                None => Ok(()),
-            }
+        // `BatchNormForwardInference`'s numerics checks (`batchnormocl.cpp:200-300`).
+        let inputs =
+            [(xd, addr(x)), (pd[0], addr(scale)), (pd[1], addr(bias)), (pd[2], addr(mean)), (pd[3], addr(var))];
+        crate::check_numerics::around(h, &inputs, &[(yd, addr(y))], |h| {
+            h.timed(|h| bn_inference(h, &b, addr(mean), addr(var)))
         })
     })())
 }
@@ -467,7 +545,7 @@ unsafe fn backward(
     dy: *const c_void,
     dx_desc: miopenTensorDescriptor_t,
     dx: *mut c_void,
-    param_desc: miopenTensorDescriptor_t,
+    param_descs: [miopenTensorDescriptor_t; 4],
     scale: *const c_void,
     bias: *const c_void,
     dscale: *mut c_void,
@@ -478,9 +556,26 @@ unsafe fn backward(
     act: miopenActivationDescriptor_t,
 ) -> Status {
     status((|| {
+        let (xd, dyd, dxd, pd) = (tensor(x_desc)?, tensor(dy_desc)?, tensor(dx_desc)?, params(param_descs)?);
+        let act = act_of(act)?;
         let h = handle(h)?;
-        let (xd, dyd, dxd, pd) = (tensor(x_desc)?, tensor(dy_desc)?, tensor(dx_desc)?, tensor(param_desc)?);
-        let act = if act.is_null() { None } else { Some(activation(act)?) };
+        check(!x.is_null() && !dy.is_null() && !scale.is_null() && !dx.is_null(), "batch norm: null data")?;
+        same_dims(xd, &[dyd, pd[0], pd[1], pd[2], pd[3]])?;
+        check(dxd.dtype == dyd.dtype, "batch norm: dx and dy types differ")?;
+        check(xd.lens.len() >= 3, "batch norm: 3 or more dimensions")?;
+        unit(alphas[0], alphas[1], miopenStatusBadParm)?;
+        unit(alphas[2], alphas[3], miopenStatusBadParm)?;
+        check(mode <= miopenBNSpatial, "batch norm mode").map_err(|_| miopenStatusNotImplemented)?;
+        let spatial = mode == miopenBNSpatial;
+        // BnBwdTrainingPerActivation::IsApplicable (backward_per_activation.cpp:46) also takes spatial problems
+        // whose activation the spatial solver lacks; its kernel then writes C * HW gradients of scale and bias, so
+        // only HW = 1, where those are C, runs it here.
+        let hw1 = xd.lens[2..].iter().product::<usize>() == 1;
+        let per_act = spatial && hw1 && !spatial_backward(&act);
+        solvable(&[xd, dxd, dyd], &pd, false, (spatial && !per_act).then_some(&act))?;
+        let act = if spatial { act } else { BnAct::NONE };
+        check(!dscale.is_null() && !dbias.is_null(), "batch norm: null parameter gradients")?;
+        check(act.mode == 0 || !bias.is_null(), "batch norm: an activation needs the bias")?;
         let b = BnBackward {
             mode,
             x: xd,
@@ -489,32 +584,28 @@ unsafe fn backward(
             dyp: addr(dy),
             dx: dxd,
             dxp: addr(dx),
-            param: pd,
             scale: addr(scale),
+            bias: addr(bias),
             dscale: addr(dscale),
             dbias: addr(dbias),
             eps,
             saved_mean: addr(smean),
             saved_inv_var: addr(sinv),
-            alpha_data: factor(alphas[0], 1.0),
-            beta_data: factor(alphas[1], 0.0),
-            alpha_param: factor(alphas[2], 1.0),
-            beta_param: factor(alphas[3], 0.0),
+            act,
         };
-        h.timed(|h| match act {
-            Some(a) => bn_backward_activation(h, &b, addr(bias), a),
-            None => bn_backward(h, &b),
-        })
+        // `BatchNormBackward`'s numerics checks (`batchnormocl.cpp:329-419`), the bias descriptor checked over the
+        // scale as MIOpen does.
+        let inputs = [
+            (xd, addr(x)),
+            (dyd, addr(dy)),
+            (pd[0], addr(scale)),
+            (pd[1], addr(scale)),
+            (pd[2], addr(smean)),
+            (pd[3], addr(sinv)),
+        ];
+        let outputs = [(dxd, addr(dx)), (pd[0], addr(dscale)), (pd[1], addr(dbias))];
+        crate::check_numerics::around(h, &inputs, &outputs, |h| h.timed(|h| bn_backward(h, &b)))
     })())
-}
-
-/// The descriptors of the V2 functions describe the same parameter shape: MIOpen's own checks.
-fn same_params(ds: &[miopenTensorDescriptor_t]) -> R {
-    let first = tensor(ds[0])?;
-    for &d in &ds[1..] {
-        check(tensor(d)?.elements() == first.elements(), "batch norm: parameter descriptors differ")?;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -548,7 +639,7 @@ pub unsafe fn miopenBatchNormalizationForwardTraining(
             x,
             y_desc,
             y,
-            param_desc,
+            [param_desc; 4],
             scale,
             bias,
             exp_avg,
@@ -587,7 +678,7 @@ pub unsafe fn miopenBatchNormalizationForwardTraining_V2(
 ) -> Status {
     // SAFETY: the caller's arguments, passed on.
     unsafe {
-        miopenBatchNormForwardTrainingActivation(
+        forward_training(
             h,
             mode,
             alpha,
@@ -596,10 +687,7 @@ pub unsafe fn miopenBatchNormalizationForwardTraining_V2(
             x,
             y_desc,
             y,
-            scale_desc,
-            bias_desc,
-            mean_desc,
-            var_desc,
+            [scale_desc, bias_desc, mean_desc, var_desc],
             scale,
             bias,
             exp_avg,
@@ -637,14 +725,27 @@ pub unsafe fn miopenBatchNormForwardTrainingActivation(
     sinv: *mut c_void,
     act: miopenActivationDescriptor_t,
 ) -> Status {
-    if let Err(e) = same_params(&[scale_desc, bias_desc, mean_desc, var_desc]) {
-        return e;
-    }
     // SAFETY: the caller's arguments, passed on.
     unsafe {
         forward_training(
-            h, mode, alpha, beta, x_desc, x, y_desc, y, scale_desc, scale, bias, exp_avg, rmean, rvar, eps, smean,
-            sinv, act,
+            h,
+            mode,
+            alpha,
+            beta,
+            x_desc,
+            x,
+            y_desc,
+            y,
+            [scale_desc, bias_desc, mean_desc, var_desc],
+            scale,
+            bias,
+            exp_avg,
+            rmean,
+            rvar,
+            eps,
+            smean,
+            sinv,
+            act,
         )
     }
 }
@@ -677,7 +778,7 @@ pub unsafe fn miopenBatchNormalizationForwardInference(
             x,
             y_desc,
             y,
-            param_desc,
+            [param_desc; 4],
             scale,
             bias,
             mean,
@@ -710,7 +811,7 @@ pub unsafe fn miopenBatchNormalizationForwardInference_V2(
 ) -> Status {
     // SAFETY: the caller's arguments, passed on.
     unsafe {
-        miopenBatchNormForwardInferenceActivation(
+        forward_inference(
             h,
             mode,
             alpha,
@@ -719,10 +820,7 @@ pub unsafe fn miopenBatchNormalizationForwardInference_V2(
             x,
             y_desc,
             y,
-            scale_desc,
-            bias_desc,
-            mean_desc,
-            var_desc,
+            [scale_desc, bias_desc, mean_desc, var_desc],
             scale,
             bias,
             mean,
@@ -754,12 +852,25 @@ pub unsafe fn miopenBatchNormForwardInferenceActivation(
     eps: f64,
     act: miopenActivationDescriptor_t,
 ) -> Status {
-    if let Err(e) = same_params(&[scale_desc, bias_desc, mean_desc, var_desc]) {
-        return e;
-    }
     // SAFETY: the caller's arguments, passed on.
     unsafe {
-        forward_inference(h, mode, alpha, beta, x_desc, x, y_desc, y, scale_desc, scale, bias, mean, var, eps, act)
+        forward_inference(
+            h,
+            mode,
+            alpha,
+            beta,
+            x_desc,
+            x,
+            y_desc,
+            y,
+            [scale_desc, bias_desc, mean_desc, var_desc],
+            scale,
+            bias,
+            mean,
+            var,
+            eps,
+            act,
+        )
     }
 }
 
@@ -797,7 +908,7 @@ pub unsafe fn miopenBatchNormalizationBackward(
             dy,
             dx_desc,
             dx,
-            param_desc,
+            [param_desc; 4],
             scale,
             std::ptr::null(),
             dscale,
@@ -835,9 +946,6 @@ pub unsafe fn miopenBatchNormalizationBackward_V2(
     smean: *const c_void,
     sinv: *const c_void,
 ) -> Status {
-    if let Err(e) = same_params(&[scale_desc, bias_desc, mean_desc, var_desc]) {
-        return e;
-    }
     // SAFETY: the caller's arguments, passed on.
     unsafe {
         backward(
@@ -850,7 +958,7 @@ pub unsafe fn miopenBatchNormalizationBackward_V2(
             dy,
             dx_desc,
             dx,
-            scale_desc,
+            [scale_desc, bias_desc, mean_desc, var_desc],
             scale,
             std::ptr::null(),
             dscale,
@@ -863,6 +971,7 @@ pub unsafe fn miopenBatchNormalizationBackward_V2(
     }
 }
 
+/// The backward of batch normalization and an activation: one kernel, as MIOpen's (null `act`: none).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn miopenBatchNormBackwardActivation(
     h: miopenHandle_t,
@@ -890,12 +999,6 @@ pub unsafe fn miopenBatchNormBackwardActivation(
     sinv: *const c_void,
     act: miopenActivationDescriptor_t,
 ) -> Status {
-    if let Err(e) = same_params(&[scale_desc, bias_desc, mean_desc, var_desc]) {
-        return e;
-    }
-    if act.is_null() {
-        return BAD_PARM;
-    }
     // SAFETY: the caller's arguments, passed on.
     unsafe {
         backward(
@@ -908,7 +1011,7 @@ pub unsafe fn miopenBatchNormBackwardActivation(
             dy,
             dx_desc,
             dx,
-            scale_desc,
+            [scale_desc, bias_desc, mean_desc, var_desc],
             scale,
             bias,
             dscale,

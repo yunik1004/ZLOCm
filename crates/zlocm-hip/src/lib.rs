@@ -1,17 +1,21 @@
 //! A drop-in `libamdhip64.so.7`. Every function the real library exports is defined here with its exact
 //! signature: generated ones (from the HIP headers, `hip_entry_points!`) call `imp` or report themselves
-//! unimplemented; the few that no header declares are written by hand in `extra`.
+//! unimplemented; the few that no header declares are written by hand in `extra`. Those HIP's dispatch tables hold
+//! call through them, as AMD's runtime does (`dispatch`).
 
 /// The kernel cache, public for `zlocm precompile` (zlocm-tools), which fills it.
 pub mod cache;
 mod callback;
+mod dispatch;
 mod entry;
 mod extra;
+mod hostcall;
 mod imp;
 mod kernel;
 mod managed;
 mod ptxc;
 mod stack;
+mod tracer;
 
 use zlocm_hip_sys::*;
 
@@ -24,9 +28,15 @@ zlocm_hip_macros::hip_entry_points!(
         hipArrayDestroy,
         hipArrayGetDescriptor,
         hipArrayGetInfo,
+        hipBindTexture,
+        hipBindTexture2D,
+        hipBindTextureToArray,
+        hipBindTextureToMipmappedArray,
         hipChooseDeviceR0600,
         hipConfigureCall,
         hipCreateChannelDesc,
+        hipCreateSurfaceObject,
+        hipCreateTextureObject,
         hipCtxCreate,
         hipCtxDestroy,
         hipCtxDisablePeerAccess,
@@ -139,6 +149,11 @@ zlocm_hip_macros::hip_entry_points!(
         hipGetStreamDeviceId,
         hipGetSymbolAddress,
         hipGetSymbolSize,
+        hipGetTextureAlignmentOffset,
+        hipGetTextureObjectResourceDesc,
+        hipGetTextureObjectResourceViewDesc,
+        hipGetTextureObjectTextureDesc,
+        hipGetTextureReference,
         hipGraphAddBatchMemOpNode,
         hipGraphAddChildGraphNode,
         hipGraphAddDependencies,
@@ -401,6 +416,7 @@ zlocm_hip_macros::hip_entry_points!(
         hipModuleGetFunction,
         hipModuleGetFunctionCount,
         hipModuleGetGlobal,
+        hipModuleGetTexRef,
         hipModuleLaunchCooperativeKernel,
         hipModuleLaunchCooperativeKernelMultiDevice,
         hipModuleLaunchKernel,
@@ -468,29 +484,8 @@ zlocm_hip_macros::hip_entry_points!(
         hipStreamWaitValue64,
         hipStreamWriteValue32,
         hipStreamWriteValue64,
-        hipTexObjectDestroy,
-        hipThreadExchangeStreamCaptureMode,
-        hipUserObjectCreate,
-        hipUserObjectRelease,
-        hipUserObjectRetain,
-        hipWaitExternalSemaphoresAsync,
-    ],
-    // Texture and surface objects and references: gfx950 and gfx1250 have no image instructions (HIP's headers
-    // make the device functions unavailable for them), and AMD's runtime refuses these on such devices.
-    [
-        hipBindTexture,
-        hipBindTexture2D,
-        hipBindTextureToArray,
-        hipBindTextureToMipmappedArray,
-        hipCreateSurfaceObject,
-        hipCreateTextureObject,
-        hipGetTextureAlignmentOffset,
-        hipGetTextureObjectResourceDesc,
-        hipGetTextureObjectResourceViewDesc,
-        hipGetTextureObjectTextureDesc,
-        hipGetTextureReference,
-        hipModuleGetTexRef,
         hipTexObjectCreate,
+        hipTexObjectDestroy,
         hipTexObjectGetResourceDesc,
         hipTexObjectGetResourceViewDesc,
         hipTexObjectGetTextureDesc,
@@ -519,6 +514,12 @@ zlocm_hip_macros::hip_entry_points!(
         hipTexRefSetMipmapLevelBias,
         hipTexRefSetMipmapLevelClamp,
         hipTexRefSetMipmappedArray,
+        hipThreadExchangeStreamCaptureMode,
         hipUnbindTexture,
-    ]
+        hipUserObjectCreate,
+        hipUserObjectRelease,
+        hipUserObjectRetain,
+        hipWaitExternalSemaphoresAsync,
+    ],
+    []
 );

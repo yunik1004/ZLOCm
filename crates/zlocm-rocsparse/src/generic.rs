@@ -1,7 +1,7 @@
-//! The generic API's products and dense conversions: SpMV (and its version 2 with a descriptor), SpMM, SDDMM,
-//! sparse to dense and dense to sparse, on `cu/generic.cu`. A sparse matrix of any format is expanded into the
-//! coordinates of its stored values ("slots", numbered as its values array; padding has row -1), on which every
-//! operation works; values of any data type are computed in double precision complex numbers.
+//! The generic API's dense conversions (sparse to dense and dense to sparse) on `cu/generic.cu`, and what the generic
+//! products (`spmv`, `spmm`, `sddmm`) and conversions share: data types, scalars, matrix views and their precision
+//! tables. A sparse matrix of any format can be expanded into the coordinates of its stored values ("slots", numbered
+//! as its values array; padding has row -1).
 
 use crate::core::*;
 use crate::descr::*;
@@ -14,22 +14,9 @@ use zlocm_rocsparse_sys::rocsparse_operation_::*;
 use zlocm_rocsparse_sys::*;
 
 zlocm_hip_macros::rocsparse_entry_points!(
-    spmv => [rocsparse_spmv],
-    create_spmv_descr => [rocsparse_create_spmv_descr],
-    destroy_spmv_descr => [rocsparse_destroy_spmv_descr],
-    spmv_set_input => [rocsparse_spmv_set_input],
-    v2_spmv_buffer_size => [rocsparse_v2_spmv_buffer_size],
-    v2_spmv => [rocsparse_v2_spmv],
-    spmm => [rocsparse_spmm],
-    sddmm_buffer_size => [rocsparse_sddmm_buffer_size],
-    sddmm_preprocess => [rocsparse_sddmm_preprocess],
-    sddmm => [rocsparse_sddmm],
     sparse_to_dense => [rocsparse_sparse_to_dense],
     dense_to_sparse => [rocsparse_dense_to_sparse],
 );
-
-/// The buffer size the generic functions ask for (they allocate their workspaces themselves).
-pub const BUFFER: usize = 4;
 
 /// Bytes of a value of data type `dt`; `INVALID_VALUE` for no data type.
 pub fn dsize(dt: rocsparse_datatype) -> Result<usize> {
@@ -58,12 +45,8 @@ pub fn valid_op(op: rocsparse_operation) -> bool {
     (rocsparse_operation_none..=rocsparse_operation_conjugate_transpose).contains(&op)
 }
 
-fn is_complex(dt: rocsparse_datatype) -> bool {
-    dt == rocsparse_datatype_f32_c || dt == rocsparse_datatype_f64_c
-}
-
 /// `p` advanced by `n` elements of `size` bytes.
-fn off(p: *mut c_void, n: i64, size: usize) -> *mut c_void {
+pub(crate) fn off(p: *mut c_void, n: i64, size: usize) -> *mut c_void {
     p.cast::<u8>().wrapping_add(n as usize * size).cast()
 }
 
@@ -138,6 +121,14 @@ impl Sc {
         Sc { p: std::ptr::null(), dt: 0, v: [re, 0.0] }
     }
 
+    /// The scalar as data type `dt` at `dst` (device memory of at least 16 bytes), converted on the device.
+    pub fn cast_to(&self, h: &Handle, dt: rocsparse_datatype, dst: *mut c_void) -> Result {
+        let one = zlocm_kernels::Shape { grid: (1, 1, 1), block: (1, 1, 1), shared: 0 };
+        let dt = dt as i32;
+        // SAFETY: the scalar is `dt`'s device memory or a value; `dst` holds 16 bytes, the caller's.
+        unsafe { h.launch_shape(&crate::kernels::generic, "cast_scalar", one, &zlocm_kernels::args![*self, dt, dst]) }
+    }
+
     /// The value on the host (waiting for the stream in device mode).
     pub fn host(&self, h: &Handle) -> Result<[f64; 2]> {
         if self.p.is_null() {
@@ -176,15 +167,20 @@ impl View {
     /// Batch `b` of `m`: its arrays advanced by the batch strides.
     pub fn of(m: &SpMat, b: i64) -> Self {
         let (rs, cs, vs) = (isize_of(m.row_type), isize_of(m.col_type), dsize(m.data_type).unwrap_or(1));
-        let (mut row, mut col, mut val) = (m.row, m.col, m.val);
+        let (mut row, mut col, mut ind, mut val) = (m.row, m.col, m.ind, m.val);
         if b > 0 {
             match m.format {
-                rocsparse_format_coo | rocsparse_format_coo_aos => {
+                rocsparse_format_coo => {
                     (row, col, val) = (
                         off(row, b * m.batch_stride, rs),
                         off(col, b * m.batch_stride, cs),
                         off(val, b * m.batch_stride, vs),
                     );
+                }
+                // The interleaved (row, column) pairs advance two indices per value, as rocSPARSE's batched
+                // COO-AoS kernels take them.
+                rocsparse_format_coo_aos => {
+                    (ind, val) = (off(ind, 2 * b * m.batch_stride, rs), off(val, b * m.batch_stride, vs));
                 }
                 rocsparse_format_csc => {
                     let (o, c) = (m.offsets_batch_stride, m.columns_values_batch_stride);
@@ -206,7 +202,7 @@ impl View {
             nnz: m.nnz,
             row,
             col,
-            ind: m.ind,
+            ind,
             val,
             base: m.base as i64,
             bd: m.block_dim.max(1),
@@ -216,66 +212,11 @@ impl View {
             slice: m.sell_slice_size.max(1),
         }
     }
-
-    /// The number of slots (entries of the values array).
-    pub fn slots(&self) -> i64 {
-        match self.fmt as u32 {
-            rocsparse_format_ell => self.rows * self.ell_w,
-            rocsparse_format_bell => self.rows * self.ell_cols,
-            rocsparse_format_bsr => self.nnz * self.bd * self.bd,
-            _ => self.nnz,
-        }
-    }
-
-    /// Rows and columns in elements.
-    pub fn dims(&self) -> (i64, i64) {
-        if self.fmt as u32 == rocsparse_format_bsr {
-            (self.rows * self.bd, self.cols * self.bd)
-        } else {
-            (self.rows, self.cols)
-        }
-    }
-}
-
-/// A matrix's slots on the device: row and column of each (row -1 for padding), and their number.
-pub struct Slots {
-    pub row: DevMem,
-    pub col: DevMem,
-    pub n: i64,
-}
-
-impl Slots {
-    pub fn of(h: &Handle, v: &View, sell_colval: i64) -> Result<Slots> {
-        let n = if v.fmt as u32 == rocsparse_format_sell { sell_colval } else { v.slots() };
-        let row = DevMem::new(h.stream, 8 * n.max(1) as usize)?;
-        let col = DevMem::new(h.stream, 8 * n.max(1) as usize)?;
-        memset(h.stream, row.as_ptr(), 0xff, 8 * n.max(1) as usize)?;
-        let (rp, cp) = (row.as_ptr::<i64>(), col.as_ptr::<i64>());
-        let threads = n.max(v.rows).max(v.cols) as u64;
-        if n > 0 {
-            // SAFETY: `v` describes arrays of the sizes its descriptor gives, the API's contract; row and col hold n.
-            unsafe { h.launch(&kernels::generic, "expand", threads, &args![*v, rp, cp]) }?;
-        }
-        Ok(Slots { row, col, n })
-    }
-
-    /// The slots on the host: (row, column) of each.
-    pub fn host(&self, h: &Handle) -> Result<(Vec<i64>, Vec<i64>)> {
-        let n = self.n as usize;
-        Ok((download(h.stream, self.row.as_ptr::<i64>(), n)?, download(h.stream, self.col.as_ptr::<i64>(), n)?))
-    }
-}
-
-/// The slots of a whole matrix descriptor (batch `b`).
-pub fn slots_of(h: &Handle, m: &SpMat, b: i64) -> Result<(View, Slots)> {
-    let v = View::of(m, b);
-    let s = Slots::of(h, &v, m.sell_colval_size)?;
-    Ok((v, s))
 }
 
 /// C = alpha tmp + beta C for an `m` x `n` dense C (`tmp` absent: alpha 0).
 #[allow(clippy::too_many_arguments)]
-fn axpby_out(
+pub(crate) fn axpby_out(
     h: &Handle,
     m: i64,
     n: i64,
@@ -310,49 +251,14 @@ pub fn zero_dense(
 
 // --- type tables ---
 
-const F16: u32 = rocsparse_datatype_f16_r;
-const BF16: u32 = rocsparse_datatype_bf16_r;
-const F32: u32 = rocsparse_datatype_f32_r;
-const F64: u32 = rocsparse_datatype_f64_r;
-const C32: u32 = rocsparse_datatype_f32_c;
-const C64: u32 = rocsparse_datatype_f64_c;
-const I8: u32 = rocsparse_datatype_i8_r;
-const I32: u32 = rocsparse_datatype_i32_r;
-
-/// rocSPARSE's SpMV precisions (compute, A, x, y).
-const SPMV_TYPES: &[[u32; 4]] = &[
-    [C32, C32, C32, C32],
-    [C32, F32, C32, C32],
-    [F32, BF16, BF16, BF16],
-    [F32, BF16, BF16, F32],
-    [F32, F16, F16, F16],
-    [F32, F16, F16, F32],
-    [F32, F32, F32, F32],
-    [F32, I8, I8, F32],
-    [C64, C32, C64, C64],
-    [C64, C64, C64, C64],
-    [C64, F64, C64, C64],
-    [F64, F32, F64, F64],
-    [F64, F64, F64, F64],
-    [I32, I8, I8, I32],
-];
-
-/// rocSPARSE's SpMM precisions (compute, A, B, C).
-const SPMM_TYPES: &[[u32; 4]] = &[
-    [C32, C32, C32, C32],
-    [F32, BF16, BF16, BF16],
-    [F32, BF16, BF16, F32],
-    [F32, F16, F16, F16],
-    [F32, F16, F16, F32],
-    [F32, F32, F32, F32],
-    [F32, I8, I8, F32],
-    [C64, C64, C64, C64],
-    [F64, F64, F64, F64],
-    [I32, I8, I8, I32],
-];
-
+pub(crate) const F16: u32 = rocsparse_datatype_f16_r;
+pub(crate) const BF16: u32 = rocsparse_datatype_bf16_r;
+pub(crate) const F32: u32 = rocsparse_datatype_f32_r;
+pub(crate) const F64: u32 = rocsparse_datatype_f64_r;
+pub(crate) const C32: u32 = rocsparse_datatype_f32_c;
+pub(crate) const C64: u32 = rocsparse_datatype_f64_c;
 /// rocSPARSE's SDDMM precisions (compute, A, B, C).
-const SDDMM_TYPES: &[[u32; 4]] = &[
+pub(crate) const SDDMM_TYPES: &[[u32; 4]] = &[
     [F16, F16, F16, F16],
     [C32, C32, C32, C32],
     [F32, BF16, BF16, BF16],
@@ -365,556 +271,13 @@ const SDDMM_TYPES: &[[u32; 4]] = &[
 ];
 
 /// `INVALID_VALUE` unless `t` is in `table` (rocSPARSE's "invalid precision configuration").
-fn precision(table: &[[u32; 4]], t: [u32; 4]) -> Result {
+pub(crate) fn precision(table: &[[u32; 4]], t: [u32; 4]) -> Result {
     ensure!(table.contains(&t), INVALID_VALUE);
     Ok(())
 }
 
-// --- SpMV ---
-
-/// Whether `alg` may compute SpMV with a matrix of `format` (`INVALID_VALUE` otherwise).
-fn check_spmv_alg(format: rocsparse_format, alg: rocsparse_spmv_alg) -> Result {
-    use rocsparse_spmv_alg_::*;
-    let ok = match format {
-        rocsparse_format_csr | rocsparse_format_csc => matches!(
-            alg,
-            rocsparse_spmv_alg_default
-                | rocsparse_spmv_alg_csr_rowsplit
-                | rocsparse_spmv_alg_csr_adaptive
-                | rocsparse_spmv_alg_csr_lrb
-                | rocsparse_spmv_alg_csr_nnzsplit
-        ),
-        rocsparse_format_coo | rocsparse_format_coo_aos => {
-            matches!(alg, rocsparse_spmv_alg_default | rocsparse_spmv_alg_coo | rocsparse_spmv_alg_coo_atomic)
-        }
-        rocsparse_format_ell => matches!(alg, rocsparse_spmv_alg_default | rocsparse_spmv_alg_ell),
-        rocsparse_format_sell => matches!(alg, rocsparse_spmv_alg_default | rocsparse_spmv_alg_sell),
-        rocsparse_format_bsr => matches!(alg, rocsparse_spmv_alg_default | rocsparse_spmv_alg_bsr),
-        _ => false,
-    };
-    ensure!(ok, INVALID_VALUE);
-    Ok(())
-}
-
-/// y = alpha op(A) x + beta y in `compute` precision.
-#[allow(clippy::too_many_arguments)]
-fn run_spmv(h: &Handle, trans: u32, alpha: Sc, a: &SpMat, x: &DnVec, beta: Sc, y: &DnVec, compute: u32) -> Result {
-    precision(SPMV_TYPES, [compute, a.data_type, x.data_type, y.data_type])?;
-    use rocsparse_matrix_type_::*;
-    let mtype = a.descr.mtype;
-    ensure!(
-        matches!(
-            mtype,
-            rocsparse_matrix_type_general | rocsparse_matrix_type_symmetric | rocsparse_matrix_type_triangular
-        ),
-        NOT_IMPLEMENTED
-    );
-    let (v, s) = slots_of(h, a, 0)?;
-    let (m, n) = v.dims();
-    if mtype != rocsparse_matrix_type_general {
-        ensure!(m == n, INVALID_SIZE);
-    }
-    if matches!(a.format, rocsparse_format_csr | rocsparse_format_csc) {
-        ensure!(a.descr.storage == rocsparse_storage_mode_::rocsparse_storage_mode_sorted, REQUIRES_SORTED_STORAGE);
-    }
-    let ylen = if trans == rocsparse_operation_none { m } else { n };
-    let tmp = DevMem::zeroed(h.stream, 16 * ylen.max(1) as usize)?;
-    let (rp, cp, tp) = (s.row.as_ptr::<i64>(), s.col.as_ptr::<i64>(), tmp.as_ptr::<c_void>());
-    let (vt, xt, n_) = (a.data_type as i64, x.data_type as i64, s.n);
-    let tr = (trans != rocsparse_operation_none) as i64;
-    let cj = (trans == rocsparse_operation_conjugate_transpose && is_complex(a.data_type)) as i64;
-    let sym = (mtype == rocsparse_matrix_type_symmetric) as i64;
-    if n_ > 0 {
-        let (val, xv) = (v.val, x.values);
-        // SAFETY: the slots index A's values and x's entries within their sizes; tmp holds ylen.
-        unsafe {
-            h.launch(&kernels::generic, "spmv_acc", n_ as u64, &args![n_, rp, cp, val, vt, tr, cj, sym, xv, xt, tp])
-        }?;
-    }
-    axpby_out(h, ylen, 1, tp, alpha, y.values, y.data_type, ylen.max(1), false, beta)
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn spmv(
-    handle: rocsparse_handle,
-    trans: rocsparse_operation,
-    alpha: *const c_void,
-    mat: rocsparse_const_spmat_descr,
-    x: rocsparse_const_dnvec_descr,
-    beta: *const c_void,
-    y: rocsparse_dnvec_descr,
-    compute_type: rocsparse_datatype,
-    alg: rocsparse_spmv_alg,
-    stage: rocsparse_spmv_stage,
-    buffer_size: *mut usize,
-    temp_buffer: *mut c_void,
-) -> Result {
-    use rocsparse_spmv_stage_::*;
-    // SAFETY: the API's contract.
-    let h = unsafe { Handle::get(handle) }?;
-    ensure!(valid_op(trans), INVALID_VALUE);
-    ptr!(alpha);
-    // SAFETY: descriptors, the API's contract.
-    let a = unsafe { SpMat::get(mat) }?;
-    // SAFETY: as above.
-    let x = unsafe { DnVec::get(x) }?;
-    ptr!(beta);
-    // SAFETY: as above.
-    let y = unsafe { DnVec::get(y) }?;
-    ensure!(valid_dt(compute_type), INVALID_VALUE);
-    ensure!(alg <= rocsparse_spmv_alg_::rocsparse_spmv_alg_sell, INVALID_VALUE);
-    ensure!((rocsparse_spmv_stage_buffer_size..=rocsparse_spmv_stage_compute).contains(&stage), INVALID_VALUE);
-    ensure!(!(buffer_size.is_null() && temp_buffer.is_null()), INVALID_POINTER);
-    check_spmv_alg(a.format, alg)?;
-    ensure!(a.format != rocsparse_format_sell, NOT_IMPLEMENTED);
-    match stage {
-        rocsparse_spmv_stage_buffer_size => {
-            ptr!(buffer_size);
-            // SAFETY: checked above.
-            unsafe { buffer_size.write(BUFFER) };
-            Ok(())
-        }
-        rocsparse_spmv_stage_preprocess => Ok(()),
-        _ => {
-            let (al, be) = (Sc::of(h, alpha, compute_type)?, Sc::of(h, beta, compute_type)?);
-            run_spmv(h, trans, al, a, x, be, y, compute_type)
-        }
-    }
-}
-
-/// `rocsparse_spmv_descr`: the inputs `rocsparse_spmv_set_input` sets (`u32::MAX` when unset) and the last stage.
-pub struct SpmvDescr {
-    stage: u32,
-    alg: u32,
-    op: u32,
-    scalar: u32,
-    compute: u32,
-}
-
-unsafe fn create_spmv_descr(descr: *mut rocsparse_spmv_descr) -> Result {
-    ptr!(descr);
-    let d = SpmvDescr { stage: u32::MAX, alg: u32::MAX, op: u32::MAX, scalar: u32::MAX, compute: u32::MAX };
-    // SAFETY: checked above.
-    unsafe { descr.write(boxed(d)) };
-    Ok(())
-}
-
-unsafe fn destroy_spmv_descr(descr: rocsparse_spmv_descr) -> Result {
-    // SAFETY: made by `create_spmv_descr`, the API's contract.
-    unsafe { unbox::<SpmvDescr, _>(descr) };
-    Ok(())
-}
-
-unsafe fn spmv_set_input(
-    handle: rocsparse_handle,
-    descr: rocsparse_spmv_descr,
-    input: rocsparse_spmv_input,
-    data: *const c_void,
-    size: usize,
-    _error: *mut rocsparse_error,
-) -> Result {
-    use rocsparse_spmv_input_::*;
-    // SAFETY: the API's contract.
-    unsafe { Handle::get(handle) }?;
-    // SAFETY: as above.
-    let d = unsafe { obj::<SpmvDescr, _>(descr, INVALID_POINTER) }?;
-    ensure!(input <= rocsparse_spmv_input_nnz_use_starting_block_ids, INVALID_VALUE);
-    ptr!(data);
-    let started = d.stage != u32::MAX;
-    let word = |want: usize| -> Result<u32> {
-        ensure!(size == want, INVALID_SIZE);
-        // SAFETY: `size` bytes, checked.
-        Ok(unsafe { data.cast::<u32>().read_unaligned() })
-    };
-    match input {
-        rocsparse_spmv_input_alg => {
-            ensure!(!started, INTERNAL_ERROR);
-            d.alg = word(4)?;
-        }
-        rocsparse_spmv_input_operation => {
-            ensure!(!started, INTERNAL_ERROR);
-            d.op = word(4)?;
-        }
-        rocsparse_spmv_input_scalar_datatype => d.scalar = word(4)?,
-        rocsparse_spmv_input_compute_datatype => d.compute = word(4)?,
-        _ => ensure!(size == 1, INVALID_SIZE),
-    }
-    Ok(())
-}
-
-/// The checks of a version 2 SpMV descriptor's inputs.
-fn v2_inputs(d: &SpmvDescr) -> Result {
-    ensure!(d.alg <= rocsparse_spmv_alg_::rocsparse_spmv_alg_sell, INVALID_VALUE);
-    ensure!(valid_op(d.op), INVALID_VALUE);
-    ensure!(valid_dt(d.compute), INVALID_VALUE);
-    ensure!(valid_dt(d.scalar), INVALID_VALUE);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn v2_spmv_buffer_size(
-    handle: rocsparse_handle,
-    descr: rocsparse_spmv_descr,
-    mat: rocsparse_const_spmat_descr,
-    x: rocsparse_const_dnvec_descr,
-    y: rocsparse_const_dnvec_descr,
-    stage: rocsparse_v2_spmv_stage,
-    buffer_size: *mut usize,
-    _error: *mut rocsparse_error,
-) -> Result {
-    // SAFETY: the API's contract.
-    unsafe { Handle::get(handle) }?;
-    // SAFETY: as above.
-    let d = unsafe { obj::<SpmvDescr, _>(descr, INVALID_POINTER) }?;
-    // SAFETY: as above.
-    let a = unsafe { SpMat::get(mat) }?;
-    // SAFETY: as above.
-    unsafe { DnVec::get(x) }?;
-    // SAFETY: as above.
-    unsafe { DnVec::get(y) }?;
-    ensure!(stage <= rocsparse_v2_spmv_stage_::rocsparse_v2_spmv_stage_compute, INVALID_VALUE);
-    ptr!(buffer_size);
-    ensure!(a.batch_count == 1, NOT_IMPLEMENTED);
-    v2_inputs(d)?;
-    // SAFETY: checked above.
-    unsafe { buffer_size.write(BUFFER) };
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn v2_spmv(
-    handle: rocsparse_handle,
-    descr: rocsparse_spmv_descr,
-    alpha: *const c_void,
-    mat: rocsparse_const_spmat_descr,
-    x: rocsparse_const_dnvec_descr,
-    beta: *const c_void,
-    y: rocsparse_dnvec_descr,
-    stage: rocsparse_v2_spmv_stage,
-    buffer_size: usize,
-    buffer: *mut c_void,
-    _error: *mut rocsparse_error,
-) -> Result {
-    use rocsparse_v2_spmv_stage_::*;
-    // SAFETY: the API's contract.
-    let h = unsafe { Handle::get(handle) }?;
-    // SAFETY: as above.
-    let d = unsafe { obj::<SpmvDescr, _>(descr, INVALID_POINTER) }?;
-    ptr!(alpha);
-    // SAFETY: as above.
-    let a = unsafe { SpMat::get(mat) }?;
-    // SAFETY: as above.
-    let x = unsafe { DnVec::get(x) }?;
-    ptr!(beta);
-    // SAFETY: as above.
-    let y = unsafe { DnVec::get(y) }?;
-    ensure!(stage <= rocsparse_v2_spmv_stage_compute, INVALID_VALUE);
-    ensure!(!(buffer_size == 0 && !buffer.is_null()), INVALID_SIZE);
-    ensure!(!(buffer.is_null() && buffer_size > 0), INVALID_POINTER);
-    ensure!(a.batch_count == 1, NOT_IMPLEMENTED);
-    v2_inputs(d)?;
-    match stage {
-        rocsparse_v2_spmv_stage_analysis => ensure!(d.stage == u32::MAX, INVALID_VALUE),
-        _ => ensure!(d.stage != u32::MAX, INVALID_VALUE),
-    }
-    ensure!(a.format != rocsparse_format_bell, NOT_IMPLEMENTED);
-    check_spmv_alg(a.format, d.alg)?;
-    if stage == rocsparse_v2_spmv_stage_compute {
-        let (al, be) = (Sc::of(h, alpha, d.scalar)?, Sc::of(h, beta, d.scalar)?);
-        run_spmv(h, d.op, al, a, x, be, y, d.compute)?;
-    }
-    d.stage = stage;
-    Ok(())
-}
-
-// --- SpMM ---
-
-/// Whether `alg` may compute SpMM with a matrix of `format`.
-fn check_spmm_alg(format: rocsparse_format, alg: rocsparse_spmm_alg) -> Result {
-    use rocsparse_spmm_alg_::*;
-    let ok = match format {
-        rocsparse_format_csr | rocsparse_format_csc => matches!(
-            alg,
-            rocsparse_spmm_alg_default
-                | rocsparse_spmm_alg_csr
-                | rocsparse_spmm_alg_csr_row_split
-                | rocsparse_spmm_alg_csr_merge
-                | rocsparse_spmm_alg_csr_merge_path
-        ),
-        rocsparse_format_coo => matches!(
-            alg,
-            rocsparse_spmm_alg_default
-                | rocsparse_spmm_alg_coo_segmented
-                | rocsparse_spmm_alg_coo_atomic
-                | rocsparse_spmm_alg_coo_segmented_atomic
-        ),
-        rocsparse_format_bell => matches!(alg, rocsparse_spmm_alg_default | rocsparse_spmm_alg_bell),
-        rocsparse_format_bsr => matches!(alg, rocsparse_spmm_alg_default | rocsparse_spmm_alg_bsr),
-        rocsparse_format_coo_aos | rocsparse_format_ell | rocsparse_format_sell => return Err(NOT_IMPLEMENTED),
-        _ => false,
-    };
-    ensure!(ok, INVALID_VALUE);
-    Ok(())
-}
-
-/// Whether the leading dimension `ld` of a dense matrix of `rows` x `cols` in `order` is valid.
-fn ld_ok(ld: i64, rows: i64, cols: i64, order: rocsparse_order) -> bool {
-    ld >= if order == rocsparse_order_::rocsparse_order_column { rows } else { cols }.max(1)
-}
-
-fn row_major(order: rocsparse_order) -> bool {
+pub(crate) fn row_major(order: rocsparse_order) -> bool {
     order == rocsparse_order_::rocsparse_order_row
-}
-
-/// The batch of `count` that goes with batch `b` of the result (one batch broadcast to all).
-fn batch(count: i64, b: i64) -> i64 {
-    if count > 1 { b } else { 0 }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn spmm(
-    handle: rocsparse_handle,
-    trans_a: rocsparse_operation,
-    trans_b: rocsparse_operation,
-    alpha: *const c_void,
-    mat_a: rocsparse_const_spmat_descr,
-    mat_b: rocsparse_const_dnmat_descr,
-    beta: *const c_void,
-    mat_c: rocsparse_dnmat_descr,
-    compute_type: rocsparse_datatype,
-    alg: rocsparse_spmm_alg,
-    stage: rocsparse_spmm_stage,
-    buffer_size: *mut usize,
-    temp_buffer: *mut c_void,
-) -> Result {
-    use rocsparse_spmm_stage_::*;
-    // SAFETY: the API's contract.
-    let h = unsafe { Handle::get(handle) }?;
-    ensure!(valid_op(trans_a) && valid_op(trans_b), INVALID_VALUE);
-    ptr!(alpha);
-    // SAFETY: descriptors, the API's contract.
-    let a = unsafe { SpMat::get(mat_a) }?;
-    // SAFETY: as above.
-    let b = unsafe { DnMat::get(mat_b) }?;
-    ptr!(beta);
-    // SAFETY: as above.
-    let c = unsafe { DnMat::get(mat_c) }?;
-    ensure!(valid_dt(compute_type), INVALID_VALUE);
-    ensure!(alg <= rocsparse_spmm_alg_::rocsparse_spmm_alg_csr_merge_path, INVALID_VALUE);
-    ensure!((rocsparse_spmm_stage_buffer_size..=rocsparse_spmm_stage_compute).contains(&stage), INVALID_VALUE);
-    ensure!(!(buffer_size.is_null() && temp_buffer.is_null()), INVALID_POINTER);
-    if stage == rocsparse_spmm_stage_buffer_size {
-        ptr!(buffer_size);
-    }
-    if a.format == rocsparse_format_bsr {
-        ensure!(a.batch_count == 1 && b.batch_count == 1 && c.batch_count == 1, NOT_IMPLEMENTED);
-    }
-    check_spmm_alg(a.format, alg)?;
-    ensure!(a.descr.mtype == rocsparse_matrix_type_::rocsparse_matrix_type_general, NOT_IMPLEMENTED);
-    precision(SPMM_TYPES, [compute_type, a.data_type, b.data_type, c.data_type])?;
-    let (ba, bb, bc) = (a.batch_count, b.batch_count, c.batch_count);
-    ensure!((ba == 1 && bb == bc) || (bb == 1 && ba == bc) || (ba == bc && ba == bb), INVALID_VALUE);
-    let (m, k) = View::of(a, 0).dims();
-    let n = c.cols;
-    let none_a = trans_a == rocsparse_operation_none;
-    let (crows, inner) = if none_a { (m, k) } else { (k, m) };
-    ensure!(ld_ok(c.ld, crows, n, c.order), INVALID_SIZE);
-    if trans_b == rocsparse_operation_none {
-        ensure!(ld_ok(b.ld, inner, n, b.order), INVALID_SIZE);
-    } else {
-        ensure!(ld_ok(b.ld, n, inner, b.order), INVALID_SIZE);
-    }
-    match stage {
-        rocsparse_spmm_stage_buffer_size => {
-            // SAFETY: checked above.
-            unsafe { buffer_size.write(BUFFER) };
-            return Ok(());
-        }
-        rocsparse_spmm_stage_preprocess => return Ok(()),
-        _ => {}
-    }
-    let (al, be) = (Sc::of(h, alpha, compute_type)?, Sc::of(h, beta, compute_type)?);
-    let (bs, cs) = (dsize(b.data_type)?, dsize(c.data_type)?);
-    let tmp = DevMem::new(h.stream, 16 * (crows * n).max(1) as usize)?;
-    for bi in 0..bc {
-        let (v, s) = slots_of(h, a, batch(ba, bi))?;
-        memset(h.stream, tmp.as_ptr(), 0, 16 * (crows * n).max(1) as usize)?;
-        let bp = off(b.values, batch(bb, bi) * b.batch_stride, bs);
-        let cp = off(c.values, bi * c.batch_stride, cs);
-        let (rp, colp, tp, nn) = (s.row.as_ptr::<i64>(), s.col.as_ptr::<i64>(), tmp.as_ptr::<c_void>(), s.n);
-        if nn > 0 && n > 0 {
-            let (val, vt, bt, ldb) = (v.val, a.data_type as i64, b.data_type as i64, b.ld);
-            let (rb, ta) = (row_major(b.order) as i64, (!none_a) as i64);
-            let ca = (trans_a == rocsparse_operation_conjugate_transpose && is_complex(a.data_type)) as i64;
-            let tb = (trans_b != rocsparse_operation_none) as i64;
-            let cb = (trans_b == rocsparse_operation_conjugate_transpose && is_complex(b.data_type)) as i64;
-            // SAFETY: the slots index A's values; B and tmp hold the sizes checked above.
-            unsafe {
-                h.launch(
-                    &kernels::generic,
-                    "spmm_acc",
-                    (nn * n) as u64,
-                    &args![nn, n, rp, colp, val, vt, ta, ca, bp, bt, ldb, rb, tb, cb, tp],
-                )
-            }?;
-        }
-        axpby_out(h, crows, n, tp, al, cp, c.data_type, c.ld, row_major(c.order), be)?;
-    }
-    Ok(())
-}
-
-// --- SDDMM ---
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn sddmm_checks<'a>(
-    handle: rocsparse_handle,
-    trans_a: rocsparse_operation,
-    trans_b: rocsparse_operation,
-    alpha: *const c_void,
-    mat_a: rocsparse_const_dnmat_descr,
-    mat_b: rocsparse_const_dnmat_descr,
-    beta: *const c_void,
-    mat_c: rocsparse_spmat_descr,
-    compute_type: rocsparse_datatype,
-    alg: rocsparse_sddmm_alg,
-) -> Result<(&'a Handle, &'a DnMat, &'a DnMat, &'a SpMat)> {
-    // SAFETY: the API's contract.
-    let h = unsafe { Handle::get(handle) }?;
-    ensure!(valid_op(trans_a) && valid_op(trans_b), INVALID_VALUE);
-    ptr!(alpha);
-    // SAFETY: descriptors, the API's contract.
-    let a = unsafe { DnMat::get(mat_a) }?;
-    // SAFETY: as above.
-    let b = unsafe { DnMat::get(mat_b) }?;
-    ptr!(beta);
-    // SAFETY: as above.
-    let c = unsafe { SpMat::get(mat_c) }?;
-    ensure!(valid_dt(compute_type), INVALID_VALUE);
-    ensure!(alg <= rocsparse_sddmm_alg_::rocsparse_sddmm_alg_dense, INVALID_VALUE);
-    ensure!(trans_a != rocsparse_operation_conjugate_transpose, NOT_IMPLEMENTED);
-    ensure!(trans_b != rocsparse_operation_conjugate_transpose, NOT_IMPLEMENTED);
-    let (ba, bb, bc) = (a.batch_count, b.batch_count, c.batch_count);
-    let combos = (ba == 1 && bb == 1) || (ba == 1 && bb == bc) || (bb == 1 && ba == bc) || (ba == bc && ba == bb);
-    ensure!(combos, INVALID_VALUE);
-    let batchable = matches!(
-        c.format,
-        rocsparse_format_csr
-            | rocsparse_format_csc
-            | rocsparse_format_coo
-            | rocsparse_format_coo_aos
-            | rocsparse_format_ell
-    );
-    ensure!(!(bc > 1 && (!batchable || alg != rocsparse_sddmm_alg_::rocsparse_sddmm_alg_default)), NOT_IMPLEMENTED);
-    Ok((h, a, b, c))
-}
-
-/// The checks that follow the quick return: format and precision.
-fn sddmm_format(a: &DnMat, b: &DnMat, c: &SpMat, compute: u32) -> Result {
-    match c.format {
-        rocsparse_format_coo
-        | rocsparse_format_csr
-        | rocsparse_format_coo_aos
-        | rocsparse_format_csc
-        | rocsparse_format_ell => {}
-        rocsparse_format_bell | rocsparse_format_bsr | rocsparse_format_sell => return Err(NOT_IMPLEMENTED),
-        _ => return Err(INVALID_VALUE),
-    }
-    precision(SDDMM_TYPES, [compute, a.data_type, b.data_type, c.data_type])
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn sddmm_buffer_size(
-    handle: rocsparse_handle,
-    trans_a: rocsparse_operation,
-    trans_b: rocsparse_operation,
-    alpha: *const c_void,
-    mat_a: rocsparse_const_dnmat_descr,
-    mat_b: rocsparse_const_dnmat_descr,
-    beta: *const c_void,
-    mat_c: rocsparse_spmat_descr,
-    compute_type: rocsparse_datatype,
-    alg: rocsparse_sddmm_alg,
-    buffer_size: *mut usize,
-) -> Result {
-    // SAFETY: the API's contract.
-    let (_, a, b, c) =
-        unsafe { sddmm_checks(handle, trans_a, trans_b, alpha, mat_a, mat_b, beta, mat_c, compute_type, alg) }?;
-    ptr!(buffer_size);
-    sddmm_format(a, b, c, compute_type)?;
-    // SAFETY: checked above.
-    unsafe { buffer_size.write(BUFFER) };
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn sddmm_preprocess(
-    handle: rocsparse_handle,
-    trans_a: rocsparse_operation,
-    trans_b: rocsparse_operation,
-    alpha: *const c_void,
-    mat_a: rocsparse_const_dnmat_descr,
-    mat_b: rocsparse_const_dnmat_descr,
-    beta: *const c_void,
-    mat_c: rocsparse_spmat_descr,
-    compute_type: rocsparse_datatype,
-    alg: rocsparse_sddmm_alg,
-    _temp_buffer: *mut c_void,
-) -> Result {
-    // SAFETY: the API's contract.
-    let (_, a, b, c) =
-        unsafe { sddmm_checks(handle, trans_a, trans_b, alpha, mat_a, mat_b, beta, mat_c, compute_type, alg) }?;
-    if c.nnz == 0 {
-        return Ok(());
-    }
-    sddmm_format(a, b, c, compute_type)
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn sddmm(
-    handle: rocsparse_handle,
-    trans_a: rocsparse_operation,
-    trans_b: rocsparse_operation,
-    alpha: *const c_void,
-    mat_a: rocsparse_const_dnmat_descr,
-    mat_b: rocsparse_const_dnmat_descr,
-    beta: *const c_void,
-    mat_c: rocsparse_spmat_descr,
-    compute_type: rocsparse_datatype,
-    alg: rocsparse_sddmm_alg,
-    _temp_buffer: *mut c_void,
-) -> Result {
-    // SAFETY: the API's contract.
-    let (h, a, b, c) =
-        unsafe { sddmm_checks(handle, trans_a, trans_b, alpha, mat_a, mat_b, beta, mat_c, compute_type, alg) }?;
-    if c.nnz == 0 {
-        return Ok(());
-    }
-    sddmm_format(a, b, c, compute_type)?;
-    let (al, be) = (Sc::of(h, alpha, compute_type)?, Sc::of(h, beta, compute_type)?);
-    let kk = if trans_a == rocsparse_operation_none { a.cols } else { a.rows };
-    let (asz, bsz) = (dsize(a.data_type)?, dsize(b.data_type)?);
-    for bi in 0..c.batch_count {
-        let (v, s) = slots_of(h, c, bi)?;
-        if s.n == 0 {
-            continue;
-        }
-        let ap = off(a.values, batch(a.batch_count, bi) * a.batch_stride, asz);
-        let bp = off(b.values, batch(b.batch_count, bi) * b.batch_stride, bsz);
-        let (rp, cp, n) = (s.row.as_ptr::<i64>(), s.col.as_ptr::<i64>(), s.n);
-        let (val, vt, at, lda, ra) = (v.val, c.data_type as i64, a.data_type as i64, a.ld, row_major(a.order) as i64);
-        let (bt, ldb, rb) = (b.data_type as i64, b.ld, row_major(b.order) as i64);
-        let (ta, tb) = ((trans_a != rocsparse_operation_none) as i64, (trans_b != rocsparse_operation_none) as i64);
-        // SAFETY: the slots index C's values; A and B hold the entries their descriptors give.
-        unsafe {
-            h.launch(
-                &kernels::generic,
-                "sddmm",
-                n as u64,
-                &args![n, rp, cp, val, vt, kk, ap, at, lda, ra, ta, bp, bt, ldb, rb, tb, al, be],
-            )
-        }?;
-    }
-    Ok(())
 }
 
 // --- dense conversions ---
@@ -953,46 +316,44 @@ unsafe fn sparse_to_dense(
     let b = unsafe { DnMat::get(mat_b) }?;
     ensure!(alg == 0, INVALID_VALUE);
     ensure!(!(buffer_size.is_null() && temp_buffer.is_null()), INVALID_POINTER);
-    ensure!(a.batch_count == 1 && b.batch_count == 1, NOT_IMPLEMENTED);
+    // rocSPARSE converts the first matrix of a batch (rocsparse_sparse_to_dense.cpp of ROCm 7.2.4 reads no batch).
     let (i, j) = ij(a);
     conversion_types(i, j, a.data_type)?;
     if temp_buffer.is_null() {
+        // "We do not need a buffer" (rocsparse_sparse_to_dense.cpp:75-81 of ROCm 7.2.4): 4 bytes, left unused.
         // SAFETY: not null, checked above.
-        unsafe { buffer_size.write(BUFFER) };
+        unsafe { buffer_size.write(4) };
         return Ok(());
     }
-    ensure!(matches!(a.format, rocsparse_format_coo | rocsparse_format_csr | rocsparse_format_csc), NOT_IMPLEMENTED);
+    let fmt = a.format;
+    ensure!(matches!(fmt, rocsparse_format_coo | rocsparse_format_csr | rocsparse_format_csc), NOT_IMPLEMENTED);
     let rm = row_major(b.order);
     zero_dense(h, b.rows, b.cols, b.values, b.data_type, b.ld, rm)?;
-    let (v, s) = slots_of(h, a, 0)?;
-    if s.n > 0 {
-        let (n, rp, cp, val, vt) = (s.n, s.row.as_ptr::<i64>(), s.col.as_ptr::<i64>(), v.val, a.data_type as i64);
+    let v = View::of(a, 0);
+    let threads = match fmt {
+        rocsparse_format_coo => a.nnz,
+        rocsparse_format_csr => a.rows,
+        _ => a.cols,
+    };
+    if threads > 0 {
         let (dp, dt, ld, rm) = (b.values, b.data_type as i64, b.ld, rm as i64);
-        // SAFETY: the slots index A's values and lie in B, the API's contract.
-        unsafe { h.launch(&kernels::generic, "scatter", n as u64, &args![n, rp, cp, val, vt, dp, dt, ld, rm]) }?;
+        // SAFETY: A's arrays hold its entries, which lie in B, the API's contract.
+        unsafe { h.launch(&kernels::generic, "to_dense", threads as u64, &args![v, dp, dt, ld, rm]) }?;
     }
     Ok(())
 }
 
-/// The nonzeros of each line (rows, or columns when `by_col`) of the dense `a`.
-fn dense_counts(h: &Handle, a: &DnMat, by_col: bool) -> Result<Vec<i64>> {
+/// The nonzeros of each line (rows, or columns when `by_col`) of the dense `a`, to `cnt` (index type `ct`) on the
+/// device.
+fn dense_counts(h: &Handle, a: &DnMat, by_col: bool, cnt: *mut c_void, ct: rocsparse_indextype) -> Result {
     let lines = if by_col { a.cols } else { a.rows };
-    let cnt = DevMem::new(h.stream, 8 * lines.max(1) as usize)?;
-    let (m, n, d, dt, ld, rm, bc, cp) = (
-        a.rows,
-        a.cols,
-        a.values,
-        a.data_type as i64,
-        a.ld,
-        row_major(a.order) as i64,
-        by_col as i64,
-        cnt.as_ptr::<i64>(),
-    );
+    let (m, n, d, dt, ld, rm, bc, ct) =
+        (a.rows, a.cols, a.values, a.data_type as i64, a.ld, row_major(a.order) as i64, by_col as i64, ct as i64);
     if lines > 0 {
         // SAFETY: `a` holds its entries, the API's contract; cnt holds `lines`.
-        unsafe { h.launch(&kernels::generic, "dense_count", lines as u64, &args![m, n, d, dt, ld, rm, bc, cp]) }?;
+        unsafe { h.launch(&kernels::generic, "dense_count", lines as u64, &args![m, n, d, dt, ld, rm, bc, cnt, ct]) }?;
     }
-    download(h.stream, cp, lines as usize)
+    Ok(())
 }
 
 /// Writes integers `v` as index type `it` at `dst`.
@@ -1025,96 +386,66 @@ unsafe fn dense_to_sparse(
     let b = unsafe { SpMat::get(mat_b) }?;
     ensure!(alg == 0, INVALID_VALUE);
     ensure!(!(buffer_size.is_null() && temp_buffer.is_null()), INVALID_POINTER);
-    ensure!(a.batch_count == 1 && b.batch_count == 1, NOT_IMPLEMENTED);
     let (i, j) = ij(b);
     conversion_types(i, j, b.data_type)?;
+    // rocSPARSE converts to COO, CSR and CSC, the first matrix of a batch; for any other format the size stage
+    // writes nothing and the others are not implemented (rocsparse_dense_to_sparse.cpp:74-195 of ROCm 7.2.4).
     let fmt = b.format;
-    ensure!(
-        matches!(fmt, rocsparse_format_coo | rocsparse_format_csr | rocsparse_format_csc | rocsparse_format_bell),
-        NOT_IMPLEMENTED
-    );
-    let (bd, rm) = (b.block_dim.max(1), row_major(a.order));
-    if temp_buffer.is_null() {
-        let size = match fmt {
-            rocsparse_format_csc => isize_of(i) * a.cols as usize,
-            rocsparse_format_bell => 8 * ((b.rows + bd - 1) / bd) as usize,
-            _ => isize_of(i) * a.rows as usize,
-        };
-        // SAFETY: not null, checked above.
-        unsafe { buffer_size.write(size.max(BUFFER)) };
-        return Ok(());
-    }
+    let known = matches!(fmt, rocsparse_format_coo | rocsparse_format_csr | rocsparse_format_csc);
     let by_col = fmt == rocsparse_format_csc;
-    if fmt == rocsparse_format_bell {
-        let mb = (a.rows + bd - 1) / bd;
-        let cnt = DevMem::new(h.stream, 8 * mb.max(1) as usize)?;
-        let (m, n, d, dt, ld, rmi, cp) =
-            (a.rows, a.cols, a.values, a.data_type as i64, a.ld, rm as i64, cnt.as_ptr::<i64>());
-        if mb > 0 {
-            // SAFETY: `a` holds its entries; cnt holds mb.
-            unsafe {
-                h.launch(&kernels::generic, "dense_bell_count", mb as u64, &args![m, n, bd, d, dt, ld, rmi, cp])
-            }?;
-        }
-        if buffer_size.is_null() {
-            let max = download(h.stream, cp, mb as usize)?.into_iter().max().unwrap_or(0);
-            b.ell_cols = max * bd;
-            return Ok(());
-        }
-        let ec = b.ell_cols;
-        memset(h.stream, b.val, 0, dsize(b.data_type)? * (b.rows * ec).max(0) as usize)?;
-        let (ind, it, val, vt, base) = (b.col, b.col_type as i64, b.val, b.data_type as i64, b.base as i64);
-        if mb > 0 {
-            // SAFETY: B holds the blocked ELL arrays of its ell_cols, the API's contract.
-            unsafe {
-                h.launch(
-                    &kernels::generic,
-                    "dense_bell_fill",
-                    mb as u64,
-                    &args![m, n, bd, d, dt, ld, rmi, ec, ind, it, val, vt, base],
-                )
-            }?;
+    let lines = if by_col { a.cols } else { a.rows };
+    // The buffer: each line's nonzeros, of the offsets' type I.
+    let isz = isize_of(i);
+    if temp_buffer.is_null() {
+        if known {
+            // SAFETY: not null, checked above.
+            unsafe { buffer_size.write(isz * lines as usize) };
         }
         return Ok(());
     }
-    let counts = dense_counts(h, a, by_col)?;
-    let nnz: i64 = counts.iter().sum();
+    ensure!(known, NOT_IMPLEMENTED);
     if buffer_size.is_null() {
-        b.nnz = nnz;
+        // The analysis (nnz_impl): the counts into the buffer and their sum into the descriptor, through an `I*`
+        // (32-bit offsets write its low half), read to the host as rocSPARSE's does.
+        dense_counts(h, a, by_col, temp_buffer, i)?;
+        let nnz: i64 = if lines == 0 {
+            0
+        } else if i == rocsparse_indextype_::rocsparse_indextype_i64 {
+            download(h.stream, temp_buffer.cast::<i64>(), lines as usize)?.into_iter().sum()
+        } else {
+            download(h.stream, temp_buffer.cast::<i32>(), lines as usize)?.into_iter().map(i64::from).sum()
+        };
+        b.nnz = if isz == 8 { nnz } else { (b.nnz & !0xffff_ffff) | (nnz as u32 as i64) };
         return Ok(());
     }
+    // The compute (dense2csx_impl): the offsets from the buffer's counts, into B's offsets for CSR and CSC, and for
+    // COO into device memory allocated for the call, as rocSPARSE's dense2coo_template allocates them.
     let base = b.base as i64;
-    let mut offs = Vec::with_capacity(counts.len() + 1);
-    let mut t = 0;
-    offs.push(0);
-    for c in &counts {
-        t += c;
-        offs.push(t);
-    }
-    let (maj, majt, mnr, mnrt) = match fmt {
-        rocsparse_format_csr => {
-            upload_idx(h, b.row, b.row_type, &offs.iter().map(|o| o + base).collect::<Vec<_>>())?;
-            (std::ptr::null_mut(), 0, b.col, b.col_type)
+    let tmp;
+    let (off, ot, obase, maj, majt, mnr, mnrt) = match fmt {
+        rocsparse_format_csr => (b.row, b.row_type, base, std::ptr::null_mut(), 0, b.col, b.col_type),
+        rocsparse_format_csc => (b.col, b.col_type, base, std::ptr::null_mut(), 0, b.row, b.row_type),
+        _ => {
+            tmp = DevMem::new(h.stream, isz * (lines as usize + 1))?;
+            (tmp.as_ptr::<c_void>(), i, 0, b.row, b.row_type, b.col, b.col_type)
         }
-        rocsparse_format_csc => {
-            upload_idx(h, b.col, b.col_type, &offs.iter().map(|o| o + base).collect::<Vec<_>>())?;
-            (std::ptr::null_mut(), 0, b.row, b.row_type)
-        }
-        _ => (b.row, b.row_type, b.col, b.col_type),
     };
-    let lines = counts.len() as i64;
-    if nnz > 0 {
-        let o = DevMem::from_slice(h.stream, &offs)?;
-        let (m, n, d, dt, ld, rmi, bc, op) =
-            (a.rows, a.cols, a.values, a.data_type as i64, a.ld, rm as i64, by_col as i64, o.as_ptr::<i64>());
-        let (majt, mnrt, val, vt) = (majt as i64, mnrt as i64, b.val, b.data_type as i64);
-        // SAFETY: B holds nnz entries, the API's contract; o holds the offsets of every line.
+    ptr!(off);
+    let (cnt, ct, otl) = (temp_buffer.cast_const(), i as i64, ot as i64);
+    let one = zlocm_kernels::Shape { grid: (1, 1, 1), block: (1024, 1, 1), shared: 0 };
+    // SAFETY: the buffer holds the counts of every line and `off` one more offset, the API's contract.
+    unsafe { h.launch_shape(&kernels::generic, "dense_offsets", one, &args![lines, cnt, ct, off, otl, obase]) }?;
+    if lines > 0 {
+        let rm = row_major(a.order);
+        let (m, n, d, dt, ld, rmi, bc) = (a.rows, a.cols, a.values, a.data_type as i64, a.ld, rm as i64, by_col as i64);
+        let (offc, majt, mnrt, val, vt) = (off.cast_const(), majt as i64, mnrt as i64, b.val, b.data_type as i64);
+        // SAFETY: B holds the nonzeros the counts give, the API's contract; off holds the offsets of every line.
         unsafe {
             h.launch(
                 &kernels::generic,
                 "dense_fill",
                 lines as u64,
-                &args![m, n, d, dt, ld, rmi, bc, op, maj, majt, mnr, mnrt, val, vt, base],
+                &args![m, n, d, dt, ld, rmi, bc, offc, otl, obase, maj, majt, mnr, mnrt, val, vt, base],
             )
         }?;
     }

@@ -73,83 +73,126 @@ pub struct Terms {
     pub d2: Src,
 }
 
-/// The gathering workspace: each row's offset into it, and the workspace.
-fn workspace(h: &Handle, ix: Ix, m: i64, t: &Terms) -> Result<(DevMem, DevMem)> {
-    let bound = DevMem::new(h.stream, 8 * m as usize)?;
-    let bp = bound.as_ptr::<i64>();
-    let Terms { a, b, d1, d2 } = *t;
-    // SAFETY: the matrices hold the rows they are described with, the callers' contract.
-    unsafe { h.launch(&kernels::extra, &format!("prod_bound_{}", ix.tag()), m as u64, &args![m, a, b, d1, d2, bp]) }?;
-    let bounds = download(h.stream, bp, m as usize)?;
-    let mut offs = Vec::with_capacity(m as usize);
-    let mut total = 0i64;
-    for b in bounds {
-        offs.push(total);
-        total += b;
-    }
-    Ok((DevMem::from_slice(h.stream, &offs)?, DevMem::new(h.stream, 8 * total.max(1) as usize)?))
+/// The parts of a product's buffer: C's offsets, each row's count, and a cursor for each of A's entries.
+struct Work {
+    offs: *mut i64,
+    cnt: *mut i64,
+    cur: *mut i64,
 }
 
-/// The number of distinct columns of each of C's `m` rows.
-pub fn row_counts(h: &Handle, ix: Ix, m: i64, t: &Terms) -> Result<Vec<i64>> {
-    if m == 0 {
-        return Ok(vec![]);
+impl Work {
+    fn of(ws: &mut Ws, m: i64, a_nnz: i64) -> Self {
+        let offs = ws.take::<i64>(m as usize + 1);
+        let cnt = ws.take::<i64>(m.max(1) as usize);
+        let cur = ws.take::<i64>(a_nnz.max(1) as usize);
+        Self { offs, cnt, cur }
     }
-    let (woff, w) = workspace(h, ix, m, t)?;
-    let cnt = DevMem::new(h.stream, 8 * m as usize)?;
-    let (wo, wp, cp) = (woff.as_ptr::<i64>(), w.as_ptr::<i64>(), cnt.as_ptr::<i64>());
-    let (ci, cbase, cptr) = (std::ptr::null_mut::<c_void>(), 0i64, std::ptr::null::<c_void>());
+}
+
+/// The bytes of a product's buffer for C's `m` rows and A's `a_nnz` entries (0 without a product), from the
+/// dimensions alone.
+pub fn buffer_bytes(m: i64, a_nnz: i64) -> usize {
+    let mut ws = Ws::sizing();
+    Work::of(&mut ws, m.max(0), a_nnz.max(0));
+    ws.size()
+}
+
+/// Runs `prod_sym` over C's rows: counts into the work's counts when `ci` is null, else C's columns.
+#[allow(clippy::too_many_arguments)]
+fn sym(h: &Handle, ix: Ix, m: i64, t: &Terms, wk: &Work, cp: *const c_void, ci: *mut c_void, cbase: u32) -> Result {
+    let (cur, cnt, cbase) = (wk.cur, wk.cnt, cbase as i64);
     let Terms { a, b, d1, d2 } = *t;
-    // SAFETY: as `workspace`; the workspace holds every row's gathered columns.
+    // SAFETY: the matrices hold their rows; the work's parts the sizes `buffer_bytes` laid out; C's offsets and
+    // columns hold its structure.
     unsafe {
         h.launch(
             &kernels::extra,
             &format!("prod_sym_{}", ix.tag()),
             m as u64,
-            &args![m, a, b, d1, d2, wo, wp, cp, cptr, ci, cbase],
+            &args![m, a, b, d1, d2, cur, cnt, cp, ci, cbase],
         )
-    }?;
-    download(h.stream, cp, m as usize)
+    }
 }
 
-/// C's row offsets from its rows' counts, with `base`, written to `cp` (offsets of `ix`'s type); returns C's
-/// number of entries.
-pub fn write_offsets(h: &Handle, ix: Ix, counts: &[i64], cp: *mut c_void, base: u32) -> Result<i64> {
-    let mut offs = Vec::with_capacity(counts.len() + 1);
-    let mut total = 0i64;
-    offs.push(base as i64);
-    for c in counts {
-        total += c;
-        offs.push(total + base as i64);
+/// C's row offsets (from 0) computed into `offs` (`m + 1` values, device memory) from its rows' distinct columns, in
+/// the buffer `temp` (of `buffer_bytes`); returns C's number of entries, waited for.
+pub fn offsets(h: &Handle, ix: Ix, m: i64, t: &Terms, temp: *mut c_void, offs: *mut i64) -> Result<i64> {
+    if m == 0 {
+        memset(h.stream, offs.cast(), 0, 8)?;
+        return Ok(0);
     }
-    if ix.wide_offsets() {
-        upload(h.stream, cp as *mut i64, &offs)?;
-    } else {
+    ptr!(temp);
+    let wk = Work::of(&mut Ws::new(temp), m, 0);
+    sym(h, ix, m, t, &wk, std::ptr::null(), std::ptr::null_mut(), 0)?;
+    scan_offsets(h, &kernels::extra, m, wk.cnt, offs)?;
+    download1(h.stream, offs.wrapping_add(m as usize))
+}
+
+/// C's row offsets (with `base`) written to `cp` (offsets of `ix`'s type) from its rows' distinct columns, in the
+/// buffer `temp` (of `buffer_bytes`); returns C's number of entries, waited for.
+pub fn write_offsets(
+    h: &Handle,
+    ix: Ix,
+    m: i64,
+    t: &Terms,
+    temp: *mut c_void,
+    cp: *mut c_void,
+    base: u32,
+) -> Result<i64> {
+    let offs = if m == 0 { h.scratch.as_ptr() } else { Work::of(&mut Ws::new(temp), m, 0).offs };
+    let total = offsets(h, ix, m, t, temp, offs)?;
+    if !ix.wide_offsets() {
         ensure!(total + (base as i64) <= i32::MAX as i64, INVALID_SIZE);
-        let o: Vec<i32> = offs.iter().map(|&v| v as i32).collect();
-        upload(h.stream, cp as *mut i32, &o)?;
     }
+    store_offsets(h, &kernels::extra, m + 1, offs, base as i64, cp, ix.wide_offsets())?;
     Ok(total)
 }
 
-/// Writes C's sorted columns (with `cbase`) at its offsets `cp`.
-pub fn write_cols(h: &Handle, ix: Ix, m: i64, t: &Terms, cp: *const c_void, ci: *mut c_void, cbase: u32) -> Result {
+/// The 32-bit row offsets (with `base`) of the sum of D1 and D2 (no product) written to `cp` without a buffer, and
+/// C's number of entries to `nnz_c`: left on the device in device pointer mode, else waited for.
+pub fn sum_offsets(h: &Handle, m: i64, t: &Terms, cp: *mut i32, base: u32, nnz_c: *mut i32) -> Result {
+    let Terms { a, b, d1, d2 } = *t;
+    let cbase = base as i64;
+    let shape = zlocm_kernels::Shape { grid: (1, 1, 1), block: (1024, 1, 1), shared: 0 };
+    // SAFETY: the matrices hold their rows; cp holds m + 1 offsets, the callers' contract.
+    unsafe { h.launch_shape(&kernels::extra, "geam_rowptr_ii", shape, &args![m, a, b, d1, d2, cp, cbase]) }?;
+    let last = cp.wrapping_add(m as usize);
+    if h.device_scalars() {
+        let one = zlocm_kernels::Shape { grid: (1, 1, 1), block: (1, 1, 1), shared: 0 };
+        // SAFETY: `last` is C's last offset; `nnz_c` device memory in device pointer mode, the API's contract.
+        unsafe { h.launch_shape(&kernels::extra, "count_out", one, &args![last, cbase, nnz_c]) }
+    } else {
+        let n = download1(h.stream, last)? as i64 - cbase;
+        // SAFETY: a host pointer in host pointer mode, the API's contract.
+        unsafe { nnz_c.write(n as i32) };
+        Ok(())
+    }
+}
+
+/// Writes C's sorted columns (with `cbase`) at its offsets `cp`, in the buffer `temp` (of `buffer_bytes`; none is
+/// needed without a product). It runs on the device only.
+#[allow(clippy::too_many_arguments)]
+pub fn write_cols(
+    h: &Handle,
+    ix: Ix,
+    m: i64,
+    t: &Terms,
+    temp: *mut c_void,
+    cp: *const c_void,
+    ci: *mut c_void,
+    cbase: u32,
+) -> Result {
     if m == 0 {
         return Ok(());
     }
-    let (woff, w) = workspace(h, ix, m, t)?;
-    let (wo, wp, cnt) = (woff.as_ptr::<i64>(), w.as_ptr::<i64>(), std::ptr::null_mut::<i64>());
-    let cbase = cbase as i64;
-    let Terms { a, b, d1, d2 } = *t;
-    // SAFETY: as `row_counts`; C's offsets and columns hold its structure.
-    unsafe {
-        h.launch(
-            &kernels::extra,
-            &format!("prod_sym_{}", ix.tag()),
-            m as u64,
-            &args![m, a, b, d1, d2, wo, wp, cnt, cp, ci, cbase],
-        )
-    }
+    let wk = if t.a.p.is_null() && temp.is_null() {
+        // A sum: no cursors.
+        Work { offs: std::ptr::null_mut(), cnt: std::ptr::null_mut(), cur: std::ptr::null_mut() }
+    } else {
+        ptr!(temp);
+        Work::of(&mut Ws::new(temp), m, 0)
+    };
+    sym(h, ix, m, t, &wk, cp, ci, cbase)
 }
 
 /// C's values (blocks of `bd` x `bd`, column-major in a block when `dircol`) over its structure:

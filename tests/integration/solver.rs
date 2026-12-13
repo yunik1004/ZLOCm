@@ -1,7 +1,7 @@
-//! zlocm's hipSOLVER dense API on this machine's cuSOLVER, through the exported C functions, against the CPU: every
-//! function of the regular API (`hipsolverSgetrf`) and of the hipsolverDn API, for the four element types. Results
-//! are checked against CPU references (LU, inverses, least squares) or by what they must satisfy (`Q R = A`,
-//! `A V = V diag(W)`, `U S V^H = A`). Each test returns early, passing, when there is no CUDA device or no cuSOLVER.
+//! zlocm's hipSOLVER dense API on zlocm's rocSOLVER and rocBLAS, through the exported C functions, against the CPU:
+//! every function of the regular API (`hipsolverSgetrf`) and of the hipsolverDn API, for the four element types.
+//! Results are checked against CPU references (LU, inverses, least squares) or by what they must satisfy (`Q R = A`,
+//! `A V = V diag(W)`, `U S V^H = A`). Each test fails when there is no CUDA device.
 #![allow(non_snake_case, clippy::too_many_arguments)]
 
 use std::ffi::{c_int, c_longlong, c_schar, c_void};
@@ -22,6 +22,10 @@ use zlocm_solver_sys::{
 mod cuda;
 #[path = "common/lapack.rs"]
 mod lapack;
+#[path = "common/solver_links.rs"]
+mod links;
+#[path = "common/require.rs"]
+mod require;
 
 use lapack::*;
 
@@ -67,8 +71,8 @@ macro_rules! ok {
     };
 }
 
-/// A hipSOLVER handle with the device's primary context current, or `None` (and the reason printed) without a device
-/// or cuSOLVER.
+/// A hipSOLVER handle with the device's primary context current (the test fails without a device or without the
+/// rocBLAS a handle is).
 fn setup() -> Option<hipsolverHandle_t> {
     if !cuda::context() {
         return None;
@@ -76,10 +80,7 @@ fn setup() -> Option<hipsolverHandle_t> {
     let mut h = null_mut();
     match unsafe { hipsolverCreate(&mut h) } {
         HIPSOLVER_STATUS_SUCCESS => Some(h),
-        s => {
-            eprintln!("no cuSOLVER (status {s}): skipped");
-            None
-        }
+        s => require::missing(&format!("a hipSOLVER handle (status {s})"), require::TOOLKIT),
     }
 }
 
@@ -147,7 +148,7 @@ fn handles_streams_and_parameter_objects() {
     ok!(hipsolverDnGetStream(h, &mut got));
     assert!(got.is_null());
     assert_eq!(unsafe { hipsolverGetStream(null_mut(), &mut got) }, HIPSOLVER_STATUS_NOT_INITIALIZED);
-    assert_eq!(unsafe { hipsolverCreate(null_mut()) }, HIPSOLVER_STATUS_NOT_INITIALIZED);
+    assert_eq!(unsafe { hipsolverCreate(null_mut()) }, HIPSOLVER_STATUS_HANDLE_IS_NULLPTR);
 
     use zlocm_solver_sys::hipsolverDeterministicMode_t::*;
     let mut mode = 0;
@@ -164,7 +165,6 @@ fn handles_streams_and_parameter_objects() {
     ok!(hipsolverDnCreate(&mut dn));
     ok!(hipsolverDnSetStream(dn, stream.cast()));
     ok!(hipsolverDnDestroy(dn));
-    assert_eq!(unsafe { hipsolverDnDestroy(dn) }, HIPSOLVER_STATUS_NOT_INITIALIZED);
 
     // The parameter objects: setters and getters (the getters after a run in `gesvdj_and_syevj_report_sweeps`).
     let (mut g, mut s, mut g2, mut s2) = (null_mut(), null_mut(), null_mut(), null_mut());
@@ -547,7 +547,8 @@ fn geqrf_orgqr_ormqr() {
     done(h);
 }
 
-/// gebrd and orgbr, regular and Dn, of tall and wide matrices: `A = Q B P^H` with `Q` and `P^H` from orgbr.
+/// gebrd and orgbr, regular and Dn, of tall and wide matrices: `A = Q B P^H` with `Q` and `P` built on the CPU from
+/// the reflectors as LAPACK stores them (P's conjugated), and with `Q` and `P^H` from orgbr.
 fn bidiagonal<T: Api>(h: hipsolverHandle_t) {
     let t = name::<T>();
     for (m, n) in [(7usize, 5usize), (4, 6), (5, 5)] {
@@ -559,7 +560,7 @@ fn bidiagonal<T: Api>(h: hipsolverHandle_t) {
             let what = format!("{t} gebrd {m}x{n} dn {dn}");
             let da = Dev::<T>::new(&a.to(ld));
             let (d, e) = (Dev::<T::Re>::zeros(k), Dev::<T::Re>::zeros(k));
-            let (tauq, taup, info) = (Dev::<T>::zeros(k), Dev::<T>::zeros(k), Dev::<c_int>::zeros(1));
+            let (mut tauq, mut taup, info) = (Dev::<T>::zeros(k), Dev::<T>::zeros(k), Dev::<c_int>::zeros(1));
             let mut lwork = 0;
             if dn {
                 ok!(T::Dn_gebrd_bufferSize(h, mi, ni, &mut lwork));
@@ -584,6 +585,19 @@ fn bidiagonal<T: Api>(h: hipsolverHandle_t) {
                         b[(i + 1, i)] = c(e[i], 0.0);
                     }
                 }
+            }
+            // The reflectors as LAPACK stores them (zgebd2): Q's v in the columns, P's u conjugated in the rows,
+            // starting below (Q, wide) or right of (P, tall) the diagonal's neighbour.
+            {
+                let fm = Mat::from(&f, m, n, ld);
+                let taus = |t: Vec<T>| t.iter().map(|&x| x.to()).collect::<Vec<C>>();
+                let (tq, tp) = (tauq.get(), taup.get());
+                (tauq, taup) = (Dev::new(&tq), Dev::new(&tp));
+                let (tq, tp) = (taus(tq), taus(tp));
+                let (oq, op) = if m >= n { (0, 1) } else { (1, 0) };
+                let q = householder_q(&fm, &tq[..k.min(m - oq.min(m))], m, oq).block(0, m, 0, k);
+                let p = householder_q(&fm.h(), &tp[..k.min(n - op.min(n))], n, op).block(0, n, 0, k);
+                assert_close(&q.mul(&b).mul(&p.h()), &a, T::TOL * 10.0, &format!("{what}: LAPACK's reflectors"));
             }
             // Q: m x k from the tauq vectors; P^H: k x n from the taup ones.
             let (dq, dp) = (Dev::<T>::new(&f), Dev::<T>::new(&f));
@@ -857,7 +871,7 @@ fn gesvd() {
     done(h);
 }
 
-/// gesvdj (economy and full) and gesvdjBatched (small matrices, and larger than cuSOLVER's batched limit), regular
+/// gesvdj (economy and full) and gesvdjBatched (small matrices, and larger than 32), regular
 /// and Dn, with the parameter object's sweeps and residual.
 fn svdj<T: Api>(h: hipsolverHandle_t) {
     let t = name::<T>();
@@ -1222,7 +1236,7 @@ fn assert_eigen(a: &Mat, v: &Mat, w: &[f64], tol: f64, what: &str) {
     assert_close(&a.mul(v), &v.mul(&wd), tol * 10.0, what);
 }
 
-/// syevd, syevdx (each range), syevj and syevjBatched (small, and larger than cuSOLVER's batched limit), regular and
+/// syevd, syevdx (each range), syevj and syevjBatched (small, and larger than 32), regular and
 /// Dn, both triangles.
 fn eigen<T: Api>(h: hipsolverHandle_t) {
     let t = name::<T>();
@@ -1755,7 +1769,8 @@ fn solve<T: Api>(h: hipsolverHandle_t) {
         } else {
             a.h().mul(&a.mul(&a.h()).inverse()).mul(&b)
         };
-        let (lda, ldb, ldx) = (m + 1, m.max(n) + 1, n + 2);
+        // rocSOLVER's gels takes X of max(m, n) rows, as B
+        let (lda, ldb, ldx) = (m + 1, m.max(n) + 1, m.max(n) + 2);
         let (mi, ni, ri, la, lb, lx) =
             (m as c_int, n as c_int, nrhs as c_int, lda as c_int, ldb as c_int, ldx as c_int);
         for dn in [false, true] {
@@ -1846,8 +1861,11 @@ fn dense64<T: Api>(h: hipsolverHandle_t) {
     ok!(hipsolverDnCreateParams(&mut params));
     use zlocm_solver_sys::hipsolverAlgMode_t::*;
     use zlocm_solver_sys::hipsolverDnFunction_t::*;
-    ok!(hipsolverDnSetAdvOptions(params, HIPSOLVERDN_GETRF, HIPSOLVER_ALG_0));
-    assert_eq!(unsafe { hipsolverDnSetAdvOptions(params, HIPSOLVERDN_GETRF, 9) }, HIPSOLVER_STATUS_INVALID_ENUM);
+    // AMD's hipSOLVER takes no options
+    for alg in [HIPSOLVER_ALG_0, HIPSOLVER_ALG_1, 9] {
+        let s = unsafe { hipsolverDnSetAdvOptions(params, HIPSOLVERDN_GETRF, alg) };
+        assert_eq!(s, HIPSOLVER_STATUS_NOT_SUPPORTED);
+    }
     let (n, ld, nrhs) = (6usize, 7usize, 2usize);
     let (ni, li, ri) = (n as i64, ld as i64, nrhs as i64);
     // getrf / getrs.

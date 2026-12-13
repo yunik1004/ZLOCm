@@ -1,7 +1,7 @@
 //! zlocm-rand's rocRAND and hipRAND functions: the statuses rocRAND gives for each wrong argument or unsupported
 //! combination, hipRAND's conversions over them, discrete distributions in device memory, generator state across
 //! calls (seeds, offsets, orderings, streams) against a CPU Threefry, and the distribution of every output of every
-//! generator type. The tests that need no device run without one; the others return early, passing.
+//! generator type. The tests that need no device run without one; the others fail without one.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -354,6 +354,35 @@ fn threefry_continues_where_it_stopped() {
 
 /// Every type but MTGP32, whose engines (one a block) each continue with their own next numbers, so that in rocRAND
 /// the values of a second call are not those a single call gives after the first's.
+/// Every ordering a type accepts gives its default ordering's values: rocRAND's orderings only choose a launch
+/// configuration, the tuned one of `ROCRAND_ORDERING_PSEUDO_DYNAMIC` being the default one on gfx950 (see
+/// zlocm-rand's generator module), and `ROCRAND_ORDERING_PSEUDO_SEEDED` has no effect of its own.
+#[test]
+fn every_ordering_gives_the_default_orderings_values() {
+    if !context() {
+        return;
+    }
+    let orders = [
+        ROCRAND_ORDERING_PSEUDO_DYNAMIC,
+        ROCRAND_ORDERING_PSEUDO_BEST,
+        ROCRAND_ORDERING_PSEUDO_LEGACY,
+        ROCRAND_ORDERING_PSEUDO_SEEDED,
+        ROCRAND_ORDERING_QUASI_DEFAULT,
+    ];
+    for rng in ALL {
+        let default = create(rng, false);
+        let want = generate(default, false, Out::U32, 4096, 0).1;
+        destroy(default);
+        for o in orders {
+            let g = create(rng, false);
+            if unsafe { rocrand_set_ordering(g, o) } == ROCRAND_STATUS_SUCCESS {
+                assert_eq!(generate(g, false, Out::U32, 4096, 0).1, want, "{rng} order {o}");
+            }
+            destroy(g);
+        }
+    }
+}
+
 #[test]
 fn generation_in_parts_is_generation_at_once() {
     if !context() {
@@ -477,4 +506,103 @@ fn discrete_distributions_live_in_device_memory() {
             assert_eq!(rocrand_destroy_discrete_distribution(dis), ROCRAND_STATUS_SUCCESS);
         }
     }
+}
+
+/// A Poisson table rewritten for a new lambda on a new stream waits for the generation still reading it on the old
+/// one (queued behind a long generation there): the old stream's values are those of a generator used alone.
+#[test]
+fn poisson_table_rewrite_waits_for_the_old_stream() {
+    if !context() {
+        return;
+    }
+    let d = zlocm_cuda::driver().unwrap();
+    let (mut a, mut b) = (null_mut(), null_mut());
+    // CU_STREAM_NON_BLOCKING: no implicit ordering with the default stream.
+    unsafe {
+        assert_eq!((d.cuStreamCreate)(&mut a, 1), 0);
+        assert_eq!((d.cuStreamCreate)(&mut b, 1), 0);
+    }
+    let (big, n) = (1usize << 24, 1usize << 16);
+    let rng = ROCRAND_RNG_PSEUDO_PHILOX4_32_10;
+    let g = create(rng, false);
+    let (long, checked, other) = (upload(&vec![0u32; big]), upload(&vec![0u32; n]), upload(&vec![0u32; n]));
+    unsafe {
+        assert_eq!(rocrand_set_stream(g, a.cast()), ROCRAND_STATUS_SUCCESS);
+        assert_eq!(rocrand_generate_poisson(g, long as *mut u32, big, 3.0), ROCRAND_STATUS_SUCCESS);
+        assert_eq!(rocrand_generate_poisson(g, checked as *mut u32, n, 3.0), ROCRAND_STATUS_SUCCESS);
+        assert_eq!(rocrand_set_stream(g, b.cast()), ROCRAND_STATUS_SUCCESS);
+        assert_eq!(rocrand_generate_poisson(g, other as *mut u32, n, 900.0), ROCRAND_STATUS_SUCCESS);
+    }
+    let got: Vec<u32> = download(checked, n);
+    free(long);
+    free(other);
+    destroy(g);
+    let alone = create(rng, false);
+    let (long, checked) = (upload(&vec![0u32; big]), upload(&vec![0u32; n]));
+    unsafe {
+        assert_eq!(rocrand_generate_poisson(alone, long as *mut u32, big, 3.0), ROCRAND_STATUS_SUCCESS);
+        assert_eq!(rocrand_generate_poisson(alone, checked as *mut u32, n, 3.0), ROCRAND_STATUS_SUCCESS);
+    }
+    let want: Vec<u32> = download(checked, n);
+    free(long);
+    destroy(alone);
+    assert!(got == want, "the old stream's generation read the new lambda's table");
+    unsafe {
+        (d.cuStreamDestroy_v2)(a);
+        (d.cuStreamDestroy_v2)(b);
+    }
+}
+
+/// A generator of `rocrand_create_generator_host` runs in host functions of its stream: once the stream is done, its
+/// values are those of a blocking host generator, Poisson tables rewritten in the stream's order included. (Each
+/// lambda is new: as in rocRAND, whether the tables change is judged against the lambda of the last update to have
+/// run, so going back to a lambda while another's update is pending reads that other's tables.)
+#[test]
+fn host_function_generators_are_blocking_ones_in_stream_order() {
+    if !context() {
+        return;
+    }
+    let d = zlocm_cuda::driver().unwrap();
+    let outs =
+        [Out::U32, Out::NormalF64(0.5, 2.0), Out::Poisson(3.5), Out::Poisson(700.0), Out::U8, Out::Poisson(12.0)];
+    for rng in ALL {
+        let blocking = create(rng, true);
+        let want: Vec<Vec<u64>> = outs.iter().map(|&o| generate(blocking, true, o, 1000, 0).1).collect();
+        destroy(blocking);
+        let mut g = null_mut();
+        assert_eq!(unsafe { rocrand_create_generator_host(&mut g, rng) }, ROCRAND_STATUS_SUCCESS);
+        // 256-byte aligned outputs, as `generate`'s (where MT19937's host kernel writes every value).
+        let mut buffers: Vec<Vec<u8>> = outs.iter().map(|_| vec![0u8; 8 * 1000 + 256]).collect();
+        let start = |b: &Vec<u8>| b.as_ptr().align_offset(256);
+        for (&o, b) in outs.iter().zip(&mut buffers) {
+            let p = unsafe { b.as_mut_ptr().add(start(b)) };
+            assert_eq!(unsafe { call(g, p, 1000, o) }, ROCRAND_STATUS_SUCCESS, "{rng}");
+        }
+        assert_eq!(unsafe { (d.cuCtxSynchronize)() }, 0);
+        for ((&o, b), want) in outs.iter().zip(&buffers).zip(&want) {
+            let size = o.size();
+            let got: Vec<u64> = b[start(b)..start(b) + 1000 * size]
+                .chunks(size)
+                .map(|c| {
+                    let mut w = [0u8; 8];
+                    w[..size].copy_from_slice(c);
+                    u64::from_le_bytes(w)
+                })
+                .collect();
+            assert!(&got == want, "{rng} {o:?}");
+        }
+        destroy(g);
+    }
+}
+
+/// libhiprand's `_ZTI13hiprandStatus` is the type information of hipRAND's `enum hiprandStatus`: a 16-byte
+/// `std::type_info` (Itanium ABI: vtable, then the name) named `_ZTS13hiprandStatus`, "13hiprandStatus".
+#[test]
+fn hiprand_status_has_its_type_information() {
+    unsafe extern "C" {
+        fn zlocm_hiprand_status_type_info() -> *const [*const std::ffi::c_char; 2];
+    }
+    let info = unsafe { &*zlocm_hiprand_status_type_info() };
+    let name = unsafe { std::ffi::CStr::from_ptr(info[1]) };
+    assert_eq!(name.to_str(), Ok("13hiprandStatus"));
 }

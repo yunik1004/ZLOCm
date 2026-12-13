@@ -101,8 +101,13 @@ pointee!(f32 => F32, f64 => F64, zlocm_rocblas_sys::rocblas_float_complex => C32
 pointee!(other c_void, i8, u8, i64, u32, u64, usize, bool, zlocm_rocblas_sys::_rocblas_handle,
     zlocm_rocblas_sys::ihipStream_t, zlocm_rocblas_sys::ihipEvent_t, zlocm_rocblas_sys::rocblas_device_malloc_base);
 
-impl<T: Pointee + ?Sized> Pointee for *const T {}
-impl<T: Pointee + ?Sized> Pointee for *mut T {}
+// A pointer to pointers (a batched function's array) has the type of what they point at.
+impl<T: Pointee> Pointee for *const T {
+    const SCALAR: Scalar = T::SCALAR;
+}
+impl<T: Pointee> Pointee for *mut T {
+    const SCALAR: Scalar = T::SCALAR;
+}
 
 impl<T: Pointee> From<*const T> for Value {
     fn from(p: *const T) -> Self {
@@ -117,10 +122,31 @@ impl<T: Pointee> From<*mut T> for Value {
 }
 
 /// Runs an implemented entry point, logging its call as `ROCBLAS_LAYER` asks (`args` gives the arguments' names and
-/// values).
-pub fn call<R: Ret>(name: &str, args: impl FnOnce() -> Vec<(&'static str, Value)>, f: impl FnOnce() -> R) -> R {
-    if crate::log::enabled() {
-        crate::log::call(name, &args());
+/// values), in the HIP device's context (`zlocm_kernels::device::entry`), a BLAS function's numerics checked around
+/// it as its handle's mode asks (`check::numerics`).
+pub fn call<R: Ret + 'static>(
+    name: &str,
+    args: impl FnOnce() -> Vec<(&'static str, Value)>,
+    f: impl FnOnce() -> R,
+) -> R {
+    use std::any::Any;
+    let form = crate::check::form(name).filter(|_| std::any::TypeId::of::<R>() == std::any::TypeId::of::<u32>());
+    let logged = crate::log::enabled();
+    let values = (logged || form.is_some()).then(args);
+    if logged && let Some(v) = &values {
+        crate::log::call(name, v);
     }
-    zlocm_entry::call::<Rocblas, R>(name, f)
+    zlocm_entry::call::<Rocblas, R>(name, || {
+        zlocm_kernels::device::entry(|| match (form, values) {
+            (Some(form), Some(values)) => {
+                // `R` is `rocblas_status` (u32): its value passes through `Any`.
+                let status = crate::check::numerics(name, form, &values, || {
+                    let r: Box<dyn Any> = Box::new(f());
+                    r.downcast::<u32>().map_or(rocblas_status_internal_error, |s| *s)
+                });
+                *(Box::new(status) as Box<dyn Any>).downcast::<R>().expect("a status")
+            }
+            _ => f(),
+        })
+    })
 }

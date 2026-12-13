@@ -228,8 +228,10 @@ pub(crate) fn high_vgprs(i: &Inst, msb: u8) -> Inst {
 /// M0 gives a nonzero count (bits 22:16), and lowered by `s_barrier_leave` for the barrier the wave last joined.
 /// A signal is PTX `barrier.sync id` over that many warps, so the wave waits there (its `s_barrier_wait` is then
 /// a no-op); barrier 16, past PTX's 16 barriers (0 the workgroup's), is the wave counting itself in and waiting for
-/// the last to move its generation (word `GENERATION`) on. Id 0 (the null barrier) does nothing; an expected count
-/// of 0 traps. `zlocm_nbar` holds, per id, the expected count (word `id`) and the waves arrived in this phase (word
+/// the last to move its generation (word `GENERATION`) on. Id 0 (the null barrier) and ids past 16 (named barriers
+/// not allocated: "S_NOP behavior", CDNA 5 ISA 5.6.2) do nothing. Signalling a barrier whose expected count is 0
+/// traps: the ISA calls a member count not above the signal count invalid ("may cause the barrier to not
+/// complete"), a hang the trap reports instead. `zlocm_nbar` holds, per id, the expected count (word `id`) and the waves arrived in this phase (word
 /// `NAMED + id`, the workgroup's for its `s_barrier_signal_isfirst` at `NAMED + 0`), then per wave the barrier it
 /// joined (word `2 NAMED + wave`), then barrier 16's generation.
 pub(crate) const NAMED: u32 = 17;
@@ -315,11 +317,12 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
             let (e, a, c, old, g0, last) = (em.t(), em.t(), em.t(), em.t(), em.t(), em.t());
             let (q16, ql) = (em.p(), em.p());
             let end = format!("ZNB{}", i.offset);
-            em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; @{p} trap"));
+            // Ids past 16 (not allocated) act as S_NOP, as the null barrier does.
+            em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; or.pred {skip}, {skip}, {p}"));
+            em.line(format!("setp.ne.u32 %scc, {id}, {id}; @{skip} bra.uni {end}"));
             barrier_word(em, &a, &c, &id);
             em.line(format!("setp.ne.u32 {p}, {n}, 0; @{p} st.shared.u32 [{a}], {n}; ld.shared.u32 {e}, [{a}]"));
             em.line(format!("setp.eq.u32 {p}, {e}, 0; @{p} trap"));
-            em.line(format!("setp.ne.u32 %scc, {id}, {id}; @{skip} bra.uni {end}"));
             // Barrier 16's generation, read before the wave counts itself in.
             em.line(format!("setp.eq.u32 {q16}, {id}, 16; mov.u32 {g0}, 0"));
             em.line(format!("@{q16} ld.volatile.shared.u32 {g0}, [zlocm_nbar+{}]", 4 * GENERATION));
@@ -364,15 +367,16 @@ fn named_barrier(em: &mut Em, i: &Inst) -> Result<()> {
         }
         "s_barrier_init" => {
             let a = em.t();
-            em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; @{p} trap"));
+            em.line(format!("setp.eq.u32 {skip}, {id}, 0; setp.gt.u32 {p}, {id}, 16; or.pred {skip}, {skip}, {p}"));
             barrier_word(em, &a, &id, &id);
             em.line(format!("@!{skip} st.shared.u32 [{a}], {n}; @!{skip} st.shared.u32 [{a}+{}], 0", 4 * NAMED));
         }
         "s_barrier_join" => {
-            // Id 0 joins none.
+            // Id 0 joins none; ids past 16 are made 0 ("Joining a barrier other than 1-16 gets converted to barrier
+            // 0").
             let a = em.t();
             barrier_word(em, &a, &n, "%wave");
-            em.line(format!("st.shared.u32 [{a}+{wave_word}], {id}"));
+            em.line(format!("setp.gt.u32 {p}, {id}, 16; @{p} mov.u32 {id}, 0; st.shared.u32 [{a}+{wave_word}], {id}"));
         }
         _ => {
             // s_barrier_leave: one lane takes the wave off the barrier it joined.
@@ -477,7 +481,10 @@ fn setreg(em: &mut Em, i: &Inst) -> Result<()> {
 /// mode the dim-1 indices (16 of 16 bits or 8 of 32 bits; the tile's dim-1 extent is how many are valid). The tile
 /// is packed in LDS dim 0 first, padding added after each interval. Loads write 0 for elements out of range;
 /// stores skip them. The wave's 32 threads copy it before the next instruction, so `s_wait_tensorcnt` has nothing
-/// to wait for. Iteration and atomic barriers trap; a workgroup mask is ignored (one workgroup per cluster).
+/// to wait for. With iterate_enable (not in gather mode) the copy repeats iterate_count + 1 times (group 2's tile
+/// dim 3 field), the global and LDS addresses moving on by group 2's increments (in elements) each time (CDNA 5
+/// ISA 10.11.3.1); with atomic_barrier_enable an LDS barrier arrive (`DS_ATOMIC_ASYNC_BARRIER_ARRIVE_B64`, 1)
+/// follows at group 1's barrier address (10.11.3). A workgroup mask is ignored (one workgroup per cluster).
 fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     let store = i.name == "tensor_store_from_lds";
     let (Operand::S(g0), Operand::S(g1)) = (i.src[0], i.src[1]) else {
@@ -494,8 +501,6 @@ fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     let (done, top, next) = (format!("TD{at}"), format!("TT{at}"), format!("TN{at}"));
     let p = em.p();
     em.line(format!("{{ .reg .b32 %c; and.b32 %c, %s{g0}, 3; setp.eq.u32 {p}, %c, 0; }} @{p} bra.uni {done}"));
-    // Iteration and atomic barriers are not modelled.
-    em.line(format!("{{ .reg .b32 %c; and.b32 %c, %s{g1}, 0xC0000; setp.ne.u32 {p}, %c, 0; }} @{p} trap"));
     let t = |em: &mut Em| em.t();
     let (size, lds, tile0, tile1, tile2, tile3, tile4) = (t(em), t(em), t(em), t(em), t(em), t(em), t(em));
     let (ext0, ext1, ext2, ext3, ext4, total, gather, wide) =
@@ -541,6 +546,11 @@ fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     em.line(format!(
         "@{gather} setp.ne.u32 {use2}, 0, 0; @{gather} setp.ne.u32 {use3}, 0, 0; @{gather} setp.ne.u32 {use4}, 0, 0"
     ));
+    // Iteration (not in gather mode): dim 3's fields are the LDS and global address increments and the count.
+    let (iter, left, step) = (em.p(), t(em), em.d());
+    em.line(format!("{{ .reg .b32 %c; and.b32 %c, %s{g1}, 0x80000; setp.ne.u32 {iter}, %c, 0; }}"));
+    em.line(format!("@{gather} setp.ne.u32 {iter}, 0, 0; @{iter} setp.ne.u32 {use3}, 0, 0; mov.b32 {left}, 0"));
+    em.line(format!("@{iter} mov.b32 {left}, {tile3}"));
     for (tile, u) in [(&tile2, &use2), (&tile3, &use3), (&tile4, &use4)] {
         em.line(format!("@!{u} mov.b32 {tile}, 1"));
     }
@@ -619,6 +629,20 @@ fn tensor(em: &mut Em, i: &Inst) -> Result<()> {
     }
     em.line(format!("add.u32 {e}, {e}, 32; bra {top}"));
     let _ = writeln!(em.body, "{next}:");
+    // The next iteration: the addresses moved on by the increments (in elements).
+    em.line(format!("setp.ne.and.u32 {q}, {left}, 0, {iter}; @!{q} bra.uni TI{at}"));
+    em.line(format!("sub.u32 {left}, {left}, 1; mov.b32 {e}, %lane; cvt.u64.u32 {step}, {size}"));
+    em.line(format!("mul.lo.u64 {step}, {step}, {s2}; add.u64 {base}, {base}, {step}"));
+    em.line(format!("mad.lo.u32 {lds}, {ext3}, {size}, {lds}; bar.warp.sync -1; bra.uni {top}"));
+    let _ = writeln!(em.body, "TI{at}:");
+    em.line("bar.warp.sync -1");
+    // The atomic barrier: DS_ATOMIC_ASYNC_BARRIER_ARRIVE_B64 on the LDS barrier at group 1 bits 47:32 (x 8), once
+    // the data has moved.
+    let (ab, first) = (t(em), em.p());
+    em.line(format!("{{ .reg .b32 %c; and.b32 %c, %s{g1}, 0x40000; setp.ne.u32 {first}, %c, 0; }}"));
+    em.line(format!("setp.eq.and.u32 {first}, %lane, 0, {first}"));
+    em.line(format!("and.b32 {ab}, %s{}, 0xFFFF; shl.b32 {ab}, {ab}, 3; add.u32 {ab}, {ab}, %ldsbase", g1 + 1));
+    gfx9::lds_arrive(em, &format!("TB{at}"), &first, &ab);
     em.line("bar.warp.sync -1");
     let _ = writeln!(em.body, "{done}:");
     Ok(())

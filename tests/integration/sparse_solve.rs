@@ -1,15 +1,19 @@
-//! zlocm's hipSPARSE preconditioners, banded solvers, coloring and unsorted-CSR conversions on this machine's
-//! cuSPARSE, against results computed on the CPU: the incomplete factorizations csric02, csrilu02, bsric02 and
+//! zlocm's hipSPARSE preconditioners, banded solvers, coloring and unsorted-CSR conversions on zlocm's
+//! rocSPARSE, against results computed on the CPU: the incomplete factorizations csric02, csrilu02, bsric02 and
 //! bsrilu02 (buffer sizes, analysis, factorization, zero pivots, numeric boost, info objects) against IC0 and ILU0 on
 //! the sparsity pattern; gtsv2, gtsv2_nopivot, gtsv2StridedBatch, gtsvInterleavedBatch and gpsvInterleavedBatch
 //! against a dense solve; csrcolor's coloring for validity; csru2csr and csr2csru against sorting and unsorting on
-//! the CPU. Each test returns early, passing, when there is no CUDA device or no cuSPARSE.
+//! the CPU. Each test fails when there is no CUDA device or no rocSPARSE handle.
 
+#[path = "common/require.rs"]
+mod require;
+#[path = "common/sparse_links.rs"]
+mod sparse_links;
 use std::ffi::{c_int, c_void};
 use std::fmt::Debug;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::ptr::null_mut;
-use zlocm_sparse::hipsparse::*;
+use zlocm_sparse::*;
 use zlocm_sparse_sys::hipsparseDirection_t::*;
 use zlocm_sparse_sys::hipsparseIndexBase_t::*;
 use zlocm_sparse_sys::hipsparsePointerMode_t::*;
@@ -44,7 +48,7 @@ type Dir = hipsparseDirection_t::Type;
 type Policy = hipsparseSolvePolicy_t::Type;
 
 /// A hipSPARSE handle with the device's primary context current, or `None` (and the reason printed) without a device
-/// or cuSPARSE.
+/// or rocSPARSE handle.
 fn setup() -> Option<Handle> {
     if !context() {
         return None;
@@ -53,8 +57,7 @@ fn setup() -> Option<Handle> {
     match unsafe { hipsparseCreate(&mut h) } {
         HIPSPARSE_STATUS_SUCCESS => Some(h),
         s => {
-            eprintln!("no cuSPARSE (status {s}): skipped");
-            None
+            require::missing(&format!("a rocSPARSE handle (status {s})"), require::TOOLKIT);
         }
     }
 }
@@ -342,8 +345,12 @@ fn ilu0(d: &mut Dense, boost: Option<(f64, C)>) -> Option<usize> {
     pivot
 }
 
-/// IC0 of the Hermitian `d` in place on its lower pattern: L with A = L L^H. The first zero pivot.
-fn ic0(d: &mut Dense) -> Option<usize> {
+/// IC0 of the Hermitian `d` in place on its lower pattern: L with A = L L^H as rocSPARSE computes it with blocks of
+/// `bd` x `bd` (csric0 with 1): its sums for L_ij are of L_jk conj(L_ik), the conjugate of the textbook's
+/// L_ik conj(L_jk), as rocSPARSE's csric0 and bsric0 compute them (csric0_device.h; bsric0_device.h:190-214), except
+/// within a diagonal block, where bsric0's kernels for blocks of up to 32 sum the textbook's (bsric0_device.h:
+/// 327-328, 384-398); equal for real values. The first zero pivot.
+fn ic0(d: &mut Dense, bd: usize) -> Option<usize> {
     let (m, mask, a) = (d.m, &d.mask, &mut d.a);
     let mut pivot = None;
     for i in 0..m {
@@ -354,7 +361,9 @@ fn ic0(d: &mut Dense) -> Option<usize> {
             let mut s = a[i * m + j];
             for k in 0..j {
                 if mask[i * m + k] && mask[j * m + k] {
-                    s = s - a[i * m + k] * a[j * m + k].conj();
+                    let conj_sums = i / bd != j / bd;
+                    let (x, y) = if conj_sums { (a[j * m + k], a[i * m + k]) } else { (a[i * m + k], a[j * m + k]) };
+                    s = s - x * y.conj();
                 }
             }
             a[i * m + j] = s / a[j * m + j];
@@ -501,10 +510,10 @@ trait Factor<T> {
     unsafe fn boost(&self, h: Handle, info: Self::I, enable: c_int, tol: *mut f64, val: *mut T) -> St;
 }
 
-type Boost<T, I> = unsafe fn(Handle, I, c_int, *mut f64, *mut T) -> St;
+type Boost<T, I> = unsafe extern "C" fn(Handle, I, c_int, *mut f64, *mut T) -> St;
 
-type CsrSize<T, I, S> = unsafe fn(Handle, c_int, c_int, Md, *mut T, Ci, Ci, I, *mut S) -> St;
-type CsrStep<I, P> = unsafe fn(Handle, c_int, c_int, Md, P, Ci, Ci, I, Policy, *mut c_void) -> St;
+type CsrSize<T, I, S> = unsafe extern "C" fn(Handle, c_int, c_int, Md, *mut T, Ci, Ci, I, *mut S) -> St;
+type CsrStep<I, P> = unsafe extern "C" fn(Handle, c_int, c_int, Md, P, Ci, Ci, I, Policy, *mut c_void) -> St;
 
 struct CsrFactor<T, I, P> {
     size: CsrSize<T, I, c_int>,
@@ -538,8 +547,9 @@ impl<T: Num, I: Info, P: DevPtr> Factor<T> for CsrFactor<T, I, P> {
     }
 }
 
-type BsrSize<T, I> = unsafe fn(Handle, Dir, c_int, c_int, Md, *mut T, Ci, Ci, c_int, I, *mut c_int) -> St;
-type BsrStep<I, P> = unsafe fn(Handle, Dir, c_int, c_int, Md, P, Ci, Ci, c_int, I, Policy, *mut c_void) -> St;
+type BsrSize<T, I> = unsafe extern "C" fn(Handle, Dir, c_int, c_int, Md, *mut T, Ci, Ci, c_int, I, *mut c_int) -> St;
+type BsrStep<I, P> =
+    unsafe extern "C" fn(Handle, Dir, c_int, c_int, Md, P, Ci, Ci, c_int, I, Policy, *mut c_void) -> St;
 
 struct BsrFactor<T, I, P> {
     size: BsrSize<T, I>,
@@ -677,7 +687,7 @@ fn check_factor<T: Num, F: Factor<T>>(h: Handle, f: &F, lu: bool) {
         let (got, pos, pa, pf) = factorize(h, f, &d, r, None);
         assert_eq!((pa, pf), ((HIPSPARSE_STATUS_SUCCESS, -1), (HIPSPARSE_STATUS_SUCCESS, -1)), "{what}: pivots");
         let mut want = d.clone();
-        assert_eq!(if lu { ilu0(&mut want, None) } else { ic0(&mut want) }, None);
+        assert_eq!(if lu { ilu0(&mut want, None) } else { ic0(&mut want, bd) }, None);
         // IC0 defines the lower triangle only.
         let keep: Vec<usize> = (0..pos.len()).filter(|&k| lu || pos[k].0 >= pos[k].1).collect();
         let w: Vec<C> = keep.iter().map(|&k| want.a[pos[k].0 * m + pos[k].1]).collect();
@@ -858,8 +868,10 @@ fn bsrilu02_matches_ilu0_on_the_cpu() {
 // ---------------------------------------------------------------------------------------------------------------
 // Tridiagonal and pentadiagonal solvers.
 
-type GtsvSize<T> = unsafe fn(Handle, c_int, c_int, *const T, *const T, *const T, *const T, c_int, *mut usize) -> St;
-type Gtsv<T> = unsafe fn(Handle, c_int, c_int, *const T, *const T, *const T, *mut T, c_int, *mut c_void) -> St;
+type GtsvSize<T> =
+    unsafe extern "C" fn(Handle, c_int, c_int, *const T, *const T, *const T, *const T, c_int, *mut usize) -> St;
+type Gtsv<T> =
+    unsafe extern "C" fn(Handle, c_int, c_int, *const T, *const T, *const T, *mut T, c_int, *mut c_void) -> St;
 
 /// gtsv2 (`pivot`, on a matrix that needs pivoting) or gtsv2_nopivot (on a diagonally dominant one): 3 right-hand
 /// sides of leading dimension m + 3, whose padding stays.
@@ -903,8 +915,10 @@ fn gtsv2_and_gtsv2_nopivot_match_a_dense_solve() {
     ok!(hipsparseDestroy(h));
 }
 
-type StridedSize<T> = unsafe fn(Handle, c_int, *const T, *const T, *const T, *const T, c_int, c_int, *mut usize) -> St;
-type Strided<T> = unsafe fn(Handle, c_int, *const T, *const T, *const T, *mut T, c_int, c_int, *mut c_void) -> St;
+type StridedSize<T> =
+    unsafe extern "C" fn(Handle, c_int, *const T, *const T, *const T, *const T, c_int, c_int, *mut usize) -> St;
+type Strided<T> =
+    unsafe extern "C" fn(Handle, c_int, *const T, *const T, *const T, *mut T, c_int, c_int, *mut c_void) -> St;
 
 /// gtsv2StridedBatch: 3 diagonally dominant systems m = 17 at a stride of 19.
 fn check_gtsv2_strided<T: Num>(h: Handle, size: StridedSize<T>, solve: Strided<T>) {
@@ -975,8 +989,9 @@ fn interleaved<T: Num>(m: usize, batch: usize, offsets: &[isize], seed: u32) -> 
     (arrays, solutions)
 }
 
-type InterSize<T> = unsafe fn(Handle, c_int, c_int, *const T, *const T, *const T, *const T, c_int, *mut usize) -> St;
-type Inter<T> = unsafe fn(Handle, c_int, c_int, *mut T, *mut T, *mut T, *mut T, c_int, *mut c_void) -> St;
+type InterSize<T> =
+    unsafe extern "C" fn(Handle, c_int, c_int, *const T, *const T, *const T, *const T, c_int, *mut usize) -> St;
+type Inter<T> = unsafe extern "C" fn(Handle, c_int, c_int, *mut T, *mut T, *mut T, *mut T, c_int, *mut c_void) -> St;
 
 /// gtsvInterleavedBatch with each algorithm (0 Thomas, 1 LU, 2 QR): 5 systems m = 17.
 fn check_gtsv_interleaved<T: Num>(h: Handle, size: InterSize<T>, solve: Inter<T>) {
@@ -1022,7 +1037,7 @@ fn gtsv_interleaved_batch_matches_a_dense_solve() {
     ok!(hipsparseDestroy(h));
 }
 
-type GpsvSize<T> = unsafe fn(
+type GpsvSize<T> = unsafe extern "C" fn(
     Handle,
     c_int,
     c_int,
@@ -1035,12 +1050,29 @@ type GpsvSize<T> = unsafe fn(
     c_int,
     *mut usize,
 ) -> St;
-type Gpsv<T> =
-    unsafe fn(Handle, c_int, c_int, *mut T, *mut T, *mut T, *mut T, *mut T, *mut T, c_int, *mut c_void) -> St;
+type Gpsv<T> = unsafe extern "C" fn(
+    Handle,
+    c_int,
+    c_int,
+    *mut T,
+    *mut T,
+    *mut T,
+    *mut T,
+    *mut T,
+    *mut T,
+    c_int,
+    *mut c_void,
+) -> St;
 
-/// gpsvInterleavedBatch (algorithm 0, QR): 5 pentadiagonal systems m = 17.
+/// gpsvInterleavedBatch (algorithm 0, QR): 5 pentadiagonal systems of 17 rows, then of 3 and of 4.
 fn check_gpsv<T: Num>(h: Handle, size: GpsvSize<T>, solve: Gpsv<T>) {
-    let (m, batch) = (17, 5);
+    for m in [17, 3, 4] {
+        check_gpsv_of::<T>(h, size, solve, m);
+    }
+}
+
+fn check_gpsv_of<T: Num>(h: Handle, size: GpsvSize<T>, solve: Gpsv<T>, m: usize) {
+    let batch = 5;
     let (arrays, x) = interleaved::<T>(m, batch, &[-2, -1, 0, 1, 2], 50);
     let d: Vec<u64> = arrays.iter().map(|v| upload(&to_t::<T>(v))).collect();
     let (mc, b) = (m as c_int, batch as c_int);
@@ -1071,7 +1103,7 @@ fn gpsv_interleaved_batch_matches_a_dense_solve() {
 // ---------------------------------------------------------------------------------------------------------------
 // Coloring and unsorted CSR.
 
-type Color<T, R> = unsafe fn(
+type Color<T, R> = unsafe extern "C" fn(
     Handle,
     c_int,
     c_int,
@@ -1122,17 +1154,18 @@ fn check_csrcolor<T: Num>(h: Handle, color: Color<T, T::Real>) {
             free(p);
         }
         assert!(ncolors >= 1 && ncolors as usize <= m, "{what}: {ncolors} colors");
-        // Colors count from the index base.
-        let b = base as i32;
+        // rocSPARSE's colors and reordering count from zero whatever the index base (rocsparse_csrcolor.cpp: the
+        // JPL kernels write colors from 0, the reordering is a sorted identity).
+        let b = 0;
         assert!(coloring.iter().all(|&c| (b..ncolors + b).contains(&c)), "{what}: coloring {coloring:?}");
         for &(i, j) in &pos {
             assert!(i == j || coloring[i] != coloring[j], "{what}: rows {i} and {j} share color {}", coloring[i]);
         }
-        // The reordering is a permutation of the rows, from the index base too.
+        // The reordering is a permutation of the rows.
         let mut sorted = reordering.clone();
         sorted.sort();
         assert_eq!(sorted, (b..m as i32 + b).collect::<Vec<_>>(), "{what}: reordering {reordering:?}");
-        // Each color used is one run of the reordering (cuSPARSE may leave numbers below ncolors unused).
+        // Each color used is one run of the reordering.
         let colors: Vec<i32> = reordering.iter().map(|&r| coloring[(r - b) as usize]).collect();
         let mut used: Vec<i32> = coloring.clone();
         used.sort();
@@ -1152,8 +1185,10 @@ fn csrcolor_colors_adjacent_rows_differently() {
     ok!(hipsparseDestroy(h));
 }
 
-type U2cSize<T> = unsafe fn(Handle, c_int, c_int, c_int, *mut T, Ci, *mut c_int, csru2csrInfo_t, *mut usize) -> St;
-type U2c<T> = unsafe fn(Handle, c_int, c_int, c_int, Md, *mut T, Ci, *mut c_int, csru2csrInfo_t, *mut c_void) -> St;
+type U2cSize<T> =
+    unsafe extern "C" fn(Handle, c_int, c_int, c_int, *mut T, Ci, *mut c_int, csru2csrInfo_t, *mut usize) -> St;
+type U2c<T> =
+    unsafe extern "C" fn(Handle, c_int, c_int, c_int, Md, *mut T, Ci, *mut c_int, csru2csrInfo_t, *mut c_void) -> St;
 
 /// csru2csr sorts each row of an unsorted 12 x 15 CSR matrix (values with their columns); csr2csru restores the
 /// unsorted order. Both index bases.
@@ -1241,16 +1276,13 @@ fn invalid_arguments_return_their_status() {
         // Null handle.
         let mut ic = null_mut();
         ok!(hipsparseCreateCsric02Info(&mut ic));
-        assert_eq!(
-            hipsparseDcsric02_bufferSize(nul, 1, 1, ds, v, p, p, ic, &mut size),
-            HIPSPARSE_STATUS_NOT_INITIALIZED
-        );
+        assert_eq!(hipsparseDcsric02_bufferSize(nul, 1, 1, ds, v, p, p, ic, &mut size), HIPSPARSE_STATUS_INVALID_VALUE);
         assert_eq!(
             hipsparseDcsric02_bufferSizeExt(nul, 1, 1, ds, v, p, p, ic, &mut bytes),
-            HIPSPARSE_STATUS_NOT_INITIALIZED
+            HIPSPARSE_STATUS_INVALID_VALUE
         );
         let mut pos = 0;
-        assert_eq!(hipsparseXcsric02_zeroPivot(nul, ic, &mut pos), HIPSPARSE_STATUS_NOT_INITIALIZED);
+        assert_eq!(hipsparseXcsric02_zeroPivot(nul, ic, &mut pos), HIPSPARSE_STATUS_INVALID_VALUE);
         // Negative sizes.
         assert_eq!(hipsparseDcsric02_bufferSize(h, -1, 1, ds, v, p, p, ic, &mut size), HIPSPARSE_STATUS_INVALID_VALUE);
         assert_eq!(
@@ -1278,7 +1310,7 @@ fn invalid_arguments_return_their_status() {
         ok!(hipsparseCreateCsru2csrInfo(&mut ui));
         assert_eq!(
             hipsparseDcsru2csr_bufferSizeExt(nul, 1, 1, 1, v, p, p, ui, &mut bytes),
-            HIPSPARSE_STATUS_NOT_INITIALIZED
+            HIPSPARSE_STATUS_INVALID_VALUE
         );
         ok!(hipsparseDestroyCsru2csrInfo(ui));
     }

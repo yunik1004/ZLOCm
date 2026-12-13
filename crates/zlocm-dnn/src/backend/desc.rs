@@ -4,10 +4,10 @@
 //! descriptors (`graph`).
 
 use super::graph::{Arity, Conv, Fp, Graph, Op, Plan, Pointwise, Rng, Seed, Tensor, pointwise_arity};
-use super::serial::{self, Restored};
+use super::pattern::GraphEngine;
+use super::serial;
 use crate::conv::algo::Dir;
 use crate::entry::{BAD_PARM, R, Status, check};
-use crate::miopen_ser::Executor;
 use crate::object::{self, Kind};
 use std::cell::{Ref, RefCell};
 use std::ffi::c_void;
@@ -106,12 +106,12 @@ impl Desc {
                 Body::Heur(HeurB { mode: None, graph: n, sm: 0, results: Vec::new() })
             }
             MIOPEN_BACKEND_EXECUTION_PLAN_DESCRIPTOR => Body::Plan(PlanB {
-                handle: n.cast(),
+                handle: std::ptr::null_mut(),
                 cfg: n,
                 intermediates: Vec::new(),
-                restored: None,
+                engine: None,
+                from_json: false,
                 done: None,
-                miopen: None,
             }),
             MIOPEN_BACKEND_VARIANT_PACK_DESCRIPTOR => Body::Pack(PackB::default()),
             _ => return Err(miopenStatusUnsupportedOp),
@@ -524,16 +524,16 @@ impl Drop for HeurB {
     }
 }
 
-/// An execution plan: of a handle and an engine configuration, or of a serialized plan (`restored`; the one
-/// given last of the two is the one finalizing uses).
+/// An execution plan (MIOpen's `ExecutionPlanBuilder`, `execution_plan.cpp:41-102`): of a handle and an engine
+/// configuration, or of a serialized plan; the engine (its executor, global index and SM count) is the one given
+/// last of the two.
 pub struct PlanB {
     handle: miopenHandle_t,
     cfg: D,
     intermediates: Vec<i64>,
-    restored: Option<Restored>,
+    engine: Option<(Rc<GraphEngine>, i64, i32)>,
+    from_json: bool,
     pub done: Option<Rc<Plan>>,
-    /// A finalized plan MIOpen serialized: its executor and bytes.
-    miopen: Option<(Rc<Executor>, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -578,6 +578,7 @@ impl State {
                     if name == MIOPEN_ATTR_TENSOR_DIMENSIONS { t.dims = Some(v) } else { t.strides = Some(v) }
                 }
                 MIOPEN_ATTR_TENSOR_IS_VIRTUAL => t.virt = a.boolean()?,
+                // MIOpen 7.2.4 implements none of these (projects/miopen/src/graphapi/tensor.cpp:199-202).
                 MIOPEN_ATTR_TENSOR_BYTE_ALIGNMENT
                 | MIOPEN_ATTR_TENSOR_VECTOR_COUNT
                 | MIOPEN_ATTR_TENSOR_VECTORIZED_DIMENSION
@@ -800,19 +801,27 @@ impl State {
                 }
                 MIOPEN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG => {
                     let d = a.desc()?;
-                    let Body::EngineCfg(_) = &finalized(d)?.body else { return Err(WRONG) };
+                    let rec = match &finalized(d)?.body {
+                        Body::EngineCfg(c) => c.done.clone().ok_or(BAD_PARM)?,
+                        _ => return Err(WRONG),
+                    };
+                    let engine = rec.graph.engines.get(rec.index).ok_or(BAD_PARM)?.clone();
+                    p.engine = Some((engine, rec.index as i64, rec.sm));
                     p.cfg = d;
-                    p.restored = None;
                 }
                 MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS => {
                     p.intermediates = a.list(MIOPEN_TYPE_INT64, 0)?
                 }
-                // Read now, as MIOpen does (`serial`); its intermediate ids replace those set.
+                // Read now, as MIOpen does (`serial`): its engine and intermediate ids replace those set, and the
+                // plan has no handle (`from_json`, `execution_plan.hpp:122-150`).
                 MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION => {
                     let bytes: Vec<u8> = a.list(MIOPEN_TYPE_CHAR, 1)?;
-                    let (r, intermediates) = serial::decode(&bytes)?;
-                    p.intermediates = intermediates;
-                    p.restored = Some(r);
+                    let r = serial::decode(&bytes)?;
+                    let engine = Rc::new(GraphEngine::read(&r.executor, r.repr)?);
+                    p.engine = Some((engine, r.index, r.sm));
+                    p.intermediates = r.intermediates;
+                    p.handle = std::ptr::null_mut();
+                    p.from_json = true;
                 }
                 _ => return Err(BAD_PARM),
             },
@@ -827,6 +836,7 @@ impl State {
                     check(ptrs.iter().all(|p| !p.is_null()) && no_repeats(&ptrs), "null or repeated pointer")?;
                     p.ptrs = Some(ptrs);
                 }
+                // As MIOpen 7.2.4 (projects/miopen/src/graphapi/variant_pack.cpp:72).
                 MIOPEN_ATTR_VARIANT_PACK_INTERMEDIATES => return Err(miopenStatusNotImplemented),
                 MIOPEN_ATTR_VARIANT_PACK_WORKSPACE => p.ws = Some(a.one(MIOPEN_TYPE_VOID_PTR)?),
                 _ => return Err(BAD_PARM),
@@ -882,8 +892,8 @@ impl State {
                     _ => return Err(WRONG),
                 };
                 let (x, y, w) = (tensor(c.x)?, tensor(c.y)?, tensor(c.w)?);
-                let (Some(alpha), Some(beta)) = (c.alpha, c.beta) else { return Err(miopenStatusNotInitialized) };
-                c.done = Some(Rc::new(Op::Conv { dir: c.dir, conv, x, w, y, alpha, beta }));
+                let (Some(alpha), Some(_)) = (c.alpha, c.beta) else { return Err(miopenStatusNotInitialized) };
+                c.done = Some(Rc::new(Op::Conv { dir: c.dir, conv, x, w, y, alpha }));
             }
             Body::Pointwise(p) => {
                 let (Some(mode), Some(prec)) = (p.mode, p.prec) else { return Err(BAD_PARM) };
@@ -941,48 +951,34 @@ impl State {
                     }
                 };
                 check(ok, "pointwise operation tensors do not fit its mode")?;
-                p.done = Some(Rc::new(Op::Pointwise {
-                    pw,
-                    x,
-                    b,
-                    t,
-                    y,
-                    dx,
-                    dy,
-                    alpha1: p.alpha1,
-                    alpha2: p.alpha2,
-                    alpha2_set: p.alpha2_set,
-                }));
+                p.done = Some(Rc::new(Op::Pointwise { pw, x, b, t, y, dx, dy, alpha1: p.alpha1, alpha2: p.alpha2 }));
             }
             Body::Matmul(m) => {
                 m.comp.ok_or(BAD_PARM)?;
             }
             Body::MatmulOp(m) => {
                 check(![m.a, m.b, m.c, m.mm].iter().any(|p| p.is_null()), "matmul operation incomplete")?;
-                let comp = match &state(m.mm)?.body {
+                match &state(m.mm)?.body {
                     Body::Matmul(mm) => mm.comp.ok_or(BAD_PARM)?,
                     _ => return Err(WRONG),
                 };
                 let (a, b, c) = (tensor(m.a)?, tensor(m.b)?, tensor(m.c)?);
-                let transposed_b = matmul_shape(&a.dims, &b.dims, &c.dims)?;
-                let [o0, o1, o2] = m.overrides.map(tensor_opt);
-                m.done = Some(Rc::new(Op::Matmul {
-                    comp,
-                    a,
-                    b,
-                    c,
-                    transposed_b,
-                    batch: m.batch,
-                    overrides: [o0?, o1?, o2?],
-                }));
+                matmul_shape(&a.dims, &b.dims, &c.dims)?;
+                for o in m.overrides {
+                    tensor_opt(o)?;
+                }
+                m.done = Some(Rc::new(Op::Matmul { a, b, c }));
             }
             Body::Reduction(r) => {
                 check(r.op.is_some() && r.comp.is_some(), "reduction incomplete")?;
             }
             Body::ReductionOp(r) => {
                 check(![r.red, r.x, r.y].iter().any(|p| p.is_null()), "reduction operation incomplete")?;
-                let (op, comp) = match &state(r.red)?.body {
-                    Body::Reduction(b) => (b.op.ok_or(BAD_PARM)?, b.comp.ok_or(BAD_PARM)?),
+                let op = match &state(r.red)?.body {
+                    Body::Reduction(b) => {
+                        b.comp.ok_or(BAD_PARM)?;
+                        b.op.ok_or(BAD_PARM)?
+                    }
                     _ => return Err(WRONG),
                 };
                 let (x, y) = (tensor(r.x)?, tensor(r.y)?);
@@ -991,7 +987,7 @@ impl State {
                         && x.dims.iter().zip(&y.dims).all(|(&i, &o)| o == 1 || o == i || o % i == 0),
                     "reduction output does not fit its input",
                 )?;
-                r.done = Some(Rc::new(Op::Reduction { op, comp, x, y }));
+                r.done = Some(Rc::new(Op::Reduction { op, x, y }));
             }
             Body::Rng(r) => {
                 let g = &r.rng;
@@ -1006,29 +1002,20 @@ impl State {
             }
             Body::RngOp(r) => {
                 check(![r.rng, r.y, r.offset].iter().any(|p| p.is_null()), "random operation incomplete")?;
-                let rng = match &state(r.rng)?.body {
+                match &state(r.rng)?.body {
                     Body::Rng(b) => b.done.clone().ok_or(BAD_PARM)?,
                     _ => return Err(WRONG),
                 };
                 let seed = match r.seed {
-                    SeedB::Value(v) => Seed::Value(v),
+                    SeedB::Value(_) => Seed::Value,
                     SeedB::Tensor(d) => Seed::Tensor(tensor(d)?),
                 };
-                r.done = Some(Rc::new(Op::Rng { rng, y: tensor(r.y)?, seed, offset: tensor(r.offset)? }));
+                r.done = Some(Rc::new(Op::Rng { y: tensor(r.y)?, seed, offset: tensor(r.offset)? }));
             }
             Body::Reshape(r) => {
                 check(!r.x.is_null() && !r.y.is_null(), "reshape incomplete")?;
                 let (x, y) = (tensor(r.x)?, tensor(r.y)?);
-                let n = x.dims.len();
-                let transpose = y.dims.len() == n
-                    && n >= 2
-                    && x.dims[n - 1] == y.dims[n - 2]
-                    && x.strides[n - 1] == y.strides[n - 2]
-                    && x.dims[n - 2] == y.dims[n - 1]
-                    && x.strides[n - 2] == y.strides[n - 1]
-                    && x.dims[..n - 2] == y.dims[..n - 2]
-                    && x.strides[..n - 2] == y.strides[..n - 2];
-                r.done = Some(Rc::new(Op::Reshape { x, y, transpose }));
+                r.done = Some(Rc::new(Op::Reshape { x, y }));
             }
             Body::Graph(g) => {
                 check(!g.handle.is_null(), "operation graph without a handle")?;
@@ -1061,11 +1048,13 @@ impl State {
                 check(!hr.graph.is_null() && hr.mode.is_some(), "heuristics incomplete")?;
                 let graph = graph_of(hr.graph)?;
                 for index in 0..graph.engines.len() {
-                    let rec = EngineRec { graph: graph.clone(), index, sm: hr.sm };
+                    // The graph's engines as they are, SM count 0 (`EngineHeurBuilder::build`,
+                    // `engineheur.cpp:55-68`).
+                    let rec = EngineRec { graph: graph.clone(), index, sm: 0 };
                     let e = owned(Body::Engine(EngineB {
                         graph: hr.graph,
                         index: Some(index as i64),
-                        sm: hr.sm,
+                        sm: 0,
                         done: Some(rec.clone()),
                     }))?;
                     let c = owned(Body::EngineCfg(EngineCfgB { engine: e, owns_engine: true, done: Some(rec) }));
@@ -1078,23 +1067,11 @@ impl State {
                     }
                 }
             }
-            Body::Plan(p) if p.restored.is_some() => match p.restored.as_ref().ok_or(BAD_PARM)? {
-                // MIOpen's executors need no handle until they run, as in MIOpen.
-                Restored::Miopen(e, bytes) => p.miopen = Some((e.clone(), bytes.clone())),
-                // zlocm's graph is built on a handle, which MIOpen's plans need only when they run.
-                Restored::Graph { ops, engine } => {
-                    check(!p.handle.is_null(), "a serialized execution plan needs a handle")?;
-                    let graph = Rc::new(Graph::new(p.handle, ops.clone())?);
-                    p.done = Some(Rc::new(Plan::with_engine(p.handle, graph, *engine)?));
-                }
-            },
             Body::Plan(p) => {
-                check(!p.handle.is_null() && !p.cfg.is_null(), "execution plan incomplete")?;
-                let rec = match &state(p.cfg)?.body {
-                    Body::EngineCfg(c) => c.done.clone().ok_or(BAD_PARM)?,
-                    _ => return Err(WRONG),
-                };
-                p.done = Some(Rc::new(Plan::new(p.handle, rec.graph, rec.index)?));
+                // `ExecutionPlanBuilder::build`.
+                check(p.from_json || (!p.handle.is_null() && !p.cfg.is_null()), "execution plan incomplete")?;
+                let (engine, index, sm) = p.engine.clone().ok_or(BAD_PARM)?;
+                p.done = Some(Rc::new(Plan { engine, index, sm }));
             }
             Body::Pack(p) => {
                 let (Some(ids), Some(ptrs), Some(ws)) = (&p.ids, &p.ptrs, p.ws) else { return Err(BAD_PARM) };
@@ -1119,6 +1096,7 @@ impl State {
                     MIOPEN_ATTR_TENSOR_DIMENSIONS => g.list(MIOPEN_TYPE_INT64, &v.dims, 0),
                     MIOPEN_ATTR_TENSOR_STRIDES => g.list(MIOPEN_TYPE_INT64, &v.strides, 0),
                     MIOPEN_ATTR_TENSOR_IS_VIRTUAL => g.one(MIOPEN_TYPE_BOOLEAN, u8::from(v.virt)),
+                    // As MIOpen 7.2.4 (projects/miopen/src/graphapi/tensor.cpp:298-301).
                     MIOPEN_ATTR_TENSOR_BYTE_ALIGNMENT
                     | MIOPEN_ATTR_TENSOR_VECTOR_COUNT
                     | MIOPEN_ATTR_TENSOR_VECTORIZED_DIMENSION
@@ -1273,22 +1251,15 @@ impl State {
                 MIOPEN_ATTR_EXECUTION_PLAN_HANDLE => g.one(MIOPEN_TYPE_HANDLE, p.handle),
                 MIOPEN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG => g.desc(p.cfg),
                 MIOPEN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE => {
-                    let ws = match (&p.done, &p.miopen) {
-                        (Some(d), _) => d.workspace,
-                        (None, Some((e, _))) => e.workspace(),
-                        (None, None) => 0,
-                    };
-                    g.one(MIOPEN_TYPE_INT64, ws as i64)
+                    g.one(MIOPEN_TYPE_INT64, p.done.as_ref().map_or(0, |d| d.workspace()) as i64)
                 }
                 MIOPEN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS => g.list(MIOPEN_TYPE_INT64, &p.intermediates, 0),
-                // The bytes and a terminating zero, counted, as MIOpen's; a plan MIOpen wrote, its own bytes.
+                // The bytes and a terminating zero, counted, as MIOpen's.
                 MIOPEN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION => {
                     check(g.ty == MIOPEN_TYPE_CHAR && g.req > 0, "JSON representation")?;
-                    let mut bytes = match (&p.done, &p.miopen) {
-                        (Some(plan), _) => serial::encode(plan, &p.intermediates),
-                        (None, Some((_, b))) => b.clone(),
-                        (None, None) => return Err(miopenStatusInternalError),
-                    };
+                    let plan = p.done.as_ref().ok_or(miopenStatusInternalError)?;
+                    let json = plan.engine.json.clone()?;
+                    let mut bytes = serial::encode(&json, plan.index, plan.sm, &p.intermediates);
                     bytes.push(0);
                     g.list(MIOPEN_TYPE_CHAR, &bytes, 1)
                 }
@@ -1301,6 +1272,7 @@ impl State {
                 MIOPEN_ATTR_VARIANT_PACK_DATA_POINTERS => {
                     g.list(MIOPEN_TYPE_VOID_PTR, p.ptrs.as_deref().unwrap_or_default(), 0)
                 }
+                // As MIOpen 7.2.4 (projects/miopen/src/graphapi/variant_pack.cpp:141).
                 MIOPEN_ATTR_VARIANT_PACK_INTERMEDIATES => Err(miopenStatusNotImplemented),
                 MIOPEN_ATTR_VARIANT_PACK_WORKSPACE => g.one(MIOPEN_TYPE_VOID_PTR, p.ws.unwrap_or(std::ptr::null_mut())),
                 _ => Err(BAD_PARM),
@@ -1334,8 +1306,8 @@ fn broadcasts(a: &[i64], b: &[i64], y: &[i64]) -> bool {
 }
 
 /// Checks the shapes of `c = a b` (MIOpen's `OperationMatmulBuilder::build`: a [.., M, K], b [.., K, N] or
-/// [.., N, K], c [.., M, N], batch dimensions broadcasting); whether b is the transposed one.
-fn matmul_shape(a: &[i64], b: &[i64], c: &[i64]) -> R<bool> {
+/// [.., N, K], c [.., M, N], batch dimensions broadcasting).
+fn matmul_shape(a: &[i64], b: &[i64], c: &[i64]) -> R {
     let (ra, rb, rc) = (a.len(), b.len(), c.len());
     check(rc == ra.max(rb), "matmul ranks")?;
     let (am, an, bn, bk, cm, ck) = (a[ra - 2], a[ra - 1], b[rb - 2], b[rb - 1], c[rc - 2], c[rc - 1]);
@@ -1351,25 +1323,18 @@ fn matmul_shape(a: &[i64], b: &[i64], c: &[i64]) -> R<bool> {
     for i in diff..rc - 2 {
         check(fits(a[i], b[i], c[i]), "matmul batch dimensions")?;
     }
-    Ok(!nt)
+    Ok(())
 }
 
 /// Runs the finalized plan `plan` on `h` with the finalized variant pack `pack` (`miopenBackendExecute`).
 pub fn execute(h: miopenHandle_t, plan: D, pack: D) -> R {
-    let (plan, miopen) = match &state(plan)?.body {
-        Body::Plan(p) => match (&p.done, &p.miopen) {
-            (None, None) => return Err(BAD_PARM),
-            (d, m) => (d.clone(), m.as_ref().map(|m| m.0.clone())),
-        },
+    let plan = match &state(plan)?.body {
+        Body::Plan(p) => p.done.clone().ok_or(BAD_PARM)?,
         _ => return Err(BAD_PARM),
     };
     let s = state(pack)?;
     let Body::Pack(p) = &s.body else { return Err(WRONG) };
     check(s.finalized && !h.is_null(), "variant pack not finalized or null handle")?;
     let (Some(ids), Some(ptrs), Some(ws)) = (&p.ids, &p.ptrs, p.ws) else { return Err(BAD_PARM) };
-    match (plan, miopen) {
-        (Some(plan), _) => plan.execute(h, ids, ptrs, ws),
-        (None, Some(e)) => e.execute(h, ids, ptrs, ws),
-        (None, None) => Err(BAD_PARM),
-    }
+    plan.execute(h, ids, ptrs, ws)
 }

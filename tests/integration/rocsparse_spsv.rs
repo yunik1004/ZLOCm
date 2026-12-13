@@ -1,6 +1,7 @@
-//! zlocm's rocSPARSE generic triangular solves (spsv, spsm, spitsv, sptrsv, sptrsm and their descriptors) against
-//! dense solves on the CPU, over CSR, CSC, COO and ELL matrices with 32- and 64-bit indices. Each test returns
-//! early, passing, when there is no CUDA device or no cuSPARSE.
+//! zlocm's rocSPARSE generic triangular solves (spsv, spsm, sptrsv, sptrsm and their descriptors) bit for bit
+//! against a CPU emulation of rocSPARSE 7.2.4's arithmetic (`prec`), spitsv against dense solves, over CSR and COO
+//! matrices with 32- and 64-bit indices (CSC and ELL, and CSR with 32-bit offsets and 64-bit indices, refused as
+//! rocSPARSE does). Each test fails when there is no CUDA device.
 #![allow(clippy::macro_metavars_in_unsafe)] // `ok!` wraps the call it checks
 #![allow(non_upper_case_globals)] // rocSPARSE's format constants in patterns
 
@@ -25,6 +26,39 @@ fn dtype<T: V>() -> rocsparse_datatype {
         'd' => rocsparse_datatype_f64_r,
         'c' => rocsparse_datatype_f32_c,
         _ => rocsparse_datatype_f64_c,
+    }
+}
+
+/// rocSPARSE's csrsv on the CPU (`prec::csrsv_rocsparse`) in T's precision.
+fn csrsv_amd<T: V>(a: &Csr<T>, upper: bool, unit: bool, op: u32, alpha: T, x: &[T]) -> Vec<T> {
+    match T::C {
+        's' | 'c' => csrsv_rocsparse::<f32, T>(a, upper, unit, op, alpha, x, 1).0,
+        _ => csrsv_rocsparse::<f64, T>(a, upper, unit, op, alpha, x, 1).0,
+    }
+}
+
+/// rocSPARSE's spsm on the CPU: op(B) (unconjugated) brought into a row-major m x nrhs matrix as spsm brings it,
+/// then csrsm in row order (`prec::csrsm_rocsparse` with B read row by row), as a row-major matrix.
+#[allow(clippy::too_many_arguments)] // the solve's and B's parameters
+fn spsm_amd<T: V>(
+    a: &Csr<T>,
+    upper: bool,
+    unit: bool,
+    ta: u32,
+    tb: u32,
+    alpha: T,
+    b: &[T],
+    b_rows: usize,
+    b_cols: usize,
+    ld: usize,
+    row: bool,
+) -> Vec<T> {
+    let x = op_dense(b, b_rows, b_cols, ld, row, if tb == OP_N { OP_N } else { OP_T });
+    let nrhs = x.len() / a.m;
+    let tb = if tb == OP_N { OP_T } else { tb };
+    match T::C {
+        's' | 'c' => csrsm_rocsparse::<f32, T>(a, upper, unit, ta, tb, nrhs, alpha, &x, nrhs).0,
+        _ => csrsm_rocsparse::<f64, T>(a, upper, unit, ta, tb, nrhs, alpha, &x, nrhs).0,
     }
 }
 
@@ -156,17 +190,16 @@ fn spsv<T: V>() {
     let Some(h) = setup() else { return };
     let n = 40;
     let a = Csr::<T>::random(n, n, 0.1, true, 81);
-    let dense = a.dense();
     let mut r = Rng::new(82);
     let x: Vec<T> = r.values(n);
     let alpha: T = r.value();
     let cases = [
         (rocsparse_format_csr, (false, false)),
         (rocsparse_format_csr, (true, false)),
-        (rocsparse_format_csr, (false, true)),
         (rocsparse_format_csr, (true, true)),
         (rocsparse_format_coo, (false, false)),
         (rocsparse_format_coo, (true, true)),
+        (rocsparse_format_csr, (false, true)),
         (rocsparse_format_csc, (false, false)),
         (rocsparse_format_csc, (true, false)),
         (rocsparse_format_csc, (true, true)),
@@ -176,8 +209,10 @@ fn spsv<T: V>() {
     for (format, wide) in cases {
         for base in [0u32, 1] {
             for trans in ops::<T>() {
-                // rocSPARSE's ELL solve takes no operation.
-                if format == rocsparse_format_ell && trans != OP_N {
+                // rocSPARSE solves no CSC or ELL matrix (rocsparse_spsv.cpp:282-289 of ROCm 7.2.4), nor a CSR one with
+                // 32-bit offsets and 64-bit indices (rocsparse_csrsv_buffer_size.cpp:56-82: an invalid precision
+                // configuration).
+                if format == rocsparse_format_csc || format == rocsparse_format_ell || wide == (false, true) {
                     let m = mat_with(&a, format, wide, base, false, false);
                     let (dx, dy) = (dev(&x), dev(&vec![T::zero(); n]));
                     let (vx, vy) = (vec_descr(dx, n), vec_descr(dy, n));
@@ -186,7 +221,12 @@ fn spsv<T: V>() {
                     let s = unsafe {
                         rocsparse_spsv(h, trans, al, m.d, vx, vy, dtype::<T>(), 0, SPSV_BUF, &mut size, null_mut())
                     };
-                    assert_eq!(s, rocsparse_status_not_implemented, "spsv ELL trans {trans}");
+                    let want = if format == rocsparse_format_csr {
+                        rocsparse_status_invalid_value
+                    } else {
+                        rocsparse_status_not_implemented
+                    };
+                    assert_eq!(s, want, "spsv format {format} trans {trans}");
                     unsafe { (rocsparse_destroy_dnvec_descr(vx), rocsparse_destroy_dnvec_descr(vy)) };
                     get(dx, 0);
                     get(dy, 0);
@@ -203,9 +243,9 @@ fn spsv<T: V>() {
                     let buf = dev(&vec![0u8; size]) as *mut c_void;
                     ok!(rocsparse_spsv(h, trans, al, m.d, vx, vy, dt, 0, SPSV_PRE, null_mut(), buf));
                     ok!(rocsparse_spsv(h, trans, al, m.d, vx, vy, dt, 0, SPSV_RUN, null_mut(), buf));
-                    let want = tri_solve(&op_tri(&dense, n, upper, unit, trans), n, &scale(alpha, &x));
+                    let want = csrsv_amd(&a, upper, unit, trans, alpha, &x);
                     let what = format!("spsv format {format} wide {wide:?} base {base} trans {trans} upper {upper}");
-                    close(&get(dy, n), &want, &what);
+                    same(&get(dy, n), &want, &what);
                     unsafe { (rocsparse_destroy_dnvec_descr(vx), rocsparse_destroy_dnvec_descr(vy)) };
                     get(dx, 0);
                     get(buf as *mut u8, 0);
@@ -217,13 +257,14 @@ fn spsv<T: V>() {
     let m = mat(&a, rocsparse_format_csr, true, 0, false, false);
     let (dx, dy, da) = (dev(&x), dev(&vec![T::zero(); n]), dev(&[alpha]));
     let (vx, vy) = (vec_descr(dx, n), vec_descr(dy, n));
-    let buf = dev(&[0u8; 256]) as *mut c_void;
+    let mut size = 0usize;
+    ok!(rocsparse_spsv(h, OP_N, da as _, m.d, vx, vy, dtype::<T>(), 0, SPSV_BUF, &mut size, null_mut()));
+    let buf = dev(&vec![0u8; size]) as *mut c_void;
     pointer_mode(h, DEVICE);
     ok!(rocsparse_spsv(h, OP_N, da as _, m.d, vx, vy, dtype::<T>(), 0, SPSV_PRE, null_mut(), buf));
     ok!(rocsparse_spsv(h, OP_N, da as _, m.d, vx, vy, dtype::<T>(), 0, SPSV_RUN, null_mut(), buf));
     pointer_mode(h, HOST);
-    let want = tri_solve(&op_tri(&dense, n, false, false, OP_N), n, &scale(alpha, &x));
-    close(&get(dy, n), &want, "spsv device mode");
+    same(&get(dy, n), &csrsv_amd(&a, false, false, OP_N, alpha, &x), "spsv device mode");
     unsafe { (rocsparse_destroy_dnvec_descr(vx), rocsparse_destroy_dnvec_descr(vy)) };
     for p in [dx as *mut u8, da as _, buf as _] {
         get(p, 0);
@@ -252,36 +293,33 @@ fn op_dense<T: V>(x: &[T], rows: usize, cols: usize, ld: usize, row_major: bool,
     out
 }
 
-/// op(A)^-1 alpha B for a row-major m x nrhs B, as a row-major matrix.
-fn sm_want<T: V>(at: &[T], m: usize, nrhs: usize, alpha: T, b: &[T]) -> Vec<T> {
-    let mut out = vec![T::zero(); m * nrhs];
-    for j in 0..nrhs {
-        let col: Vec<T> = (0..m).map(|i| alpha.mul(b[i * nrhs + j])).collect();
-        for (i, v) in tri_solve(at, m, &col).into_iter().enumerate() {
-            out[i * nrhs + j] = v;
-        }
-    }
-    out
-}
-
 fn spsm<T: V>() {
     let Some(h) = setup() else { return };
-    let (m, nrhs) = (30, 4);
+    let m = 30;
     let a = Csr::<T>::random(m, m, 0.12, true, 83);
-    let dense = a.dense();
     let mut r = Rng::new(84);
     let alpha: T = r.value();
     let formats = [
         (rocsparse_format_csr, false),
         (rocsparse_format_csr, true),
-        (rocsparse_format_csc, false),
-        (rocsparse_format_csc, true),
         (rocsparse_format_coo, false),
         (rocsparse_format_coo, true),
     ];
     for (format, wide) in formats {
         for ta in ops::<T>() {
-            for (tb, b_row, c_row) in [(OP_N, false, false), (OP_T, false, true), (OP_N, true, true)] {
+            // All four of spsm's cases (op(B) stored row by row or not, C row-major or not), conjugated B, one column.
+            let tc = if T::COMPLEX { OP_C } else { OP_T };
+            let cases = [
+                (OP_N, false, false, 4),
+                (OP_T, false, true, 4),
+                (OP_N, true, true, 4),
+                (OP_T, false, false, 3),
+                (OP_N, false, true, 5),
+                (tc, true, false, 4),
+                (tc, false, true, 1),
+                (OP_N, true, false, 1),
+            ];
+            for (tb, b_row, c_row, nrhs) in cases {
                 let (upper, unit) = (wide, false);
                 let am = mat(&a, format, wide, wide as u32, upper, unit);
                 let (br, bc) = if tb == OP_N { (m, nrhs) } else { (nrhs, m) };
@@ -325,28 +363,30 @@ fn spsm<T: V>() {
                     buf
                 ));
                 ok!(rocsparse_spsm(h, ta, tb, al, am.d, mb, mc, dt, 0, rocsparse_spsm_stage_compute, null_mut(), buf));
-                let want =
-                    sm_want(&op_tri(&dense, m, upper, unit, ta), m, nrhs, alpha, &op_dense(&b, br, bc, bld, b_row, tb));
+                let want = spsm_amd(&a, upper, unit, ta, tb, alpha, &b, br, bc, bld, b_row);
                 let got = op_dense(&get(dc, clen), m, nrhs, cld, c_row, OP_N);
                 let what = format!("spsm format {format} wide {wide} ta {ta} tb {tb} b_row {b_row} c_row {c_row}");
-                close(&got, &want, &what);
+                same(&got, &want, &what);
                 unsafe { (rocsparse_destroy_dnmat_descr(mb), rocsparse_destroy_dnmat_descr(mc)) };
                 get(db, 0);
                 get(buf as *mut u8, 0);
             }
         }
     }
-    // rocSPARSE solves no ELL matrix for dense right-hand sides.
-    let am = mat(&a, rocsparse_format_ell, false, 0, false, false);
-    let (db, dc) = (dev(&vec![T::zero(); m * nrhs]), dev(&vec![T::zero(); m * nrhs]));
-    let (mb, mc) = (mat_descr(db, m, nrhs, m, false), mat_descr(dc, m, nrhs, m, false));
-    let al = &alpha as *const T as *const c_void;
-    let stage = rocsparse_spsm_stage_::rocsparse_spsm_stage_buffer_size;
-    let s = unsafe { rocsparse_spsm(h, OP_N, OP_N, al, am.d, mb, mc, dtype::<T>(), 0, stage, &mut 0, null_mut()) };
-    assert_eq!(s, rocsparse_status_not_implemented);
-    unsafe { (rocsparse_destroy_dnmat_descr(mb), rocsparse_destroy_dnmat_descr(mc)) };
-    get(db, 0);
-    get(dc, 0);
+    // rocSPARSE solves no CSC or ELL matrix for dense right-hand sides (rocsparse_spsm.cpp:244-251 of ROCm 7.2.4).
+    let nrhs = 4;
+    for format in [rocsparse_format_csc, rocsparse_format_ell] {
+        let am = mat(&a, format, false, 0, false, false);
+        let (db, dc) = (dev(&vec![T::zero(); m * nrhs]), dev(&vec![T::zero(); m * nrhs]));
+        let (mb, mc) = (mat_descr(db, m, nrhs, m, false), mat_descr(dc, m, nrhs, m, false));
+        let al = &alpha as *const T as *const c_void;
+        let stage = rocsparse_spsm_stage_::rocsparse_spsm_stage_buffer_size;
+        let s = unsafe { rocsparse_spsm(h, OP_N, OP_N, al, am.d, mb, mc, dtype::<T>(), 0, stage, &mut 0, null_mut()) };
+        assert_eq!(s, rocsparse_status_not_implemented, "spsm format {format}");
+        unsafe { (rocsparse_destroy_dnmat_descr(mb), rocsparse_destroy_dnmat_descr(mc)) };
+        get(db, 0);
+        get(dc, 0);
+    }
 }
 
 #[test]
@@ -398,7 +438,7 @@ fn spitsv<T: V>() {
                 null(),
                 null_mut(),
                 OP_N,
-                null(),
+                &alpha as *const T as *const c_void,
                 m.d,
                 vx,
                 vy,
@@ -443,10 +483,7 @@ fn sptrsv<T: V>() {
         (rocsparse_format_csr, false, OP_T, 1),
         (rocsparse_format_csr, true, OP_T, 0),
         (rocsparse_format_coo, true, OP_N, 1),
-        (rocsparse_format_csc, true, OP_T, 0),
-        (rocsparse_format_csc, false, OP_C, 1),
-        (rocsparse_format_ell, false, OP_N, 1),
-        (rocsparse_format_ell, true, OP_N, 0),
+        (rocsparse_format_coo, false, OP_C, 0),
     ];
     for (format, wide, trans, policy) in cases {
         let m = mat(&a, format, wide, 0, false, false);
@@ -483,8 +520,8 @@ fn sptrsv<T: V>() {
         };
         assert_eq!(s, 0);
         ok!(rocsparse_sptrsv(h, d, m.d, vx, vy, 1, size, buf, null_mut()));
-        let want = tri_solve(&op_tri(&a.dense(), n, false, false, trans), n, &scale(alpha, &x));
-        close(&get(dy, n), &want, &format!("sptrsv format {format} wide {wide} trans {trans}"));
+        let want = csrsv_amd(&a, false, false, trans, alpha, &x);
+        same(&get(dy, n), &want, &format!("sptrsv format {format} wide {wide} trans {trans}"));
         let mut pos = 7i64;
         let s = unsafe { rocsparse_sptrsv_get_output(h, d, 0, &mut pos as *mut i64 as *mut c_void, 8, null_mut()) };
         assert_eq!((s, pos), (rocsparse_status_success, -1));
@@ -508,7 +545,7 @@ fn sptrsv_reports_zero_pivots() {
     let mut a = Csr::<f64>::random(n, n, 0.2, true, 89);
     let k = (a.ptr[4] as usize..a.ptr[5] as usize).find(|&k| a.ind[k] == 4).unwrap();
     a.val[k] = 0.0;
-    for format in [rocsparse_format_csr, rocsparse_format_csc, rocsparse_format_coo, rocsparse_format_ell] {
+    for format in [rocsparse_format_csr, rocsparse_format_coo] {
         let m = mat(&a, format, format == rocsparse_format_coo, 1, false, false);
         let (dx, dy) = (dev(&vec![1.0f64; n]), dev(&vec![0.0f64; n]));
         let (vx, vy) = (vec_descr(dx, n), vec_descr(dy, n));
@@ -530,9 +567,11 @@ fn sptrsv_reports_zero_pivots() {
             unsafe { rocsparse_sptrsv_set_input(h, d, rocsparse_sptrsv_input_scalar_alpha, ap, 8, null_mut()) },
             0
         );
-        let buf = dev(&[0u8; 256]) as *mut c_void;
-        ok!(rocsparse_sptrsv(h, d, m.d, vx, vy, 0, 256, buf, null_mut()));
-        ok!(rocsparse_sptrsv(h, d, m.d, vx, vy, 1, 256, buf, null_mut()));
+        let mut size = 0usize;
+        ok!(rocsparse_sptrsv_buffer_size(h, d, m.d, vx, vy, 0, &mut size, null_mut()));
+        let buf = dev(&vec![0u8; size]) as *mut c_void;
+        ok!(rocsparse_sptrsv(h, d, m.d, vx, vy, 0, size, buf, null_mut()));
+        ok!(rocsparse_sptrsv(h, d, m.d, vx, vy, 1, size, buf, null_mut()));
         pointer_mode(h, DEVICE);
         let p = dev(&[0i64]);
         let s = unsafe { rocsparse_sptrsv_get_output(h, d, 0, p as *mut c_void, 8, null_mut()) };
@@ -559,8 +598,6 @@ fn sptrsm<T: V>() {
         (rocsparse_format_csr, false, OP_N, OP_N),
         (rocsparse_format_csr, false, OP_T, OP_T),
         (rocsparse_format_csr, true, OP_N, OP_T),
-        (rocsparse_format_csc, true, OP_N, OP_N),
-        (rocsparse_format_csc, false, OP_T, OP_N),
         (rocsparse_format_coo, true, OP_T, OP_T),
     ];
     for (format, wide, ta, tx) in cases {
@@ -592,10 +629,9 @@ fn sptrsm<T: V>() {
         let buf = dev(&vec![0u8; size]) as *mut c_void;
         ok!(rocsparse_sptrsm(h, d, am.d, mx, my, 0, size, buf, null_mut()));
         ok!(rocsparse_sptrsm(h, d, am.d, mx, my, 1, size, buf, null_mut()));
-        let want =
-            sm_want(&op_tri(&a.dense(), m, true, true, ta), m, nrhs, alpha, &op_dense(&x, xr, xc, xr, false, tx));
+        let want = spsm_amd(&a, true, true, ta, tx, alpha, &x, xr, xc, xr, false);
         let got = op_dense(&get(dy, m * nrhs), m, nrhs, m, false, OP_N);
-        close(&got, &want, &format!("sptrsm format {format} wide {wide} ta {ta} tx {tx}"));
+        same(&got, &want, &format!("sptrsm format {format} wide {wide} ta {ta} tx {tx}"));
         let mut pos = 7i64;
         let s = unsafe { rocsparse_sptrsm_get_output(h, d, 0, &mut pos as *mut i64 as *mut c_void, 8, null_mut()) };
         assert_eq!((s, pos), (rocsparse_status_success, -1));
@@ -636,7 +672,11 @@ fn generic_argument_checks() {
     assert_eq!(s, rocsparse_status_not_implemented, "mixed types");
     let mut d = null_mut();
     ok!(rocsparse_create_sptrsv_descr(&mut d));
-    assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_operation, &5u32), rocsparse_status_invalid_value);
+    // rocSPARSE takes any operation as input (rocsparse_sptrsv.cpp:186-205 of ROCm 7.2.4), csrsv refusing an
+    // invalid one.
+    assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_operation, &5u32), 0);
+    let s = unsafe { rocsparse_sptrsv_buffer_size(h, d, m.d, vx, vy, 0, &mut 0, null_mut()) };
+    assert_eq!(s, rocsparse_status_invalid_value);
     assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_operation, &0u8), rocsparse_status_invalid_size);
     let s = unsafe { rocsparse_sptrsv_set_input(h, d, rocsparse_sptrsv_input_alg, null(), 4, null_mut()) };
     assert_eq!(s, rocsparse_status_invalid_pointer);
@@ -647,5 +687,57 @@ fn generic_argument_checks() {
     unsafe { (rocsparse_destroy_dnvec_descr(vx), rocsparse_destroy_dnvec_descr(vy)) };
     for q in [dx as *mut u8, dy as _, buf as _] {
         get(q, 0);
+    }
+}
+
+#[test]
+fn sptrsv_converts_host_scalars() {
+    // rocSPARSE converts a host alpha of another scalar type to the compute type; complex to real is refused.
+    use rocsparse_datatype_::*;
+    use rocsparse_sptrsv_input_::*;
+    let Some(h) = setup() else { return };
+    let n = 9;
+    let a = Csr::<f64>::random(n, n, 0.3, true, 93);
+    let x: Vec<f64> = Rng::new(94).values(n);
+    for (scalar, ok) in [(rocsparse_datatype_f32_r, true), (rocsparse_datatype_f32_c, false)] {
+        let m = mat(&a, rocsparse_format_csr, false, 0, false, false);
+        let (dx, dy) = (dev(&x), dev(&vec![0.0f64; n]));
+        let (vx, vy) = (vec_descr(dx, n), vec_descr(dy, n));
+        let mut d = null_mut();
+        ok!(rocsparse_create_sptrsv_descr(&mut d));
+        let dt = rocsparse_datatype_f64_r;
+        assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_alg, &0u32), 0);
+        assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_operation, &OP_N), 0);
+        assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_analysis_policy, &0u32), 0);
+        assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_compute_datatype, &dt), 0);
+        assert_eq!(sv_in(h, d, rocsparse_sptrsv_input_scalar_datatype, &scalar), 0);
+        let mut size = 0usize;
+        ok!(rocsparse_sptrsv_buffer_size(h, d, m.d, vx, vy, 0, &mut size, null_mut()));
+        let buf = dev(&vec![0u8; size]) as *mut c_void;
+        ok!(rocsparse_sptrsv(h, d, m.d, vx, vy, 0, size, buf, null_mut()));
+        let alpha = [0.75f32, 0.0];
+        let ap = alpha.as_ptr() as *const c_void;
+        let s = unsafe {
+            rocsparse_sptrsv_set_input(
+                h,
+                d,
+                rocsparse_sptrsv_input_scalar_alpha,
+                ap,
+                size_of::<*const c_void>(),
+                null_mut(),
+            )
+        };
+        assert_eq!(s, 0);
+        let s = unsafe { rocsparse_sptrsv(h, d, m.d, vx, vy, 1, size, buf, null_mut()) };
+        if ok {
+            assert_eq!(s, 0);
+            same(&get(dy, n), &csrsv_amd(&a, false, false, OP_N, 0.75, &x), "sptrsv with an f32 alpha");
+        } else {
+            assert_eq!(s, rocsparse_status_invalid_value, "complex alpha, real compute");
+        }
+        ok!(rocsparse_destroy_sptrsv_descr(d));
+        unsafe { (rocsparse_destroy_dnvec_descr(vx), rocsparse_destroy_dnvec_descr(vy)) };
+        get(dx, 0);
+        get(buf as *mut u8, 0);
     }
 }

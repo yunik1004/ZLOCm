@@ -2,10 +2,16 @@
 //! bidiagonal SVD ones (bdsqr, bdsvdx), and the drivers of the Hermitian eigenproblem (syev*, heev*) and of the
 //! generalized Hermitian-definite one (sygv*, hegv*).
 
+use super::aux::{Alg, hybrid};
+use super::blk;
 use super::common::*;
-use super::qr::itype;
+use super::hybrid as host;
+use super::qr::{itype, sygs2_run};
+use super::stedc as dc;
+use super::stedcj as dcj;
+use super::stedcx as dcx;
 use crate::Ctx;
-use crate::run::{EIG, HOUSE, Sizes};
+use crate::run::{EIG, Sizes};
 use zlocm_rocsolver_sys::rocblas_handle;
 
 /// Bytes of a kernel's 16-byte aligned pieces of `counts` elements of `size` bytes each.
@@ -55,21 +61,24 @@ pub fn sterf<T: Elem>(
     batch: i64,
 ) -> Status {
     crate::ck!(handle, true, n >= 0, (n == 0 || has(&d)) && (n <= 1 || has(&e)) && has(&info));
-    let mut sz = Sizes::default();
-    sz.work::<Re<T>>(3 * n, batch);
-    let mut run = crate::start!(handle, sz.0);
+    let run = crate::start!(handle, 0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
-        if n == 0 {
+        if n <= 1 || batch == 0 {
             return Ok(());
         }
-        let w = run.work::<Re<T>>(3 * n, batch);
-        run.launch(&EIG, "sterf", T::P, batch, &args![n, d, e, info, w, batch])
+        if hybrid(handle, Alg::Sterf) {
+            return host::sterf::<T>(&run, n, d, e, info, batch);
+        }
+        dc::sterf::<T>(&run, n, d, e, info, batch)
     })())
 }
 
-pub fn steqr<T: Elem>(
-    _: &Ctx,
+/// steqr (0), stedc (1) and stedcj (2) as rocSOLVER runs them. steqr: sterf's kernel without vectors, else the
+/// steqr kernel (or, in steqr's hybrid mode, the host's run_steqr_hybrid). stedc: sterf without vectors (the host's
+/// in sterf's hybrid mode), steqr below [`dc::STEDC_MIN_DC_SIZE`] (hybrid as steqr's), else divide and conquer.
+fn tridiag<T: Elem>(
+    which: u8,
     handle: rocblas_handle,
     evect: u32,
     n: i64,
@@ -85,23 +94,86 @@ pub fn steqr<T: Elem>(
     crate::ck!(
         handle,
         ev.is_some(),
-        n >= 0 && (!vectors || ldc >= n.max(1)),
+        n >= 0 && (!vectors || ldc >= n),
         (n == 0 || has(&d)) && (n <= 1 || has(&e)) && (!vectors || n == 0 || has(&c)) && has(&info)
     );
+    let ev = ev.unwrap_or(0);
+    // stedcj: rocSOLVER's divide and conquer for every n > 1, with or without vectors; without them C is not
+    // referenced (rocSOLVER's local_gemm multiplies a C given at ldc >= n there, which stedc documents unreferenced)
+    if which == 2 {
+        let kind = if vectors { ev } else { 0 };
+        let mut sz = Sizes::default();
+        dcj::stedcj_size::<T>(&mut sz, n, batch);
+        let mut run = crate::start!(handle, sz.0);
+        return st((|| {
+            set_ints(&run, info, 1, 0, batch)?;
+            if n == 0 || batch == 0 {
+                return Ok(());
+            }
+            if n == 1 {
+                // rocSOLVER's reset_batch_info: C = 1
+                return if vectors { dc::ident(&run, 1, c, ldc, batch) } else { Ok(()) };
+            }
+            dcj::stedcj::<T>(&mut run, kind, n, d, e, c, ldc, info, batch)
+        })());
+    }
+    let divide = which != 0 && vectors && n >= dc::STEDC_MIN_DC_SIZE;
+    // steqr without vectors launches sterf's kernel in either mode
+    let host = n > 1
+        && !divide
+        && match (which, vectors) {
+            (0, true) | (1, true) => hybrid(handle, Alg::Steqr),
+            (1, false) => hybrid(handle, Alg::Sterf),
+            _ => false,
+        };
     let mut sz = Sizes::default();
-    sz.work::<Re<T>>(3 * n, batch);
+    if host {
+        sz.work::<Re<T>>(3 * n, batch);
+    } else if divide {
+        dc::stedc_size::<T>(&mut sz, ev, n, batch);
+    } else if vectors {
+        dc::steqr_size::<T>(&mut sz, n, batch);
+    }
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
-        if n == 0 {
+        if n == 0 || batch == 0 {
             return Ok(());
         }
-        let w = run.work::<Re<T>>(3 * n, batch);
-        let ev = ev.unwrap_or(0);
-        run.launch(&EIG, "steqr", T::P, batch, &args![ev, n, d, e, c, ldc, info, w, batch])
+        if n == 1 {
+            // rocSOLVER's reset_batch_info: C = 1
+            return if vectors { dc::ident(&run, 1, c, ldc, batch) } else { Ok(()) };
+        }
+        if !vectors {
+            return if host {
+                host::sterf::<T>(&run, n, d, e, info, batch)
+            } else {
+                dc::sterf::<T>(&run, n, d, e, info, batch)
+            };
+        }
+        if host {
+            let w = run.work::<Re<T>>(3 * n, batch);
+            if ev == 2 {
+                dc::ident(&run, n, c, ldc, batch)?;
+            }
+            return host::steqr::<T>(&run, n, d, e, c, ldc, info, w.addr(0, size_of::<Re<T>>()), batch);
+        }
+        if divide {
+            return dc::stedc::<T>(&mut run, ev, n, d, e, c, ldc, info, batch);
+        }
+        dc::steqr::<T>(&mut run, ev == 2, n, d, e, c, ldc, info, batch)
     })())
 }
-pub use {steqr as stedc, steqr as stedcj};
+
+macro_rules! tridiag {
+    ($($name:ident = $which:literal),*) => {$(
+        pub fn $name<T: Elem>(_: &Ctx, handle: rocblas_handle, evect: u32, n: i64, d: Buf<Re<T>>, e: Buf<Re<T>>,
+                              c: Buf<T>, ldc: i64, info: Ints, batch: i64) -> Status {
+            tridiag::<T>($which, handle, evect, n, d, e, c, ldc, info, batch)
+        }
+    )*};
+}
+tridiag!(steqr = 0, stedc = 1, stedcj = 2);
 
 /// rocblas_erange as the kernels': 0 all, 1 value, 2 index.
 fn erange_kind(erange: u32) -> Option<i32> {
@@ -128,6 +200,8 @@ fn range_ok(kind: Option<i32>, n: i64, vl: f64, vu: f64, il: i64, iu: i64) -> bo
     }
 }
 
+/// rocsolver_stedcx_impl: rocSOLVER's argument checks (C required, and ldc >= n with vectors), then
+/// [`dcx::stedcx`].
 pub fn stedcx<T: Elem>(
     _: &Ctx,
     handle: rocblas_handle,
@@ -148,37 +222,21 @@ pub fn stedcx<T: Elem>(
     batch: i64,
 ) -> Status {
     let (ev, rk) = (evect_kind(evect), erange_kind(erange));
-    let vectors = ev.is_some_and(|v| v != 0);
     crate::ck!(
         handle,
         ev.is_some() && rk.is_some(),
-        n >= 0 && (!vectors || ldc >= n.max(1)) && range_ok(rk, n, vl.into(), vu.into(), il, iu),
-        (n == 0 || (has(&d) && has(&w)))
-            && (n <= 1 || has(&e))
-            && (!vectors || n == 0 || has(&c))
-            && has(&info)
-            && has(&nev)
+        n >= 0 && (ev == Some(0) || ldc >= n) && x_range_ok(rk, n, vl.into(), vu.into(), il, iu),
+        (n == 0 || (has(&d) && has(&w) && has(&c))) && (n <= 1 || has(&e)) && has(&info) && has(&nev)
     );
+    let arrays = c.arr != 0;
     let mut sz = Sizes::default();
-    sz.work::<Re<T>>(3 * n, batch);
+    blk::sizes::<T>(&mut sz, batch, arrays, 0, 0);
+    dcx::stedcx_size::<T>(&mut sz, n, batch);
     let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        set_ints(&run, nev, 1, 0, batch)?;
-        if n == 0 {
-            return Ok(());
-        }
-        let wk = run.work::<Re<T>>(3 * n, batch);
-        let (ev, rk) = (ev.unwrap_or(0), rk.unwrap_or(0));
-        let (vl, vu): (f64, f64) = (vl.into(), vu.into());
-        run.launch(
-            &EIG,
-            "stedcx",
-            T::P,
-            batch,
-            &args![ev, rk, n, vl, vu, il, iu, d, e, nev, w, c, ldc, info, wk, batch],
-        )
-    })())
+    let (mut ex, _) = blk::take::<T>(&mut run, batch, arrays, 0, 0);
+    let (ev, rk) = (ev.unwrap_or(0), rk.unwrap_or(0));
+    let (vl, vu): (f64, f64) = (vl.into(), vu.into());
+    st(dcx::stedcx::<T>(&mut ex, ev, rk, n, vl, vu, il, iu, d, e, nev, w, c, ldc, info, batch))
 }
 
 pub fn stebz<T: Elem>(
@@ -218,8 +276,7 @@ pub fn stebz<T: Elem>(
             && has(&nsplit)
             && has(&info)
     );
-    let r = size_of::<Re<T>>();
-    let bytes = carved(&[(n, r), (n, r), (n, 8), (n + 1, 8), (n, 8), (n, 8)]);
+    let bytes = stebz_bytes::<Re<T>>(n);
     let mut sz = Sizes::default();
     sz.work::<u8>(bytes, batch);
     let mut run = crate::start!(handle, sz.0);
@@ -268,23 +325,18 @@ pub fn stein<T: Elem>(
             && has(&nev)
             && has(&info)
     );
+    let bytes = stein_bytes::<Re<T>>(n);
     let mut sz = Sizes::default();
-    sz.work::<Re<T>>(7 * n, batch);
+    sz.work::<u8>(bytes, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
         if n == 0 {
             return Ok(());
         }
-        let wk = run.work::<Re<T>>(7 * n, batch);
+        let wk = run.work::<u8>(bytes, batch);
         run.launch(&EIG, "stein", T::P, batch, &args![n, d, e, nev, w, iblock, isplit, z, ldz, ifail, info, wk, batch])
     })())
-}
-
-/// The bytes of b_bdsvd's workspace (s, Q, P, G, perm) plus `extra` elements of T.
-fn bdsvd_bytes<T: Elem>(n: i64, extra: i64) -> i64 {
-    let r = size_of::<Re<T>>();
-    carved(&[(n, r), (n * n, r), (n * n, r), (n * n, r), (n, 8), (extra, size_of::<T>())])
 }
 
 pub fn bdsqr<T: Elem>(
@@ -324,17 +376,26 @@ pub fn bdsqr<T: Elem>(
             && (n * nc == 0 || has(&c))
             && has(&info)
     );
-    let bytes = bdsvd_bytes::<T>(n, nv.max(nu).max(nc) * n);
     let mut sz = Sizes::default();
-    sz.work::<u8>(bytes, batch);
+    sz.work::<Re<T>>(4 * n, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
         if n == 0 {
             return Ok(());
         }
-        let wk = run.work::<u8>(bytes, batch);
-        let up = up.unwrap_or(true) as i32;
+        let wk = run.work::<Re<T>>(4 * n, batch);
+        let up = up.unwrap_or(true);
+        // rocSOLVER's bdsqr waits for the device in its iteration (n > 1): under stream capture it fails with the
+        // status of its failed HIP call
+        if n > 1 {
+            run.no_capture()?;
+        }
+        if n > 1 && hybrid(handle, Alg::Bdsqr) {
+            let w = wk.addr(0, size_of::<Re<T>>());
+            return host::bdsqr::<T>(&mut run, up, n, nv, nu, nc, d, e, v, ldv, u, ldu, c, ldc, info, w, batch);
+        }
+        let up = up as i32;
         run.launch(&EIG, "bdsqr", T::P, batch, &args![up, n, nv, nu, nc, d, e, v, ldv, u, ldu, c, ldc, info, wk, batch])
     })())
 }
@@ -368,45 +429,105 @@ pub fn bdsvdx<T: Elem>(
         _ => None,
     };
     let (vlf, vuf): (f64, f64) = (vl.into(), vu.into());
-    let range = match sr {
-        Some(1) => vlf >= 0.0 && vlf < vuf,
-        _ => range_ok(sr, n, 0.0, 0.0, il, iu),
-    };
     let vect_ = vect.unwrap_or(false);
+    // rocsolver_bdsvdx_argCheck's sizes
+    let sizes = n >= 0
+        && (if vect_ { ldz >= 2 * n } else { ldz >= 1 })
+        && match sr {
+            Some(1) => vlf >= 0.0 && vlf < vuf,
+            Some(2) => !(iu > n || (n > 0 && il > iu)) && il >= 1 && iu >= 0,
+            _ => true,
+        };
     crate::ck!(
         handle,
         up.is_some() && sr.is_some() && vect.is_some(),
-        n >= 0 && range && (!vect_ || ldz >= (2 * n).max(1)),
+        sizes,
         (n == 0 || (has(&d) && has(&s)))
             && (n <= 1 || has(&e))
-            && (!vect_ || n == 0 || (has(&z) && has(&ifail)))
             && has(&nsv)
             && has(&info)
+            && (!vect_ || n == 0 || (has(&z) && has(&ifail)))
     );
-    let bytes = bdsvd_bytes::<T>(n, 0);
     let mut sz = Sizes::default();
-    sz.work::<u8>(bytes, batch);
+    bdsvdx_size::<Re<T>>(&mut sz, n, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
-        set_ints(&run, nsv, 1, 0, batch)?;
-        if n == 0 {
+        if n == 0 || batch == 0 {
             return Ok(());
         }
-        let wk = run.work::<u8>(bytes, batch);
-        let (up, v, sr) = (up.unwrap_or(true) as i32, vect_ as i32, sr.unwrap_or(0));
-        let z = if vect_ { z } else { Buf::null() };
-        run.launch(
-            &EIG,
-            "bdsvdx",
-            T::P,
-            batch,
-            &args![up, v, sr, n, vlf, vuf, il, iu, d, e, nsv, s, z, ldz, ifail, info, wk, batch],
-        )
+        let (up, sr) = (up.unwrap_or(true), sr.unwrap_or(0));
+        let z = if vect_ { z.cast::<Re<T>>() } else { Buf::null() };
+        bdsvdx_run::<Re<T>>(&mut run, up, vect_, sr, n, d, e, vlf, vuf, il, iu, nsv, s, z, ldz, ifail, info, batch)
     })())
 }
 
-/// rocblas_srange as the kernels': 0 all, 1 value [vl, vu), 2 index.
+/// The workspace of [`bdsvdx_run`].
+pub fn bdsvdx_size<R: Elem>(sz: &mut Sizes, n: i64, batch: i64) {
+    let nt = 2 * n;
+    let scratch = stebz_bytes::<R>(nt).max(stein_bytes::<R>(nt)).max(8 * nt);
+    sz.work::<R>(nt, batch).work::<R>(nt, batch).work::<R>(nt, batch);
+    sz.work::<i32>(nt, batch).work::<i32>(nt, batch).work::<i32>(1, batch).work::<u8>(scratch, batch);
+}
+
+/// rocsolver_bdsvdx_template (n > 0, info zero) on the real bidiagonal (d, e): the eigenvalues of its 2n x 2n
+/// Golub-Kahan tridiagonal by rocSOLVER's bisection (stebz: (-vu, -vl] for a value range `sr` 1, else indices
+/// il..iu, 1..n for all, ordered by block with vectors and entirely without), with vectors (z non-null) their
+/// inverse iteration (stein) and syevx's sort; then S = -eigenvalues (nsv at most n) and z's columns rearranged
+/// into U above V.
+pub fn bdsvdx_run<R: Elem>(
+    run: &mut Run,
+    up: bool,
+    vect: bool,
+    sr: i32,
+    n: i64,
+    d: Buf<R>,
+    e: Buf<R>,
+    vl: f64,
+    vu: f64,
+    il: i64,
+    iu: i64,
+    nsv: Ints,
+    s: Buf<R>,
+    z: Buf<R>,
+    ldz: i64,
+    ifail: Ints,
+    info: Ints,
+    batch: i64,
+) -> Result<(), Status> {
+    let nt = 2 * n;
+    let scratch = stebz_bytes::<R>(nt).max(stein_bytes::<R>(nt)).max(8 * nt);
+    let (dt, et, stmp) = (run.work::<R>(nt, batch), run.work::<R>(nt, batch), run.work::<R>(nt, batch));
+    let (iblock, isplit): (Ints, Ints) = (run.work::<i32>(nt, batch).cast(), run.work::<i32>(nt, batch).cast());
+    let nsplit: Ints = run.work::<i32>(1, batch).cast();
+    let wk = run.work::<u8>(scratch, batch);
+    let rp = R::P;
+    run.launch(&EIG, "bdsvdx_tgk", rp, batch, &args![n, d, e, dt, et, batch])?;
+    let (rk, order) = (if sr == 1 { 1i32 } else { 2 }, if vect { 0i32 } else { 1 });
+    let (vlt, vut) = if sr == 1 { (-vu, -vl) } else { (0.0, 0.0) };
+    let (ilt, iut) = if sr == 2 { (il, iu) } else { (1, n) };
+    let abstol = 0.0f64;
+    run.launch(
+        &EIG,
+        "stebz",
+        rp,
+        batch,
+        &args![rk, order, nt, vlt, vut, ilt, iut, abstol, dt, et, nsv, nsplit, stmp, iblock, isplit, info, wk, batch],
+    )?;
+    if vect {
+        run.launch(
+            &EIG,
+            "stein",
+            rp,
+            batch,
+            &args![nt, dt, et, nsv, stmp, iblock, isplit, z, ldz, ifail, info, wk, batch],
+        )?;
+        run.launch(&EIG, "syevx_sort", rp, batch, &args![nt, nsv, stmp, z, ldz, ifail, info, wk, batch])?;
+    }
+    let (upper, v) = (up as i32, vect as i32);
+    run.launch(&EIG, "bdsvdx_fin", rp, batch, &args![upper, v, n, nsv, s, z, ldz, stmp, batch])
+}
+
 pub fn srange_kind(srange: u32) -> Option<i32> {
     match srange {
         261 => Some(0),
@@ -428,13 +549,141 @@ fn vectors(evect: u32) -> Option<bool> {
     }
 }
 
-/// All eigenvalues (ascending, into d) and optionally eigenvectors (into A) of each problem: kernels (tridiagonal
-/// reduction, Q, implicit QL) for small problems; cuSOLVER otherwise, its batched syev when the batch is
-/// contiguous (strided with lda = n, strides n^2 and n). Without vectors only A's `uplo` triangle changes, as in
-/// LAPACK: cuSOLVER then works on a contiguous copy.
+/// Whether syev (`drv` 0), syevd (1) or syevdj (2) runs its tridiagonal eigensolver on the host: rocSOLVER's syev
+/// runs sterf (without vectors) or steqr (with them) in their hybrid modes, syevd sterf without vectors in sterf's
+/// hybrid mode, syevdj neither.
+pub fn eig_on_host(handle: rocblas_handle, drv: u8, vectors: bool, n: i64) -> bool {
+    n > 1
+        && match (drv, vectors) {
+            (0 | 1, false) => hybrid(handle, Alg::Sterf),
+            (0, true) => hybrid(handle, Alg::Steqr),
+            _ => false,
+        }
+}
+
+/// The workspace of [`eig_kernels`] (`e`: whether it needs its own e).
+pub fn eig_kernels_size<T: Elem>(sz: &mut Sizes, drv: u8, vx: bool, n: i64, e: bool, arrays: bool, batch: i64) {
+    let (ws, tmp) = trd_ws(n);
+    blk::sizes::<T>(sz, batch, arrays, ws, tmp);
+    sz.work::<T>(3 * n, batch).work::<Re<T>>(3 * n, batch);
+    if e {
+        sz.work::<Re<T>>(n, batch);
+    }
+    match drv {
+        0 if vx => dc::steqr_size::<T>(sz, n, batch),
+        1 => {
+            sz.work::<T>(n * n, batch);
+            dc::stedc_size::<T>(sz, 2, n, batch);
+        }
+        2 if !vx || n < SYEVDJ_MIN_DC_SIZE => {
+            sz.work::<Re<T>>(1, batch).work::<i32>(1, batch).work::<i32>(1, batch);
+            super::jacobi::syevj_size::<T>(sz, vx, n, batch);
+        }
+        2 => {
+            sz.work::<T>(n * n, batch);
+            super::stedcj::stedcj_size::<T>(sz, n, batch);
+        }
+        _ => {}
+    }
+}
+
+/// rocSOLVER's SYEVDJ_MIN_DC_SIZE: below it, and without vectors, syevdj is syevj.
+const SYEVDJ_MIN_DC_SIZE: i64 = 16;
+
+/// The blocked workspace (elements of T per problem, temporaries) of sytrd, orgtr and ormtr of order n.
+fn trd_ws(n: i64) -> (i64, i64) {
+    let ws = blk::sytrd_ws(n).max(blk::org_ws(n, n) + blk::shift_ws(n)).max(blk::orm_ws(n, n));
+    (ws, blk::org_tmp(n, n).max(blk::orm_tmp(n, n)))
+}
+
+/// rocsolver_syev_heev_template (`drv` 0) and rocsolver_syevd_heevd_template (1) after the info reset: for n = 1
+/// syev_scalar_case; else the tridiagonal reduction (sytrd, blocked as rocSOLVER's), then syev's orgtr and steqr with vectors, sterf
+/// without, or syevd's stedc of the tridiagonal into W, ormtr of W and W copied into A with vectors (sterf
+/// without vectors in sterf's hybrid mode). sterf and steqr run on the host in their hybrid modes; `drv` 2
+/// (syevdj) is orgtr with vectors and the implicit QL kernel. info must be zero.
+pub fn eig_kernels<T: Elem>(
+    run: &mut Run,
+    handle: rocblas_handle,
+    drv: u8,
+    vx: bool,
+    up: bool,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    d: Buf<Re<T>>,
+    e: Option<Buf<Re<T>>>,
+    info: Ints,
+    batch: i64,
+) -> Result<(), Status> {
+    let (ws, tmp) = trd_ws(n);
+    let (mut ex, bw) = blk::take::<T>(run, batch, a.arr != 0, ws, tmp);
+    let tau = ex.run.work::<T>(3 * n, batch);
+    let w = ex.run.work::<Re<T>>(3 * n, batch);
+    let e = match e {
+        Some(e) => e,
+        None => ex.run.work::<Re<T>>(n, batch),
+    };
+    if n == 1 {
+        return ex.run.launch(&EIG, "syev_scalar", T::P, batch, &args![vx as i32, a, d, batch]);
+    }
+    if drv == 2 && (!vx || n < SYEVDJ_MIN_DC_SIZE) {
+        // syevj (ascending, abstol 0, 20 sweeps), its residual and sweeps in the workspace
+        let res = ex.run.work::<Re<T>>(1, batch).addr(0, size_of::<Re<T>>());
+        let swp = ex.run.work::<i32>(1, batch).addr(0, 4);
+        let iw: Ints = ex.run.work::<i32>(1, batch).cast();
+        let x = super::jacobi::Jac { a, lda, w: d, residual: res, n_sweeps: swp, info: iw.addr(0, 4) };
+        super::jacobi::syevj_run(ex.run, true, vx, up, n, x, 0.0, 20, batch)?;
+        return copy_ints(ex.run, iw, info, 1, 0, batch);
+    }
+    blk::sytrd(&mut ex, up, n, a, lda, d, e, tau, bw)?;
+    let wa = w.addr(0, size_of::<Re<T>>());
+    match drv {
+        0 if !vx => {
+            if hybrid(handle, Alg::Sterf) {
+                host::sterf::<T>(ex.run, n, d, e, info, batch)
+            } else {
+                dc::sterf::<T>(ex.run, n, d, e, info, batch)
+            }
+        }
+        0 => {
+            blk::orgtr(&mut ex, up, n, a, lda, tau, bw)?;
+            if hybrid(handle, Alg::Steqr) {
+                host::steqr::<T>(ex.run, n, d, e, a, lda, info, wa, batch)
+            } else {
+                dc::steqr::<T>(ex.run, false, n, d, e, a, lda, info, batch)
+            }
+        }
+        1 if !vx && hybrid(handle, Alg::Sterf) => host::sterf::<T>(ex.run, n, d, e, info, batch),
+        1 => {
+            let wv = ex.run.work::<T>(n * n, batch);
+            if n < dc::STEDC_MIN_DC_SIZE && hybrid(handle, Alg::Steqr) {
+                dc::ident(ex.run, n, wv, n, batch)?;
+                host::steqr::<T>(ex.run, n, d, e, wv, n, info, wa, batch)?;
+            } else {
+                dc::stedc::<T>(ex.run, 2, n, d, e, wv, n, info, batch)?;
+            }
+            if !vx {
+                return Ok(());
+            }
+            blk::ormtr(&mut ex, true, up, b'N', n, n, a, lda, tau, wv, n, bw)?;
+            lacpy(ex.run, n, n, wv, n, a, lda, 0, Ints::null(), batch)
+        }
+        _ => {
+            // syevdj with vectors from SYEVDJ_MIN_DC_SIZE: stedcj of the tridiagonal into W, ormtr, the copy
+            let wv = ex.run.work::<T>(n * n, batch);
+            super::stedcj::stedcj::<T>(ex.run, 2, n, d, e, wv, n, info, batch)?;
+            blk::ormtr(&mut ex, true, up, b'N', n, n, a, lda, tau, wv, n, bw)?;
+            lacpy(ex.run, n, n, wv, n, a, lda, 0, Ints::null(), batch)
+        }
+    }
+}
+
+/// All eigenvalues (ascending, into d) and optionally eigenvectors (into A) of each problem by rocSOLVER's steps
+/// ([`eig_kernels`]).
 fn eigh<T: Elem>(
     handle: rocblas_handle,
-    form: u8,
+    _form: u8,
+    drv: u8,
     evect: u32,
     uplo: u32,
     n: i64,
@@ -453,83 +702,28 @@ fn eigh<T: Elem>(
         (n == 0 || (has(&a) && has(&d))) && e.is_none_or(|e| n <= 1 || has(&e)) && (batch == 0 || has(&info))
     );
     let (vx, up) = (vx.unwrap_or(false), up.unwrap_or(true));
-    let small = n <= SMALL;
-    let contiguous = form == 2 && lda == n && a.stride == n * n && d.stride == n;
-    // cuSOLVER without vectors destroys all of A: it gets a copy
-    let copy = !vx && !(small && !contiguous);
     let mut sz = Sizes::default();
-    if copy {
-        sz.work::<T>(n * n, batch);
-    }
-    if small && !contiguous {
-        sz.work::<T>(3 * n, batch).work::<Re<T>>(3 * n, batch);
-        if e.is_none() {
-            sz.work::<Re<T>>(n, batch);
-        }
-    } else {
-        sz.work::<i32>(1, batch);
-    }
+    eig_kernels_size::<T>(&mut sz, drv, vx, n, e.is_none(), a.arr != 0, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
         if n == 0 || batch == 0 {
             return Ok(());
         }
-        if small && !contiguous {
-            let tau = run.work::<T>(3 * n, batch);
-            let w = run.work::<Re<T>>(3 * n, batch);
-            let e = match e {
-                Some(e) => e,
-                None => run.work::<Re<T>>(n, batch),
-            };
-            run.launch(&HOUSE, "sytd2", T::P, batch, &args![up as i32, n, a, lda, d, e, tau, tau.at(n), batch])?;
-            if vx {
-                let kind = if up { 5i32 } else { 6 };
-                let k = n - 1;
-                run.launch(&HOUSE, "orgq", T::P, batch, &args![kind, n, n, k, a, lda, tau, tau.at(n), batch])?;
-            }
-            let ev = vx as i32;
-            return run.launch(&EIG, "steqr", T::P, batch, &args![ev, n, d, e, a, lda, info, w, batch]);
-        }
-        let (a, lda) = if copy {
-            let w = run.work::<T>(n * n, batch);
-            lacpy(&run, n, n, a, lda, w, n, 0, Ints::null(), batch)?;
-            (w, n)
-        } else {
-            (a, lda)
-        };
-        let inf = info32(&mut run, batch);
-        if contiguous || (copy && (d.stride == n || batch == 1)) {
-            let (pa, pd) = (a.addr(0, size_of::<T>()), d.addr(0, size_of::<Re<T>>()));
-            let pi = inf.addr(0, 4);
-            if nvx::syev_batched::<T>(&mut run, vx, up, n, pa, pd, pi, batch).is_ok() {
-                return copy_ints(&run, inf, info, 1, 0, batch);
-            }
-        }
-        let (pa, pd) = (run.ptrs(&a, batch)?, run.rptrs::<T>(&d, batch)?);
-        for j in 0..batch as usize {
-            nvx::syevd::<T>(&mut run, vx, up, n, pa[j], lda, pd[j], inf.addr(j as i64, 4))?;
-        }
-        copy_ints(&run, inf, info, 1, 0, batch)
+        eig_kernels(&mut run, handle, drv, vx, up, n, a, lda, d, e, info, batch)
     })())
 }
 
-pub fn syevd<T: Elem>(
-    c: &Ctx,
-    handle: rocblas_handle,
-    evect: u32,
-    uplo: u32,
-    n: i64,
-    a: Buf<T>,
-    lda: i64,
-    d: Buf<Re<T>>,
-    e: Buf<Re<T>>,
-    info: Ints,
-    batch: i64,
-) -> Status {
-    eigh(handle, c.form, evect, uplo, n, a, lda, d, Some(e), info, batch)
+macro_rules! syev {
+    ($($name:ident = $drv:literal),*) => {$(
+        pub fn $name<T: Elem>(c: &Ctx, handle: rocblas_handle, evect: u32, uplo: u32, n: i64, a: Buf<T>, lda: i64,
+                              d: Buf<Re<T>>, e: Buf<Re<T>>, info: Ints, batch: i64) -> Status {
+            eigh(handle, c.form, $drv, evect, uplo, n, a, lda, d, Some(e), info, batch)
+        }
+    )*};
 }
-pub use {syevd as syev, syevd as heev, syevd as heevd};
+syev!(syev = 0, syevd = 1);
+pub use {syev as heev, syevd as heevd};
 
 pub fn syevdj<T: Elem>(
     c: &Ctx,
@@ -543,103 +737,12 @@ pub fn syevdj<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    eigh(handle, c.form, evect, uplo, n, a, lda, d, None, info, batch)
+    eigh(handle, c.form, 2, evect, uplo, n, a, lda, d, None, info, batch)
 }
 pub use syevdj as heevdj;
 
-pub fn syevj<T: Elem>(
-    _: &Ctx,
-    handle: rocblas_handle,
-    esort: u32,
-    evect: u32,
-    uplo: u32,
-    n: i64,
-    a: Buf<T>,
-    lda: i64,
-    abstol: Re<T>,
-    residual: Buf<Re<T>>,
-    max_sweeps: i64,
-    n_sweeps: Ints,
-    w: Buf<Re<T>>,
-    info: Ints,
-    batch: i64,
-) -> Status {
-    let (vx, up) = (vectors(evect), upper(uplo));
-    let sort = match esort {
-        251 => Some(false),
-        252 => Some(true),
-        _ => None,
-    };
-    crate::ck!(
-        handle,
-        vx.is_some() && up.is_some() && sort.is_some(),
-        n >= 0 && lda >= n.max(1) && max_sweeps > 0 && batch >= 0,
-        (n == 0 || (has(&a) && has(&w))) && (batch == 0 || (has(&residual) && has(&n_sweeps) && has(&info)))
-    );
-    let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        set_ints(&run, n_sweeps, 1, 0, batch)?;
-        if batch == 0 {
-            return Ok(());
-        }
-        let pr = run.rptrs::<T>(&residual, batch)?;
-        if n == 0 {
-            for &p in &pr {
-                put_real::<T>(&run, p, 0.0)?;
-            }
-            return Ok(());
-        }
-        let inf = info32(&mut run, batch);
-        let (pa, pw, ps) = (run.ptrs(&a, batch)?, run.rptrs::<T>(&w, batch)?, run.iptrs(&n_sweeps, batch)?);
-        let (vx, up, sort) = (vx.unwrap_or(false), up.unwrap_or(true), sort.unwrap_or(true));
-        let tol: f64 = abstol.into();
-        for j in 0..batch as usize {
-            let r = nvx::syevj::<T>(
-                &mut run,
-                vx,
-                up,
-                n,
-                pa[j],
-                lda,
-                pw[j],
-                inf.addr(j as i64, 4),
-                tol,
-                max_sweeps as i32,
-                sort,
-            )?;
-            put_real::<T>(&run, pr[j], r.residual)?;
-            put_int(&run, &n_sweeps, ps[j], r.sweeps as i64)?;
-        }
-        copy_ints(&run, inf, info, 1, 0, batch)?;
-        // cuSOLVER's info n + 1 (not converged) is rocSOLVER's 1
-        fix_info(&run, info, batch, |x| if x > n { 1 } else { x })
-    })())
-}
-pub use syevj as heevj;
-
-/// Maps each problem's info through f (cuSOLVER's Jacobi codes to rocSOLVER's).
-fn fix_info(run: &Run, info: Ints, batch: i64, f: impl Fn(i64) -> i64) -> Result<(), Status> {
-    let pi = run.iptrs(&info, batch)?;
-    for &p in &pi {
-        let mut v = [0u8; 8];
-        run.read(v.as_mut_ptr().cast(), p, info.elem())?;
-        let x = if info.wide != 0 {
-            i64::from_le_bytes(v)
-        } else {
-            i64::from(i32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-        };
-        if f(x) != x {
-            put_int(run, &info, p, f(x))?;
-        }
-    }
-    Ok(())
-}
-
-/// The selected eigenpairs by cuSOLVER's syevdx: nev (device integers, or the host `h_nev`), W, and the vectors
-/// copied from A into Z (or left in A when Z is none).
+/// The selected eigenpairs by rocSOLVER's syevdx steps: nev on the device, or for the `_inplace` form on the host
+/// (`h_nev`) with the vectors in A.
 fn eighx<T: Elem>(
     handle: rocblas_handle,
     evect: u32,
@@ -676,66 +779,166 @@ fn eighx<T: Elem>(
             && z.is_none_or(|z| !vectors || n == 0 || has(&z.0))
             && (!vectors || n == 0 || ifail.is_null() || has(&ifail))
     );
-    let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        if let Ok(nev) = nev {
-            set_ints(&run, nev, 1, 0, batch)?;
-        }
-        if vectors {
-            set_ints(&run, ifail, n, 0, batch)?;
-        }
-        if n == 0 || batch == 0 {
-            if let Err(h) = nev {
-                // SAFETY: the caller's host pointer, checked.
-                unsafe { *h = 0 };
-            }
-            return Ok(());
-        }
-        let inf = info32(&mut run, batch);
-        let (pa, pw) = (run.ptrs(&a, batch)?, run.rptrs::<T>(&w, batch)?);
-        let pn = match nev {
-            Ok(v) => run.iptrs(&v, batch)?,
-            Err(_) => vec![0; batch as usize],
-        };
-        let pz = match z {
-            Some((z, _)) if vectors => run.ptrs(&z, batch)?,
-            _ => vec![0; batch as usize],
-        };
-        let up = up.unwrap_or(true);
-        for j in 0..batch as usize {
-            let mut meig = 0i32;
-            nvx::syevdx::<T>(
-                &mut run,
-                vectors,
-                erange,
-                up,
-                n,
-                pa[j],
-                lda,
-                vl,
-                vu,
-                il,
-                iu,
-                &mut meig,
-                pw[j],
-                inf.addr(j as i64, 4),
-            )?;
-            run.sync()?;
-            match nev {
-                Ok(v) => put_int(&run, &v, pn[j], meig as i64)?,
-                // SAFETY: the caller's host pointer, checked.
-                Err(h) => unsafe { *h = meig },
-            }
-            if pz[j] != 0 && meig > 0 {
-                let (src, dst) = (Buf::<T>::new(pa[j] as _, 0), Buf::<T>::new(pz[j] as _, 0));
-                lacpy(&run, n, meig as i64, src, lda, dst, ldz, 0, Ints::null(), 1)?;
-            }
-        }
-        copy_ints(&run, inf, info, 1, 0, batch)
-    })())
+    // rocSOLVER's syevdx steps, all on the device (sytrd; with vectors from SYEVDX_MIN_DC_SIZE on stedcx and ormtr,
+    // otherwise stebz with abstol 0, and with vectors stein, ormtr and the sort); the `_inplace` form puts the
+    // vectors into A and copies nev to the host
+    let zero = <Re<T> as Elem>::mk(0.0, 0.0);
+    // the `_inplace` form's workspace holds the device nev and the copy of A whether or not h_nev is given (a size
+    // query passes none), as rocSOLVER's `_inplace` getMemorySize sizes them
+    let (nevs, h_nev) = match nev {
+        Ok(v) => (v, None),
+        Err(h) => (Ints::null(), Some(h)),
+    };
+    let inplace = h_nev.is_some() && vectors;
+    let (z, ldz) = if inplace { (a, lda) } else { z.unwrap_or((Buf::null(), 1)) };
+    let x =
+        Evx { vectors, inplace, dc: true, up: up.unwrap_or(true), rk: rk.unwrap_or(0), vl, vu, il, iu, abstol: zero };
+    syevx_run(handle, &x, n, a, lda, nevs, w, z, ldz, None, info, h_nev, batch)
+}
+
+/// Copies each problem's nev to the host array `h_nev` (none when null), waiting for the stream.
+fn read_nev(run: &Run, nev: Ints, h_nev: *mut i32, batch: i64) -> Result<(), Status> {
+    if h_nev.is_null() {
+        return Ok(());
+    }
+    for (j, &p) in run.iptrs(&nev, batch)?.iter().enumerate() {
+        let mut v = 0i32;
+        run.read((&raw mut v).cast(), p, 4)?;
+        // SAFETY: the caller's host array of `batch` integers.
+        unsafe { *h_nev.add(j) = v };
+    }
+    Ok(())
+}
+
+/// rocSOLVER's size check of syevx's and sygvx's range: vl < vu, or il >= 1, iu >= 0, iu <= n and il <= iu when
+/// n > 0.
+fn x_range_ok(kind: Option<i32>, n: i64, vl: f64, vu: f64, il: i64, iu: i64) -> bool {
+    match kind {
+        Some(1) => vl < vu,
+        Some(2) => il >= 1 && iu >= 0 && iu <= n && (n == 0 || il <= iu),
+        _ => true,
+    }
+}
+
+/// The parameters of `evx`.
+struct Evx<R> {
+    vectors: bool,
+    /// The `_inplace` forms: the vectors go into A (z), the reduced A copied to a workspace for ormtr first.
+    inplace: bool,
+    /// syevdx's eigensolver: stedcx with vectors from SYEVDX_MIN_DC_SIZE on (stebz and stein otherwise).
+    dc: bool,
+    up: bool,
+    rk: i32,
+    vl: R,
+    vu: R,
+    il: i64,
+    iu: i64,
+    abstol: R,
+}
+
+impl<R> Evx<R> {
+    /// Whether the eigenpairs of order n come from stedcx (rocSOLVER's syevdx with vectors from
+    /// SYEVDX_MIN_DC_SIZE on).
+    fn divide(&self, n: i64) -> bool {
+        self.dc && self.vectors && n >= dcx::SYEVDX_MIN_DC_SIZE
+    }
+}
+
+/// The bytes of stebz's kernel workspace.
+fn stebz_bytes<R>(n: i64) -> i64 {
+    let r = size_of::<R>();
+    carved(&[(n, r), (n, r), (4 * n, r), (n, r), (n, r), (4 * n, 8), (n, 8), (n, 8), (n, 8), (n, 8), (n, 8)])
+}
+
+/// The bytes of stein's kernel workspace.
+fn stein_bytes<R>(n: i64) -> i64 {
+    carved(&[(5 * n, size_of::<R>()), (n, 8)])
+}
+
+/// The workspace of `evx`.
+fn evx_size<T: Elem>(sz: &mut Sizes, inplace: bool, divide: bool, n: i64, arrays: bool, batch: i64) {
+    let (ws, tmp) = trd_ws(n);
+    blk::sizes::<T>(sz, batch, arrays, ws, tmp);
+    let scratch = stebz_bytes::<Re<T>>(n).max(stein_bytes::<Re<T>>(n)).max(8 * n);
+    sz.work::<T>(3 * n, batch).work::<Re<T>>(n, batch).work::<Re<T>>(n, batch);
+    sz.work::<i32>(n, batch).work::<i32>(n, batch).work::<i32>(1, batch).work::<i32>(1, batch);
+    sz.work::<u8>(scratch, batch);
+    if inplace {
+        sz.work::<T>(n * n, batch);
+    }
+    if divide {
+        dcx::stedcx_size::<T>(sz, n, batch);
+    }
+}
+
+/// rocSOLVER's syevx on each problem (n > 0): A to tridiagonal form (sytrd), the eigenvalues by bisection with
+/// abstol (stebz; ordered by block when vectors are wanted, entirely otherwise), and with vectors their inverse
+/// iteration (stein), Q applied to the h_nev = (index range ? iu - il + 1 : n) first columns of Z (ormtr) and the
+/// eigenpairs sorted ascending with ifail renumbered. With `x.dc` (syevdx) and vectors from SYEVDX_MIN_DC_SIZE on,
+/// the eigenpairs of the tridiagonal come from stedcx (evect tridiagonal, into Z) instead, then ormtr. Returns the
+/// per-problem info (stedcx's or stein's with vectors, stebz's otherwise) in the workspace.
+fn evx<T: Elem>(
+    run: &mut Run,
+    x: &Evx<Re<T>>,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    nev: Ints,
+    w: Buf<Re<T>>,
+    z: Buf<T>,
+    ldz: i64,
+    ifail: Ints,
+    batch: i64,
+) -> Result<Ints, Status> {
+    let scratch = stebz_bytes::<Re<T>>(n).max(stein_bytes::<Re<T>>(n)).max(8 * n);
+    let (ws, tmp) = trd_ws(n);
+    let (mut ex, bw) = blk::take::<T>(run, batch, a.arr != 0, ws, tmp);
+    let run = &mut *ex.run;
+    let tau = run.work::<T>(3 * n, batch);
+    let (d, e) = (run.work::<Re<T>>(n, batch), run.work::<Re<T>>(n, batch));
+    let (iblock, isplit): (Ints, Ints) = (run.work::<i32>(n, batch).cast(), run.work::<i32>(n, batch).cast());
+    let (nsplit, iinfo): (Ints, Ints) = (run.work::<i32>(1, batch).cast(), run.work::<i32>(1, batch).cast());
+    let wk = run.work::<u8>(scratch, batch);
+    blk::sytrd(&mut ex, x.up, n, a, lda, d, e, tau, bw)?;
+    let run = &mut *ex.run;
+    let (a, lda) = if x.inplace {
+        let c = run.work::<T>(n * n, batch);
+        lacpy(run, n, n, a, lda, c, n, 0, Ints::null(), batch)?;
+        (c, n)
+    } else {
+        (a, lda)
+    };
+    let order = if x.vectors { 0i32 } else { 1 };
+    let (vl, vu, abstol): (f64, f64, f64) = (x.vl.into(), x.vu.into(), x.abstol.into());
+    let (rk, il, iu) = (x.rk, x.il, x.iu);
+    if x.divide(n) {
+        // syevdx's divide and conquer: the tridiagonal's selected eigenpairs into Z (stedcx with evect
+        // tridiagonal), then Q applied to its h_nev first columns
+        dcx::stedcx::<T>(&mut ex, 2, rk, n, vl, vu, il, iu, d, e, nev, w, z, ldz, iinfo, batch)?;
+        let hn = if rk == 2 { iu - il + 1 } else { n };
+        blk::ormtr(&mut ex, true, x.up, b'N', n, hn, a, lda, tau, z, ldz, bw)?;
+        return Ok(iinfo);
+    }
+    run.launch(
+        &EIG,
+        "stebz",
+        <Re<T> as Elem>::P,
+        batch,
+        &args![rk, order, n, vl, vu, il, iu, abstol, d, e, nev, nsplit, w, iblock, isplit, iinfo, wk, batch],
+    )?;
+    if x.vectors {
+        run.launch(
+            &EIG,
+            "stein",
+            T::P,
+            batch,
+            &args![n, d, e, nev, w, iblock, isplit, z, ldz, ifail, iinfo, wk, batch],
+        )?;
+        let hn = if rk == 2 { iu - il + 1 } else { n };
+        blk::ormtr(&mut ex, true, x.up, b'N', n, hn, a, lda, tau, z, ldz, bw)?;
+        ex.run.launch(&EIG, "syevx_sort", T::P, batch, &args![n, nev, w, z, ldz, ifail, iinfo, wk, batch])?;
+    }
+    Ok(iinfo)
 }
 
 pub fn syevx<T: Elem>(
@@ -751,7 +954,7 @@ pub fn syevx<T: Elem>(
     vu: Re<T>,
     il: i64,
     iu: i64,
-    _abstol: Re<T>,
+    abstol: Re<T>,
     nev: Ints,
     w: Buf<Re<T>>,
     z: Buf<T>,
@@ -760,7 +963,63 @@ pub fn syevx<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    eighx(handle, evect, erange, uplo, n, a, lda, vl, vu, il, iu, Ok(nev), w, Some((z, ldz)), ifail, info, batch)
+    let (vx, up, rk) = (vectors(evect), upper(uplo), erange_kind(erange));
+    let vectors = vx.unwrap_or(false);
+    crate::ck!(
+        handle,
+        vx.is_some() && up.is_some() && rk.is_some(),
+        n >= 0 && lda >= n && (!vectors || ldz >= n) && batch >= 0 && x_range_ok(rk, n, vl.into(), vu.into(), il, iu),
+        (n == 0 || (has(&a) && has(&w)))
+            && (batch == 0 || (has(&nev) && has(&info)))
+            && (!vectors || n == 0 || (has(&z) && has(&ifail)))
+    );
+    let x =
+        Evx { vectors, inplace: false, dc: false, up: up.unwrap_or(true), rk: rk.unwrap_or(0), vl, vu, il, iu, abstol };
+    syevx_run(handle, &x, n, a, lda, nev, w, z, ldz, Some(ifail), info, None, batch)
+}
+
+/// syevx's steps ([`evx`]) for checked arguments; `ifail` None takes workspace for it, `h_nev` Some (the `_inplace`
+/// forms; null in a size query) takes it for the device nev, copied to the host array.
+fn syevx_run<T: Elem>(
+    handle: rocblas_handle,
+    x: &Evx<Re<T>>,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    nev: Ints,
+    w: Buf<Re<T>>,
+    z: Buf<T>,
+    ldz: i64,
+    ifail: Option<Ints>,
+    info: Ints,
+    h_nev: Option<*mut i32>,
+    batch: i64,
+) -> Status {
+    let mut sz = Sizes::default();
+    if h_nev.is_some() {
+        sz.work::<i32>(1, batch);
+    }
+    if ifail.is_none() {
+        sz.work::<i32>(n, batch);
+    }
+    evx_size::<T>(&mut sz, x.inplace, x.divide(n), n, a.arr != 0, batch);
+    let mut run = crate::start!(handle, sz.0);
+    st((|| {
+        let nev = if h_nev.is_none() { nev } else { run.work::<i32>(1, batch).cast() };
+        (|| {
+            set_ints(&run, info, 1, 0, batch)?;
+            if n == 0 || batch == 0 {
+                return set_ints(&run, nev, 1, 0, batch);
+            }
+            let ifail = match ifail {
+                Some(f) => f,
+                None => run.work::<i32>(n, batch).cast(),
+            };
+            let iinfo = evx(&mut run, x, n, a, lda, nev, w, z, ldz, ifail, batch)?;
+            copy_ints(&run, iinfo, info, 1, 0, batch)
+        })()?;
+        read_nev(&run, nev, h_nev.unwrap_or(std::ptr::null_mut()), batch)
+    })())
 }
 pub use syevx as heevx;
 
@@ -821,8 +1080,11 @@ fn gen_args(eform: u32, evect: u32, uplo: u32) -> Option<(i32, bool, bool)> {
     Some((itype(eform)?, vectors(evect)?, upper(uplo)?))
 }
 
+/// sygv (`drv` 0), sygvd (1) and sygvdj (2): rocSOLVER's steps (potrf, sygst, syev's, syevd's or syevdj's steps by
+/// [`eig_kernels`], the infos merged (potrf's failure as n + its info), then the vectors back-transformed).
 fn geig<T: Elem>(
     handle: rocblas_handle,
+    drv: u8,
     eform: u32,
     evect: u32,
     uplo: u32,
@@ -832,6 +1094,7 @@ fn geig<T: Elem>(
     b: Buf<T>,
     ldb: i64,
     d: Buf<Re<T>>,
+    e: Option<Buf<Re<T>>>,
     info: Ints,
     batch: i64,
 ) -> Status {
@@ -843,8 +1106,14 @@ fn geig<T: Elem>(
         (n == 0 || (has(&a) && has(&b) && has(&d))) && (batch == 0 || has(&info))
     );
     let (it, vx, up) = g.unwrap_or((1, false, true));
+    let e = e.filter(|e| !e.is_null());
     let mut sz = Sizes::default();
     sz.work::<i32>(1, batch);
+    // syev's info, trmm's column, potrf's, sygs2's workspace, the eigensolver's
+    sz.work::<i32>(1, batch).work::<T>(n, batch);
+    crate::imp::fact::chol_size(&mut sz, batch);
+    sz.work::<T>(n, batch);
+    eig_kernels_size::<T>(&mut sz, drv, vx, n, e.is_none(), a.arr != 0, batch);
     let mut run = crate::start!(handle, sz.0);
     st((|| {
         set_ints(&run, info, 1, 0, batch)?;
@@ -852,33 +1121,38 @@ fn geig<T: Elem>(
             return Ok(());
         }
         let inf = info32(&mut run, batch);
-        let (pa, pb, pd) = (run.ptrs(&a, batch)?, run.ptrs(&b, batch)?, run.rptrs::<T>(&d, batch)?);
-        for j in 0..batch as usize {
-            nvx::sygvd::<T>(&mut run, it, vx, up, n, pa[j], lda, pb[j], ldb, pd[j], inf.addr(j as i64, 4))?;
+        let iinfo = info32(&mut run, batch);
+        let tw = run.work::<T>(n, batch);
+        set_ints(&run, iinfo, 1, 0, batch)?;
+        crate::imp::fact::chol(&mut run, up, n, b, ldb, inf, batch)?;
+        sygs2_run(&mut run, it, up, n, a, lda, b, ldb, batch)?;
+        eig_kernels(&mut run, handle, drv, vx, up, n, a, lda, d, e, iinfo, batch)?;
+        run.launch(&EIG, "gvx_info", "", batch, &args![n, inf, iinfo, Ints::null(), batch])?;
+        copy_ints(&run, inf, info, 1, 0, batch)?;
+        if vx {
+            if it == 3 {
+                let t = if up { b'C' } else { b'N' } as i32;
+                run.launch(&UTIL, "trmm", T::P, batch, &args![up as i32, t, n, n, b, ldb, a, lda, tw, batch])?;
+            } else {
+                let t = if up { b'N' } else { b'C' } as i32;
+                run.launch(&UTIL, "trsm", T::P, batch, &args![up as i32, t, 0i32, n, n, b, ldb, a, lda, batch])?;
+            }
         }
-        copy_ints(&run, inf, info, 1, 0, batch)
+        Ok(())
     })())
 }
 
-pub fn sygvd<T: Elem>(
-    _: &Ctx,
-    handle: rocblas_handle,
-    eform: u32,
-    evect: u32,
-    uplo: u32,
-    n: i64,
-    a: Buf<T>,
-    lda: i64,
-    b: Buf<T>,
-    ldb: i64,
-    d: Buf<Re<T>>,
-    _e: Buf<Re<T>>,
-    info: Ints,
-    batch: i64,
-) -> Status {
-    geig(handle, eform, evect, uplo, n, a, lda, b, ldb, d, info, batch)
+macro_rules! sygv {
+    ($($name:ident = $drv:literal),*) => {$(
+        pub fn $name<T: Elem>(_: &Ctx, handle: rocblas_handle, eform: u32, evect: u32, uplo: u32, n: i64, a: Buf<T>,
+                              lda: i64, b: Buf<T>, ldb: i64, d: Buf<Re<T>>, e: Buf<Re<T>>, info: Ints, batch: i64)
+                              -> Status {
+            geig(handle, $drv, eform, evect, uplo, n, a, lda, b, ldb, d, Some(e), info, batch)
+        }
+    )*};
 }
-pub use {sygvd as sygv, sygvd as hegv, sygvd as hegvd};
+sygv!(sygv = 0, sygvd = 1);
+pub use {sygv as hegv, sygvd as hegvd};
 
 pub fn sygvdj<T: Elem>(
     _: &Ctx,
@@ -895,93 +1169,11 @@ pub fn sygvdj<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    geig(handle, eform, evect, uplo, n, a, lda, b, ldb, d, info, batch)
+    geig(handle, 2, eform, evect, uplo, n, a, lda, b, ldb, d, None, info, batch)
 }
 pub use sygvdj as hegvdj;
 
-pub fn sygvj<T: Elem>(
-    _: &Ctx,
-    handle: rocblas_handle,
-    eform: u32,
-    evect: u32,
-    uplo: u32,
-    n: i64,
-    a: Buf<T>,
-    lda: i64,
-    b: Buf<T>,
-    ldb: i64,
-    abstol: Re<T>,
-    residual: Buf<Re<T>>,
-    max_sweeps: i64,
-    n_sweeps: Ints,
-    w: Buf<Re<T>>,
-    info: Ints,
-    batch: i64,
-) -> Status {
-    let g = gen_args(eform, evect, uplo);
-    crate::ck!(
-        handle,
-        g.is_some(),
-        n >= 0 && lda >= n.max(1) && ldb >= n.max(1) && max_sweeps > 0 && batch >= 0,
-        (n == 0 || (has(&a) && has(&b) && has(&w))) && (batch == 0 || (has(&info) && has(&residual) && has(&n_sweeps)))
-    );
-    let (it, vx, up) = g.unwrap_or((1, false, true));
-    let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        set_ints(&run, n_sweeps, 1, 0, batch)?;
-        if batch == 0 {
-            return Ok(());
-        }
-        let pr = run.rptrs::<T>(&residual, batch)?;
-        if n == 0 {
-            for &p in &pr {
-                put_real::<T>(&run, p, 0.0)?;
-            }
-            return Ok(());
-        }
-        let inf = info32(&mut run, batch);
-        let (pa, pb, pw) = (run.ptrs(&a, batch)?, run.ptrs(&b, batch)?, run.rptrs::<T>(&w, batch)?);
-        let ps = run.iptrs(&n_sweeps, batch)?;
-        let tol: f64 = abstol.into();
-        for j in 0..batch as usize {
-            let r = nvx::sygvj::<T>(
-                &mut run,
-                it,
-                vx,
-                up,
-                n,
-                pa[j],
-                lda,
-                pb[j],
-                ldb,
-                pw[j],
-                inf.addr(j as i64, 4),
-                tol,
-                max_sweeps as i32,
-            )?;
-            put_real::<T>(&run, pr[j], r.residual)?;
-            put_int(&run, &n_sweeps, ps[j], r.sweeps as i64)?;
-        }
-        copy_ints(&run, inf, info, 1, 0, batch)?;
-        // cuSOLVER's n + 1 (Jacobi not converged) is rocSOLVER's 1, its i <= n (B's minor of order i not positive
-        // definite) rocSOLVER's n + i
-        fix_info(&run, info, batch, |x| {
-            if x == n + 1 {
-                1
-            } else if x >= 1 && x <= n {
-                n + x
-            } else {
-                x
-            }
-        })
-    })())
-}
-pub use sygvj as hegvj;
-
-/// sygvx, sygvdx and sygvdx_inplace by cuSOLVER's sygvdx.
+/// sygvdx and sygvdx_inplace: rocSOLVER's steps, syevdx's as [`eighx`].
 fn geigx<T: Elem>(
     handle: rocblas_handle,
     eform: u32,
@@ -1000,7 +1192,7 @@ fn geigx<T: Elem>(
     nev: Result<Ints, *mut i32>,
     w: Buf<Re<T>>,
     z: Option<(Buf<T>, i64)>,
-    ifail: Ints,
+    _ifail: Ints,
     info: Ints,
     batch: i64,
 ) -> Status {
@@ -1021,68 +1213,19 @@ fn geigx<T: Elem>(
             && (nev.is_ok_and(|v| batch == 0 || has(&v)) || nev.is_err_and(|p| !p.is_null()))
             && z.is_none_or(|z| !vectors || n == 0 || has(&z.0))
     );
-    let mut sz = Sizes::default();
-    sz.work::<i32>(1, batch);
-    let mut run = crate::start!(handle, sz.0);
-    st((|| {
-        set_ints(&run, info, 1, 0, batch)?;
-        if let Ok(nev) = nev {
-            set_ints(&run, nev, 1, 0, batch)?;
-        }
-        if vectors {
-            set_ints(&run, ifail, n, 0, batch)?;
-        }
-        if n == 0 || batch == 0 {
-            if let Err(h) = nev {
-                // SAFETY: the caller's host pointer, checked.
-                unsafe { *h = 0 };
-            }
-            return Ok(());
-        }
-        let inf = info32(&mut run, batch);
-        let (pa, pb, pw) = (run.ptrs(&a, batch)?, run.ptrs(&b, batch)?, run.rptrs::<T>(&w, batch)?);
-        let pn = match nev {
-            Ok(v) => run.iptrs(&v, batch)?,
-            Err(_) => vec![0; batch as usize],
-        };
-        let pz = match z {
-            Some((z, _)) if vectors => run.ptrs(&z, batch)?,
-            _ => vec![0; batch as usize],
-        };
-        for j in 0..batch as usize {
-            let mut meig = 0i32;
-            nvx::sygvdx::<T>(
-                &mut run,
-                it,
-                vectors,
-                erange,
-                up,
-                n,
-                pa[j],
-                lda,
-                pb[j],
-                ldb,
-                vl,
-                vu,
-                il,
-                iu,
-                &mut meig,
-                pw[j],
-                inf.addr(j as i64, 4),
-            )?;
-            run.sync()?;
-            match nev {
-                Ok(v) => put_int(&run, &v, pn[j], meig as i64)?,
-                // SAFETY: the caller's host pointer, checked.
-                Err(h) => unsafe { *h = meig },
-            }
-            if pz[j] != 0 && meig > 0 {
-                let (src, dst) = (Buf::<T>::new(pa[j] as _, 0), Buf::<T>::new(pz[j] as _, 0));
-                lacpy(&run, n, meig as i64, src, lda, dst, ldz, 0, Ints::null(), 1)?;
-            }
-        }
-        copy_ints(&run, inf, info, 1, 0, batch)
-    })())
+    // rocSOLVER's sygvdx steps, all on the device (potrf, sygst, syevdx's, the back-transformation); the
+    // `_inplace` form puts the vectors into A and copies nev to the host
+    let zero = <Re<T> as Elem>::mk(0.0, 0.0);
+    // the `_inplace` form's workspace holds the device nev and the copy of A whether or not h_nev is given (a size
+    // query passes none), as rocSOLVER's `_inplace` getMemorySize sizes them
+    let (nevs, h_nev) = match nev {
+        Ok(v) => (v, None),
+        Err(h) => (Ints::null(), Some(h)),
+    };
+    let inplace = h_nev.is_some() && vectors;
+    let (z, ldz) = if inplace { (a, lda) } else { z.unwrap_or((Buf::null(), 1)) };
+    let x = Evx { vectors, inplace, dc: true, up, rk: rk.unwrap_or(0), vl, vu, il, iu, abstol: zero };
+    sygvx_run(handle, it, &x, n, a, lda, b, ldb, nevs, w, z, ldz, None, info, h_nev, batch)
 }
 
 pub fn sygvx<T: Elem>(
@@ -1101,7 +1244,7 @@ pub fn sygvx<T: Elem>(
     vu: Re<T>,
     il: i64,
     iu: i64,
-    _abstol: Re<T>,
+    abstol: Re<T>,
     nev: Ints,
     w: Buf<Re<T>>,
     z: Buf<T>,
@@ -1110,28 +1253,91 @@ pub fn sygvx<T: Elem>(
     info: Ints,
     batch: i64,
 ) -> Status {
-    geigx(
+    let (g, rk) = (gen_args(eform, evect, uplo), erange_kind(erange));
+    let (it, vectors, up) = g.unwrap_or((1, false, true));
+    crate::ck!(
         handle,
-        eform,
-        evect,
-        erange,
-        uplo,
-        n,
-        a,
-        lda,
-        b,
-        ldb,
-        vl,
-        vu,
-        il,
-        iu,
-        Ok(nev),
-        w,
-        Some((z, ldz)),
-        ifail,
-        info,
-        batch,
-    )
+        g.is_some() && rk.is_some(),
+        n >= 0
+            && lda >= n
+            && ldb >= n
+            && (!vectors || ldz >= n)
+            && batch >= 0
+            && x_range_ok(rk, n, vl.into(), vu.into(), il, iu),
+        (n == 0 || (has(&a) && has(&b) && has(&w)))
+            && (batch == 0 || (has(&nev) && has(&info)))
+            && (!vectors || n == 0 || (has(&z) && has(&ifail)))
+    );
+    let x = Evx { vectors, inplace: false, dc: false, up, rk: rk.unwrap_or(0), vl, vu, il, iu, abstol };
+    sygvx_run(handle, it, &x, n, a, lda, b, ldb, nev, w, z, ldz, Some(ifail), info, None, batch)
+}
+
+/// sygvx's steps for checked arguments; `ifail` None and `h_nev` as [`syevx_run`]'s.
+fn sygvx_run<T: Elem>(
+    handle: rocblas_handle,
+    it: i32,
+    x: &Evx<Re<T>>,
+    n: i64,
+    a: Buf<T>,
+    lda: i64,
+    b: Buf<T>,
+    ldb: i64,
+    nev: Ints,
+    w: Buf<Re<T>>,
+    z: Buf<T>,
+    ldz: i64,
+    ifail: Option<Ints>,
+    info: Ints,
+    h_nev: Option<*mut i32>,
+    batch: i64,
+) -> Status {
+    let (vectors, up, rk, il, iu) = (x.vectors, x.up, x.rk, x.il, x.iu);
+    let mut sz = Sizes::default();
+    if h_nev.is_some() {
+        sz.work::<i32>(1, batch);
+    }
+    if ifail.is_none() {
+        sz.work::<i32>(n, batch);
+    }
+    // potrf's info, trmm's column, cuSOLVER potrf's info, sygs2's workspace
+    sz.work::<i32>(1, batch).work::<T>(n, batch);
+    crate::imp::fact::chol_size(&mut sz, batch);
+    sz.work::<T>(n, batch);
+    evx_size::<T>(&mut sz, x.inplace, x.divide(n), n, a.arr != 0, batch);
+    let mut run = crate::start!(handle, sz.0);
+    st((|| {
+        let nev = if h_nev.is_none() { nev } else { run.work::<i32>(1, batch).cast() };
+        (|| {
+            set_ints(&run, info, 1, 0, batch)?;
+            if n == 0 || batch == 0 {
+                return set_ints(&run, nev, 1, 0, batch);
+            }
+            // rocSOLVER's sygvx: potrf, sygst, syevx, the infos merged, then the back-transformation of h_nev vectors
+            let ifail = match ifail {
+                Some(f) => f,
+                None => run.work::<i32>(n, batch).cast(),
+            };
+            let pinfo = info32(&mut run, batch);
+            let tw = run.work::<T>(n, batch);
+            crate::imp::fact::chol(&mut run, up, n, b, ldb, pinfo, batch)?;
+            sygs2_run(&mut run, it, up, n, a, lda, b, ldb, batch)?;
+            let iinfo = evx(&mut run, x, n, a, lda, nev, w, z, ldz, ifail, batch)?;
+            run.launch(&EIG, "gvx_info", "", batch, &args![n, pinfo, iinfo, nev, batch])?;
+            copy_ints(&run, pinfo, info, 1, 0, batch)?;
+            if vectors {
+                let hn = if rk == 2 { iu - il + 1 } else { n };
+                if it == 3 {
+                    let t = if up { b'C' } else { b'N' } as i32;
+                    run.launch(&UTIL, "trmm", T::P, batch, &args![up as i32, t, n, hn, b, ldb, z, ldz, tw, batch])?;
+                } else {
+                    let t = if up { b'N' } else { b'C' } as i32;
+                    run.launch(&UTIL, "trsm", T::P, batch, &args![up as i32, t, 0i32, n, hn, b, ldb, z, ldz, batch])?;
+                }
+            }
+            Ok(())
+        })()?;
+        read_nev(&run, nev, h_nev.unwrap_or(std::ptr::null_mut()), batch)
+    })())
 }
 pub use sygvx as hegvx;
 

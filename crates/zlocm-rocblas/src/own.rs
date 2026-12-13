@@ -1,24 +1,17 @@
 //! rocBLAS functions cuBLAS has no counterpart for, composed of cuBLAS calls and zlocm's kernels:
-//! - gemmt (the uplo triangle of a general product): cuBLAS's GEMM into the handle's device memory, from a copy of
-//!   C, and the triangle copied back;
-//! - trtri (a triangular matrix's inverse): the identity solved against the triangle by cuBLAS's trsm (from a copy
-//!   in the handle's device memory when it works in place);
+//! - gemmt (the uplo triangle of a general product): the generic GEMM kernel writing the triangle alone;
 //! - cspr and zspr (complex symmetric packed rank-1 update), geam_ex (min-plus and plus-min products) and syrk_ex
-//!   (mixed-precision rank-k update): zlocm's kernels;
-//! - trsm_ex and its batched forms: rocBLAS's trsm of the compute type (cuBLAS's), without the caller's inverse
-//!   blocks, which only make rocBLAS's faster.
+//!   (mixed-precision rank-k update): zlocm's kernels.
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments, non_snake_case)]
 
-use crate::aux::copy_2d;
-use crate::convert::{diagonal, elem_size, fill};
-use crate::cublas::{self, Cu, compute};
+use crate::convert::elem_size;
+use crate::cublas::compute;
 use crate::gemm::host_value;
 use crate::handle::Handle;
 use crate::kernels::{self, code};
 use std::ffi::c_void;
 use zlocm_kernels::args;
 use zlocm_rocblas_sys::rocblas_datatype_::*;
-use zlocm_rocblas_sys::rocblas_diagonal_::*;
 use zlocm_rocblas_sys::rocblas_fill_::*;
 use zlocm_rocblas_sys::rocblas_geam_ex_operation_::*;
 use zlocm_rocblas_sys::rocblas_operation_::*;
@@ -61,11 +54,14 @@ unsafe fn gemmt(
     C: *mut c_void,
     ldc: i64,
 ) -> rocblas_status {
-    let (t, ct, _) = types(letter);
-    let es = elem_size(t) as i64;
+    let (t, _, _) = types(letter);
     // SAFETY: the caller's handle.
     unsafe {
         Handle::with(handle, |h| {
+            // rocBLAS's RETURN_ZERO_DEVICE_MEMORY_SIZE_IF_QUERIED, before the argument checks.
+            if h.query {
+                return rocblas_status_size_unchanged;
+            }
             if !is_trans(ta) || !is_trans(tb) || !is_uplo(uplo) {
                 return rocblas_status_invalid_value;
             }
@@ -79,9 +75,6 @@ unsafe fn gemmt(
             }
             if n == 0 {
                 return rocblas_status_success;
-            }
-            if h.query {
-                return h.set_optimal(&[(n * n * es) as usize]);
             }
             if (k > 0 && alpha.is_null()) || beta.is_null() {
                 return rocblas_status_invalid_pointer;
@@ -103,172 +96,38 @@ unsafe fn gemmt(
                 return rocblas_status_invalid_pointer;
             }
             h.timed(|h| {
-                let m = h.malloc(&[(n * n * es) as usize]);
-                if !m.success {
-                    return rocblas_status_memory_error;
-                }
-                let w = m.pointers[0] as *mut c_void;
-                let (width, ld) = ((n * es) as usize, (ldc * es) as usize);
-                let s = copy_2d(width, n as usize, C, ld, w, width, Some(h.stream));
-                if s != rocblas_status_success {
-                    return s;
-                }
-                let (Some(cta), Some(ctb)) = (crate::convert::operation(ta), crate::convert::operation(tb)) else {
-                    return rocblas_status_invalid_value;
+                // The triangle alone, in one pass of the generic GEMM kernel (fill 1 upper, 2 lower), as rocBLAS's
+                // gemmt kernel writes it.
+                use crate::generic::{self, Op, Sc, Shape as S};
+                let g = generic::of_datatype(t).unwrap_or(0);
+                let op = |o| match o {
+                    rocblas_operation_none => 0,
+                    rocblas_operation_transpose => 1,
+                    _ => 2,
                 };
-                let dt = crate::convert::datatype(t).unwrap_or(0);
-                let s = cublas::cublas!(cublasGemmEx_64(
-                    h.cublas,
-                    cta,
-                    ctb,
+                let (alpha, beta) = (Sc::of(h, alpha, 0, g), Sc::of(h, beta, 0, g));
+                let (a, b) = (Op::strided(A, 0, lda, 0, g), Op::strided(B, 0, ldb, 0, g));
+                let c = Op::strided(C, 0, ldc, 0, g);
+                let fill = if uplo == rocblas_fill_upper { 1 } else { 2 };
+                generic::gemm_kernel(
+                    h,
+                    g,
+                    op(ta),
+                    op(tb),
                     n,
                     n,
                     k,
                     alpha,
-                    A,
-                    dt,
-                    lda,
-                    B,
-                    dt,
-                    ldb,
+                    a,
+                    S::GENERAL,
+                    b,
+                    S::GENERAL,
                     beta,
-                    w,
-                    dt,
-                    n,
-                    ct,
-                    cublas::algo::DEFAULT
+                    c,
+                    fill,
+                    0,
+                    1,
                 )
-                    as fn(
-                        Cu,
-                        u32,
-                        u32,
-                        i64,
-                        i64,
-                        i64,
-                        *const c_void,
-                        *const c_void,
-                        u32,
-                        i64,
-                        *const c_void,
-                        u32,
-                        i64,
-                        *const c_void,
-                        *mut c_void,
-                        u32,
-                        i64,
-                        u32,
-                        i32,
-                    ));
-                if s != rocblas_status_success {
-                    return s;
-                }
-                let upper = i32::from(uplo == rocblas_fill_upper);
-                let bytes = es as i32;
-                kernels::launch(h, "copy_triangle", kernels::linear(n * n), &args![upper, bytes, n, w, n, C, ldc])
-            })
-        })
-    }
-}
-
-/// trtri of type `letter`.
-unsafe fn trtri(
-    handle: rocblas_handle,
-    letter: char,
-    uplo: rocblas_fill,
-    diag: rocblas_diagonal,
-    n: i64,
-    A: *const c_void,
-    lda: i64,
-    invA: *mut c_void,
-    ldinvA: i64,
-) -> rocblas_status {
-    let (t, _, kind) = types(letter);
-    let es = elem_size(t) as i64;
-    let in_place = std::ptr::eq(A, invA);
-    // SAFETY: the caller's handle.
-    unsafe {
-        Handle::with(handle, |h| {
-            if !is_uplo(uplo) || !matches!(diag, rocblas_diagonal_non_unit | rocblas_diagonal_unit) {
-                return rocblas_status_invalid_value;
-            }
-            if n < 0 || lda < n || ldinvA < n {
-                return rocblas_status_invalid_size;
-            }
-            if n == 0 {
-                return rocblas_status_success;
-            }
-            if h.query {
-                return if in_place { h.set_optimal(&[(n * n * es) as usize]) } else { rocblas_status_size_unchanged };
-            }
-            if A.is_null() || invA.is_null() {
-                return rocblas_status_invalid_pointer;
-            }
-            h.timed(|h| {
-                let m = h.malloc(&[if in_place { (n * n * es) as usize } else { 0 }]);
-                if !m.success {
-                    return rocblas_status_memory_error;
-                }
-                let (src, ld) = if in_place {
-                    let w = m.pointers[0] as *mut c_void;
-                    let s = copy_2d(
-                        (n * es) as usize,
-                        n as usize,
-                        A,
-                        (lda * es) as usize,
-                        w,
-                        (n * es) as usize,
-                        Some(h.stream),
-                    );
-                    if s != rocblas_status_success {
-                        return s;
-                    }
-                    (w.cast_const(), n)
-                } else {
-                    (A, lda)
-                };
-                let s = kernels::launch(h, "identity", kernels::linear(n * n), &args![kind, n, invA, ldinvA]);
-                if s != rocblas_status_success {
-                    return s;
-                }
-                let (Some(u), Some(dg)) = (fill(uplo), diagonal(diag)) else { return rocblas_status_invalid_value };
-                // The scalar 1 of the type, from the host.
-                let one: [f64; 2] = [1., 0.];
-                let onef: [f32; 2] = [1., 0.];
-                let alpha: *const c_void =
-                    if matches!(letter, 's' | 'c') { onef.as_ptr().cast() } else { one.as_ptr().cast() };
-                let set_mode = |mode: u32| cublas::cublas!(cublasSetPointerMode_v2(h.cublas, mode) as fn(Cu, u32));
-                if h.pointer_mode != 0 {
-                    or_return!(crate::handle::ok(set_mode(0)));
-                }
-                macro_rules! trsm {
-                    ($f:ident) => {
-                        cublas::cublas!($f(h.cublas, 0u32, u, 0u32, dg, n, n, alpha, src, ld, invA, ldinvA)
-                            as fn(
-                                Cu,
-                                u32,
-                                u32,
-                                u32,
-                                u32,
-                                i64,
-                                i64,
-                                *const c_void,
-                                *const c_void,
-                                i64,
-                                *mut c_void,
-                                i64,
-                            ))
-                    };
-                }
-                let s = match letter {
-                    's' => trsm!(cublasStrsm_v2_64),
-                    'd' => trsm!(cublasDtrsm_v2_64),
-                    'c' => trsm!(cublasCtrsm_v2_64),
-                    _ => trsm!(cublasZtrsm_v2_64),
-                };
-                if h.pointer_mode != 0 {
-                    set_mode(h.pointer_mode);
-                }
-                s
             })
         })
     }
@@ -315,7 +174,7 @@ unsafe fn spr(
     }
 }
 
-/// The typed functions of gemmt, trtri and spr.
+/// The typed functions of gemmt.
 macro_rules! typed {
     ($(gemmt $name:ident $l:literal $T:ty, $int:ty;)*) => {$(
         pub unsafe fn $name(
@@ -341,25 +200,6 @@ typed! {
     gemmt rocblas_dgemmt_64 'd' f64, i64;
     gemmt rocblas_cgemmt_64 'c' rocblas_float_complex, i64;
     gemmt rocblas_zgemmt_64 'z' rocblas_double_complex, i64;
-}
-
-macro_rules! typed_trtri {
-    ($($name:ident $l:literal $T:ty;)*) => {$(
-        pub unsafe fn $name(
-            handle: rocblas_handle, uplo: rocblas_fill, diag: rocblas_diagonal, n: rocblas_int, A: *const $T,
-            lda: rocblas_int, invA: *mut $T, ldinvA: rocblas_int,
-        ) -> rocblas_status {
-            // SAFETY: the caller's arguments.
-            unsafe { trtri(handle, $l, uplo, diag, n.into(), A.cast(), lda.into(), invA.cast(), ldinvA.into()) }
-        }
-    )*};
-}
-
-typed_trtri! {
-    rocblas_strtri 's' f32;
-    rocblas_dtrtri 'd' f64;
-    rocblas_ctrtri 'c' rocblas_float_complex;
-    rocblas_ztrtri 'z' rocblas_double_complex;
 }
 
 macro_rules! typed_spr {
@@ -424,14 +264,27 @@ pub unsafe fn rocblas_geam_ex(
             if lda < rows_a || ldb < rows_b || ldc < m || ldd < m {
                 return rocblas_status_invalid_size;
             }
+            if std::ptr::eq(C, D) && ldc != ldd {
+                return rocblas_status_invalid_size;
+            }
             if m == 0 || n == 0 {
                 return rocblas_status_success;
             }
-            if alpha.is_null() || beta.is_null() || A.is_null() || B.is_null() || C.is_null() || D.is_null() {
+            // As rocBLAS: A and B are needed for a product (k > 0, alpha not 0 on the host), C for beta not 0.
+            let host = h.pointer_mode == 0;
+            if beta.is_null() || D.is_null() || (k > 0 && alpha.is_null()) {
                 return rocblas_status_invalid_pointer;
             }
-            if std::ptr::eq(C, D) && (ldc != ldd || c_type != d_type) {
-                return if ldc != ldd { rocblas_status_invalid_size } else { rocblas_status_invalid_value };
+            // SAFETY: the caller's host scalars, of the compute type.
+            if k > 0 && host && host_value(alpha, compute_type) != (0., 0.) && (A.is_null() || B.is_null()) {
+                return rocblas_status_invalid_pointer;
+            }
+            // SAFETY: as above.
+            if host && host_value(beta, compute_type) != (0., 0.) && C.is_null() {
+                return rocblas_status_invalid_pointer;
+            }
+            if std::ptr::eq(C, D) && c_type != d_type {
+                return rocblas_status_invalid_value;
             }
             let same = [a_type, b_type, c_type, d_type].iter().all(|&t| t == compute_type);
             let letter = match compute_type {
@@ -521,148 +374,5 @@ pub unsafe fn rocblas_syrk_ex(
                 &args![upper, trans, n, k, ad, ah, A, lda, bd, bh, C, ldc],
             )
         })
-    }
-}
-
-pub unsafe fn rocblas_trsm_ex(
-    handle: rocblas_handle,
-    side: rocblas_side,
-    uplo: rocblas_fill,
-    transA: rocblas_operation,
-    diag: rocblas_diagonal,
-    m: rocblas_int,
-    n: rocblas_int,
-    alpha: *const c_void,
-    A: *const c_void,
-    lda: rocblas_int,
-    B: *mut c_void,
-    ldb: rocblas_int,
-    _invA: *const c_void,
-    _invA_size: rocblas_int,
-    compute_type: rocblas_datatype,
-) -> rocblas_status {
-    use crate::blas::*;
-    // SAFETY: the caller's arguments, of the compute type.
-    unsafe {
-        match compute_type {
-            rocblas_datatype_f32_r => {
-                rocblas_strsm(handle, side, uplo, transA, diag, m, n, alpha.cast(), A.cast(), lda, B.cast(), ldb)
-            }
-            rocblas_datatype_f64_r => {
-                rocblas_dtrsm(handle, side, uplo, transA, diag, m, n, alpha.cast(), A.cast(), lda, B.cast(), ldb)
-            }
-            rocblas_datatype_f32_c => {
-                rocblas_ctrsm(handle, side, uplo, transA, diag, m, n, alpha.cast(), A.cast(), lda, B.cast(), ldb)
-            }
-            rocblas_datatype_f64_c => {
-                rocblas_ztrsm(handle, side, uplo, transA, diag, m, n, alpha.cast(), A.cast(), lda, B.cast(), ldb)
-            }
-            _ => rocblas_status_not_implemented,
-        }
-    }
-}
-
-pub unsafe fn rocblas_trsm_batched_ex(
-    handle: rocblas_handle,
-    side: rocblas_side,
-    uplo: rocblas_fill,
-    transA: rocblas_operation,
-    diag: rocblas_diagonal,
-    m: rocblas_int,
-    n: rocblas_int,
-    alpha: *const c_void,
-    A: *const c_void,
-    lda: rocblas_int,
-    B: *mut c_void,
-    ldb: rocblas_int,
-    batch_count: rocblas_int,
-    _invA: *const c_void,
-    _invA_size: rocblas_int,
-    compute_type: rocblas_datatype,
-) -> rocblas_status {
-    use crate::blas::*;
-    macro_rules! call {
-        ($f:ident) => {
-            $f(
-                handle,
-                side,
-                uplo,
-                transA,
-                diag,
-                m,
-                n,
-                alpha.cast(),
-                A.cast(),
-                lda,
-                B.cast_const().cast(),
-                ldb,
-                batch_count,
-            )
-        };
-    }
-    // SAFETY: the caller's arguments, arrays of pointers to the compute type.
-    unsafe {
-        match compute_type {
-            rocblas_datatype_f32_r => call!(rocblas_strsm_batched),
-            rocblas_datatype_f64_r => call!(rocblas_dtrsm_batched),
-            rocblas_datatype_f32_c => call!(rocblas_ctrsm_batched),
-            rocblas_datatype_f64_c => call!(rocblas_ztrsm_batched),
-            _ => rocblas_status_not_implemented,
-        }
-    }
-}
-
-pub unsafe fn rocblas_trsm_strided_batched_ex(
-    handle: rocblas_handle,
-    side: rocblas_side,
-    uplo: rocblas_fill,
-    transA: rocblas_operation,
-    diag: rocblas_diagonal,
-    m: rocblas_int,
-    n: rocblas_int,
-    alpha: *const c_void,
-    A: *const c_void,
-    lda: rocblas_int,
-    stride_A: rocblas_stride,
-    B: *mut c_void,
-    ldb: rocblas_int,
-    stride_B: rocblas_stride,
-    batch_count: rocblas_int,
-    _invA: *const c_void,
-    _invA_size: rocblas_int,
-    _stride_invA: rocblas_stride,
-    compute_type: rocblas_datatype,
-) -> rocblas_status {
-    use crate::blas::*;
-    macro_rules! call {
-        ($f:ident) => {
-            $f(
-                handle,
-                side,
-                uplo,
-                transA,
-                diag,
-                m,
-                n,
-                alpha.cast(),
-                A.cast(),
-                lda,
-                stride_A,
-                B.cast(),
-                ldb,
-                stride_B,
-                batch_count,
-            )
-        };
-    }
-    // SAFETY: the caller's arguments, of the compute type.
-    unsafe {
-        match compute_type {
-            rocblas_datatype_f32_r => call!(rocblas_strsm_strided_batched),
-            rocblas_datatype_f64_r => call!(rocblas_dtrsm_strided_batched),
-            rocblas_datatype_f32_c => call!(rocblas_ctrsm_strided_batched),
-            rocblas_datatype_f64_c => call!(rocblas_ztrsm_strided_batched),
-            _ => rocblas_status_not_implemented,
-        }
     }
 }

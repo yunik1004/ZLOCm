@@ -6,9 +6,7 @@ use crate::Status;
 use crate::rocblas::rocblas;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::io::Write;
 use std::sync::Mutex;
-use std::time::Instant;
 use zlocm_rocsolver_sys::rocblas_status_::*;
 use zlocm_rocsolver_sys::*;
 
@@ -135,6 +133,28 @@ fn forget_handle(handle: rocblas_handle) {
     }
 }
 
+/// The routines whose algorithm mode a handle sets.
+#[derive(Clone, Copy)]
+pub enum Alg {
+    Bdsqr,
+    Sterf,
+    Steqr,
+}
+
+/// Whether `handle` runs `alg` in rocSOLVER's hybrid mode (its iterations on the host).
+pub fn hybrid(handle: rocblas_handle, alg: Alg) -> bool {
+    let all = MODES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = all.as_ref().and_then(|a| a.get(&(handle as usize))) else {
+        return false;
+    };
+    let mode = match alg {
+        Alg::Bdsqr => m.bdsqr,
+        Alg::Sterf => m.sterf,
+        Alg::Steqr => m.steqr,
+    };
+    mode == zlocm_rocsolver_sys::rocsolver_alg_mode_::rocsolver_alg_mode_hybrid
+}
+
 use zlocm_rocsolver_sys::rocsolver_alg_mode_::*;
 use zlocm_rocsolver_sys::rocsolver_function_::*;
 
@@ -142,9 +162,10 @@ pub unsafe fn rocsolver_set_alg_mode(handle: rocblas_handle, func: u32, mode: u3
     if handle.is_null() {
         return rocblas_status_invalid_handle;
     }
-    if mode != rocsolver_alg_mode_gpu && mode != rocsolver_alg_mode_hybrid {
+    if mode == rocsolver_alg_mode_mixed {
         return rocblas_status_invalid_value;
     }
+    // as rocSOLVER: the handle's modes exist from here on, even when the function or the mode is invalid
     let mut all = MODES.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = rocsolver_alg_mode_gpu;
     let m = all.get_or_insert_with(HashMap::new).entry(handle as usize).or_insert(Modes {
@@ -152,6 +173,9 @@ pub unsafe fn rocsolver_set_alg_mode(handle: rocblas_handle, func: u32, mode: u3
         sterf: gpu,
         steqr: gpu,
     });
+    if mode != rocsolver_alg_mode_gpu && mode != rocsolver_alg_mode_hybrid {
+        return rocblas_status_invalid_value;
+    }
     match func {
         rocsolver_function_gesvd | rocsolver_function_bdsqr => m.bdsqr = mode,
         rocsolver_function_sterf => m.sterf = mode,
@@ -167,19 +191,17 @@ pub unsafe fn rocsolver_get_alg_mode(handle: rocblas_handle, func: u32, mode: *m
         return rocblas_status_invalid_handle;
     }
     let all = MODES.lock().unwrap_or_else(|e| e.into_inner());
-    let gpu = rocsolver_alg_mode_gpu;
-    let m = all.as_ref().and_then(|a| a.get(&(handle as usize)).copied()).unwrap_or(Modes {
-        bdsqr: gpu,
-        sterf: gpu,
-        steqr: gpu,
-    });
-    let v = match func {
-        rocsolver_function_gesvd | rocsolver_function_bdsqr => m.bdsqr,
-        rocsolver_function_sterf => m.sterf,
-        rocsolver_function_steqr => m.steqr,
-        rocsolver_function_syev_heev if m.sterf == m.steqr => m.sterf,
-        rocsolver_function_syev_heev => rocsolver_alg_mode_mixed,
-        _ => return rocblas_status_invalid_value,
+    // as rocSOLVER: a handle whose modes were never set answers gpu for every function
+    let v = match all.as_ref().and_then(|a| a.get(&(handle as usize)).copied()) {
+        None => rocsolver_alg_mode_gpu,
+        Some(m) => match func {
+            rocsolver_function_gesvd | rocsolver_function_bdsqr => m.bdsqr,
+            rocsolver_function_sterf => m.sterf,
+            rocsolver_function_steqr => m.steqr,
+            rocsolver_function_syev_heev if m.sterf == m.steqr => m.sterf,
+            rocsolver_function_syev_heev => rocsolver_alg_mode_mixed,
+            _ => return rocblas_status_invalid_value,
+        },
     };
     // SAFETY: the caller's pointer, checked.
     match unsafe { mode.as_mut() } {
@@ -192,183 +214,53 @@ pub unsafe fn rocsolver_get_alg_mode(handle: rocblas_handle, func: u32, mode: *m
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Logging: rocSOLVER's multi-level logger, configured by rocsolver_log_* and ROCSOLVER_LAYER, ROCSOLVER_LEVELS and
-// ROCSOLVER_LOG_{TRACE,BENCH,PROFILE}_PATH / ROCSOLVER_LOG_PATH. zlocm logs the API calls (it has no internal
-// calls): trace lines name the function; bench lines name it too; the profile counts calls and their host time.
-
-struct Logger {
-    layer: u32,
-    max_levels: i32,
-    trace: Box<dyn Write + Send>,
-    bench: Box<dyn Write + Send>,
-    profile: Box<dyn Write + Send>,
-    calls: HashMap<String, (u64, f64)>,
-}
-
-static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
-
-fn stream(var: &str) -> Option<Box<dyn Write + Send>> {
-    match std::env::var(var).or_else(|_| std::env::var("ROCSOLVER_LOG_PATH")) {
-        Ok(path) => std::fs::File::create(path).ok().map(|f| Box::new(f) as Box<dyn Write + Send>),
-        Err(_) => Some(Box::new(std::io::stderr())),
-    }
-}
-
-fn env_num(var: &str) -> Result<Option<i64>, ()> {
-    match std::env::var(var) {
-        Ok(v) => {
-            let v = v.trim();
-            let parsed = if let Some(h) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-                i64::from_str_radix(h, 16)
-            } else {
-                v.parse()
-            };
-            parsed.map(Some).map_err(|_| ())
-        }
-        Err(_) => Ok(None),
-    }
-}
+// Logging: rocSOLVER's logger (`crate::log`).
 
 pub unsafe fn rocsolver_log_begin() -> Status {
-    let mut l = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
-    if l.is_some() {
-        return rocblas_status_internal_error;
-    }
-    let layer = match env_num("ROCSOLVER_LAYER") {
-        Ok(Some(v)) if (0..=u32::MAX as i64).contains(&v) => v as u32,
-        Ok(None) => 0,
-        _ => return rocblas_status_internal_error,
-    };
-    let max_levels = match env_num("ROCSOLVER_LEVELS") {
-        Ok(Some(v)) if (1..=i32::MAX as i64).contains(&v) => v as i32,
-        Ok(None) => 1,
-        _ => return rocblas_status_internal_error,
-    };
-    let (Some(trace), Some(bench), Some(profile)) =
-        (stream("ROCSOLVER_LOG_TRACE_PATH"), stream("ROCSOLVER_LOG_BENCH_PATH"), stream("ROCSOLVER_LOG_PROFILE_PATH"))
-    else {
-        return rocblas_status_internal_error;
-    };
-    *l = Some(Logger { layer, max_levels, trace, bench, profile, calls: HashMap::new() });
-    rocblas_status_success
-}
-
-fn write_profile(l: &mut Logger) {
-    if l.layer & 4 == 0 {
-        return;
-    }
-    let mut calls: Vec<_> = l.calls.iter().collect();
-    calls.sort_by(|a, b| a.0.cmp(b.0));
-    let _ = writeln!(l.profile, "------- PROFILE -------");
-    for (name, (count, ms)) in calls {
-        let _ = writeln!(l.profile, "{name}: Calls: {count}, Total Time: {ms:.3} ms");
-    }
-    let _ = l.profile.flush();
+    crate::log::begin()
 }
 
 pub unsafe fn rocsolver_log_end() -> Status {
-    let mut l = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
-    match l.as_mut() {
-        Some(lg) => {
-            write_profile(lg);
-            *l = None;
-            rocblas_status_success
-        }
-        None => rocblas_status_internal_error,
-    }
+    crate::log::end()
 }
 
 pub unsafe fn rocsolver_log_set_layer_mode(layer_mode: u32) -> Status {
-    match LOGGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(l) => {
-            l.layer = layer_mode;
-            rocblas_status_success
-        }
-        None => rocblas_status_internal_error,
-    }
+    crate::log::set_layer_mode(layer_mode)
 }
 
 pub unsafe fn rocsolver_log_set_max_levels(max_levels: i32) -> Status {
-    if max_levels < 1 {
-        return rocblas_status_invalid_value;
-    }
-    match LOGGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(l) => {
-            l.max_levels = max_levels;
-            rocblas_status_success
-        }
-        None => rocblas_status_internal_error,
-    }
+    crate::log::set_max_levels(max_levels)
 }
 
 pub unsafe fn rocsolver_log_restore_defaults() -> Status {
-    match LOGGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(l) => {
-            l.layer = 0;
-            l.max_levels = 1;
-            rocblas_status_success
-        }
-        None => rocblas_status_internal_error,
-    }
+    crate::log::restore_defaults()
 }
 
 pub unsafe fn rocsolver_log_write_profile() -> Status {
-    match LOGGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(l) => {
-            write_profile(l);
-            rocblas_status_success
-        }
-        None => rocblas_status_internal_error,
-    }
+    crate::log::write_profile_now(false)
 }
 
 pub unsafe fn rocsolver_log_flush_profile() -> Status {
-    match LOGGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(l) => {
-            write_profile(l);
-            l.calls.clear();
-            rocblas_status_success
-        }
-        None => rocblas_status_internal_error,
-    }
-}
-
-/// Logs a call of the typed function `name` (when a logger is active), taking `start` as its start.
-pub fn log_call(name: &str, start: Instant) {
-    let Ok(mut l) = LOGGER.lock() else { return };
-    let Some(l) = l.as_mut() else { return };
-    if l.max_levels < 1 {
-        return;
-    }
-    if l.layer & 1 != 0 {
-        let _ = writeln!(l.trace, "{name}");
-    }
-    if l.layer & 2 != 0 {
-        let _ = writeln!(l.bench, "rocsolver-bench -f {}", name.trim_start_matches("rocsolver_"));
-    }
-    if l.layer & 4 != 0 {
-        let e = l.calls.entry(name.to_string()).or_default();
-        e.0 += 1;
-        e.1 += start.elapsed().as_secs_f64() * 1e3;
-    }
-}
-
-/// Whether a logger is active (callers time their calls only then).
-pub fn logging() -> bool {
-    LOGGER.lock().map(|l| l.is_some()).unwrap_or(false)
+    crate::log::write_profile_now(true)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Refactorization info (rocsolver_rfinfo): the mode and the analysis of rocsolver_csrrf_analysis.
+// Refactorization info (rocsolver_rfinfo): the mode, the stream of rocSPARSE's work and the analysis of
+// rocsolver_csrrf_analysis.
 
-/// What `rocsolver_rfinfo` points at.
+/// What `rocsolver_rfinfo` points at (rocSOLVER's `rocsolver_rfinfo_`, `refact/rocsolver_rfinfo.hpp`).
 pub struct RfInfo {
     pub handle: rocblas_handle,
+    /// The stream of rocSPARSE's work: the rocBLAS handle's at creation (rocSOLVER's rocSPARSE handle's).
+    pub stream: zlocm_cuda::CUstream,
     pub mode: u32,
-    /// The analysis: set by csrrf_analysis for this n and pattern size.
-    pub analysed: Option<(i64, i64)>,
-    /// The mode the analysis was done in.
+    /// Whether an analysis was done (rocSOLVER's `analyzed`), and in which mode.
+    pub analysed: bool,
     pub analysed_mode: u32,
+    /// The latest analysis's device data (diagonal positions, level orders, T's transpose).
+    pub analysis: Option<super::rf::Analysis>,
+    /// The triangular solves rocSPARSE's mat infos hold an analysis for (`super::rf::slot`).
+    pub slots: u8,
 }
 
 pub unsafe fn rocsolver_create_rfinfo(rfinfo: *mut rocsolver_rfinfo, handle: rocblas_handle) -> Status {
@@ -378,8 +270,16 @@ pub unsafe fn rocsolver_create_rfinfo(rfinfo: *mut rocsolver_rfinfo, handle: roc
     if rfinfo.is_null() {
         return rocblas_status_invalid_pointer;
     }
+    // the rocSPARSE handle's stream: the rocBLAS handle's now (`refact/rocsolver_rfinfo.cpp:242-245`)
+    let Ok(rb) = rocblas() else { return rocblas_status_internal_error };
+    let mut stream = std::ptr::null_mut();
+    // SAFETY: rocBLAS's API on the caller's handle.
+    let s = unsafe { (rb.rocblas_get_stream)(handle, &mut stream) };
+    if s != rocblas_status_success {
+        return s;
+    }
     let lu = rocsolver_rfinfo_mode_::rocsolver_rfinfo_mode_lu;
-    let b = Box::new(RfInfo { handle, mode: lu, analysed: None, analysed_mode: lu });
+    let b = Box::new(RfInfo { handle, stream, mode: lu, analysed: false, analysed_mode: lu, analysis: None, slots: 0 });
     // SAFETY: the caller's pointer, checked.
     unsafe { *rfinfo = Box::into_raw(b).cast() };
     rocblas_status_success

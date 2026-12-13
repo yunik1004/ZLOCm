@@ -2,6 +2,7 @@
 
 use crate::core::*;
 use crate::descr::*;
+use crate::pivot::Pivot;
 use zlocm_rocsparse_sys::*;
 
 zlocm_hip_macros::rocsparse_entry_points!(
@@ -216,7 +217,17 @@ unsafe fn copy_mat_info(dest: rocsparse_mat_info, src: rocsparse_mat_info) -> Re
     // SAFETY: distinct infos, the API's contract.
     let (d, s) = unsafe { (MatInfo::get(dest)?, MatInfo::get(src)?) };
     *d = s.clone();
-    Ok(())
+    // rocSPARSE duplicates the triangular data on the null stream (rocsparse_auxiliary.cpp:1377-1388 and
+    // rocsparse_mat_info.cpp:235-238 of ROCm 7.2.4): each zero pivot is the copy's own, so factorizations and solves
+    // through one info leave the other's untouched. The analyses are read only once made, and are shared.
+    let null = std::ptr::null_mut();
+    let keys: Vec<String> = d.slots.iter().filter(|(_, v)| v.as_ref().is::<Pivot>()).map(|(k, _)| k.clone()).collect();
+    for k in keys {
+        let from = d.slot::<Pivot>(&k).expect("a pivot");
+        let own = from.duplicate(null)?;
+        d.set(&k, own);
+    }
+    sync(null)
 }
 
 unsafe fn destroy_mat_info(info: rocsparse_mat_info) -> Result {

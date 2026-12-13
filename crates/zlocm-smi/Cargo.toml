@@ -1,0 +1,30 @@
+[package]
+name = "zlocm-smi"
+description = "Drop-in libamd_smi and librocm_smi64 that answer AMD SMI's and ROCm SMI's queries from NVML"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zlocm_smi"
+# Linked twice by crates/zlocm-so: into libamd_smi.so.26 and librocm_smi64.so.1, each exporting exactly its list
+# (exports-amd_smi.txt, exports-rocm_smi64.txt).
+
+[dependencies]
+zlocm-smi-sys = { path = "../zlocm-smi-sys" }
+zlocm-hip-macros = { path = "../zlocm-hip-macros" }
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-isa = { workspace = true }
+libloading = "0.8"
+
+[[test]]
+name = "smi_rsmi"
+path = "../../tests/integration/smi_rsmi.rs"
+
+[[test]]
+name = "smi_amdsmi"
+path = "../../tests/integration/smi_amdsmi.rs"
+
+[lints]
+workspace = true

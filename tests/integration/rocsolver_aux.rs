@@ -1,6 +1,6 @@
 //! zlocm's rocSOLVER: its untyped functions (handles and streams, host-device copies, the version, logging, algorithm
 //! modes, refactorization info), the sparse refactorization routines (csrrf_*), argument checking and the device
-//! memory size query, and the export table. The GPU tests pass, skipped, without a CUDA device.
+//! memory size query, and the export table. The GPU tests fail without a CUDA device.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -96,6 +96,8 @@ fn algorithm_modes_are_kept_per_handle() {
     for f in 401..=405 {
         assert_eq!(get(f), 291);
     }
+    // as rocSOLVER: before any mode is set, every function (even an invalid one) answers gpu
+    assert_eq!(get(999), 291);
     assert_eq!(rs!("rocsolver_set_alg_mode", (H, u32, u32); h, 402, 292), 0);
     assert_eq!((get(401), get(402)), (292, 292));
     assert_eq!(rs!("rocsolver_set_alg_mode", (H, u32, u32); h, 403, 292), 0);
@@ -107,17 +109,21 @@ fn algorithm_modes_are_kept_per_handle() {
     assert_eq!(rs!("rocsolver_set_alg_mode", (H, u32, u32); h, 401, 293), 11);
     assert_eq!(rs!("rocsolver_set_alg_mode", (H, u32, u32); null_mut(), 401, 291), 1);
     assert_eq!(rs!("rocsolver_get_alg_mode", (H, u32, *mut u32); h, 401, null_mut()), 3);
+    let mut m = 0u32;
+    assert_eq!(rs!("rocsolver_get_alg_mode", (H, u32, *mut u32); h, 999, &mut m), 11);
 }
 
 #[test]
-fn the_logger_traces_and_profiles_calls() {
+fn the_logger_writes_rocsolvers_bench_trace_and_profile_lines() {
     let (_g, h) = setup!();
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let (trace, profile) = (dir.join("rocsolver-trace.log"), dir.join("rocsolver-profile.log"));
+    let (trace, bench, profile) =
+        (dir.join("rocsolver-trace.log"), dir.join("rocsolver-bench.log"), dir.join("rocsolver-profile.log"));
     // SAFETY: the tests of this binary read no environment variables while this one sets them.
     unsafe {
-        std::env::set_var("ROCSOLVER_LAYER", "5");
+        std::env::set_var("ROCSOLVER_LAYER", "7");
         std::env::set_var("ROCSOLVER_LOG_TRACE_PATH", &trace);
+        std::env::set_var("ROCSOLVER_LOG_BENCH_PATH", &bench);
         std::env::set_var("ROCSOLVER_LOG_PROFILE_PATH", &profile);
     }
     assert_eq!(rs!("rocsolver_log_begin", ();), 0);
@@ -125,6 +131,18 @@ fn the_logger_traces_and_profiles_calls() {
     let a = dev_mats::<f64>(&[M::eye(3)], 3);
     let info = dev_info::<i32>(1);
     assert_eq!(rs!("rocsolver_dpotrf", (H, u32, i32, *mut f64, i32, *mut i32); h, 122, 3, a.ptr(), 3, info.ptr()), 0);
+    // an invalid size: logged on entry, its template never runs
+    assert_eq!(rs!("rocsolver_dpotrf", (H, u32, i32, *mut f64, i32, *mut i32); h, 121, -1, a.ptr(), 3, info.ptr()), 4);
+    let w = Dev::<f32>::zeros(3, 2);
+    let s = dev_mats::<f32>(&[M::eye(3), M::eye(3)], 3);
+    let (res, sw, inf) = (Dev::<f32>::packed(&[0.0, 0.0], 1, 2), dev_info::<i32>(2), dev_info::<i32>(2));
+    type F = *mut f32;
+    assert_eq!(
+        rs!("rocsolver_ssyevj_strided_batched",
+            (H, u32, u32, u32, i32, F, i32, i64, f32, F, i32, *mut i32, F, i64, *mut i32, i32);
+            h, 252, 211, 121, 3, s.ptr(), 3, s.stride, 1e-10, res.ptr(), 20, sw.ptr(), w.ptr(), w.stride, inf.ptr(), 2),
+        0
+    );
     assert_eq!(rs!("rocsolver_log_write_profile", ();), 0);
     assert_eq!(rs!("rocsolver_log_flush_profile", ();), 0);
     assert_eq!(rs!("rocsolver_log_set_max_levels", (i32); 0), 11);
@@ -137,12 +155,351 @@ fn the_logger_traces_and_profiles_calls() {
     unsafe {
         std::env::remove_var("ROCSOLVER_LAYER");
         std::env::remove_var("ROCSOLVER_LOG_TRACE_PATH");
+        std::env::remove_var("ROCSOLVER_LOG_BENCH_PATH");
         std::env::remove_var("ROCSOLVER_LOG_PROFILE_PATH");
     }
-    let t = std::fs::read_to_string(&trace).unwrap();
-    assert!(t.lines().any(|l| l == "rocsolver_dpotrf"), "trace: {t}");
-    let p = std::fs::read_to_string(&profile).unwrap();
-    assert!(p.contains("rocsolver_dpotrf: Calls: 1,"), "profile: {p}");
+    let read = |p| {
+        let t = std::fs::read_to_string(p).unwrap();
+        assert!(t.starts_with("ROCSOLVER LOG FILE\nrocSOLVER Version: "), "{t}");
+        t.lines().skip(3).map(String::from).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(
+        read(&bench),
+        "./rocsolver-bench -f potrf -r d --uplo L -n 3 --lda 3\n\
+         ./rocsolver-bench -f potrf -r d --uplo U -n -1 --lda 3\n\
+         ./rocsolver-bench -f syevj_strided_batched -r s --esort A --evect V --uplo U -n 3 --lda 3 --strideA 12 \
+         --abstol 1e-10 --max_sweeps 20 --strideW 6 --batch_count 2"
+    );
+    assert_eq!(
+        read(&trace),
+        "------- ENTER rocsolver_dpotrf trace tree -------\n\
+         rocsolver_potrf_template (uplo: L, n: 3, shiftA: 0, lda: 3, bc: 1)\n\
+         ------- EXIT rocsolver_dpotrf trace tree -------\n\n\
+         ------- ENTER rocsolver_dpotrf trace tree -------\n\
+         ------- EXIT rocsolver_dpotrf trace tree -------\n\n\
+         ------- ENTER rocsolver_ssyevj_strided_batched trace tree -------\n\
+         rocsolver_syevj_heevj_template (esort: A, evect: V, uplo: U, n: 3, shiftA: 0, lda: 3, abstol: 1e-10, \
+         max_sweeps: 20, bc: 2)\n\
+         ------- EXIT rocsolver_ssyevj_strided_batched trace tree -------\n"
+    );
+    // written twice (write, then flush), each time the level-1 templates with their calls and time
+    let p = read(&profile);
+    let lines: Vec<&str> = p.split('\n').collect();
+    assert_eq!(lines.len(), 8, "{p}");
+    for half in lines.chunks(4) {
+        assert_eq!(half[0], "------- PROFILE -------");
+        assert!(half[1].starts_with("rocsolver_potrf_template: Calls: 1, Total Time: "), "{p}");
+        assert!(half[2].starts_with("rocsolver_syevj_heevj_template: Calls: 1, Total Time: "), "{p}");
+        // potrf's potf2 nested (below the maximum level, so not listed); syevj's nested calls are kernels, not logged
+        assert!(half[1].contains(" ms (in nested functions: ") && half[1].ends_with(" ms)"), "{p}");
+        assert!(half[2].ends_with(" ms") && half[3].is_empty(), "{p}");
+    }
+}
+
+#[test]
+fn the_logger_nests_internal_calls_where_rocsolver_logs_them() {
+    let (_g, h) = setup!();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (trace, bench, profile) =
+        (dir.join("rocsolver-trace-2.log"), dir.join("rocsolver-bench-2.log"), dir.join("rocsolver-profile-2.log"));
+    // SAFETY: the tests of this binary read no environment variables while this one sets them.
+    unsafe {
+        // trace, bench, profile and kernel logging; two levels
+        std::env::set_var("ROCSOLVER_LAYER", "23");
+        std::env::set_var("ROCSOLVER_LEVELS", "2");
+        std::env::set_var("ROCSOLVER_LOG_TRACE_PATH", &trace);
+        std::env::set_var("ROCSOLVER_LOG_BENCH_PATH", &bench);
+        std::env::set_var("ROCSOLVER_LOG_PROFILE_PATH", &profile);
+    }
+    assert_eq!(rs!("rocsolver_log_begin", ();), 0);
+    let n = 150;
+    let a = dev_mats::<f64>(&[M::eye(n), M::eye(n)], n);
+    let info = dev_info::<i32>(2);
+    let st = a.stride;
+    assert_eq!(
+        rs!("rocsolver_dpotrf_strided_batched", (H, u32, i32, *mut f64, i32, i64, *mut i32, i32);
+            h, 122, n as i32, a.ptr(), n as i32, st, info.ptr(), 2),
+        0
+    );
+    let mut rng = Rng(61);
+    let g = dev_mats::<f64>(&[M::random::<f64>(200, 200, &mut rng), M::random::<f64>(200, 200, &mut rng)], 200);
+    let ipiv = dev_ints::<i32>(200, 2, 0);
+    assert_eq!(
+        rs!("rocsolver_dgetrf_strided_batched", (H, i32, i32, *mut f64, i32, i64, *mut i32, i64, *mut i32, i32);
+            h, 200, 200, g.ptr(), 200, g.stride, ipiv.ptr(), 200, info.ptr(), 2),
+        0
+    );
+    assert_eq!(rs!("rocsolver_log_end", ();), 0);
+    unsafe {
+        std::env::remove_var("ROCSOLVER_LAYER");
+        std::env::remove_var("ROCSOLVER_LEVELS");
+        std::env::remove_var("ROCSOLVER_LOG_TRACE_PATH");
+        std::env::remove_var("ROCSOLVER_LOG_BENCH_PATH");
+        std::env::remove_var("ROCSOLVER_LOG_PROFILE_PATH");
+    }
+    let read = |p| {
+        let t = std::fs::read_to_string(p).unwrap();
+        t.lines().skip(3).map(String::from).collect::<Vec<_>>().join("\n")
+    };
+    // rocSOLVER's potrf_template: reset_info, each block's potf2 (its info reset before, but for the last, and
+    // checked after), trsm and syrk, on two levels
+    let t = read(&trace);
+    let potrf = "------- ENTER rocsolver_dpotrf_strided_batched trace tree -------\n\
+         rocsolver_potrf_template (uplo: L, n: 150, shiftA: 0, lda: 150, bc: 2)\n    \
+         reset_info\n    \
+         reset_info\n    \
+         rocsolver_potf2_template (uplo: L, n: 127, shiftA: 0, lda: 150, bc: 2)\n    \
+         (chk_positive<I, INFO, U>)\n    \
+         rocsolver_trsm_lower_template (side: R, trans: C, diag: N, m: 23, n: 127, shiftA: 0, lda: 150, shiftB: 127, \
+         ldb: 150, bc: 2)\n    \
+         rocblas_syrk_template (uplo: L, trans: N, n: 23, k: 127, shiftA: 127, lda: 150, shiftC: 19177, ldc: 150, \
+         bc: 2)\n    \
+         rocsolver_potf2_template (uplo: L, n: 23, shiftA: 19177, lda: 150, bc: 2)\n    \
+         (chk_positive<I, INFO, U>)\n\
+         ------- EXIT rocsolver_dpotrf_strided_batched trace tree -------\n";
+    assert!(t.starts_with(potrf), "{t}");
+    // getrf_template's blocks: the panel's getf2 and interchanges, trsm_lower and gemm (its rocBLAS gemm a level
+    // deeper, not traced)
+    let getrf = "rocsolver_getrf_template (m: 200, n: 200, shiftA: 0, inca: 1, lda: 200, shiftP: 0, bc: 2)\n    \
+         rocsolver_getf2_template (m: 200, n: 32, shiftA: 0, inca: 1, lda: 200, shiftP: 0, bc: 2)\n    \
+         getrf_row_permutate<T>\n    \
+         rocsolver_trsm_lower_template (side: L, trans: N, diag: U, m: 32, n: 168, shiftA: 0, lda: 200, \
+         shiftB: 6400, ldb: 200, bc: 2)\n    \
+         rocsolver_gemm_template (transA: N, transB: N, m: 168, n: 168, k: 32, shiftA: 32, inca: 1, lda: 200, \
+         shiftB: 6400, incb: 1, ldb: 200, shiftC: 6432, incc: 1, ldc: 200, bc: 2)\n    \
+         rocsolver_getf2_template (m: 168, n: 32, shiftA: 6432, inca: 1, lda: 200, shiftP: 32, bc: 2)\n";
+    assert!(t.contains(getrf), "{t}");
+    assert!(
+        t.ends_with(
+            "    rocsolver_getf2_template (m: 8, n: 8, shiftA: 38592, inca: 1, lda: 200, shiftP: 192, bc: 2)\n    \
+         getrf_row_permutate<T>\n\
+         ------- EXIT rocsolver_dgetrf_strided_batched trace tree -------\n"
+        ),
+        "{t}"
+    );
+    // the profile: the level-1 templates with their nested calls' time, those listed down to level 2 (gemm's own
+    // nested rocBLAS gemm counted, not listed)
+    let p = read(&profile);
+    let lines: Vec<&str> = p.split('\n').collect();
+    let names: Vec<&str> = lines.iter().map(|l| l.split(": Calls: ").next().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "------- PROFILE -------",
+            "rocsolver_potrf_template",
+            "    reset_info",
+            "    rocsolver_potf2_template",
+            "    (chk_positive<I, INFO, U>)",
+            "    rocsolver_trsm_lower_template",
+            "    rocblas_syrk_template",
+            "rocsolver_getrf_template",
+            "    rocsolver_getf2_template",
+            "    getrf_row_permutate<T>",
+            "    rocsolver_trsm_lower_template",
+            "    rocsolver_gemm_template",
+            "",
+        ],
+        "{p}"
+    );
+    let calls = |i: usize| lines[i].split(": Calls: ").nth(1).unwrap().split(',').next().unwrap();
+    assert_eq!([2, 3, 4, 5, 6, 8, 9, 10, 11].map(calls), ["2", "2", "2", "1", "1", "7", "7", "6", "6"], "{p}");
+    for i in [1, 7, 11] {
+        assert!(lines[i].contains(" ms (in nested functions: ") && lines[i].ends_with(" ms)"), "{p}");
+    }
+    for i in [2, 3, 4, 5, 6, 8, 9, 10] {
+        assert!(lines[i].ends_with(" ms"), "{p}");
+    }
+}
+
+/// The trace (from its tree's head) of the calls `run` makes, logged with `layer` down to `levels`.
+fn traced(name: &str, layer: &str, levels: &str, run: impl FnOnce()) -> String {
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rocsolver-trace-{name}.log"));
+    // SAFETY: the tests of this binary read no environment variables while the GPU lock is held by this one.
+    unsafe {
+        std::env::set_var("ROCSOLVER_LAYER", layer);
+        std::env::set_var("ROCSOLVER_LEVELS", levels);
+        std::env::set_var("ROCSOLVER_LOG_TRACE_PATH", &path);
+    }
+    assert_eq!(rs!("rocsolver_log_begin", ();), 0);
+    run();
+    assert_eq!(rs!("rocsolver_log_end", ();), 0);
+    unsafe {
+        std::env::remove_var("ROCSOLVER_LAYER");
+        std::env::remove_var("ROCSOLVER_LEVELS");
+        std::env::remove_var("ROCSOLVER_LOG_TRACE_PATH");
+    }
+    let t = std::fs::read_to_string(&path).unwrap();
+    let t: String = t.lines().skip(3).map(|l| format!("{l}\n")).collect();
+    format!("{}\n", t.trim_end())
+}
+
+#[test]
+fn blocked_routines_log_rocsolvers_internal_calls() {
+    let (_g, h) = setup!();
+    let mut rng = Rng(67);
+    // getri: trtri (rocBLAS's for one problem), then one block of getri_kernel_large1 and trsm (no gemm, no
+    // interchanges without pivots)
+    let n = 100;
+    let a = dev_mats::<f64>(&[M::random::<f64>(n, n, &mut rng)], n);
+    let info = dev_info::<i32>(2);
+    let t = traced("getri", "17", "3", || {
+        let st =
+            rs!("rocsolver_dgetri_npvt", (H, i32, *mut f64, i32, *mut i32); h, n as i32, a.ptr(), n as i32, info.ptr());
+        assert_eq!(st, 0);
+    });
+    let getri = "------- ENTER rocsolver_dgetri_npvt trace tree -------\n\
+         rocsolver_getri_template (n: 100, shiftA: 0, lda: 100, shiftP: 0, bc: 1)\n    \
+         rocsolver_trtri_template (uplo: U, diag: N, n: 100, shiftA: 0, lda: 100, bc: 1)\n        \
+         reset_info\n        \
+         check_singularity<T>\n        \
+         rocblas_trtri_template (uplo: U, diag: N, n: 100, shiftA: 0, lda: 100, shiftC: 0, ldc: 100, bc: 1)\n        \
+         (copy_mat<T>)\n    \
+         getri_kernel_large1<T>\n    \
+         rocblas_trsm_template (side: R, uplo: L, trans: N, diag: U, m: 100, n: 100, shiftA: 0, lda: 100, shiftB: 0, \
+         ldb: 100, bc: 1)\n\
+         ------- EXIT rocsolver_dgetri_npvt trace tree -------\n";
+    assert_eq!(t, getri);
+    // batched, 50 columns: trtri in blocks of 16 (trmm, trsm, trti2), then the small kernel for the rest
+    let n = 50;
+    let a = dev_mats::<f64>(&[M::random::<f64>(n, n, &mut rng), M::random::<f64>(n, n, &mut rng)], n);
+    let t = traced("getri-small", "17", "3", || {
+        let st = rs!("rocsolver_dgetri_npvt_strided_batched", (H, i32, *mut f64, i32, i64, *mut i32, i32);
+            h, n as i32, a.ptr(), n as i32, a.stride, info.ptr(), 2);
+        assert_eq!(st, 0);
+    });
+    let mut want = String::from(
+        "------- ENTER rocsolver_dgetri_npvt_strided_batched trace tree -------\n\
+         rocsolver_getri_template (n: 50, shiftA: 0, lda: 50, shiftP: 0, bc: 2)\n    \
+         rocsolver_trtri_template (uplo: U, diag: N, n: 50, shiftA: 0, lda: 50, bc: 2)\n        \
+         reset_info\n        \
+         check_singularity<T>\n        \
+         (copy_mat<T>)\n",
+    );
+    for j in [0, 16, 32, 48] {
+        let jb = (50 - j).min(16);
+        want += &format!(
+            "        rocblas_trmm_template (side: L, uplo: U, trans: N, diag: N, m: {j}, n: {jb}, shiftA: 0, lda: 50, \
+             shiftB: {}, ldb: 50, bc: 2)\n        \
+             rocblas_trsm_template (side: R, uplo: U, trans: N, diag: N, m: {j}, n: {jb}, shiftA: {}, lda: 50, \
+             shiftB: {}, ldb: 50, bc: 2)\n        \
+             (trti2_kernel_small<DIM, T>)\n",
+            j * 50,
+            j + j * 50,
+            j * 50
+        );
+    }
+    want += "        (copy_mat<T>)\n    \
+             (getri_kernel_small<DIM, T>)\n\
+             ------- EXIT rocsolver_dgetri_npvt_strided_batched trace tree -------\n";
+    assert_eq!(t, want);
+    // sytrd: latrd on the first 64 columns (its level-2 steps rocSOLVER's kernels, only larfg logged), the two
+    // gemms on the trailing matrix (rocsolver_gemm, rocBLAS's gemm nested), sytd2 on the rest
+    let n = 300;
+    let s = dev_mats::<f64>(&[M::random::<f64>(n, n, &mut rng)], n);
+    let (d, e, tau) = (
+        dev_mats::<f64>(&[M::zeros(n, 1)], n),
+        dev_mats::<f64>(&[M::zeros(n, 1)], n),
+        dev_mats::<f64>(&[M::zeros(n, 1)], n),
+    );
+    let t = traced("sytrd", "1", "3", || {
+        let st = rs!("rocsolver_dsytrd", (H, u32, i32, *mut f64, i32, *mut f64, *mut f64, *mut f64);
+            h, 122, n as i32, s.ptr(), n as i32, d.ptr(), e.ptr(), tau.ptr());
+        assert_eq!(st, 0);
+    });
+    let mut want = String::from(
+        "------- ENTER rocsolver_dsytrd trace tree -------\n\
+         rocsolver_sytrd_hetrd_template (uplo: L, n: 300, shiftA: 0, lda: 300, bc: 1)\n    \
+         rocsolver_latrd_template (uplo: L, n: 300, k: 64, shiftA: 0, lda: 300, shiftW: 0, ldw: 300, bc: 1)\n",
+    );
+    for j in 0..64 {
+        want += &format!(
+            "        rocsolver_larfg_template (n: {}, shiftA: {}, shiftX: {}, incx: 1, bc: 1)\n",
+            299 - j,
+            j + 1 + j * 300,
+            j + 2 + j * 300
+        );
+    }
+    for _ in 0..2 {
+        want += "    rocsolver_gemm_template (transA: N, transB: C, m: 236, n: 236, k: 64, shiftA: 64, inca: 1, lda: 300, \
+                 shiftB: 64, incb: 1, ldb: 300, shiftC: 19264, incc: 1, ldc: 300, bc: 1)\n        \
+                 rocblas_gemm_template (transA: N, transB: C, m: 236, n: 236, k: 64, shiftA: 64, lda: 300, shiftB: 64, \
+                 ldb: 300, shiftC: 19264, ldc: 300, bc: 1)\n";
+    }
+    want += "    rocsolver_sytd2_hetd2_template (uplo: L, n: 236, shiftA: 19264, lda: 300, bc: 1)\n";
+    assert!(t.starts_with(&want), "{t}");
+}
+
+#[test]
+fn fused_unblocked_routines_log_rocsolvers_steps() {
+    let (_g, h) = setup!();
+    let mut rng = Rng(71);
+    // gebd2 (one kernel here): rocSOLVER's larfg / larf per column and row, at its shifts
+    let (m, n) = (4, 3);
+    let a = dev_mats::<f64>(&[M::random::<f64>(m, n, &mut rng)], m);
+    let v = |k: usize| dev_mats::<f64>(&[M::zeros(k, 1)], k);
+    let (d, e, tq, tp) = (v(n), v(n), v(n), v(n));
+    let t = traced("gebd2", "1", "2", || {
+        let st = rs!("rocsolver_dgebd2", (H, i32, i32, *mut f64, i32, *mut f64, *mut f64, *mut f64, *mut f64);
+            h, m as i32, n as i32, a.ptr(), m as i32, d.ptr(), e.ptr(), tq.ptr(), tp.ptr());
+        assert_eq!(st, 0);
+    });
+    let larfg = |n: i32, sa: i32, sx: i32, incx: i32| {
+        format!("    rocsolver_larfg_template (n: {n}, shiftA: {sa}, shiftX: {sx}, incx: {incx}, bc: 1)\n")
+    };
+    let larf = |s: char, m: i32, n: i32, sx: i32, incx: i32, sa: i32| {
+        format!(
+            "    rocsolver_larf_template (side: {s}, m: {m}, n: {n}, shiftX: {sx}, incx: {incx}, shiftA: {sa}, \
+             lda: 4, bc: 1)\n"
+        )
+    };
+    let want = [
+        "------- ENTER rocsolver_dgebd2 trace tree -------\n".to_string(),
+        "rocsolver_gebd2_template (m: 4, n: 3, shiftA: 0, lda: 4, bc: 1)\n".into(),
+        larfg(4, 0, 1, 1),
+        larf('L', 4, 2, 0, 1, 4),
+        larfg(2, 4, 8, 4),
+        larf('R', 3, 2, 4, 4, 5),
+        larfg(3, 5, 6, 1),
+        larf('L', 3, 1, 5, 1, 9),
+        larfg(1, 9, 9, 4),
+        larf('R', 2, 1, 9, 4, 10),
+        larfg(2, 10, 11, 1),
+        "------- EXIT rocsolver_dgebd2 trace tree -------\n".into(),
+    ]
+    .concat();
+    assert_eq!(t, want);
+    // sygs2, itype 1, upper: scal, axpy, syr2, axpy, trsv per column but the last
+    let n = 3;
+    let mut b = M::random::<f64>(n, n, &mut rng);
+    for i in 0..n {
+        b[(i, i)] = b[(i, i)] + Z::r(4.0);
+    }
+    let (a, b) = (dev_mats::<f64>(&[M::random::<f64>(n, n, &mut rng)], n), dev_mats::<f64>(&[b], n));
+    let t = traced("sygs2", "1", "2", || {
+        let st = rs!("rocsolver_dsygs2", (H, u32, u32, i32, *mut f64, i32, *mut f64, i32);
+            h, 221, 121, n as i32, a.ptr(), n as i32, b.ptr(), n as i32);
+        assert_eq!(st, 0);
+    });
+    let step = |r: i32, s: i32, sd: i32| {
+        let axpy = format!("    rocblas_axpy_template (n: {r}, shiftX: {s}, incx: 3, shiftY: {s}, incy: 3, bc: 1)\n");
+        format!(
+            "    rocblas_scal_template (n: {r}, shiftX: {s}, incx: 3, bc: 1)\n{axpy}    \
+             rocblas_syr2_template (uplo: U, n: {r}, shiftX: {s}, incx: 3, shiftY: {s}, incy: 3, shiftA: {sd}, \
+             lda: 3, bc: 1)\n{axpy}    \
+             rocblas_trsv_template (uplo: U, trans: C, diag: N, m: {r}, shiftA: {sd}, lda: 3, shiftx: {s}, incx: 3, \
+             bc: 1)\n"
+        )
+    };
+    let want = [
+        "------- ENTER rocsolver_dsygs2 trace tree -------\n".to_string(),
+        "rocsolver_sygs2_hegs2_template (itype: 1, uplo: U, n: 3, shiftA: 0, lda: 3, shiftB: 0, ldb: 3, bc: 1)\n"
+            .into(),
+        step(2, 3, 4),
+        step(1, 7, 8),
+        "------- EXIT rocsolver_dsygs2 trace tree -------\n".into(),
+    ]
+    .concat();
+    assert_eq!(t, want);
 }
 
 #[test]
@@ -516,4 +873,34 @@ fn csrrf_sumlu_and_splitlu_bundle_and_split_the_factors() {
         let _ = null::<u8>();
     }
     each_real!(one, h);
+}
+
+/// One thread's cuSOLVER work: a Cholesky factorization above the kernels' size (cuSOLVER's potrf) on a new handle.
+fn potrf_on_this_thread() {
+    let h = handle().expect("a device");
+    let n = 64;
+    let mut rng = Rng(5);
+    let a0 = M::hpd::<f64>(n, &mut rng);
+    let a = dev_mats::<f64>(std::slice::from_ref(&a0), n);
+    let info = dev_info::<i32>(1);
+    let st = rs!("rocsolver_dpotrf", (H, u32, i32, *mut f64, i32, *mut i32); h, 122, n as i32, a.ptr(), n as i32, info.ptr());
+    assert_eq!(st, 0);
+    assert_eq!(get_ints(&info, 0, 1)[0], 0);
+    let destroy = call::<unsafe extern "C" fn(H) -> u32>("rocsolver_destroy_handle");
+    assert_eq!(unsafe { destroy(h) }, 0);
+}
+
+#[test]
+fn exiting_threads_destroy_their_cusolver_handles() {
+    let (_g, _h) = setup!();
+    for _ in 0..12 {
+        let t = std::thread::spawn(|| {
+            potrf_on_this_thread();
+            // the thread's set, made by its first cuSOLVER call
+            assert_eq!(zlocm_rocsolver::live_handles(std::thread::current().id()), 1);
+        });
+        let id = t.thread().id();
+        t.join().unwrap();
+        assert_eq!(zlocm_rocsolver::live_handles(id), 0, "an exited thread kept its cuSOLVER / cuBLAS handles");
+    }
 }

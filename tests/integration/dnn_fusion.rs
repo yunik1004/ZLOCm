@@ -1,8 +1,11 @@
-//! zlocm-dnn (`fusion`): fusion plans against a CPU reference: convolution + bias + ReLU, batch normalization
+//! zlocm-dnn (`fusion`): fusion plans against a CPU reference: convolution + bias + ReLU (the convolution's beta
+//! never read), convolution + CLAMP (NCHW, no workspace), convolution + leaky ReLU, batch normalization
 //! inference + activation, training + activation (statistics included), backward + activation backward;
-//! `miopenConvolutionBiasActivationForward` with and without z; operator queries, algorithms, workspace and
-//! refusals; fused and single find 2.0 problems (convolution + bias + activation, activation, batch normalization,
-//! softmax). Returns early, passing, without a CUDA device or cuDNN.
+//! `miopenConvolutionBiasActivationForward` in NHWC (and its refusals: an activation other than ReLU, NCHW); the
+//! chains no MIOpen 7.2.4 fusion solver takes on gfx950 (`miopenStatusUnsupportedOp`, an empty plan
+//! `miopenStatusUnknownError`); operator queries, algorithms, workspace; fused find 2.0 problems (a solution per
+//! applicable fusion solver, none for an unfusable chain), single activation and batch normalization problems refused
+//! (`miopenStatusNotImplemented`), softmax. Returns early, passing, without a CUDA device or cuDNN.
 
 #[path = "common/conv_ref.rs"]
 mod conv_ref;
@@ -21,6 +24,8 @@ use std::ptr::null_mut;
 use zlocm_dnn::*;
 
 const RELU: u32 = miopenActivationMode_t::miopenActivationRELU;
+const NOT_IMPLEMENTED: u32 = miopenStatus_t::miopenStatusNotImplemented;
+const UNSUPPORTED: u32 = miopenStatus_t::miopenStatusUnsupportedOp;
 
 fn conv_desc(s: &Shape) -> miopenConvolutionDescriptor_t {
     let mut c = null_mut();
@@ -59,6 +64,20 @@ fn ch(i: usize, c: usize, sp: usize) -> usize {
 
 fn relu(v: f32) -> f32 {
     v.max(0.0)
+}
+
+/// An allocator whose memory holds 0x3f bytes (about 0.75 as float), not zeros.
+unsafe extern "C" fn dirty_alloc(_: *mut c_void, bytes: usize) -> *mut c_void {
+    let p = zeros::<u8>(bytes);
+    let d = zlocm_cuda::driver().unwrap();
+    assert_eq!(unsafe { (d.cuMemsetD8_v2)(p as u64, 0x3f, bytes.max(1)) }, 0);
+    p
+}
+
+unsafe extern "C" fn dirty_free(_: *mut c_void, p: *mut c_void) {
+    let d = zlocm_cuda::driver().unwrap();
+    assert_eq!(unsafe { (d.cuCtxSynchronize)() }, 0);
+    free(p);
 }
 
 #[test]
@@ -105,12 +124,25 @@ fn conv_bias_activation_plan() {
     let sp = yl[2] * yl[3];
     let want: Vec<f32> = ref_fwd(&s, &x, &w).iter().enumerate().map(|(i, v)| relu(v + b[ch(i, s.k, sp)])).collect();
     close(&peek::<f32>(yp, want.len()), &want, 1e-4);
-    // The same through the one-call form, with z (alpha2 = 0.5) and a leaky ReLU (alpha 0.1).
-    let zv = data(numel(&yl), 4);
-    let zp = dev(&zv);
+    // The convolution's beta does not blend the scratch it writes for the bias (memory of an allocator that gives
+    // it dirty).
+    let (a1, b1) = ab(&one, &one);
+    ok(unsafe { miopenSetOpArgsConvForward(args, co, a1, b1, wp) });
+    ok(unsafe { miopenSetAllocator(h, Some(dirty_alloc), Some(dirty_free), null_mut()) });
+    ok(unsafe { miopenExecuteFusionPlan_v2(h, plan, xd, xp, yd, yp, args, wsp, ws) });
+    close(&peek::<f32>(yp, want.len()), &want, 1e-4);
+    ok(unsafe { miopenSetAllocator(h, None, None, null_mut()) });
+    ok(unsafe { miopenSetOpArgsConvForward(args, co, a, z, wp) });
+    // The workspace size does not depend on the algorithm.
+    let mut ws3 = 7;
+    ok(unsafe { miopenFusionPlanGetWorkSpaceSize(h, plan, &mut ws3, 3) });
+    assert_eq!(ws3, ws);
+    // The one-call form refuses an activation other than ReLU, and NCHW (only the NHWC residual-add solver takes
+    // its plan of convolution, z, bias and activation).
     let leaky = activ(miopenActivationMode_t::miopenActivationLEAKYRELU, 0.1, 0.0, 0.0);
+    let relu_d = activ(RELU, 0.0, 0.0, 0.0);
     let (a1, a2) = (2f32, 0.5f32);
-    ok(unsafe {
+    let cba = |act, xd, wd, zd, yd, zp, yp| unsafe {
         miopenConvolutionBiasActivationForward(
             h,
             (&a1 as *const f32).cast(),
@@ -123,29 +155,151 @@ fn conv_bias_activation_plan() {
             wsp,
             ws,
             (&a2 as *const f32).cast(),
-            yd,
+            zd,
             zp,
             bd,
             bp,
-            leaky,
+            act,
             yd,
             yp,
         )
-    });
-    let want: Vec<f32> = ref_fwd(&s, &x, &w)
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let t = 2.0 * v + 0.5 * zv[i] + b[ch(i, s.k, sp)];
-            if t > 0.0 { t } else { 0.1 * t }
-        })
-        .collect();
-    close(&peek::<f32>(yp, want.len()), &want, 1e-4);
-    for p in [xp, wp, bp, yp, zp, wsp] {
+    };
+    assert_eq!(cba(leaky, xd, wd, yd, yd, yp, yp), NOT_IMPLEMENTED);
+    assert_eq!(cba(relu_d, xd, wd, yd, yd, yp, yp), UNSUPPORTED);
+    // NHWC: y = relu(2 conv(x, w) + 0.5 z + b), with x, w, z and y in NHWC memory.
+    let nhwc = |l: &[usize]| strided(miopenDataType_t::miopenFloat, l, &[l[1] * l[2] * l[3], 1, l[3] * l[1], l[1]]);
+    let to_nhwc = |v: &[f32], l: &[usize]| {
+        let mut o = vec![0f32; v.len()];
+        for (i, &e) in v.iter().enumerate() {
+            let (n, k, r) = (i / (l[1] * l[2] * l[3]), (i / (l[2] * l[3])) % l[1], i % (l[2] * l[3]));
+            o[(n * l[2] * l[3] + r) * l[1] + k] = e;
+        }
+        o
+    };
+    let (xn, wn, yn) = (nhwc(&xl), nhwc(&wl), nhwc(&yl));
+    let zv = data(numel(&yl), 4);
+    let (xnp, wnp, znp, ynp) =
+        (dev(&to_nhwc(&x, &xl)), dev(&to_nhwc(&w, &wl)), dev(&to_nhwc(&zv, &yl)), zeros::<f32>(zv.len()));
+    let cba_nhwc = unsafe {
+        miopenConvolutionBiasActivationForward(
+            h,
+            (&a1 as *const f32).cast(),
+            xn,
+            xnp,
+            wn,
+            wnp,
+            c,
+            0,
+            wsp,
+            ws,
+            (&a2 as *const f32).cast(),
+            yn,
+            znp,
+            bd,
+            bp,
+            relu_d,
+            yn,
+            ynp,
+        )
+    };
+    ok(cba_nhwc);
+    let want: Vec<f32> =
+        ref_fwd(&s, &x, &w).iter().enumerate().map(|(i, v)| relu(2.0 * v + 0.5 * zv[i] + b[ch(i, s.k, sp)])).collect();
+    close(&peek::<f32>(ynp, want.len()), &to_nhwc(&want, &yl), 1e-4);
+    for p in [xp, wp, bp, yp, wsp, xnp, wnp, znp, ynp] {
         free(p);
     }
     ok(unsafe { miopenDestroyOperatorArgs(args) });
     ok(unsafe { miopenDestroyFusionPlan(plan) });
+    ok(unsafe { miopenDestroy(h) });
+}
+
+/// Compiles a plan of convolution (shape `s`, NCHW float, dilation `dil`) and the operators `more` adds.
+fn compile_conv_plan(
+    h: miopenHandle_t,
+    s: &Shape,
+    more: &dyn Fn(miopenFusionPlanDescriptor_t) -> Vec<miopenFusionOpDescriptor_t>,
+) -> (u32, miopenFusionPlanDescriptor_t, miopenFusionOpDescriptor_t, Vec<miopenFusionOpDescriptor_t>) {
+    let (xd, wd) = (f32_tensor(&s.xl()), f32_tensor(&s.wl()));
+    let mut plan = null_mut();
+    ok(unsafe { miopenCreateFusionPlan(&mut plan, miopenFusionDirection_t::miopenHorizontalFusion, xd) });
+    let mut co = null_mut();
+    ok(unsafe { miopenCreateOpConvForward(plan, &mut co, conv_desc(s), wd) });
+    let ops = more(plan);
+    (unsafe { miopenCompileFusionPlan(h, plan) }, plan, co, ops)
+}
+
+fn add_activ(plan: miopenFusionPlanDescriptor_t, mode: u32) -> miopenFusionOpDescriptor_t {
+    let mut o = null_mut();
+    ok(unsafe { miopenCreateOpActivationForward(plan, &mut o, mode) });
+    o
+}
+
+#[test]
+fn conv_chains() {
+    let Some(h) = handle() else { return };
+    let s = shape();
+    let (xl, wl, yl) = (s.xl(), s.wl(), s.yl());
+    let (x, w) = (data(numel(&xl), 31), data(numel(&wl), 32));
+    let (xd, yd) = (f32_tensor(&xl), f32_tensor(&yl));
+    let (xp, wp, yp) = (dev(&x), dev(&w), zeros::<f32>(numel(&yl)));
+    let conv_out = ref_fwd(&s, &x, &w);
+    let (one, zero) = (1f32, 0f32);
+    let (a, z) = ab(&one, &zero);
+    // Convolution + CLAMP (CK grouped) and + leaky ReLU (Winograd), in a plan created horizontal.
+    for (mode, pa, pb, f) in [
+        (
+            miopenActivationMode_t::miopenActivationCLAMP,
+            -0.2,
+            0.3,
+            &(|v: f32| v.clamp(-0.2, 0.3)) as &dyn Fn(f32) -> f32,
+        ),
+        (miopenActivationMode_t::miopenActivationLEAKYRELU, 0.1, 0.0, &|v: f32| if v > 0.0 { v } else { 0.1 * v }),
+    ] {
+        let (st, plan, co, ops) = compile_conv_plan(h, &s, &|p| vec![add_activ(p, mode)]);
+        ok(st);
+        let mut args = null_mut();
+        ok(unsafe { miopenCreateOperatorArgs(&mut args) });
+        ok(unsafe { miopenSetOpArgsConvForward(args, co, a, z, wp) });
+        ok(unsafe { miopenSetOpArgsActivForward(args, ops[0], a, z, pa, pb, 0.0) });
+        // The CK solver runs NCHW without a workspace (MIOpen's requires one it cannot get here).
+        ok(unsafe { miopenExecuteFusionPlan(h, plan, xd, xp, yd, yp, args) });
+        let want: Vec<f32> = conv_out.iter().map(|&v| f(v)).collect();
+        close(&peek::<f32>(yp, want.len()), &want, 1e-4);
+        ok(unsafe { miopenDestroyOperatorArgs(args) });
+        ok(unsafe { miopenDestroyFusionPlan(plan) });
+    }
+    // Chains no fusion solver takes on gfx950.
+    let tanh = miopenActivationMode_t::miopenActivationTANH;
+    let (st, plan, ..) = compile_conv_plan(h, &s, &|p| vec![add_activ(p, tanh)]);
+    assert_eq!(st, UNSUPPORTED, "convolution + tanh");
+    ok(unsafe { miopenDestroyFusionPlan(plan) });
+    let pd = f32_tensor(&[1, s.k, 1, 1]);
+    let (st, plan, ..) = compile_conv_plan(h, &s, &|p| {
+        let (mut b, mut n) = (null_mut(), null_mut());
+        ok(unsafe { miopenCreateOpBiasForward(p, &mut b, pd) });
+        ok(unsafe { miopenCreateOpBatchNormInference(p, &mut n, miopenBatchNormMode_t::miopenBNSpatial, pd) });
+        vec![b, n, add_activ(p, RELU)]
+    });
+    assert_eq!(st, UNSUPPORTED, "convolution + bias + batch norm + ReLU (ConvOclDirectFwdFused: not gfx950)");
+    ok(unsafe { miopenDestroyFusionPlan(plan) });
+    let dilated = Shape { dil: vec![2, 2], pad: vec![2, 2], ..shape() };
+    let leaky = miopenActivationMode_t::miopenActivationLEAKYRELU;
+    let (st, plan, ..) = compile_conv_plan(h, &dilated, &|p| vec![add_activ(p, leaky)]);
+    assert_eq!(st, UNSUPPORTED, "dilated convolution + leaky ReLU");
+    ok(unsafe { miopenDestroyFusionPlan(plan) });
+    // Bias + ReLU, and an empty plan.
+    let mut plan = null_mut();
+    ok(unsafe { miopenCreateFusionPlan(&mut plan, 0, xd) });
+    assert_eq!(unsafe { miopenCompileFusionPlan(h, plan) }, miopenStatus_t::miopenStatusUnknownError);
+    let mut b = null_mut();
+    ok(unsafe { miopenCreateOpBiasForward(plan, &mut b, f32_tensor(&[1, s.c, 1, 1])) });
+    add_activ(plan, RELU);
+    assert_eq!(unsafe { miopenCompileFusionPlan(h, plan) }, UNSUPPORTED);
+    ok(unsafe { miopenDestroyFusionPlan(plan) });
+    for p in [xp, wp, yp] {
+        free(p);
+    }
     ok(unsafe { miopenDestroy(h) });
 }
 
@@ -284,6 +438,13 @@ fn find_one(h: miopenHandle_t, p: miopenProblem_t) -> miopenSolution_t {
     s
 }
 
+/// The id of a solution's solver.
+fn solver_id(s: miopenSolution_t) -> u64 {
+    let mut id = 0;
+    ok(unsafe { miopenGetSolutionSolverId(s, &mut id) });
+    id
+}
+
 fn run(h: miopenHandle_t, s: miopenSolution_t, args: &[(u32, *mut c_void)]) {
     let t: Vec<miopenTensorArgument_t> =
         args.iter().map(|&(id, buffer)| miopenTensorArgument_t { id, descriptor: null_mut(), buffer }).collect();
@@ -292,6 +453,27 @@ fn run(h: miopenHandle_t, s: miopenSolution_t, args: &[(u32, *mut c_void)]) {
     let wsp = zeros::<u8>(ws.max(1));
     ok(unsafe { miopenRunSolution(h, s, t.len(), t.as_ptr(), wsp, ws) });
     free(wsp);
+}
+
+/// Convolution + bias + activation `act` as fused find 2.0 problems.
+fn fused_conv_problem(
+    c: miopenConvolutionDescriptor_t,
+    xd: miopenTensorDescriptor_t,
+    wd: miopenTensorDescriptor_t,
+    bd: miopenTensorDescriptor_t,
+    act: miopenActivationDescriptor_t,
+) -> [miopenProblem_t; 3] {
+    let fwd = miopenProblemDirection_t::miopenProblemDirectionForward;
+    let (mut pc, mut pb, mut pa) = (null_mut(), null_mut(), null_mut());
+    ok(unsafe { miopenCreateConvProblem(&mut pc, c, fwd) });
+    ok(unsafe { miopenSetProblemTensorDescriptor(pc, miopenTensorConvolutionX, xd) });
+    ok(unsafe { miopenSetProblemTensorDescriptor(pc, miopenTensorConvolutionW, wd) });
+    ok(unsafe { miopenCreateBiasProblem(&mut pb, fwd) });
+    ok(unsafe { miopenSetProblemTensorDescriptor(pb, miopenTensorBias, bd) });
+    ok(unsafe { miopenCreateActivationProblem(&mut pa, act, fwd) });
+    ok(unsafe { miopenFuseProblems(pc, pb) });
+    ok(unsafe { miopenFuseProblems(pc, pa) });
+    [pc, pb, pa]
 }
 
 #[test]
@@ -304,80 +486,60 @@ fn find_problems() {
     let c = conv_desc(&s);
     let (xp, wp, bp, yp) = (dev(&x), dev(&w), dev(&b), zeros::<f32>(numel(&yl)));
     let fwd = miopenProblemDirection_t::miopenProblemDirectionForward;
-    // Convolution + bias + tanh (alpha 1, beta 1: tanh(x)).
-    let (mut pc, mut pb, mut pa) = (null_mut(), null_mut(), null_mut());
-    ok(unsafe { miopenCreateConvProblem(&mut pc, c, fwd) });
-    ok(unsafe { miopenSetProblemTensorDescriptor(pc, miopenTensorConvolutionX, xd) });
-    ok(unsafe { miopenSetProblemTensorDescriptor(pc, miopenTensorConvolutionW, wd) });
-    ok(unsafe { miopenCreateBiasProblem(&mut pb, fwd) });
-    ok(unsafe { miopenSetProblemTensorDescriptor(pb, miopenTensorBias, bd) });
+    // Convolution + bias + tanh: no fusion solver, no solution.
     let tanh = activ(miopenActivationMode_t::miopenActivationTANH, 1.0, 1.0, 0.0);
-    ok(unsafe { miopenCreateActivationProblem(&mut pa, tanh, fwd) });
-    ok(unsafe { miopenFuseProblems(pc, pb) });
-    ok(unsafe { miopenFuseProblems(pc, pa) });
-    assert_eq!(unsafe { miopenSetProblemTensorDescriptor(pc, miopenTensorBias, bd) }, 3);
-    let sol = find_one(h, pc);
+    let ps = fused_conv_problem(c, xd, wd, bd, tanh);
+    let mut sols = [null_mut(); 4];
+    let mut n = 9;
+    ok(unsafe { miopenFindSolutions(h, ps[0], null_mut(), sols.as_mut_ptr(), &mut n, 4) });
+    assert_eq!(n, 0);
+    for q in ps {
+        ok(unsafe { miopenDestroyProblem(q) });
+    }
+    // Convolution + bias + ReLU: ConvCKIgemmGrpFwdBiasActivFused (182) and ConvBinWinogradRxSf2x3g1Fused (131),
+    // in MIOpen's order (projects/miopen/src/fusion.cpp, solver.cpp).
+    let relu_d = activ(RELU, 0.0, 0.0, 0.0);
+    let ps = fused_conv_problem(c, xd, wd, bd, relu_d);
+    assert_eq!(unsafe { miopenSetProblemTensorDescriptor(ps[0], miopenTensorBias, bd) }, 3);
+    ok(unsafe { miopenFindSolutions(h, ps[0], null_mut(), sols.as_mut_ptr(), &mut n, 4) });
+    assert_eq!(n, 2);
+    assert_eq!((solver_id(sols[0]), solver_id(sols[1])), (182, 131));
+    let sol = sols[1];
     let mut size = 0;
     ok(unsafe { miopenGetSolutionSize(sol, &mut size) });
     let mut blob = vec![0i8; size];
     ok(unsafe { miopenSaveSolution(sol, blob.as_mut_ptr()) });
     let mut loaded = null_mut();
     ok(unsafe { miopenLoadSolution(&mut loaded, blob.as_ptr(), size) });
-    run(
-        h,
-        loaded,
-        &[
-            (miopenTensorConvolutionX, xp),
-            (miopenTensorConvolutionW, wp),
-            (miopenTensorBias, bp),
-            (miopenTensorActivationY, yp),
-        ],
-    );
+    assert_eq!(solver_id(loaded), 131);
     let sp = yl[2] * yl[3];
-    let want: Vec<f32> = ref_fwd(&s, &x, &w).iter().enumerate().map(|(i, v)| (v + b[ch(i, s.k, sp)]).tanh()).collect();
-    close(&peek::<f32>(yp, want.len()), &want, 1e-4);
-    for q in [sol, loaded] {
+    let want: Vec<f32> = ref_fwd(&s, &x, &w).iter().enumerate().map(|(i, v)| relu(v + b[ch(i, s.k, sp)])).collect();
+    for q in [sols[0], loaded] {
+        run(
+            h,
+            q,
+            &[
+                (miopenTensorConvolutionX, xp),
+                (miopenTensorConvolutionW, wp),
+                (miopenTensorBias, bp),
+                (miopenTensorActivationY, yp),
+            ],
+        );
+        close(&peek::<f32>(yp, want.len()), &want, 1e-4);
+    }
+    for q in [sols[0], sols[1], loaded] {
         ok(unsafe { miopenDestroySolution(q) });
     }
-    for q in [pc, pb, pa] {
+    for q in ps {
         ok(unsafe { miopenDestroyProblem(q) });
     }
-    // A single activation problem, forward and backward.
-    let (mut pf, mut pbw) = (null_mut(), null_mut());
+    // A single activation problem: MIOpen's Find refuses it.
+    let mut pf = null_mut();
     ok(unsafe { miopenCreateActivationProblem(&mut pf, tanh, fwd) });
     ok(unsafe { miopenSetProblemTensorDescriptor(pf, miopenTensorActivationX, xd) });
     ok(unsafe { miopenSetProblemTensorDescriptor(pf, miopenTensorActivationY, xd) });
-    let ty = zeros::<f32>(x.len());
-    let sol = find_one(h, pf);
-    run(h, sol, &[(miopenTensorActivationX, xp), (miopenTensorActivationY, ty)]);
-    let tv: Vec<f32> = x.iter().map(|v| v.tanh()).collect();
-    close(&peek::<f32>(ty, x.len()), &tv, 1e-5);
-    ok(unsafe { miopenDestroySolution(sol) });
-    ok(unsafe {
-        miopenCreateActivationProblem(&mut pbw, tanh, miopenProblemDirection_t::miopenProblemDirectionBackward)
-    });
-    for id in [miopenTensorActivationX, miopenTensorActivationY, miopenTensorActivationDY, miopenTensorActivationDX] {
-        ok(unsafe { miopenSetProblemTensorDescriptor(pbw, id, xd) });
-    }
-    let dy = data(x.len(), 24);
-    let (dyp, dxp) = (dev(&dy), zeros::<f32>(x.len()));
-    let sol = find_one(h, pbw);
-    run(
-        h,
-        sol,
-        &[
-            (miopenTensorActivationX, xp),
-            (miopenTensorActivationY, ty),
-            (miopenTensorActivationDY, dyp),
-            (miopenTensorActivationDX, dxp),
-        ],
-    );
-    let want: Vec<f32> = dy.iter().zip(&tv).map(|(d, t)| d * (1.0 - t * t)).collect();
-    close(&peek::<f32>(dxp, x.len()), &want, 1e-5);
-    ok(unsafe { miopenDestroySolution(sol) });
-    for q in [pf, pbw] {
-        ok(unsafe { miopenDestroyProblem(q) });
-    }
+    assert_eq!(unsafe { miopenFindSolutions(h, pf, null_mut(), sols.as_mut_ptr(), &mut n, 1) }, NOT_IMPLEMENTED);
+    ok(unsafe { miopenDestroyProblem(pf) });
     // Softmax forward over channels.
     let mut sd = null_mut();
     ok(unsafe { miopenCreateSoftmaxDescriptor(&mut sd) });
@@ -395,6 +557,7 @@ fn find_problems() {
     ok(unsafe { miopenSetProblemTensorDescriptor(ps, miopenTensorSoftmaxX, xd) });
     ok(unsafe { miopenSetProblemTensorDescriptor(ps, miopenTensorSoftmaxY, xd) });
     let sol = find_one(h, ps);
+    assert_eq!(solver_id(sol), 157, "Softmax");
     let so = zeros::<f32>(x.len());
     run(h, sol, &[(miopenTensorSoftmaxX, xp), (miopenTensorSoftmaxY, so)]);
     let isp = xl[2] * xl[3];
@@ -433,8 +596,14 @@ fn find_problems() {
     ] {
         ok(unsafe { miopenSetProblemTensorDescriptor(pn, id, d) });
     }
+    assert_eq!(unsafe { miopenFindSolutions(h, pn, null_mut(), sols.as_mut_ptr(), &mut n, 1) }, NOT_IMPLEMENTED);
+    // Fused with a ReLU: BnFwdInferActivationFused (132).
+    let mut pa = null_mut();
+    ok(unsafe { miopenCreateActivationProblem(&mut pa, relu_d, fwd) });
+    ok(unsafe { miopenFuseProblems(pn, pa) });
     let sol = find_one(h, pn);
-    let (sc, bi, me, va) = (vec![2f32; xl[1]], vec![0.5f32; xl[1]], vec![0.25f32; xl[1]], vec![4f32; xl[1]]);
+    assert_eq!(solver_id(sol), 132);
+    let (sc, bi, me, va) = (vec![2f32; xl[1]], vec![-0.5f32; xl[1]], vec![0.25f32; xl[1]], vec![4f32; xl[1]]);
     let (scp, bip, mep, vap) = (dev(&sc), dev(&bi), dev(&me), dev(&va));
     let mut eps = 0.0f64;
     let ny = zeros::<f32>(x.len());
@@ -443,7 +612,7 @@ fn find_problems() {
         sol,
         &[
             (miopenTensorBatchnormX, xp),
-            (miopenTensorBatchnormY, ny),
+            (miopenTensorActivationY, ny),
             (miopenTensorBatchnormScale, scp),
             (miopenTensorBatchnormBias, bip),
             (miopenTensorBatchnormEstimatedMean, mep),
@@ -451,11 +620,12 @@ fn find_problems() {
             (miopenScalarBatchnormEpsilon, (&mut eps as *mut f64).cast()),
         ],
     );
-    let want: Vec<f32> = x.iter().map(|v| 2.0 * (v - 0.25) / 2.0 + 0.5).collect();
+    let want: Vec<f32> = x.iter().map(|v| relu(2.0 * (v - 0.25) / 2.0 - 0.5)).collect();
     close(&peek::<f32>(ny, x.len()), &want, 1e-5);
     ok(unsafe { miopenDestroySolution(sol) });
+    ok(unsafe { miopenDestroyProblem(pa) });
     ok(unsafe { miopenDestroyProblem(pn) });
-    for p in [xp, wp, bp, yp, ty, dyp, dxp, so, scp, bip, mep, vap, ny] {
+    for p in [xp, wp, bp, yp, so, scp, bip, mep, vap, ny] {
         free(p);
     }
     ok(unsafe { miopenDestroy(h) });

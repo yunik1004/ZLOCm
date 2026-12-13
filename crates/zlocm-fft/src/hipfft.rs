@@ -7,7 +7,8 @@
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::device;
-use crate::transform::{Brick, Callback, Description, ExecInfo, Field, Plan};
+use crate::log::calls;
+use crate::transform::{Brick, Callback, CallbackArrays, Description, ExecInfo, Field, Plan};
 use std::ffi::{c_int, c_longlong, c_void};
 use zlocm_fft_sys::hipDataType::*;
 use zlocm_fft_sys::hipfftLibraryPropertyType_t::*;
@@ -169,6 +170,34 @@ pub struct Handle {
     in_bricks: Vec<HBrick>,
     out_bricks: Vec<HBrick>,
     multi_device: bool,
+    /// The load and store callbacks set, and their shared memory bytes (hipFFT's `load_callback_ptrs`,
+    /// `load_callback_lds_bytes` and the store ones), handed to the execution info together.
+    callbacks: [Callback; 2],
+    lds: [usize; 2],
+    /// hipFFT's arrays of the callbacks and their data (one per device) by side, which it hands to rocFFT whole.
+    arrays: [CallbackArrays; 2],
+}
+
+impl Handle {
+    /// hipFFT's hand-over of the callbacks to rocFFT's execution info (projects/hipfft/library/src/amd_detail/
+    /// hipfft.cpp:1691-1703 of ROCm 7.2.4): the load side, then the store side; rocFFT refuses a side with shared
+    /// memory bytes (`rocfft_status_invalid_arg_value`, leaving that side as it was), which hipFFT answers with
+    /// `HIPFFT_INVALID_VALUE`.
+    fn hand_over_callbacks(&mut self) -> hipfftResult {
+        for side in 0..2 {
+            if self.lds[side] != 0 {
+                return HIPFFT_INVALID_VALUE;
+            }
+            if side == 0 {
+                self.info.load = self.callbacks[0];
+                self.info.load_all = self.arrays[0];
+            } else {
+                self.info.store = self.callbacks[1];
+                self.info.store_all = self.arrays[1];
+            }
+        }
+        HIPFFT_SUCCESS
+    }
 }
 
 impl Handle {
@@ -240,7 +269,17 @@ fn make_plan(
     recalc: bool,
 ) -> Result<(), hipfftResult> {
     let dim = lengths.len();
+    // hipFFT's static initializer: rocFFT set up at its first plan (hipfft.cpp:414-425), its status unread. Without
+    // ROCm's librocfft that setup fails, and so does every `rocfft_plan_create`, which hipFFT answers with
+    // HIPFFT_PARSE_ERROR when no plan was made (hipfft.cpp:60-71, 819-820).
+    static SETUP: std::sync::Once = std::sync::Once::new();
+    SETUP.call_once(|| {
+        crate::rocfft::rocfft_setup();
+    });
     let mut descs: [Description; 4] = Default::default(); // ip forward, op forward, ip inverse, op inverse
+    // hipFFT's calls into rocFFT (hipfft.cpp:427-886), on rocFFT's trace layer.
+    let at = |d: &Description| d as *const Description as *const c_void;
+    descs.iter().for_each(|d| calls::description_create(at(d)));
     h.in_length = lengths.to_vec();
     h.out_length = lengths.to_vec();
     if io.real_to_complex() {
@@ -250,6 +289,9 @@ fn make_plan(
     }
     h.batch = batch;
     let set = |d: &mut Description, l: &Layout, is: &[usize], os: &[usize], idist: usize, odist: usize| {
+        let none = std::ptr::null();
+        let (isp, osp) = (is.as_ptr(), os.as_ptr());
+        calls::data_layout(at(d), l.in_array, l.out_array, none, none, dim, isp, idist, dim, osp, odist);
         d.in_array = l.in_array;
         d.out_array = l.out_array;
         d.in_strides = is[..dim].to_vec();
@@ -332,13 +374,40 @@ fn make_plan(
             })
             .collect(),
     };
+    // The field's creation and its bricks', traced as hipFFT makes them.
+    let trace_field = |f: &Field| {
+        let fp = f as *const Field as *const c_void;
+        calls::field_create(fp);
+        for b in &f.bricks {
+            let bp = b as *const Brick as *const c_void;
+            let (lo, hi, st) = (b.lower.as_ptr(), b.upper.as_ptr(), b.stride.as_ptr());
+            calls::brick_create(bp, lo, hi, st, b.lower.len(), b.device);
+            calls::add_brick(fp, bp);
+            calls::brick_destroy(bp);
+        }
+        fp
+    };
     if !h.in_bricks.is_empty() {
         let f = field(&h.in_bricks);
+        let fp = trace_field(&f);
+        for i in [1, 3] {
+            calls::add_field(true, at(&descs[i]), fp);
+        }
+        calls::field_destroy(fp);
         descs[1].in_fields.push(f.clone());
         descs[3].in_fields.push(f);
     }
     if !h.out_bricks.is_empty() {
         let f = field(&h.out_bricks);
+        let fp = trace_field(&f);
+        for i in [0, 2] {
+            calls::add_field(true, at(&descs[i]), fp);
+            calls::add_field(false, at(&descs[i]), fp);
+        }
+        for i in [1, 3] {
+            calls::add_field(false, at(&descs[i]), fp);
+        }
+        calls::field_destroy(fp);
         for i in [0, 2] {
             descs[i].in_fields.push(f.clone());
             descs[i].out_fields.push(f.clone());
@@ -348,6 +417,9 @@ fn make_plan(
         }
     }
     for d in &mut descs {
+        if h.scale != 1.0 {
+            calls::scale_factor(at(d), h.scale);
+        }
         d.scale = h.scale;
     }
     let precision = io.precision();
@@ -356,6 +428,14 @@ fn make_plan(
         let forward = t == rocfft_transform_type_complex_forward || t == rocfft_transform_type_real_forward;
         let base = if forward { 0 } else { 2 };
         for (k, placement) in [rocfft_placement_inplace, rocfft_placement_notinplace].into_iter().enumerate() {
+            let slot = match (forward, k) {
+                (true, 0) => &h.ip_forward,
+                (true, _) => &h.op_forward,
+                (false, 0) => &h.ip_inverse,
+                (false, _) => &h.op_inverse,
+            } as *const Option<Plan> as *const c_void;
+            let d = at(&descs[base + k]);
+            calls::plan_create(slot, placement, t, precision, dim, lengths.as_ptr(), batch, d);
             let plan = Plan::create(placement, t, precision, lengths, batch, Some(&descs[base + k])).ok();
             created += usize::from(plan.is_some());
             match (forward, k) {
@@ -371,19 +451,17 @@ fn make_plan(
     }
     h.io = io;
     let mut work = 0;
+    let sized = |slot: &Option<Plan>| {
+        let p = slot.as_ref()?;
+        let n = p.work_bytes();
+        calls::work_buffer_size(slot as *const Option<Plan> as *const c_void, &n, n);
+        Some(n)
+    };
     if !io.complex_to_real() {
-        work = [&h.ip_forward, &h.op_forward]
-            .iter()
-            .filter_map(|p| p.as_ref())
-            .map(Plan::work_bytes)
-            .fold(work, usize::max);
+        work = [&h.ip_forward, &h.op_forward].into_iter().filter_map(sized).fold(work, usize::max);
     }
     if !io.real_to_complex() {
-        work = [&h.ip_inverse, &h.op_inverse]
-            .iter()
-            .filter_map(|p| p.as_ref())
-            .map(Plan::work_bytes)
-            .fold(work, usize::max);
+        work = [&h.ip_inverse, &h.op_inverse].into_iter().filter_map(sized).fold(work, usize::max);
     }
     if let Some(w) = work_size {
         *w = work;
@@ -395,7 +473,9 @@ fn make_plan(
         h.work_needs_free = true;
         h.info.work = h.work;
         h.info.work_bytes = work;
+        calls::work_buffer(&h.info as *const ExecInfo as *const c_void, h.work as *const c_void, work);
     }
+    descs.iter().for_each(|d| calls::description_destroy(at(d)));
     Ok(())
 }
 
@@ -608,7 +688,10 @@ unsafe fn many_io<T: Copy + Into<i64>>(
 
 pub fn hipfftCreate(plan: Option<&mut hipfftHandle>) -> hipfftResult {
     let Some(plan) = plan else { return HIPFFT_INVALID_VALUE };
-    *plan = Box::into_raw(Box::new(Handle::new())).cast();
+    let h = Box::into_raw(Box::new(Handle::new()));
+    // SAFETY: the handle just made.
+    calls::info_create(unsafe { &(*h).info } as *const ExecInfo as *const c_void);
+    *plan = h.cast();
     HIPFFT_SUCCESS
 }
 
@@ -956,6 +1039,7 @@ pub unsafe fn hipfftSetWorkArea(plan: hipfftHandle, workArea: *mut c_void) -> hi
     };
     h.release_work();
     if !workArea.is_null() {
+        calls::work_buffer(&h.info as *const ExecInfo as *const c_void, workArea, h.work_bytes);
         h.info.work = workArea as u64;
         h.info.work_bytes = h.work_bytes;
     } else {
@@ -980,6 +1064,8 @@ unsafe fn exec(
     if input.first().is_none_or(|&p| p == 0) || output.first().is_none_or(|&p| p == 0) {
         return HIPFFT_EXEC_FAILED;
     }
+    let p = |x: &[u64]| x.as_ptr() as *const c_void;
+    calls::execute(plan as *const Plan as *const c_void, p(input), p(output), info as *const ExecInfo as *const c_void);
     // SAFETY: the caller's.
     match unsafe { plan.execute(input, output, info) } {
         Ok(()) => HIPFFT_SUCCESS,
@@ -1058,6 +1144,7 @@ pub unsafe fn hipfftSetStream(plan: hipfftHandle, stream: hipStream_t) -> hipfft
     // SAFETY: the caller's handle.
     match unsafe { handle(plan) } {
         Ok(h) => {
+            calls::stream(&h.info as *const ExecInfo as *const c_void, stream as *const c_void);
             h.info.stream = stream.cast();
             HIPFFT_SUCCESS
         }
@@ -1068,7 +1155,14 @@ pub unsafe fn hipfftSetStream(plan: hipfftHandle, stream: hipStream_t) -> hipfft
 pub unsafe fn hipfftDestroy(plan: hipfftHandle) -> hipfftResult {
     if !plan.is_null() {
         // SAFETY: a handle of hipfftCreate (or a plan function), destroyed once.
-        drop(unsafe { Box::from_raw(plan.cast::<Handle>()) });
+        let h = unsafe { Box::from_raw(plan.cast::<Handle>()) };
+        for slot in [&h.ip_forward, &h.op_forward, &h.ip_inverse, &h.op_inverse] {
+            if slot.is_some() {
+                calls::plan_destroy(slot as *const Option<Plan> as *const c_void);
+            }
+        }
+        calls::info_destroy(&h.info as *const ExecInfo as *const c_void);
+        drop(h);
     }
     HIPFFT_SUCCESS
 }
@@ -1133,12 +1227,11 @@ pub unsafe fn hipfftXtSetCallback(
     }
     // SAFETY: hipFFT's arrays, a callback (and its data) per device, or null.
     let cb = unsafe { Callback::first(callbacks, callbackData) };
-    if cbtype <= HIPFFT_CB_LD_REAL_DOUBLE {
-        h.info.load = cb;
-    } else {
-        h.info.store = cb;
-    }
-    HIPFFT_SUCCESS
+    let side = usize::from(cbtype > HIPFFT_CB_LD_REAL_DOUBLE);
+    h.callbacks[side] = cb;
+    h.arrays[side] = CallbackArrays { functions: callbacks as u64, data: callbackData as u64 };
+    h.lds[side] = 0;
+    h.hand_over_callbacks()
 }
 
 pub unsafe fn hipfftXtClearCallback(plan: hipfftHandle, cbtype: hipfftXtCallbackType) -> hipfftResult {
@@ -1146,20 +1239,26 @@ pub unsafe fn hipfftXtClearCallback(plan: hipfftHandle, cbtype: hipfftXtCallback
     unsafe { hipfftXtSetCallback(plan, std::ptr::null_mut(), cbtype, std::ptr::null_mut()) }
 }
 
-/// rocFFT allocates no shared memory for callbacks: a nonzero size fails, as rocFFT's setters answer it.
+/// rocFFT allocates no shared memory for callbacks: hipFFT keeps the size (until the side's callback is set again)
+/// and hands it over, so a nonzero one fails here and in later `hipfftXtSetCallback` calls, as in hipFFT
+/// (projects/hipfft/library/src/amd_detail/hipfft.cpp:1721-1762 of ROCm 7.2.4).
 pub unsafe fn hipfftXtSetCallbackSharedSize(
     plan: hipfftHandle,
     cbtype: hipfftXtCallbackType,
     sharedSize: usize,
 ) -> hipfftResult {
     // SAFETY: the caller's handle.
-    if let Err(e) = unsafe { handle(plan) } {
-        return e;
+    let h = match unsafe { handle(plan) } {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    // A value past the enumeration falls through hipFFT's switch to the hand-over.
+    match cbtype {
+        HIPFFT_CB_UNDEFINED => return HIPFFT_INVALID_VALUE,
+        t if t < HIPFFT_CB_UNDEFINED => h.lds[usize::from(t > HIPFFT_CB_LD_REAL_DOUBLE)] = sharedSize,
+        _ => {}
     }
-    if cbtype >= HIPFFT_CB_UNDEFINED || sharedSize != 0 {
-        return HIPFFT_INVALID_VALUE;
-    }
-    HIPFFT_SUCCESS
+    h.hand_over_callbacks()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1467,8 +1566,11 @@ unsafe fn exec_descriptor(
     };
     let ptrs = |x: &hipXtDesc| x.data[..x.nGPUs.clamp(0, 64) as usize].iter().map(|&p| p as u64).collect::<Vec<_>>();
     let Some(p) = p else { return HIPFFT_EXEC_FAILED };
+    let (ins, outs) = (ptrs(ix), ptrs(ox));
+    let info = &h.info as *const ExecInfo as *const c_void;
+    calls::execute(p as *const Plan as *const c_void, ins.as_ptr().cast(), outs.as_ptr().cast(), info);
     // SAFETY: the descriptors' buffers hold the bricks.
-    match unsafe { p.execute(&ptrs(ix), &ptrs(ox), &h.info) } {
+    match unsafe { p.execute(&ins, &outs, &h.info) } {
         Ok(()) => HIPFFT_SUCCESS,
         Err(_) => HIPFFT_EXEC_FAILED,
     }

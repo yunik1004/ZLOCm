@@ -15,22 +15,6 @@ fn check(r: CUresult, status: Status) -> Result<(), Status> {
     if r == CUDA_SUCCESS { Ok(()) } else { Err(status) }
 }
 
-/// Makes a context current when none is: device 0's primary one, as HIP's runtime does on first use.
-pub fn ensure_context() -> Result<(), Status> {
-    let d = driver().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
-    let mut ctx = std::ptr::null_mut();
-    // SAFETY: writes the current context.
-    if unsafe { (d.cuCtxGetCurrent)(&mut ctx) } == CUDA_SUCCESS && !ctx.is_null() {
-        return Ok(());
-    }
-    // SAFETY: initializes the driver and makes device 0's primary context current.
-    unsafe {
-        check((d.cuInit)(0), ROCRAND_STATUS_INTERNAL_ERROR)?;
-        check((d.cuDevicePrimaryCtxRetain)(&mut ctx, 0), ROCRAND_STATUS_INTERNAL_ERROR)?;
-        check((d.cuCtxSetCurrent)(ctx), ROCRAND_STATUS_INTERNAL_ERROR)
-    }
-}
-
 /// `bytes` of device memory (at least one), kept until [`free`].
 pub fn alloc(bytes: usize) -> Result<CUdeviceptr, Status> {
     let d = driver().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
@@ -89,19 +73,6 @@ pub fn upload<T: Copy>(dst: CUdeviceptr, src: &[T], stream: CUstream) -> Result<
     )
 }
 
-/// Copies `bytes` from device memory `src` to host memory `dst` once `stream`'s work is done, and waits for it.
-///
-/// # Safety
-/// `dst` is host memory writable for `bytes`.
-pub unsafe fn download(dst: *mut c_void, src: CUdeviceptr, bytes: usize, stream: CUstream) -> Result<(), Status> {
-    let d = driver().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
-    // SAFETY: the caller's.
-    unsafe {
-        check((d.cuMemcpyDtoHAsync_v2)(dst, src, bytes, stream), ROCRAND_STATUS_INTERNAL_ERROR)?;
-        check((d.cuStreamSynchronize)(stream), ROCRAND_STATUS_INTERNAL_ERROR)
-    }
-}
-
 /// Copies a value from device memory, waiting for the context's work.
 pub fn read<T: Copy + Default>(src: CUdeviceptr) -> Result<T, Status> {
     let d = driver().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
@@ -114,6 +85,16 @@ pub fn read<T: Copy + Default>(src: CUdeviceptr) -> Result<T, Status> {
     Ok(v)
 }
 
+/// Copies `src` to device memory `dst`, synchronously.
+pub fn write_slice<T: Copy>(dst: CUdeviceptr, src: &[T]) -> Result<(), Status> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let d = driver().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
+    // SAFETY: `src` is readable for its size; `dst` is the caller's device memory of at least that size.
+    check(unsafe { (d.cuMemcpy)(dst, src.as_ptr() as CUdeviceptr, size_of_val(src)) }, ROCRAND_STATUS_INTERNAL_ERROR)
+}
+
 /// Copies a value to device memory, synchronously.
 pub fn write<T: Copy>(dst: CUdeviceptr, v: &T) -> Result<(), Status> {
     let d = driver().map_err(|_| ROCRAND_STATUS_INTERNAL_ERROR)?;
@@ -121,20 +102,11 @@ pub fn write<T: Copy>(dst: CUdeviceptr, v: &T) -> Result<(), Status> {
     check(unsafe { (d.cuMemcpy)(dst, v as *const T as CUdeviceptr, size_of::<T>()) }, ROCRAND_STATUS_INTERNAL_ERROR)
 }
 
-/// Launches kernel `name` of `cu/rand.cu` on `grid` blocks of 256 threads.
+/// Launches kernel `name` of `cu/rand.cu` on a grid of `grid` blocks (x and y) of `threads` threads.
 ///
 /// # Safety
 /// `args` are the kernel's parameters, in order, each of its type; the memory they refer to is valid for what the
 /// kernel does with it.
-pub unsafe fn launch(name: &str, grid: u32, stream: CUstream, args: &[*const c_void]) -> Result<(), Status> {
-    // SAFETY: the caller's.
-    unsafe { launch_grid(name, (grid, 1), 256, stream, args) }
-}
-
-/// Launches kernel `name` of `cu/rand.cu` on a grid of `grid` blocks (x and y) of `threads` threads.
-///
-/// # Safety
-/// As [`launch`]'s.
 pub unsafe fn launch_grid(
     name: &str,
     grid: (u32, u32),

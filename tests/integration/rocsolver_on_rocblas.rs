@@ -1,6 +1,6 @@
 //! zlocm's rocSOLVER on zlocm's rocBLAS handles (zlocm-rocblas linked in, in place of the tests' stand-in): handles
 //! and streams, the device memory protocol (size query, then borrowed workspace), and drivers on both the kernel and
-//! the cuSOLVER paths, against CPU references. The tests pass, skipped, without a CUDA device.
+//! the cuSOLVER paths, against CPU references. The tests fail without a CUDA device.
 
 #[path = "common/cuda.rs"]
 mod cuda;

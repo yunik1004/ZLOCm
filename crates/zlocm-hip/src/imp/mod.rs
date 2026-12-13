@@ -5,31 +5,39 @@
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 mod arrays;
+mod capture;
 mod context;
 mod conv;
 mod copy;
 pub(crate) mod ctx;
-mod device;
+pub(crate) mod cumask;
+pub(crate) mod device;
 mod errors;
 mod extmem;
 mod graph;
+pub(crate) mod graphmem;
 mod launch;
 mod link;
-mod memory;
+pub(crate) mod memory;
+mod reset;
 mod stream;
+pub(crate) mod texture;
 mod vmm;
 mod wait;
 
 pub use arrays::*;
 pub use context::*;
 pub use copy::*;
+pub use cumask::{hipExtStreamCreateWithCUMask, hipExtStreamGetCUMask};
 pub use device::*;
 pub use extmem::*;
 pub use graph::*;
 pub use launch::*;
 pub use link::*;
 pub use memory::*;
+pub use reset::hipDeviceReset;
 pub use stream::*;
+pub use texture::*;
 pub use vmm::*;
 
 use std::ffi::{c_char, c_int};
@@ -60,7 +68,7 @@ pub unsafe fn hipGetErrorName(e: hipError_t) -> *const c_char {
 }
 
 pub unsafe fn hipGetErrorString(e: hipError_t) -> *const c_char {
-    unsafe { hipGetErrorName(e) }
+    errors::error_string(e).as_ptr()
 }
 
 pub fn hipGetLastError() -> hipError_t {

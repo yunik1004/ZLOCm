@@ -1,331 +1,342 @@
-//! hipSOLVER handles, streams, determinism, the gesvdj / syevj parameter objects, and device scratch memory.
-//!
-//! A hipSOLVER handle is a cuSOLVER handle with a cuBLAS handle beside it, on one stream. On AMD's hipSOLVER a
-//! handle is a rocBLAS handle, and programs rely on it: torch casts its solver handle to a rocBLAS one to call
-//! rocSOLVER (`rocsolver_ssyevd_strided_batched`). So when the process has loaded rocBLAS, the handle zlocm returns
-//! is a rocBLAS handle (made by that rocBLAS), kept on the same stream; otherwise it is a box of zlocm's. Either way
-//! zlocm finds its cuSOLVER and cuBLAS handles by the handle's address.
+//! hipSOLVER's handles, streams and determinism, and the gesvdj / syevj parameter objects, as AMD's `hipsolver.cpp`
+//! has them: a hipSOLVER handle is a rocBLAS handle (torch casts it to one, for rocSOLVER's strided-batched syevd),
+//! its stream rocBLAS's, its deterministic mode rocBLAS's atomics mode.
 #![allow(non_snake_case)]
 
-use crate::nv::{self, check, check_blas, cublas, cusolver};
-use std::collections::HashMap;
+use crate::roc::{H, Hs, call, check_roc, conv, cv, log_begin, log_end, status};
 use std::ffi::{c_int, c_void};
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use zlocm_cuda::{CUDA_SUCCESS, CUstream, driver};
-use zlocm_solver_sys::hipsolverDeterministicMode_t::*;
 use zlocm_solver_sys::hipsolverStatus_t::*;
 use zlocm_solver_sys::*;
 
-/// What a hipSOLVER handle stands for.
-#[derive(Clone, Copy)]
-pub struct Dn {
-    /// The cuSOLVER handle.
-    pub dn: usize,
-    /// The cuBLAS handle.
-    pub blas: usize,
-    /// The stream of both.
-    pub stream: usize,
-    /// Whether the hipSOLVER handle is rocBLAS's (else a box of zlocm's).
-    rocblas: bool,
-}
-
-impl Dn {
-    pub fn dn(&self) -> nv::Handle {
-        self.dn as nv::Handle
+pub unsafe fn hipsolverCreate(handle: *mut hipsolverHandle_t) -> Hs {
+    if handle.is_null() {
+        return HIPSOLVER_STATUS_HANDLE_IS_NULLPTR;
     }
-    pub fn blas(&self) -> nv::Handle {
-        self.blas as nv::Handle
+    log_begin();
+    let s = status(call!(Rocblas: "rocblas_create_handle"(handle) as (*mut H)));
+    if s == HIPSOLVER_STATUS_SUCCESS {
+        // SAFETY: rocBLAS wrote the handle. Its calls run in the context it was made in.
+        crate::entry::HANDLES.insert(unsafe { *handle }.cast());
     }
-    pub fn stream(&self) -> CUstream {
-        self.stream as CUstream
-    }
+    s
 }
 
-static HANDLES: Mutex<Option<HashMap<usize, Dn>>> = Mutex::new(None);
-
-fn handles() -> MutexGuard<'static, Option<HashMap<usize, Dn>>> {
-    HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+pub unsafe fn hipsolverDestroy(handle: hipsolverHandle_t) -> Hs {
+    log_end();
+    crate::entry::HANDLES.remove(handle.cast());
+    status(call!(Rocblas: "rocblas_destroy_handle"(handle) as (H)))
 }
 
-/// What `handle` stands for, or `HIPSOLVER_STATUS_NOT_INITIALIZED` (AMD's answer to a null or unknown handle).
-pub fn get(handle: hipsolverHandle_t) -> Result<Dn, u32> {
-    handles().as_ref().and_then(|h| h.get(&(handle as usize)).copied()).ok_or(HIPSOLVER_STATUS_NOT_INITIALIZED)
-}
-
-/// rocBLAS's handle functions, if the process has loaded rocBLAS.
-struct Rocblas {
-    create: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
-    destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
-    set_stream: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
-    _lib: libloading::os::unix::Library,
-}
-
-fn rocblas() -> Option<&'static Rocblas> {
-    static ROCBLAS: OnceLock<Option<Rocblas>> = OnceLock::new();
-    ROCBLAS
-        .get_or_init(|| {
-            let flags = libloading::os::unix::RTLD_LAZY | 0x4; // RTLD_NOLOAD: only a rocBLAS already loaded.
-            ["librocblas.so.5", "librocblas.so"].iter().find_map(|name| {
-                // SAFETY: the library is loaded already; this takes a reference to it.
-                let lib = unsafe { libloading::os::unix::Library::open(Some(name), flags) }.ok()?;
-                // SAFETY: rocBLAS's documented signatures.
-                unsafe {
-                    Some(Rocblas {
-                        create: *lib.get(b"rocblas_create_handle\0").ok()?,
-                        destroy: *lib.get(b"rocblas_destroy_handle\0").ok()?,
-                        set_stream: *lib.get(b"rocblas_set_stream\0").ok()?,
-                        _lib: lib,
-                    })
-                }
-            })
-        })
-        .as_ref()
-}
-
-fn create() -> Result<(Dn, hipsolverHandle_t), u32> {
-    let (s, b) = (cusolver()?, cublas()?);
-    let mut dn = std::ptr::null_mut();
-    // SAFETY: cuSOLVER writes the new handle.
-    check(unsafe { (s.cusolverDnCreate)(&mut dn) })?;
-    let mut blas = std::ptr::null_mut();
-    // SAFETY: cuBLAS writes the new handle.
-    if let Err(e) = check_blas(unsafe { (b.cublasCreate_v2)(&mut blas) }) {
-        // SAFETY: the handle just made.
-        unsafe { (s.cusolverDnDestroy)(dn) };
-        return Err(e);
-    }
-    let mut own = std::ptr::null_mut();
-    // SAFETY: rocBLAS writes the new handle.
-    let rocblas = rocblas().is_some_and(|r| unsafe { (r.create)(&mut own) } == 0 && !own.is_null());
-    if !rocblas {
-        own = Box::into_raw(Box::new(0u64)).cast();
-    }
-    Ok((Dn { dn: dn as usize, blas: blas as usize, stream: 0, rocblas }, own))
-}
-
-pub unsafe fn hipsolverCreate(handle: *mut hipsolverHandle_t) -> hipsolverStatus_t::Type {
+pub unsafe fn hipsolverSetStream(handle: hipsolverHandle_t, streamId: hipStream_t) -> Hs {
     if handle.is_null() {
         return HIPSOLVER_STATUS_NOT_INITIALIZED;
     }
-    let (dn, own) = or_return!(create());
-    handles().get_or_insert_with(HashMap::new).insert(own as usize, dn);
-    // SAFETY: the caller's pointer to a handle.
-    unsafe { *handle = own };
-    HIPSOLVER_STATUS_SUCCESS
+    status(call!(Rocblas: "rocblas_set_stream"(handle, streamId.cast()) as (H, *mut c_void)))
 }
 
-pub unsafe fn hipsolverDestroy(handle: hipsolverHandle_t) -> hipsolverStatus_t::Type {
-    let Some(h) = handles().as_mut().and_then(|m| m.remove(&(handle as usize))) else {
+pub unsafe fn hipsolverGetStream(handle: hipsolverHandle_t, streamId: *mut hipStream_t) -> Hs {
+    if handle.is_null() {
         return HIPSOLVER_STATUS_NOT_INITIALIZED;
-    };
-    match rocblas() {
-        // SAFETY: the rocBLAS handle hipsolverCreate made.
-        Some(r) if h.rocblas => drop(unsafe { (r.destroy)(handle) }),
-        // SAFETY: the box hipsolverCreate made.
-        _ => drop(unsafe { Box::from_raw(handle.cast::<u64>()) }),
     }
-    let (s, b) = (or_return!(cusolver()), or_return!(cublas()));
-    // SAFETY: the handles hipsolverCreate made.
-    let solver = check(unsafe { (s.cusolverDnDestroy)(h.dn()) });
-    // SAFETY: as above.
-    let blas = check_blas(unsafe { (b.cublasDestroy_v2)(h.blas()) });
-    solver.and(blas).err().unwrap_or(HIPSOLVER_STATUS_SUCCESS)
+    status(call!(Rocblas: "rocblas_get_stream"(handle, streamId.cast()) as (H, *mut *mut c_void)))
 }
 
-pub unsafe fn hipsolverSetStream(handle: hipsolverHandle_t, streamId: hipStream_t) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    let (s, b) = (or_return!(cusolver()), or_return!(cublas()));
-    // SAFETY: the handle's cuSOLVER and cuBLAS handles; the stream is a CUDA stream.
-    or_return!(check(unsafe { (s.cusolverDnSetStream)(h.dn(), streamId.cast()) }));
-    // SAFETY: as above.
-    or_return!(check_blas(unsafe { (b.cublasSetStream_v2)(h.blas(), streamId.cast()) }));
-    if let Some(r) = rocblas().filter(|_| h.rocblas) {
-        // SAFETY: the rocBLAS handle hipsolverCreate made; HIP streams are CUDA streams.
-        unsafe { (r.set_stream)(handle, streamId.cast()) };
+pub unsafe fn hipsolverSetDeterministicMode(handle: hipsolverHandle_t, mode: hipsolverDeterministicMode_t::Type) -> Hs {
+    if handle.is_null() {
+        return HIPSOLVER_STATUS_NOT_INITIALIZED;
     }
-    if let Some(e) = handles().as_mut().and_then(|m| m.get_mut(&(handle as usize))) {
-        e.stream = streamId as usize;
-    }
-    HIPSOLVER_STATUS_SUCCESS
-}
-
-pub unsafe fn hipsolverGetStream(handle: hipsolverHandle_t, streamId: *mut hipStream_t) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    if streamId.is_null() {
-        return HIPSOLVER_STATUS_INVALID_VALUE;
-    }
-    // SAFETY: the caller's pointer to a stream.
-    unsafe { *streamId = h.stream as hipStream_t };
-    HIPSOLVER_STATUS_SUCCESS
-}
-
-pub unsafe fn hipsolverSetDeterministicMode(
-    handle: hipsolverHandle_t,
-    mode: hipsolverDeterministicMode_t::Type,
-) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    let mode = match mode {
-        HIPSOLVER_DETERMINISTIC_RESULTS => 1,
-        HIPSOLVER_ALLOW_NON_DETERMINISTIC_RESULTS => 2,
-        _ => return HIPSOLVER_STATUS_INVALID_ENUM,
-    };
-    // SAFETY: the handle's cuSOLVER handle.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnSetDeterministicMode)(h.dn(), mode) })
+    status(call!(Rocblas: "rocblas_set_atomics_mode"(handle, cv!(conv::deterministic(mode))) as (H, u32)))
 }
 
 pub unsafe fn hipsolverGetDeterministicMode(
     handle: hipsolverHandle_t,
     mode: *mut hipsolverDeterministicMode_t::Type,
-) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
+) -> Hs {
+    if handle.is_null() {
+        return HIPSOLVER_STATUS_NOT_INITIALIZED;
+    }
     if mode.is_null() {
         return HIPSOLVER_STATUS_INVALID_VALUE;
     }
-    let mut m = 0;
-    // SAFETY: the handle's cuSOLVER handle; cuSOLVER writes the mode.
-    or_return!(check(unsafe { (or_return!(cusolver()).cusolverDnGetDeterministicMode)(h.dn(), &mut m) }));
+    let mut dmode = 0u32;
+    check_roc!(call!(Rocblas: "rocblas_get_atomics_mode"(handle, &mut dmode as *mut u32) as (H, *mut u32)));
     // SAFETY: the caller's pointer.
-    unsafe { *mode = if m == 1 { HIPSOLVER_DETERMINISTIC_RESULTS } else { HIPSOLVER_ALLOW_NON_DETERMINISTIC_RESULTS } };
+    unsafe { *mode = cv!(conv::deterministic_back(dmode)) };
     HIPSOLVER_STATUS_SUCCESS
 }
 
-// The gesvdj and syevj parameter objects are cuSOLVER's.
+/// `hipsolverGesvdjInfo` and `hipsolverSyevjInfo`: the Jacobi methods' parameters, and device memory for the sweeps
+/// and residual of each problem of the last call (a residual of `float` precision is written as a `float`).
+pub struct Jacobi {
+    pub capacity: c_int,
+    pub batch_count: c_int,
+    pub n_sweeps: *mut c_int,
+    pub residual: *mut f64,
+    pub max_sweeps: c_int,
+    pub tolerance: f64,
+    pub is_batched: bool,
+    pub is_float: bool,
+    pub sort_eig: bool,
+}
 
-pub unsafe fn hipsolverCreateGesvdjInfo(info: *mut hipsolverGesvdjInfo_t) -> hipsolverStatus_t::Type {
-    if info.is_null() {
-        return HIPSOLVER_STATUS_INVALID_VALUE;
+impl Jacobi {
+    fn new() -> Self {
+        Self {
+            capacity: 0,
+            batch_count: 0,
+            n_sweeps: std::ptr::null_mut(),
+            residual: std::ptr::null_mut(),
+            max_sweeps: 100,
+            tolerance: 0.0,
+            is_batched: false,
+            is_float: false,
+            sort_eig: true,
+        }
     }
-    // SAFETY: cuSOLVER writes the new object.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnCreateGesvdjInfo)(info.cast()) })
-}
 
-pub unsafe fn hipsolverDestroyGesvdjInfo(info: hipsolverGesvdjInfo_t) -> hipsolverStatus_t::Type {
-    // SAFETY: an object hipsolverCreateGesvdjInfo made.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnDestroyGesvdjInfo)(info) })
-}
-
-pub unsafe fn hipsolverXgesvdjSetMaxSweeps(info: hipsolverGesvdjInfo_t, max_sweeps: c_int) -> hipsolverStatus_t::Type {
-    // SAFETY: as above.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXgesvdjSetMaxSweeps)(info, max_sweeps) })
-}
-
-pub unsafe fn hipsolverXgesvdjSetSortEig(info: hipsolverGesvdjInfo_t, sort_eig: c_int) -> hipsolverStatus_t::Type {
-    // SAFETY: as above.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXgesvdjSetSortEig)(info, sort_eig) })
-}
-
-pub unsafe fn hipsolverXgesvdjSetTolerance(info: hipsolverGesvdjInfo_t, tolerance: f64) -> hipsolverStatus_t::Type {
-    // SAFETY: as above.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXgesvdjSetTolerance)(info, tolerance) })
-}
-
-pub unsafe fn hipsolverXgesvdjGetResidual(
-    handle: hipsolverHandle_t,
-    info: hipsolverGesvdjInfo_t,
-    residual: *mut f64,
-) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    // SAFETY: as above; cuSOLVER writes the residual.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXgesvdjGetResidual)(h.dn(), info, residual) })
-}
-
-pub unsafe fn hipsolverXgesvdjGetSweeps(
-    handle: hipsolverHandle_t,
-    info: hipsolverGesvdjInfo_t,
-    executed_sweeps: *mut c_int,
-) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    // SAFETY: as above; cuSOLVER writes the count.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXgesvdjGetSweeps)(h.dn(), info, executed_sweeps) })
-}
-
-pub unsafe fn hipsolverCreateSyevjInfo(info: *mut hipsolverSyevjInfo_t) -> hipsolverStatus_t::Type {
-    if info.is_null() {
-        return HIPSOLVER_STATUS_INVALID_VALUE;
-    }
-    // SAFETY: cuSOLVER writes the new object.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnCreateSyevjInfo)(info.cast()) })
-}
-
-pub unsafe fn hipsolverDestroySyevjInfo(info: hipsolverSyevjInfo_t) -> hipsolverStatus_t::Type {
-    // SAFETY: an object hipsolverCreateSyevjInfo made.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnDestroySyevjInfo)(info) })
-}
-
-pub unsafe fn hipsolverXsyevjSetMaxSweeps(info: hipsolverSyevjInfo_t, max_sweeps: c_int) -> hipsolverStatus_t::Type {
-    // SAFETY: as above.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXsyevjSetMaxSweeps)(info, max_sweeps) })
-}
-
-pub unsafe fn hipsolverXsyevjSetSortEig(info: hipsolverSyevjInfo_t, sort_eig: c_int) -> hipsolverStatus_t::Type {
-    // SAFETY: as above.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXsyevjSetSortEig)(info, sort_eig) })
-}
-
-pub unsafe fn hipsolverXsyevjSetTolerance(info: hipsolverSyevjInfo_t, tolerance: f64) -> hipsolverStatus_t::Type {
-    // SAFETY: as above.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXsyevjSetTolerance)(info, tolerance) })
-}
-
-pub unsafe fn hipsolverXsyevjGetResidual(
-    handle: hipsolverHandle_t,
-    info: hipsolverSyevjInfo_t,
-    residual: *mut f64,
-) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    // SAFETY: as above; cuSOLVER writes the residual.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXsyevjGetResidual)(h.dn(), info, residual) })
-}
-
-pub unsafe fn hipsolverXsyevjGetSweeps(
-    handle: hipsolverHandle_t,
-    info: hipsolverSyevjInfo_t,
-    executed_sweeps: *mut c_int,
-) -> hipsolverStatus_t::Type {
-    let h = or_return!(get(handle));
-    // SAFETY: as above; cuSOLVER writes the count.
-    nv::status(unsafe { (or_return!(cusolver()).cusolverDnXsyevjGetSweeps)(h.dn(), info, executed_sweeps) })
-}
-
-/// Device memory of one call, allocated and freed in the order of the handle's stream, so the work queued on the
-/// stream before it is freed may use it.
-pub struct Scratch {
-    ptr: u64,
-    stream: CUstream,
-}
-
-impl Scratch {
-    /// `bytes` bytes on `stream` (none for 0).
-    pub fn new(bytes: usize, stream: CUstream) -> Result<Self, u32> {
-        let mut ptr = 0;
-        if bytes > 0 {
-            let d = driver().map_err(|_| HIPSOLVER_STATUS_NOT_INITIALIZED)?;
-            // SAFETY: the driver writes the allocation.
-            if unsafe { (d.cuMemAllocAsync)(&mut ptr, bytes, stream) } != CUDA_SUCCESS {
-                return Err(HIPSOLVER_STATUS_ALLOC_FAILED);
+    /// Room for `bc` problems (`malloc`): reallocated only when larger than before.
+    pub fn malloc(&mut self, bc: c_int) -> Hs {
+        if self.capacity < bc {
+            if self.capacity > 0 && !crate::roc::free(self.n_sweeps.cast()) {
+                return HIPSOLVER_STATUS_INTERNAL_ERROR;
             }
+            // AMD's puts the residuals right after the sweeps, at 4-byte alignment, which AMD's GPUs store doubles
+            // at; NVIDIA's fault on it, so the residuals start at the next multiple of 8.
+            let sweeps = (size_of::<c_int>() * bc as usize).next_multiple_of(size_of::<f64>());
+            let bytes = sweeps + size_of::<f64>() * bc as usize;
+            let Some(p) = crate::roc::malloc(bytes) else {
+                self.capacity = 0;
+                return HIPSOLVER_STATUS_ALLOC_FAILED;
+            };
+            self.n_sweeps = p.cast();
+            self.residual = p.cast::<u8>().wrapping_add(sweeps).cast();
+            self.capacity = bc;
+            self.batch_count = bc;
         }
-        Ok(Self { ptr, stream })
+        HIPSOLVER_STATUS_SUCCESS
     }
 
-    /// `n` elements of `T`.
-    pub fn of<T>(n: usize, stream: CUstream) -> Result<Self, u32> {
-        Self::new(n * size_of::<T>(), stream)
+    fn free(&mut self) {
+        if self.capacity > 0 {
+            crate::roc::free(self.n_sweeps.cast());
+            self.capacity = 0;
+        }
     }
 
-    /// The memory as `T`s.
-    pub fn ptr<T>(&self) -> *mut T {
-        self.ptr as *mut T
+    /// The object `info` points at, if not null.
+    pub unsafe fn get<'a>(info: *mut c_void) -> Option<&'a mut Jacobi> {
+        // SAFETY: a pointer `create` returned, the API's contract.
+        unsafe { info.cast::<Jacobi>().as_mut() }
+    }
+
+    unsafe fn create(info: *mut *mut c_void) -> Hs {
+        if info.is_null() {
+            return HIPSOLVER_STATUS_INVALID_VALUE;
+        }
+        // SAFETY: the caller's pointer.
+        unsafe { *info = Box::into_raw(Box::new(Jacobi::new())).cast() };
+        HIPSOLVER_STATUS_SUCCESS
+    }
+
+    unsafe fn destroy(info: *mut c_void) -> Hs {
+        if info.is_null() {
+            return HIPSOLVER_STATUS_INVALID_VALUE;
+        }
+        // SAFETY: made by `create`.
+        let mut params = unsafe { Box::from_raw(info.cast::<Jacobi>()) };
+        params.free();
+        HIPSOLVER_STATUS_SUCCESS
+    }
+
+    unsafe fn set(info: *mut c_void, f: impl FnOnce(&mut Jacobi) -> Hs) -> Hs {
+        // SAFETY: the caller's.
+        match unsafe { Jacobi::get(info) } {
+            Some(p) => f(p),
+            None => HIPSOLVER_STATUS_INVALID_VALUE,
+        }
+    }
+
+    unsafe fn residual(handle: H, info: *mut c_void, residual: *mut f64) -> Hs {
+        if handle.is_null() {
+            return HIPSOLVER_STATUS_HANDLE_IS_NULLPTR;
+        }
+        // SAFETY: the caller's.
+        let Some(params) = (unsafe { Jacobi::get(info) }) else { return HIPSOLVER_STATUS_INVALID_VALUE };
+        if residual.is_null() {
+            return HIPSOLVER_STATUS_INVALID_VALUE;
+        }
+        if params.is_batched {
+            return HIPSOLVER_STATUS_NOT_SUPPORTED;
+        }
+        if params.capacity <= 0 {
+            return HIPSOLVER_STATUS_INTERNAL_ERROR;
+        }
+        if params.is_float {
+            let mut result = 0f32;
+            if !crate::roc::memcpy((&mut result as *mut f32).cast(), params.residual.cast(), size_of::<f32>()) {
+                return HIPSOLVER_STATUS_INTERNAL_ERROR;
+            }
+            // SAFETY: the caller's pointer.
+            unsafe { *residual = f64::from(result) };
+        } else if !crate::roc::memcpy(residual.cast(), params.residual.cast(), size_of::<f64>()) {
+            return HIPSOLVER_STATUS_INTERNAL_ERROR;
+        }
+        HIPSOLVER_STATUS_SUCCESS
+    }
+
+    unsafe fn sweeps(handle: H, info: *mut c_void, executed_sweeps: *mut c_int) -> Hs {
+        if handle.is_null() {
+            return HIPSOLVER_STATUS_HANDLE_IS_NULLPTR;
+        }
+        // SAFETY: the caller's.
+        let Some(params) = (unsafe { Jacobi::get(info) }) else { return HIPSOLVER_STATUS_INVALID_VALUE };
+        if executed_sweeps.is_null() {
+            return HIPSOLVER_STATUS_INVALID_VALUE;
+        }
+        if params.is_batched {
+            return HIPSOLVER_STATUS_NOT_SUPPORTED;
+        }
+        if params.capacity <= 0 {
+            return HIPSOLVER_STATUS_INTERNAL_ERROR;
+        }
+        if !crate::roc::memcpy(executed_sweeps.cast(), params.n_sweeps.cast(), size_of::<c_int>()) {
+            return HIPSOLVER_STATUS_INTERNAL_ERROR;
+        }
+        HIPSOLVER_STATUS_SUCCESS
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if self.ptr != 0
-            && let Ok(d) = driver()
-        {
-            // SAFETY: the allocation `new` made, freed after the work queued on its stream.
-            unsafe { (d.cuMemFreeAsync)(self.ptr, self.stream) };
-        }
+fn max_sweeps(p: &mut Jacobi, max_sweeps: c_int) -> Hs {
+    if max_sweeps <= 0 {
+        return HIPSOLVER_STATUS_INVALID_VALUE;
     }
+    p.max_sweeps = max_sweeps;
+    HIPSOLVER_STATUS_SUCCESS
+}
+
+pub unsafe fn hipsolverCreateGesvdjInfo(info: *mut hipsolverGesvdjInfo_t) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::create(info) }
+}
+
+pub unsafe fn hipsolverDestroyGesvdjInfo(info: hipsolverGesvdjInfo_t) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::destroy(info) }
+}
+
+pub unsafe fn hipsolverXgesvdjSetMaxSweeps(info: hipsolverGesvdjInfo_t, sweeps: c_int) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::set(info, |p| max_sweeps(p, sweeps)) }
+}
+
+pub unsafe fn hipsolverXgesvdjSetSortEig(info: hipsolverGesvdjInfo_t, sort_eig: c_int) -> Hs {
+    // SAFETY: the caller's.
+    unsafe {
+        Jacobi::set(info, |p| {
+            p.sort_eig = sort_eig != 0;
+            HIPSOLVER_STATUS_SUCCESS
+        })
+    }
+}
+
+pub unsafe fn hipsolverXgesvdjSetTolerance(info: hipsolverGesvdjInfo_t, tolerance: f64) -> Hs {
+    // SAFETY: the caller's.
+    unsafe {
+        Jacobi::set(info, |p| {
+            p.tolerance = tolerance;
+            HIPSOLVER_STATUS_SUCCESS
+        })
+    }
+}
+
+pub unsafe fn hipsolverXgesvdjGetResidual(handle: H, info: hipsolverGesvdjInfo_t, residual: *mut f64) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::residual(handle, info, residual) }
+}
+
+pub unsafe fn hipsolverXgesvdjGetSweeps(handle: H, info: hipsolverGesvdjInfo_t, executed_sweeps: *mut c_int) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::sweeps(handle, info, executed_sweeps) }
+}
+
+pub unsafe fn hipsolverCreateSyevjInfo(info: *mut hipsolverSyevjInfo_t) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::create(info) }
+}
+
+pub unsafe fn hipsolverDestroySyevjInfo(info: hipsolverSyevjInfo_t) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::destroy(info) }
+}
+
+pub unsafe fn hipsolverXsyevjSetMaxSweeps(info: hipsolverSyevjInfo_t, sweeps: c_int) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::set(info, |p| max_sweeps(p, sweeps)) }
+}
+
+pub unsafe fn hipsolverXsyevjSetSortEig(info: hipsolverSyevjInfo_t, sort_eig: c_int) -> Hs {
+    // SAFETY: the caller's.
+    unsafe {
+        Jacobi::set(info, |p| {
+            p.sort_eig = sort_eig != 0;
+            HIPSOLVER_STATUS_SUCCESS
+        })
+    }
+}
+
+pub unsafe fn hipsolverXsyevjSetTolerance(info: hipsolverSyevjInfo_t, tolerance: f64) -> Hs {
+    // SAFETY: the caller's.
+    unsafe {
+        Jacobi::set(info, |p| {
+            p.tolerance = tolerance;
+            HIPSOLVER_STATUS_SUCCESS
+        })
+    }
+}
+
+pub unsafe fn hipsolverXsyevjGetResidual(handle: H, info: hipsolverSyevjInfo_t, residual: *mut f64) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::residual(handle, info, residual) }
+}
+
+pub unsafe fn hipsolverXsyevjGetSweeps(handle: H, info: hipsolverSyevjInfo_t, executed_sweeps: *mut c_int) -> Hs {
+    // SAFETY: the caller's.
+    unsafe { Jacobi::sweeps(handle, info, executed_sweeps) }
+}
+
+/// The hipsolverDn functions of these: the regular ones of their names (`hipsolver_dense_common.cpp`).
+macro_rules! dn {
+    ($($dn:ident => $f:ident($($a:ident: $t:ty),*);)*) => {$(
+        pub unsafe fn $dn($($a: $t),*) -> Hs {
+            // SAFETY: the caller's.
+            unsafe { $f($($a),*) }
+        }
+    )*};
+}
+
+dn! {
+    hipsolverDnCreate => hipsolverCreate(handle: *mut hipsolverHandle_t);
+    hipsolverDnDestroy => hipsolverDestroy(handle: hipsolverHandle_t);
+    hipsolverDnSetStream => hipsolverSetStream(handle: hipsolverHandle_t, streamId: hipStream_t);
+    hipsolverDnGetStream => hipsolverGetStream(handle: hipsolverHandle_t, streamId: *mut hipStream_t);
+    hipsolverDnSetDeterministicMode => hipsolverSetDeterministicMode(handle: hipsolverHandle_t, mode: u32);
+    hipsolverDnGetDeterministicMode => hipsolverGetDeterministicMode(handle: hipsolverHandle_t, mode: *mut u32);
+    hipsolverDnCreateGesvdjInfo => hipsolverCreateGesvdjInfo(info: *mut hipsolverGesvdjInfo_t);
+    hipsolverDnDestroyGesvdjInfo => hipsolverDestroyGesvdjInfo(info: hipsolverGesvdjInfo_t);
+    hipsolverDnXgesvdjSetMaxSweeps => hipsolverXgesvdjSetMaxSweeps(info: hipsolverGesvdjInfo_t, sweeps: c_int);
+    hipsolverDnXgesvdjSetSortEig => hipsolverXgesvdjSetSortEig(info: hipsolverGesvdjInfo_t, sort_eig: c_int);
+    hipsolverDnXgesvdjSetTolerance => hipsolverXgesvdjSetTolerance(info: hipsolverGesvdjInfo_t, tolerance: f64);
+    hipsolverDnXgesvdjGetResidual =>
+        hipsolverXgesvdjGetResidual(handle: H, info: hipsolverGesvdjInfo_t, residual: *mut f64);
+    hipsolverDnXgesvdjGetSweeps =>
+        hipsolverXgesvdjGetSweeps(handle: H, info: hipsolverGesvdjInfo_t, executed_sweeps: *mut c_int);
+    hipsolverDnCreateSyevjInfo => hipsolverCreateSyevjInfo(info: *mut hipsolverSyevjInfo_t);
+    hipsolverDnDestroySyevjInfo => hipsolverDestroySyevjInfo(info: hipsolverSyevjInfo_t);
+    hipsolverDnXsyevjSetMaxSweeps => hipsolverXsyevjSetMaxSweeps(info: hipsolverSyevjInfo_t, sweeps: c_int);
+    hipsolverDnXsyevjSetSortEig => hipsolverXsyevjSetSortEig(info: hipsolverSyevjInfo_t, sort_eig: c_int);
+    hipsolverDnXsyevjSetTolerance => hipsolverXsyevjSetTolerance(info: hipsolverSyevjInfo_t, tolerance: f64);
+    hipsolverDnXsyevjGetResidual =>
+        hipsolverXsyevjGetResidual(handle: H, info: hipsolverSyevjInfo_t, residual: *mut f64);
+    hipsolverDnXsyevjGetSweeps =>
+        hipsolverXsyevjGetSweeps(handle: H, info: hipsolverSyevjInfo_t, executed_sweeps: *mut c_int);
 }

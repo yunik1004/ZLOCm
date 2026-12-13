@@ -86,3 +86,69 @@ pub unsafe fn blocks(k: &Kernels, h: &Handle, name: &str, blocks: u64, threads: 
 pub fn numel(lens: &[usize]) -> usize {
     lens.iter().product()
 }
+
+/// The bytes of MIOpen's `MultiBufferWorkspaceTraits` over parts of `sizes` bytes, each padded to 256 bytes
+/// (buffer_info.cpp:151-170).
+pub fn multi_buffer(sizes: &[usize]) -> usize {
+    sizes.iter().map(|s| s.next_multiple_of(256)).sum()
+}
+
+/// The compute units MIOpen's `Handle::GetMaxComputeUnits` reports (hip/handlehip.cpp:729-742): `MIOPEN_DEVICE_CU`
+/// when above 0, else the device's multiprocessor count, as the process's HIP reports it when one is loaded (zlocm's
+/// HIP answers from `ZLOCM_ARCH`'s profile when that is set), else as the CUDA driver does.
+pub fn compute_units(h: &mut Handle) -> R<usize> {
+    let env = std::env::var("MIOPEN_DEVICE_CU").ok().and_then(|v| {
+        let v = v.trim();
+        match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+            Some(hex) => usize::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        }
+    });
+    if let Some(n) = env.filter(|&n| n > 0) {
+        return Ok(n);
+    }
+    if let Some(n) = hip_compute_units() {
+        return Ok(n);
+    }
+    let device = h.device()?;
+    let d = crate::handle::drv()?;
+    let mut n = 0;
+    // SAFETY: writes one int.
+    crate::handle::cu(unsafe { (d.cuDeviceGetAttribute)(&mut n, zlocm_cuda::attr::MULTIPROCESSOR_COUNT, device) })?;
+    Ok(n.max(0) as usize)
+}
+
+/// `hipDeviceAttributeMultiprocessorCount` of the current device from the HIP the process has loaded, if any.
+fn hip_compute_units() -> Option<usize> {
+    use std::ffi::c_int;
+    // glibc's RTLD_LAZY | RTLD_NOLOAD: only a HIP already loaded, in whatever scope.
+    const FLAGS: c_int = 0x1 | 0x4;
+    // SAFETY: only finds a library already loaded; its initializers have run.
+    let hip = unsafe { libloading::os::unix::Library::open(Some("libamdhip64.so.7"), FLAGS) }.ok()?;
+    // SAFETY: HIP's functions of these names and types (hip_runtime_api.h).
+    unsafe {
+        let get_device = hip.get::<unsafe extern "C" fn(*mut c_int) -> c_int>(b"hipGetDevice\0").ok()?;
+        let attribute =
+            hip.get::<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>(b"hipDeviceGetAttribute\0").ok()?;
+        let (mut device, mut cus) = (0, 0);
+        const MULTIPROCESSOR_COUNT: c_int = 63;
+        (get_device(&mut device) == 0 && attribute(&mut cus, MULTIPROCESSOR_COUNT, device) == 0 && cus > 0)
+            .then_some(cus as usize)
+    }
+}
+
+/// The split of MIOpen's two-pass layer-normalization backward and sum/product reductions
+/// (include/miopen/layernorm/utils.hpp:57-83, reduce/utils.hpp:37-64), whose workspace holds `split` partial
+/// results of each of `n` outputs, each reducing `len` values: with `need` = 256 * 4 * compute units work items, a
+/// split when `n` <= `need` < `n * len`, doubling from 1 while `split * n` < `need` and `split` < sqrt(`len`).
+pub fn parallelism(cus: usize, n: usize, len: usize) -> Option<usize> {
+    let need = 256 * cus * 4;
+    if n > need || n.saturating_mul(len) <= need {
+        return None;
+    }
+    let mut split = 1usize;
+    while split * n < need && (split as f64) < (len as f64).sqrt() {
+        split *= 2;
+    }
+    Some(split)
+}

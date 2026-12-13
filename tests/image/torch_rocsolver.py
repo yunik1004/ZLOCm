@@ -1,7 +1,7 @@
 """torch on rocSOLVER (zlocm's librocsolver on cuSOLVER and cuBLAS), each result checked against the CPU's:
 torch.linalg.eigh and eigvalsh on batched float32 and float64 inputs, which torch sends to
 rocsolver_{s,d}syevd_strided_batched (checked through rocSOLVER's own trace log), and single and complex ones.
-usage: tools/run.sh IMAGE python /zlocm/tests/image/torch_rocsolver.py; exits 1 on a mismatch. With zlocm's rocBLAS
+usage: cargo zlocm-run IMAGE python /zlocm/tests/image/torch_rocsolver.py; exits 1 on a mismatch. With zlocm's rocBLAS
 and rocSOLVER mounted, torch loads with immediate binding (no RTLD_LAZY): rocSOLVER needs only rocBLAS's C API."""
 import ctypes
 import os

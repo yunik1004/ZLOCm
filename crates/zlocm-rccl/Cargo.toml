@@ -8,12 +8,12 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_rccl"
-# Linked by tools/build-rccl.sh into librccl.so.1, exporting exactly exports-rccl.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into librccl.so.1, exporting exactly exports-rccl.txt.
 
 [dependencies]
 zlocm-entry = { path = "../zlocm-entry" }
 zlocm-cuda = { path = "../zlocm-cuda" }
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
 libloading = "0.8"
 
 [lints]

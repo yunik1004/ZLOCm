@@ -1,6 +1,6 @@
 //! gfx950 (or, with ZLOCM_ARCH=gfx1250, gfx1250) kernels compiled by ROCm's hipcc (tests/data/kernels), loaded with
 //! hipModuleLoadData and run on this machine's NVIDIA GPU through zlocm's PTX translation; results are checked against
-//! the same computation on the CPU. Each test returns early, passing, when no CUDA device is present.
+//! the same computation on the CPU. Each test fails when no CUDA device is present.
 
 #![allow(clippy::macro_metavars_in_unsafe)]
 
@@ -10,7 +10,7 @@ use amdhip64::*;
 use common::*;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use zlocm_hip_sys::{hipDeviceProp_tR0600, hipErrorInvalidConfiguration, hipErrorInvalidValue, hipSuccess};
+use zlocm_hip_sys::{hipErrorInvalidConfiguration, hipErrorInvalidValue, hipSuccess};
 
 #[test]
 fn add_one_with_a_partial_last_wave() {
@@ -126,10 +126,10 @@ fn bad_launches_are_refused() {
     // Nothing was left broken: a good launch runs, with 64 KiB of LDS (above CUDA's 48 KiB default), and with all
     // of the architecture's.
     assert_eq!(launch(1, 256, 64 << 10, args.as_mut_ptr()), hipSuccess);
-    let mut props = hipDeviceProp_tR0600::default();
-    ok!(hipGetDevicePropertiesR0600(&mut props, 0));
-    assert_eq!(launch(1, 256, props.sharedMemPerBlock as u32 + 4, args.as_mut_ptr()), hipErrorInvalidValue);
-    assert_eq!(launch(1, 256, props.sharedMemPerBlock as u32, args.as_mut_ptr()), hipSuccess);
+    // The architecture's LDS, more than the GPU's blocks have unless ZLOCM_ARCH makes the device report it.
+    let lds: u32 = if gfx1250() { 320 << 10 } else { 160 << 10 };
+    assert_eq!(launch(1, 256, lds + 4, args.as_mut_ptr()), hipErrorInvalidValue);
+    assert_eq!(launch(1, 256, lds, args.as_mut_ptr()), hipSuccess);
     ok!(hipDeviceSynchronize());
     ok!(hipFree(out));
     ok!(hipFree(inp));

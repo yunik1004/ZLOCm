@@ -4,7 +4,8 @@
 
 use crate::cublas::{Cu, cublas};
 use crate::handle::{Handle, cu_ok, driver};
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_void};
+use zlocm_cuda::pointer_attr::{DEVICE_POINTER, MEMORY_TYPE};
 use zlocm_cuda::{CUstream, Memcpy2D};
 use zlocm_rocblas_sys::rocblas_status_::*;
 use zlocm_rocblas_sys::*;
@@ -18,6 +19,7 @@ pub unsafe fn rocblas_create_handle(handle: Option<&mut rocblas_handle>) -> rocb
     let Some(handle) = handle else { return rocblas_status_invalid_handle };
     match Handle::create() {
         Ok(h) => {
+            crate::log::trace(&h, "rocblas_create_handle");
             *handle = Box::into_raw(h).cast();
             rocblas_status_success
         }
@@ -29,6 +31,16 @@ pub unsafe fn rocblas_destroy_handle(handle: rocblas_handle) -> rocblas_status {
     if handle.is_null() {
         return rocblas_status_invalid_handle;
     }
+    // SAFETY: the caller's handle, not null.
+    if let Ok(h) = unsafe { Handle::peek(handle) } {
+        crate::log::trace(h, "rocblas_destroy_handle");
+    }
+    unsafe extern "C" {
+        /// Forgets what the internal templates keep for the handle (csrc/internal.cpp).
+        fn zlocm_rocblas_forget(handle: rocblas_handle);
+    }
+    // SAFETY: the handle, which the C++ side only keys by.
+    unsafe { zlocm_rocblas_forget(handle) };
     // SAFETY: the box rocblas_create_handle made.
     unsafe { *Box::from_raw(handle.cast::<Handle>()) }.destroy()
 }
@@ -40,6 +52,7 @@ pub unsafe fn rocblas_set_stream(handle: rocblas_handle, stream: hipStream_t) ->
     // SAFETY: the caller's handle.
     unsafe {
         Handle::with(handle, |h| {
+            crate::log::trace(h, &format!("rocblas_set_stream,{}", crate::log::pointer(stream.cast_const().cast())));
             let stream = stream as CUstream;
             if stream == h.stream {
                 return rocblas_status_success;
@@ -59,7 +72,10 @@ pub unsafe fn rocblas_set_stream(handle: rocblas_handle, stream: hipStream_t) ->
                 return s;
             }
             h.stream = stream;
-            h.apply_workspace()
+            // cublasSetStream gives cuBLAS its default workspace pool back.
+            h.lent.set(None);
+            h.lend_cublas();
+            rocblas_status_success
         })
     }
 }
@@ -68,6 +84,8 @@ pub unsafe fn rocblas_get_stream(handle: rocblas_handle, stream: Option<&mut hip
     // SAFETY: the caller's handle.
     let h = or_return!(unsafe { Handle::of(handle) });
     let Some(stream) = stream else { return rocblas_status_invalid_pointer };
+    // rocBLAS traces what the pointer held before it writes it.
+    crate::log::trace(h, &format!("rocblas_get_stream,{}", crate::log::pointer((*stream).cast_const().cast())));
     *stream = h.stream.cast();
     rocblas_status_success
 }
@@ -76,6 +94,7 @@ pub unsafe fn rocblas_set_pointer_mode(handle: rocblas_handle, mode: rocblas_poi
     // SAFETY: the caller's handle.
     unsafe {
         Handle::with(handle, |h| {
+            crate::log::trace(h, &format!("rocblas_set_pointer_mode,{mode}"));
             // rocBLAS takes any value; cuBLAS knows host (0) and device (1), the same values.
             let s = cublas!(cublasSetPointerMode_v2(h.cublas, u32::from(mode != 0)) as fn(Cu, u32));
             if s == rocblas_status_success {
@@ -95,6 +114,7 @@ pub unsafe fn rocblas_get_pointer_mode(
     // rocBLAS writes through the pointer unchecked.
     let Some(mode) = mode else { return rocblas_status_invalid_pointer };
     *mode = h.pointer_mode;
+    crate::log::trace(h, &format!("rocblas_get_pointer_mode,{mode}"));
     rocblas_status_success
 }
 
@@ -102,6 +122,7 @@ pub unsafe fn rocblas_set_atomics_mode(handle: rocblas_handle, mode: rocblas_ato
     // SAFETY: the caller's handle.
     unsafe {
         Handle::with(handle, |h| {
+            crate::log::trace(h, &format!("rocblas_set_atomics_mode,{}", crate::log::atomics(mode)));
             h.atomics_mode = mode;
             h.apply_atomics()
         })
@@ -116,18 +137,22 @@ pub unsafe fn rocblas_get_atomics_mode(
     let h = or_return!(unsafe { Handle::of(handle) });
     let Some(mode) = mode else { return rocblas_status_invalid_pointer };
     *mode = h.atomics_mode;
+    crate::log::trace(h, &format!("rocblas_get_atomics_mode,{}", crate::log::atomics(*mode)));
     rocblas_status_success
 }
 
-/// rocBLAS takes `rocblas_xf32_xdl_math_op` on gfx942 only: on the architectures zlocm reports the mode stays
-/// `rocblas_default_math` (and the call succeeds), as rocBLAS does there.
+/// rocBLAS takes `rocblas_xf32_xdl_math_op` on gfx942 only: on the architectures zlocm reports (gfx950, gfx1250)
+/// the mode stays `rocblas_default_math` and the call succeeds, as rocBLAS does there (ROCm 7.2.4,
+/// projects/rocblas/library/src/rocblas_auxiliary.cpp:167-186 with `rocblas_internal_tensile_supports_xdl_math_op`,
+/// :910-918, true only when gcnArchName contains "gfx942"); an unknown mode is likewise ignored with success.
 pub unsafe fn rocblas_set_math_mode(handle: rocblas_handle, mode: rocblas_math_mode) -> rocblas_status {
     // SAFETY: the caller's handle.
     let h = or_return!(unsafe { Handle::of(handle) });
     if mode == rocblas_math_mode_::rocblas_default_math {
+        crate::log::trace(h, &format!("rocblas_set_math_mode,{mode}"));
         h.math_mode = mode;
     } else {
-        crate::log::internal(&format!("rocblas_set_math_mode,{mode},is not supported"));
+        crate::log::trace(h, &format!("rocblas_set_math_mode,{mode},is not supported"));
     }
     rocblas_status_success
 }
@@ -137,6 +162,7 @@ pub unsafe fn rocblas_get_math_mode(handle: rocblas_handle, mode: Option<&mut ro
     let h = or_return!(unsafe { Handle::of(handle) });
     let Some(mode) = mode else { return rocblas_status_invalid_pointer };
     *mode = h.math_mode;
+    crate::log::trace(h, &format!("rocblas_get_math_mode,{mode}"));
     rocblas_status_success
 }
 
@@ -187,9 +213,14 @@ pub unsafe fn rocblas_set_start_stop_events(
     rocblas_status_success
 }
 
-/// `CU_POINTER_ATTRIBUTE_MEMORY_TYPE` and `CU_POINTER_ATTRIBUTE_DEVICE_POINTER`.
-const MEMORY_TYPE: c_int = 2;
-const DEVICE_POINTER: c_int = 3;
+/// Whether CUDA knows the memory at `p` as device, managed or registered host memory.
+pub(crate) fn device_memory(p: u64) -> bool {
+    let mut kind = 0u32;
+    let mut attribute = MEMORY_TYPE;
+    let mut data = (&raw mut kind).cast::<c_void>();
+    // SAFETY: writes the memory type, which defaults to zero for pageable host memory.
+    driver().is_ok_and(|d| unsafe { (d.cuPointerGetAttributes)(1, &mut attribute, &mut data, p) == 0 } && kind != 0)
+}
 
 /// Device mode for a pointer CUDA allocated or registered and the device addresses as itself (device, managed and
 /// mapped host memory), as rocBLAS compares `hipPointerGetAttributes`'s device pointer with it (which fails for
@@ -436,6 +467,12 @@ pub extern "C" fn rocblas_shutdown() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rocblas_abort() -> ! {
+    unsafe extern "C" {
+        /// rocBLAS's `rocblas_internal_pre_abort` (csrc/rocblas_ostream.cpp): its log workers flushed.
+        fn zlocm_rocblas_pre_abort();
+    }
     crate::log::flush();
+    // SAFETY: a C++ function of no arguments.
+    unsafe { zlocm_rocblas_pre_abort() };
     std::process::abort();
 }

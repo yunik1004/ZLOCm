@@ -1,5 +1,6 @@
 // Kernels of compression, pruning, coloring, matrix checks and BSR padding (util.rs, prune.rs, color.rs).
-#include "common.cuh"
+#include "gen.cuh"
+#include "sort.cuh"
 
 __device__ __forceinline__ bool is_inf(float a) { return isinf(a); }
 __device__ __forceinline__ bool is_inf(double a) { return isinf(a); }
@@ -87,6 +88,54 @@ template <class T> __device__ void compress(COMPRESS_P(T)) {
 }
 INST_T(compress, COMPRESS_P, (m, base_a, val_a, ptr_a, ind_a, base_c, val_c, ptr_c, ind_c, tol))
 
+// The percentage's threshold (prune.rs): the magnitude at rank `pos` of the values in increasing order, the value
+// rocSPARSE reads at `pos` of its radix sort of the magnitudes. A radix selection: each pass counts, by 4 bits from
+// the most significant, the magnitudes whose higher bits are the ones chosen so far (sel_hist), then one thread
+// picks the digit holding the rank (sel_pick). Magnitudes are non-negative, so their bit patterns order as their
+// values (NaN last, as rocPRIM orders them). state: {chosen bits, rank left}; the magnitudes are A's `m` x `n`
+// values at a[i + j * lda] (a CSR matrix's values: m = nnz, n = 1).
+template <class T> __device__ __forceinline__ uint64_t mag_bits(T v) {
+    if constexpr (sizeof(T) == 4) {
+        return (uint64_t)__float_as_uint(fabsf(v));
+    } else {
+        return (uint64_t)__double_as_longlong(fabs(v));
+    }
+}
+#define SEL_HIST_P(T) int64_t m, int64_t n, const T *a, int64_t lda, int32_t shift, const uint64_t *state, \
+        unsigned long long *hist
+template <class T> __device__ void sel_hist(SEL_HIST_P(T)) {
+    const uint64_t chosen = state[0];
+    const int32_t high = shift + 4;
+    GRID_LOOP(k, m * n) {
+        uint64_t b = mag_bits(a[k % m + (k / m) * lda]);
+        if (high >= 64 || (b >> high) == (chosen >> high)) atomicAdd(&hist[(b >> shift) & 15], 1ull);
+    }
+}
+extern "C" __global__ void sel_hist_s(SEL_HIST_P(float)) { sel_hist<float>(m, n, a, lda, shift, state, hist); }
+extern "C" __global__ void sel_hist_d(SEL_HIST_P(double)) { sel_hist<double>(m, n, a, lda, shift, state, hist); }
+
+// Chooses the digit at `shift` holding the rank left, and clears the counts for the next pass.
+extern "C" __global__ void sel_pick(int32_t shift, uint64_t *state, unsigned long long *hist) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    uint64_t rank = state[1], below = 0;
+    int d = 0;
+    for (; d < 15; d++) {
+        if (below + hist[d] > rank) break;
+        below += hist[d];
+    }
+    state[0] |= (uint64_t)d << shift;
+    state[1] = rank - below;
+    for (int k = 0; k < 16; k++) hist[k] = 0;
+}
+
+// *out: the magnitude the selection chose.
+extern "C" __global__ void sel_out_s(const uint64_t *state, float *out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = __uint_as_float((uint32_t)state[0]);
+}
+extern "C" __global__ void sel_out_d(const uint64_t *state, double *out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = __longlong_as_double((long long)state[0]);
+}
+
 // counts[i]: the entries of row i of the column-major A whose magnitude exceeds the real part of the threshold.
 #define DNNZ_P(T) int64_t m, int64_t n, const T *a, int64_t lda, Scal<T> thr, int32_t *counts
 template <class T> __device__ void prune_dense_nnz(DNNZ_P(T)) {
@@ -156,35 +205,69 @@ extern "C" __global__ void count_uncolored(int32_t m, const int32_t* colors, int
     if (c) atomicAdd(out, c);
 }
 
+// out[1]: the largest color (out[1] set to -1 before).
+extern "C" __global__ void max_color(int32_t m, const int32_t* colors, int32_t* out) {
+    int32_t c = -1;
+    GRID_LOOP(i, m) c = max(c, colors[i]);
+    if (c >= 0) atomicMax(out + 1, c);
+}
+
+// flags[i + 1] = whether row i is uncolored, flags[0] = 0: their inclusive scan then numbers the uncolored rows.
+extern "C" __global__ void uncolored_flags(int32_t m, const int32_t* colors, int32_t* flags) {
+    GRID_LOOP(i, m) {
+        flags[i + 1] = colors[i] == -1;
+        if (i == 0) flags[0] = 0;
+    }
+}
+
+// The uncolored rows take colors shift, shift + 1, .. in row order (flags scanned), as rocSPARSE's
+// csrcolor_assign_uncolored_kernel numbers them.
+extern "C" __global__ void assign_uncolored(int32_t m, int32_t shift, const int32_t* flags, int32_t* colors) {
+    GRID_LOOP(i, m) if (colors[i] == -1) colors[i] = shift + flags[i];
+}
+
+// keys[i] = colors[i], the keys of the reordering's sort.
+extern "C" __global__ void color_keys(int32_t m, const int32_t* colors, uint64_t* keys) {
+    GRID_LOOP(i, m) keys[i] = (uint64_t)colors[i];
+}
+
+// reordering[i] = perm[i], the rows sorted by color.
+extern "C" __global__ void perm_out(int32_t m, const int64_t* perm, int32_t* reordering) {
+    GRID_LOOP(i, m) reordering[i] = (int32_t)perm[i];
+}
+
 // rocSPARSE's data statuses.
 enum { ST_INF = 1, ST_NAN = 2, ST_OFFSET = 3, ST_INDEX = 4, ST_DUPLICATE = 5, ST_SORTING = 6, ST_FILL = 7 };
 
 // Row offsets relative to the first one that are negative or decrease: invalid offset.
-extern "C" __global__ void check_row_ptr(int64_t m, const int32_t* ptr, int32_t* status) {
+#define CPTR_P(I) int64_t m, const I *ptr, int32_t *status
+template <class I> __device__ void check_row_ptr(CPTR_P(I)) {
     GRID_LOOP(i, m) {
-        int32_t s = ptr[i] - ptr[0], e = ptr[i + 1] - ptr[0];
+        int64_t s = (int64_t)ptr[i] - ptr[0], e = (int64_t)ptr[i + 1] - ptr[0];
         if (s < 0 || e < 0 || e < s) *status = ST_OFFSET;
     }
 }
+INST_I(check_row_ptr, CPTR_P, (m, ptr, status))
 
 // Whether the fill of a non-general matrix excludes (row, col).
 __device__ __forceinline__ bool bad_fill(uint32_t mtype, uint32_t uplo, int64_t row, int64_t col) {
     return mtype != 0 && ((uplo == 0 && row < col) || (uplo == 1 && row > col));
 }
 
-// One thread per row, its entries in order as rocSPARSE's check_matrix_csr_row checks them.
-#define CCSR_P(T)                                                                                               \
-    int64_t m, int64_t n, const T *val, const int32_t *ptr, const int32_t *ind, int32_t base, uint32_t mtype, \
-        uint32_t uplo, uint32_t storage, int32_t *status
-template <class T> __device__ void check_csr(CCSR_P(T)) {
+// One thread per row, its entries in order as rocSPARSE's check_matrix_csr_row checks them; offsets of type I,
+// indices of type J.
+#define CCSR_P(T, I, J)                                                                                     \
+    int64_t m, int64_t n, const T *val, const I *ptr, const J *ind, int32_t base, uint32_t mtype, uint32_t uplo, \
+        uint32_t storage, int32_t *status
+template <class T, class I, class J> __device__ void check_csr(CCSR_P(T, I, J)) {
     GRID_LOOP(row, m) {
-        int32_t s = ptr[row] - ptr[0], e = ptr[row + 1] - ptr[0];
+        int64_t s = (int64_t)ptr[row] - ptr[0], e = (int64_t)ptr[row + 1] - ptr[0];
         if (s < 0 || e < 0 || e < s) {
             *status = ST_OFFSET;
             continue;
         }
-        for (int32_t j = s; j < e; j++) {
-            int64_t col = ind[j] - base;
+        for (int64_t j = s; j < e; j++) {
+            int64_t col = (int64_t)ind[j] - base;
             if (col < 0 || col >= n) {
                 *status = ST_INDEX;
                 break;
@@ -194,7 +277,7 @@ template <class T> __device__ void check_csr(CCSR_P(T)) {
             if (storage == 0)
                 dup = j > s && ind[j - 1] == ind[j];
             else
-                for (int32_t k = s; k < j; k++) dup |= ind[k] == ind[j];
+                for (int64_t k = s; k < j; k++) dup |= ind[k] == ind[j];
             if (dup) {
                 *status = ST_DUPLICATE;
                 break;
@@ -213,7 +296,7 @@ template <class T> __device__ void check_csr(CCSR_P(T)) {
                 break;
             }
             if (storage == 0 && j > s) {
-                int64_t prev = ind[j - 1] - base;
+                int64_t prev = (int64_t)ind[j - 1] - base;
                 if (col <= prev && prev >= 0 && prev < n) {
                     *status = ST_SORTING;
                     break;
@@ -222,14 +305,14 @@ template <class T> __device__ void check_csr(CCSR_P(T)) {
         }
     }
 }
-INST_T(check_csr, CCSR_P, (m, n, val, ptr, ind, base, mtype, uplo, storage, status))
+INST_TIJ(check_csr, CCSR_P, (m, n, val, ptr, ind, base, mtype, uplo, storage, status))
 
-#define CCOO_P(T)                                                                                                \
-    int64_t m, int64_t n, int64_t nnz, const T *val, const int32_t *row_ind, const int32_t *col_ind, int32_t base, \
+#define CCOO_P(T, I)                                                                                     \
+    int64_t m, int64_t n, int64_t nnz, const T *val, const I *row_ind, const I *col_ind, int32_t base, \
         uint32_t mtype, uint32_t uplo, uint32_t storage, int32_t *status
-template <class T> __device__ void check_coo(CCOO_P(T)) {
+template <class T, class I> __device__ void check_coo(CCOO_P(T, I)) {
     GRID_LOOP(k, nnz) {
-        int64_t row = row_ind[k] - base, col = col_ind[k] - base;
+        int64_t row = (int64_t)row_ind[k] - base, col = (int64_t)col_ind[k] - base;
         if (row < 0 || row >= m || col < 0 || col >= n) {
             *status = ST_INDEX;
             continue;
@@ -247,23 +330,23 @@ template <class T> __device__ void check_coo(CCOO_P(T)) {
             *status = ST_FILL;
             continue;
         }
-        if (storage == 0 && k < nnz - 1 && row_ind[k + 1] - base == row) {
-            int64_t next = col_ind[k + 1] - base;
+        if (storage == 0 && k < nnz - 1 && (int64_t)row_ind[k + 1] - base == row) {
+            int64_t next = (int64_t)col_ind[k + 1] - base;
             if (col > next && next >= 0 && next < n) *status = ST_SORTING;
         }
     }
 }
-INST_T(check_coo, CCOO_P, (m, n, nnz, val, row_ind, col_ind, base, mtype, uplo, storage, status))
+INST_TI(check_coo, CCOO_P, (m, n, nnz, val, row_ind, col_ind, base, mtype, uplo, storage, status))
 
-#define CELL_P(T)                                                                                  \
-    int64_t m, int64_t n, int64_t width, const T *val, const int32_t *ind, int32_t base, uint32_t storage, \
+#define CELL_P(T, I)                                                                                   \
+    int64_t m, int64_t n, int64_t width, const T *val, const I *ind, int32_t base, uint32_t storage, \
         int32_t *status
-template <class T> __device__ void check_ell(CELL_P(T)) {
+template <class T, class I> __device__ void check_ell(CELL_P(T, I)) {
     GRID_LOOP(row, m) {
         for (int64_t j = 0; j < width; j++) {
             int64_t k = m * j + row;
             if (ind[k] == -1) break;
-            int64_t col = ind[k] - base;
+            int64_t col = (int64_t)ind[k] - base;
             if (col < 0 || col >= n) {
                 *status = ST_INDEX;
                 break;
@@ -277,27 +360,27 @@ template <class T> __device__ void check_ell(CELL_P(T)) {
                 *status = ST_NAN;
                 break;
             }
-            if (storage == 0 && j > 0 && ind[k - m] - base >= col) {
+            if (storage == 0 && j > 0 && (int64_t)ind[k - m] - base >= col) {
                 *status = ST_SORTING;
                 break;
             }
         }
     }
 }
-INST_T(check_ell, CELL_P, (m, n, width, val, ind, base, storage, status))
+INST_TI(check_ell, CELL_P, (m, n, width, val, ind, base, storage, status))
 
-#define CBSR_P(T)                                                                                                   \
-    uint32_t dir, int64_t mb, int64_t nb, int64_t rbd, int64_t cbd, const T *val, const int32_t *ptr,              \
-        const int32_t *ind, int32_t base, uint32_t mtype, uint32_t uplo, uint32_t storage, int32_t *status
-template <class T> __device__ void check_gebsr(CBSR_P(T)) {
+#define CBSR_P(T, I, J)                                                                                       \
+    uint32_t dir, int64_t mb, int64_t nb, int64_t rbd, int64_t cbd, const T *val, const I *ptr, const J *ind, \
+        int32_t base, uint32_t mtype, uint32_t uplo, uint32_t storage, int32_t *status
+template <class T, class I, class J> __device__ void check_gebsr(CBSR_P(T, I, J)) {
     GRID_LOOP(row, mb) {
-        int32_t s = ptr[row] - ptr[0], e = ptr[row + 1] - ptr[0];
+        int64_t s = (int64_t)ptr[row] - ptr[0], e = (int64_t)ptr[row + 1] - ptr[0];
         if (s < 0 || e < 0 || e < s) {
             *status = ST_OFFSET;
             continue;
         }
-        for (int32_t j = s; j < e; j++) {
-            int64_t col = ind[j] - base;
+        for (int64_t j = s; j < e; j++) {
+            int64_t col = (int64_t)ind[j] - base;
             if (col < 0 || col >= nb) {
                 *status = ST_INDEX;
                 break;
@@ -307,7 +390,7 @@ template <class T> __device__ void check_gebsr(CBSR_P(T)) {
             if (storage == 0)
                 dup = j > s && ind[j - 1] == ind[j];
             else
-                for (int32_t k = s; k < j; k++) dup |= ind[k] == ind[j];
+                for (int64_t k = s; k < j; k++) dup |= ind[k] == ind[j];
             if (dup) {
                 *status = ST_DUPLICATE;
                 break;
@@ -328,7 +411,7 @@ template <class T> __device__ void check_gebsr(CBSR_P(T)) {
                 break;
             }
             if (storage == 0 && j > s) {
-                int64_t prev = ind[j - 1] - base;
+                int64_t prev = (int64_t)ind[j - 1] - base;
                 if (col <= prev && prev >= 0 && prev < nb) {
                     *status = ST_SORTING;
                     break;
@@ -337,7 +420,7 @@ template <class T> __device__ void check_gebsr(CBSR_P(T)) {
         }
     }
 }
-INST_T(check_gebsr, CBSR_P, (dir, mb, nb, rbd, cbd, val, ptr, ind, base, mtype, uplo, storage, status))
+INST_TIJ(check_gebsr, CBSR_P, (dir, mb, nb, rbd, cbd, val, ptr, ind, base, mtype, uplo, storage, status))
 
 // The padding rows m .. mb * block_dim of the last block row's diagonal block (when it has one) get `value` on the
 // diagonal; the block is the last of the row when sorted, else the last found.

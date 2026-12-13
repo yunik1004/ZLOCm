@@ -93,9 +93,12 @@ fn code_image(words: &[u32]) -> zlocm_loader::kernel::Image {
     zlocm_loader::kernel::Image {
         size: 0x1000 + bytes.len() as u64,
         segments: vec![(0x1000, bytes)],
+        executable: Vec::new(),
         relative: Vec::new(),
+        symbolic: Vec::new(),
         unsupported_relocations: Vec::new(),
         symbols: Default::default(),
+        displaced: Vec::new(),
         functions: Vec::new(),
     }
 }
@@ -217,9 +220,12 @@ fn translations(arch: &str, list: &str, co: &[u8]) -> Vec<(String, Result<Module
         let img = zlocm_loader::kernel::Image {
             size: 0x1000 + code.len() as u64,
             segments: vec![(0x1000, code.clone())],
+            executable: Vec::new(),
             relative: Vec::new(),
+            symbolic: Vec::new(),
             unsupported_relocations: Vec::new(),
             symbols: Default::default(),
+            displaced: Vec::new(),
             functions: Vec::new(),
         };
         k.entry = 0x1000;
@@ -235,10 +241,25 @@ fn untranslated(arch: &str, list: &str, co: &[u8]) -> Vec<String> {
     all.into_iter().filter_map(|(text, m)| m.err().map(|e| format!("{text}: {e}"))).collect()
 }
 
-/// Why the translation of each instruction of the list does not assemble with the ptxas `ZLOCM_PTXAS` names (for
-/// sm_86): empty when every one does, and when `ZLOCM_PTXAS` is not set.
+/// The ptxas to assemble with: `ZLOCM_PTXAS`, else the path's, else the CUDA toolkit's (/usr/local/cuda/bin); the
+/// test fails without one.
+fn ptxas() -> std::ffi::OsString {
+    if let Some(p) = std::env::var_os("ZLOCM_PTXAS") {
+        return p;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|d| d.join("ptxas"))
+        .chain([std::path::PathBuf::from("/usr/local/cuda/bin/ptxas")])
+        .find(|p| p.is_file())
+        .map(Into::into)
+        .expect("no ptxas (ZLOCM_PTXAS, the path, /usr/local/cuda/bin): install the CUDA toolkit or set ZLOCM_PTXAS")
+}
+
+/// Why the translation of each instruction of the list does not assemble with `ptxas()` (for sm_86): empty when
+/// every one does.
 fn unassembled(arch: &str, list: &str, co: &[u8]) -> Vec<String> {
-    let Some(ptxas) = std::env::var_os("ZLOCM_PTXAS") else { return Vec::new() };
+    let ptxas = ptxas();
     let all: Vec<(String, String)> =
         translations(arch, list, co).into_iter().filter_map(|(t, m)| m.ok().map(|m| (t, m.ptx))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -258,7 +279,7 @@ fn unassembled(arch: &str, list: &str, co: &[u8]) -> Vec<String> {
                         .args(["-arch=sm_86", "-o", "/dev/null"])
                         .arg(&file)
                         .output()
-                        .unwrap_or_else(|e| panic!("ZLOCM_PTXAS: {e}"));
+                        .unwrap_or_else(|e| panic!("{}: {e}", ptxas.to_string_lossy()));
                     if !out.status.success() {
                         let log = String::from_utf8_lossy(&out.stderr);
                         bad.lock().unwrap().push(format!("{text}: {}", log.lines().next().unwrap_or("")));

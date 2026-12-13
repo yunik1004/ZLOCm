@@ -1,7 +1,7 @@
 """torch operations on zlocm's translated kernels, hipBLASLt (matmuls) and hipBLAS (float64 and complex
 products, linear algebra), each compared with the same operation on the CPU. Convolutions run MIOpen's kernels
 (its hand-written Winograd ones among them, and rocBLAS's Tensile GEMMs), attention AOTriton's.
-usage: tools/run.sh IMAGE python /zlocm/tests/image/torch_ops.py [NAME...]; exits 1 on a mismatch."""
+usage: cargo zlocm-run IMAGE python /zlocm/tests/image/torch_ops.py [NAME...]; exits 1 on a mismatch."""
 import sys
 import torch
 def cmp(name, g, c, rtol=1e-4):

@@ -417,7 +417,8 @@ unsafe fn spvv(
         let mut size = 0usize;
         nv!(cusparseSpVV_bufferSize(cu, op, xd.0, yd.0, result, ct, &mut size))?;
         // SAFETY: checked above, the API's contract.
-        return unsafe { put(buffer_size, size.max(4)) };
+        // The buffer holds cuSPARSE's workspace, or the host result computed on the device.
+        return unsafe { put(buffer_size, size.max(bytes_of_type(compute)).max(4)) };
     }
     if x.nnz == 0 {
         let n = bytes_of_type(compute);
@@ -450,9 +451,8 @@ unsafe fn spvv(
         if h.device_scalars() {
             return run(result.cast());
         }
-        let tmp = DevMem::new(h.stream, bytes)?;
-        run(tmp.as_ptr())?;
-        let v = download(h.stream, tmp.as_ptr::<u8>(), bytes)?;
+        run(temp_buffer.cast())?;
+        let v = download(h.stream, temp_buffer.cast::<u8>(), bytes)?;
         // SAFETY: a host result of the compute type, the API's contract.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), result as *mut u8, bytes) };
         return Ok(());

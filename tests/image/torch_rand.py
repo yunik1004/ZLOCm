@@ -1,8 +1,8 @@
-"""torch's random numbers with zlocm's hipRAND loaded: torch links libhiprand (its own copy, which tools/run.sh
+"""torch's random numbers with zlocm's hipRAND loaded: torch links libhiprand (its own copy, which zlocm-run
 replaces with zlocm's) without calling it, and draws from hipRAND's device-side Philox in its own kernels. Checks
 that torch's random functions give their distributions, that a seed repeats them, and that the libhiprand torch
 loaded generates into torch's memory through every kind of hipRAND output.
-usage: tools/run.sh IMAGE python /zlocm/tests/image/torch_rand.py; exits 1 on a failure."""
+usage: cargo zlocm-run IMAGE python /zlocm/tests/image/torch_rand.py; exits 1 on a failure."""
 import ctypes
 import math
 import os

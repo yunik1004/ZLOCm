@@ -1,7 +1,7 @@
 //! zlocm-dnn (`find`): MIOpen's find 2.0 API against a CPU reference: convolution problems in each direction (and
 //! transposed) found with preallocated or Find-allocated buffers, each solution run with `miopenRunSolution`
 //! (with the problem's descriptors and with descriptors given at run time); find options (order, workspace limit),
-//! solutions saved and loaded, solver ids, tuning policies, and refusals. Returns early, passing, without a CUDA
+//! solutions saved and loaded, solver ids, tuning policies, and refusals. Fails without a CUDA
 //! device or cuDNN.
 
 #[path = "common/conv_ref.rs"]
@@ -104,7 +104,8 @@ fn find_and_run(
     ok(unsafe { miopenGetSolutionSolverId(sols[0], &mut a) });
     ok(unsafe { miopenGetSolutionSolverId(loaded, &mut b) });
     assert_eq!(a, b);
-    assert_eq!(unsafe { miopenLoadSolution(&mut loaded, blob.as_ptr(), size - 1) }, 3);
+    // Truncated MessagePack: nlohmann's parse error.
+    assert_eq!(unsafe { miopenLoadSolution(&mut loaded, blob.as_ptr(), size - 1) }, 7);
     ok(unsafe { miopenDestroySolution(loaded) });
     for &s in &sols[..n] {
         ok(unsafe { miopenDestroySolution(s) });
@@ -236,8 +237,27 @@ fn options_policies_and_ids() {
     ok(unsafe { miopenSetFindOptionAttachBinaries(o, 1) });
     ok(unsafe { miopenSetFindOptionPreallocatedWorkspace(o, null_mut(), 0) });
     ok(unsafe { miopenDestroyFindOptions(o) });
-    let mut a = 0;
-    assert_eq!(unsafe { miopenGetSolverIdConvAlgorithm(7, &mut a) }, 2);
+    // MIOpen 7.2.4's registry (projects/miopen/src/solver.cpp): convolution solvers' algorithms; other primitives'
+    // solvers, unused ids and ids outside it are invalid values.
+    for (id, want) in [
+        (7, Some(miopenConvAlgorithm_t::miopenConvolutionAlgoDirect)),
+        (34, Some(miopenConvAlgorithm_t::miopenConvolutionAlgoFFT)),
+        (53, Some(miopenConvAlgorithm_t::miopenConvolutionAlgoWinograd)),
+        (91, Some(miopenConvAlgorithm_t::miopenConvolutionAlgoGEMM)),
+        (128, Some(miopenConvAlgorithm_t::miopenConvolutionAlgoImplicitGEMM)),
+        (0, None),
+        (10, None),
+        (106, None),
+        (157, None),
+        (3400, None),
+    ] {
+        let mut a = 9;
+        let st = unsafe { miopenGetSolverIdConvAlgorithm(id, &mut a) };
+        match want {
+            Some(w) => assert_eq!((st, a), (0, w), "solver {id}"),
+            None => assert_eq!(st, 2, "solver {id}"),
+        }
+    }
     let mut s = null_mut();
     assert_eq!(unsafe { miopenLoadSolution(&mut s, null(), 0) }, 3);
     // Neither zlocm's form nor MIOpen's MessagePack: the JSON library's error, as MIOpen.

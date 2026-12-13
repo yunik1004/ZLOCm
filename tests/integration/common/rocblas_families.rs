@@ -971,7 +971,7 @@ fn r_geam_ex(b: &mut Batch) {
             for p in 0..k {
                 let (x, y) = (a.at(i, p).re, bm.at(p, j).re);
                 if min_plus {
-                    acc = acc.min(alpha * (x + y));
+                    acc = acc.min(alpha * x + alpha * y);
                 } else {
                     acc += (alpha * x).min(alpha * y);
                 }

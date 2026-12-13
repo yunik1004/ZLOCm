@@ -1,6 +1,6 @@
 [package]
 name = "zlocm-solver"
-description = "Drop-in libhipsolver over NVIDIA's cuSOLVER"
+description = "Drop-in libhipsolver: AMD's hipSOLVER on rocBLAS and rocSOLVER"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,19 +8,24 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_solver"
-# Linked by tools/build-math.sh into libhipsolver.so.1, exporting exactly exports-hipsolver.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into libhipsolver.so.1, exporting exactly exports-hipsolver.txt.
 
 [dependencies]
 zlocm-solver-sys = { path = "../zlocm-solver-sys" }
+zlocm-rocsolver-sys = { path = "../zlocm-rocsolver-sys" }
 zlocm-hip-macros = { path = "../zlocm-hip-macros" }
 zlocm-entry = { path = "../zlocm-entry" }
 zlocm-cuda = { path = "../zlocm-cuda" }
 zlocm-kernels = { path = "../zlocm-kernels" }
 libloading = "0.8"
 
-[build-dependencies]
-zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+[dev-dependencies]
+# The rocBLAS, rocSOLVER and rocSPARSE the tests run hipSOLVER on.
+zlocm-rocblas = { path = "../zlocm-rocblas" }
+zlocm-rocsolver = { path = "../zlocm-rocsolver" }
+zlocm-rocsparse = { path = "../zlocm-rocsparse" }
+# The hipSPARSE whose descriptors tests/integration/solver_hipsparse.rs passes.
+zlocm-sparse = { path = "../zlocm-sparse" }
 
 [lints]
 workspace = true
@@ -31,5 +36,13 @@ name = "solver"
 path = "../../tests/integration/solver.rs"
 
 [[test]]
-name = "solver_sparse"
-path = "../../tests/integration/solver_sparse.rs"
+name = "solver_rocm"
+path = "../../tests/integration/solver_rocm.rs"
+
+[[test]]
+name = "solver_bytes"
+path = "../../tests/integration/solver_bytes.rs"
+
+[[test]]
+name = "solver_hipsparse"
+path = "../../tests/integration/solver_hipsparse.rs"

@@ -61,13 +61,21 @@ fn granularity(x: f64) -> f64 {
     x / x.ceil()
 }
 
+/// gfx950's wavefront size and SIMDs per compute unit (TensileLite's `AMDGPU::wavefrontSize`, `simdPerCu`), and the
+/// workgroup of hipBLASLt's matrix-instruction kernels (TensileLite's default `WorkGroup: [16, 16, 1]`): cuBLASLt
+/// does not say how many threads its kernel's blocks have.
+const WAVEFRONT: f64 = 64.0;
+const SIMDS_PER_CU: f64 = 4.0;
+const WORKGROUP: f64 = 256.0;
+
 /// TensileLite's model of `p` on `cus` compute units with macro tile `mt0 x mt1` and split-K `gsu` (local split-U
-/// 1). A wave's granularity counts the workgroup's waves against the SIMDs of a CU; the workgroup of a cuBLASLt kernel
-/// is not known, so it is taken to have a wave per SIMD, which makes it 1. hipBLASLt's kernels read C (`UseBeta`).
+/// 1; `ContractionSolution::computeGranularities`). hipBLASLt's kernels read C (`UseBeta`).
 pub fn model(p: &Problem, (mt0, mt1): (f64, f64), gsu: f64, cus: f64) -> Perf {
     let (tiles0, tiles1) = (p.m / mt0, p.n / mt1);
     let tiles_per_cu = p.batch * tiles0.ceil() * tiles1.ceil() / (cus / gsu);
-    let (tile0, tile1, cu, wave) = (granularity(tiles0), granularity(tiles1), granularity(tiles_per_cu), 1.0);
+    // The waves of the tiles a CU runs at once against its SIMDs, at most 1.
+    let wave = ((tiles_per_cu + 1.0).floor() * WORKGROUP / WAVEFRONT / SIMDS_PER_CU).min(1.0);
+    let (tile0, tile1, cu) = (granularity(tiles0), granularity(tiles1), granularity(tiles_per_cu));
     let [a, b, c, d] = p.bytes;
     let mnb = p.batch * p.m * p.n;
     // With split-K, D is cleared or updated atomically (three accesses each: read, modify, write).
@@ -144,7 +152,7 @@ pub fn tile(id: u32) -> Option<(f64, f64)> {
 
 /// The compute units of the current device as the process's HIP reports them (`hipDeviceAttributeMultiprocessorCount`),
 /// None without a HIP loaded.
-fn compute_units() -> Option<c_int> {
+pub(crate) fn compute_units() -> Option<c_int> {
     // HIP as loaded already, whatever the scope it was loaded in (Python modules load theirs locally).
     let flags = libc_flags::RTLD_NOLOAD | libc_flags::RTLD_LAZY;
     // SAFETY: only finds a library already loaded; its initializers have run.
@@ -188,7 +196,7 @@ fn problem(desc: hipblasLtMatmulDesc_t, [a, b, c, d]: [hipblasLtMatrixLayout_t; 
     let dims = |l| {
         Some((layout_value(l, HIPBLASLT_MATRIX_LAYOUT_ROWS, 8)?, layout_value(l, HIPBLASLT_MATRIX_LAYOUT_COLS, 8)?))
     };
-    let bytes = |l| Some(crate::hipblas::elem_size(layout_value(l, HIPBLASLT_MATRIX_LAYOUT_TYPE, 4)? as u32) as f64);
+    let bytes = |l| Some(elem_size(layout_value(l, HIPBLASLT_MATRIX_LAYOUT_TYPE, 4)? as u32) as f64);
     let ((m, n), (a_rows, a_cols)) = (dims(d)?, dims(a)?);
     let batch = layout_value(d, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, 4)?.max(1);
     let k = if trans_a == HIPBLAS_OP_N { a_cols } else { a_rows };
@@ -253,7 +261,7 @@ pub fn measure(
     cus: c_int,
 ) -> Option<Perf> {
     let algo = match algo {
-        Some(a) => Some(crate::hipblaslt::algo_from_hip(a)?),
+        Some(a) => Some(crate::hipblaslt::lt_algo(handle, desc, layouts, a).ok()?),
         None => None,
     };
     measure_lt(handle, desc, layouts, algo, workspace, cus)
@@ -297,3 +305,17 @@ pub fn record(
 #[cfg(test)]
 #[path = "../../../tests/unit/zlocm-blas/perf.rs"]
 mod tests;
+
+/// Bytes of an element of type `t` (0 for the sub-byte types).
+fn elem_size(t: u32) -> isize {
+    use zlocm_blas_sys::hipDataType::*;
+    match t {
+        HIP_R_8I | HIP_R_8U | HIP_R_8F_E4M3 | HIP_R_8F_E5M2 | HIP_R_8F_UE8M0 | HIP_R_8F_E4M3_FNUZ
+        | HIP_R_8F_E5M2_FNUZ => 1,
+        HIP_R_16F | HIP_R_16BF | HIP_R_16I | HIP_R_16U | HIP_C_8I | HIP_C_8U => 2,
+        HIP_R_32F | HIP_R_32I | HIP_R_32U | HIP_C_16F | HIP_C_16BF | HIP_C_16I | HIP_C_16U => 4,
+        HIP_R_64F | HIP_R_64I | HIP_R_64U | HIP_C_32F | HIP_C_32I | HIP_C_32U => 8,
+        HIP_C_64F | HIP_C_64I | HIP_C_64U => 16,
+        _ => 0,
+    }
+}

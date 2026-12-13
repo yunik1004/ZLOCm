@@ -115,6 +115,10 @@ impl<T> Buf<T> {
     pub fn at(self, off: i64) -> Self {
         Self { off: self.off + off, ..self }
     }
+    /// The arrays at `p` (an array of pointers when this is one), `stride` and `off` elements as given.
+    pub fn moved(self, p: *mut c_void, stride: i64, off: i64) -> Self {
+        Self { p, stride, off, ..self }
+    }
     /// The same memory seen as arrays of U (with `wide` 64-bit integers when U is [`Int`]).
     pub fn cast<U>(self) -> Buf<U> {
         Buf { p: self.p, stride: self.stride, off: self.off, arr: self.arr, wide: self.wide, _t: PhantomData }

@@ -1,12 +1,48 @@
-//! MIOpen RNNs on cuDNN's RNN API (v8): the descriptor, MIOpen's layout of the weights and biases in the flat
-//! parameter buffer (`paramsOffsetCalculation` and `biasOffsetCalculation` of MIOpen's `rnn.cpp`, which torch reads
-//! through `miopenGetRNNLayerParamOffset`), and the queries on it. Running a network (`run`) copies the parameters
-//! from MIOpen's layout into a cuDNN weight space in the workspace and back for gradients.
-//!
-//! MIOpen orders an LSTM's gates input, forget, output, cell (cuDNN: input, forget, cell, output) and a GRU's update,
-//! reset, new (cuDNN: reset, update, new); `cudnn_lin` maps a MIOpen parameter id to cuDNN's linear layer id.
+//! MIOpen RNNs: the descriptor, MIOpen's layout of the weights and biases in the flat parameter buffer
+//! (`paramsOffsetCalculation` and `biasOffsetCalculation` of MIOpen's `rnn.cpp`, which torch reads through
+//! `miopenGetRNNLayerParamOffset`), and the queries on it. `run` runs networks with MIOpen's own algorithm on that
+//! layout. MIOpen orders an LSTM's gates input, forget, output, cell and a GRU's update, reset, new.
 
+mod bwd;
+mod fwd;
+mod modular;
+mod ms;
+pub(crate) mod prim;
 pub mod run;
+
+/// The shape of a packed RNN call, in MIOpen's names (`ocl/rnnocl.cpp`): per-step batches `in_n` (not growing)
+/// and their sum `batch_n`, the hidden-state descriptor's lengths `hy_d`, `hy_n`, `hy_h`, the directions `bi`, the
+/// input width the weights hold `in_h` (0 in skip mode) and the input row stride `in_stride`.
+pub struct Shape {
+    pub in_n: Vec<usize>,
+    pub batch_n: usize,
+    pub hy_d: usize,
+    pub hy_n: usize,
+    pub hy_h: usize,
+    pub bi: usize,
+    pub in_h: usize,
+    pub in_stride: usize,
+    /// `workspaceScale` and `nHiddenTensorsPerLayer`.
+    pub ws_scale: usize,
+    pub n_hidden: usize,
+    pub skip: bool,
+    pub layers: usize,
+    /// The dropout between layers, when its rate is not 0.
+    pub dropout: Option<crate::dropout::Dropout>,
+}
+
+impl Shape {
+    /// The reserve element where the dropout outputs start (`ocl/rnnocl.cpp:2943`): after the LSTM default layout's
+    /// gates and cells, else after both halves of the reserve.
+    pub fn drop_rsv_start(&self, r: &RnnDesc) -> usize {
+        let h2 = self.layers * self.batch_n * self.hy_h * self.bi * self.ws_scale;
+        if r.algo == zlocm_dnn_sys::miopenRNNAlgo_t::miopenRNNdefault && r.mode == miopenLSTM {
+            h2 + self.layers * self.batch_n * self.hy_h * self.bi
+        } else {
+            2 * h2
+        }
+    }
+}
 
 use crate::entry::{BAD_PARM, R, Status, check, deref, status};
 use crate::handle::handle;
@@ -226,18 +262,6 @@ impl RnnDesc {
         }
         let [r, c] = self.param_dims(input, layer, id);
         self.type_size() * r * c
-    }
-
-    /// The cuDNN linear layer id of MIOpen's parameter id `id` (the same for biases).
-    pub fn cudnn_lin(&self, id: usize) -> usize {
-        let n = self.gates;
-        let (half, g) = (id / n.max(1), id % n.max(1));
-        let g = match self.mode {
-            miopenLSTM => [0, 1, 3, 2][g],
-            miopenGRU => [1, 0, 2][g],
-            _ => g,
-        };
-        half * n + g
     }
 }
 

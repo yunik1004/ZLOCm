@@ -1,7 +1,7 @@
 //! libhipfftw's functions (`hipfftw.h`): FFTW's basic interface over `transform`, as ROCm's hipFFTW builds it on
 //! rocFFT (`library/src/amd_detail/hipfftw.cpp`). A plan is made for the buffers it is given and their placement;
 //! host data (pageable or page-locked) is staged through device buffers the plan allocates, device and managed data
-//! are used where they are, and an execution returns once host-visible results are complete. Failures return a null
+//! are used where they are, and an execution involving host memory returns once complete. Failures return a null
 //! plan or nothing, described on stderr when `HIPFFTW_LOG_EXCEPTIONS` is a positive number. `fftw_malloc` gives
 //! page-locked host memory up to `HIPFFTW_BYTE_SIZE_LIMIT_PINNED_HOST_ALLOC` bytes, then pageable memory up to
 //! `HIPFFTW_BYTE_SIZE_LIMIT_PAGEABLE_HOST_ALLOC`. The planning-effort flags, time limit, cost, flop counts and
@@ -11,7 +11,9 @@
 
 use crate::device::{self, Memory};
 use crate::transform::{Description, ExecInfo, Plan};
+use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_void};
+use std::sync::Mutex;
 use zlocm_fft_sys::rocfft_array_type_e::*;
 use zlocm_fft_sys::rocfft_precision_e::*;
 use zlocm_fft_sys::rocfft_result_placement_e::*;
@@ -61,7 +63,17 @@ fn elem_bytes(complex: bool, precision: u32) -> usize {
     (if precision == rocfft_precision_double { 8 } else { 4 }) * if complex { 2 } else { 1 }
 }
 
-/// `fftw_plan_s` and `fftwf_plan_s`.
+/// The device buffers a plan stages host data (or preserved input) through, made when an execution first needs
+/// them.
+#[derive(Default)]
+struct Staging {
+    in_device: u64,
+    out_device: u64,
+}
+
+/// `fftw_plan_s` and `fftwf_plan_s`. Executions of one plan from several threads (FFTW's new-array execute
+/// functions are thread-safe on a shared plan) take the staging lock for the whole execution, so they share the
+/// staging buffers and the work buffer in turn.
 pub struct FftwPlan {
     plan: Plan,
     kind: u32,
@@ -71,15 +83,24 @@ pub struct FftwPlan {
     device: c_int,
     info: ExecInfo,
     work: u64,
-    in_device: u64,
-    out_device: u64,
+    /// `FFTW_PRESERVE_INPUT` on a C2R plan out of place: device input is copied to the plan's buffer first, since
+    /// cuFFT overwrites a C2R transform's input.
+    preserve_input: bool,
+    staging: Mutex<Staging>,
     creation_in: *mut c_void,
     creation_out: *mut c_void,
 }
 
+// SAFETY: the creation pointers are addresses the plan only hands to the device; the staging buffers are behind the
+// lock.
+unsafe impl Send for FftwPlan {}
+// SAFETY: as above.
+unsafe impl Sync for FftwPlan {}
+
 impl Drop for FftwPlan {
     fn drop(&mut self) {
-        for p in [self.work, self.in_device, self.out_device] {
+        let s = self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
+        for p in [self.work, s.in_device, s.out_device] {
             device::free(p);
         }
     }
@@ -102,41 +123,46 @@ fn host_accessible(p: *mut c_void) -> bool {
 }
 
 impl FftwPlan {
-    /// Allocates the device buffers an execution on `input` and `output` needs and does not have yet.
-    fn prepare(&mut self, input: *mut c_void, output: *mut c_void) -> Result<(), Error> {
+    /// Allocates the device buffers an execution on `input` and `output` needs and `s` does not have yet.
+    fn prepare(&self, s: &mut Staging, input: *mut c_void, output: *mut c_void) -> Result<(), Error> {
         let inplace = self.placement == rocfft_placement_inplace;
-        if self.in_device != 0 && (inplace || self.out_device != 0) {
+        if s.in_device != 0 && (inplace || s.out_device != 0) {
             return Ok(());
         }
         let alloc = |bytes| device::alloc(bytes).map_err(|_| Error::Alloc("device memory could not be allocated."));
         let _scope = device::Scope::enter(self.device).map_err(|_| Error::Runtime("the device could not be set."))?;
-        if self.in_device == 0 && needs_copy(input, self.device)? {
-            self.in_device = alloc(self.in_bytes)?;
+        if s.in_device == 0 && (self.preserve_input || needs_copy(input, self.device)?) {
+            s.in_device = alloc(self.in_bytes)?;
         }
-        if !inplace && self.out_device == 0 && needs_copy(output, self.device)? {
-            self.out_device = alloc(self.out_bytes)?;
+        if !inplace && s.out_device == 0 && needs_copy(output, self.device)? {
+            s.out_device = alloc(self.out_bytes)?;
         }
         Ok(())
     }
 
+    /// Runs the transform from `input` to `output`. It returns once the transform is done whenever host memory is
+    /// involved, so the caller may reuse its host buffers, as FFTW's synchronous execution lets it (hipFFTW waits
+    /// only for host-accessible output, which leaves an asynchronous copy from page-locked input in flight).
     fn execute(&self, input: *mut c_void, output: *mut c_void) -> Result<(), Error> {
         if input.is_null() || output.is_null() {
             return Err(Error::InvalidArg("nullptr(s) cannot be used for execution data pointers."));
         }
+        let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        self.prepare(&mut staging, input, output)?;
         let _scope = device::Scope::enter(self.device).map_err(|_| Error::Runtime("the device could not be set."))?;
         let (copy_in, copy_out) = (needs_copy(input, self.device)?, needs_copy(output, self.device)?);
         let stream = std::ptr::null_mut();
         let mut i = input as u64;
-        if copy_in {
+        if copy_in || self.preserve_input {
             // SAFETY: the user's input of `in_bytes` and the plan's buffer of as many.
-            unsafe { device::copy_async(self.in_device, i, self.in_bytes, stream) }
+            unsafe { device::copy_async(staging.in_device, i, self.in_bytes, stream) }
                 .map_err(|_| Error::Runtime("the input data could not be copied into the GPU input buffer."))?;
-            i = self.in_device;
+            i = staging.in_device;
         }
         let o = if self.placement == rocfft_placement_inplace {
             i
         } else if copy_out {
-            self.out_device
+            staging.out_device
         } else {
             output as u64
         };
@@ -147,7 +173,7 @@ impl FftwPlan {
             unsafe { device::copy_async(output as u64, o, self.out_bytes, stream) }
                 .map_err(|_| Error::Runtime("the output data could not be copied from the GPU output buffer."))?;
         }
-        if host_accessible(output) {
+        if copy_in || host_accessible(input) || host_accessible(output) {
             device::synchronize(stream).map_err(|_| Error::Runtime("an event synchronization failed."))?;
         }
         Ok(())
@@ -260,7 +286,7 @@ fn create(
     let work_bytes = plan.work_bytes();
     let work = device::alloc(work_bytes).map_err(|_| Error::Alloc("device memory could not be allocated."))?;
     let info = ExecInfo { work, work_bytes, ..ExecInfo::default() };
-    let mut p = FftwPlan {
+    let p = FftwPlan {
         plan,
         kind,
         placement,
@@ -269,12 +295,17 @@ fn create(
         device,
         info,
         work,
-        in_device: 0,
-        out_device: 0,
+        preserve_input: kind == rocfft_transform_type_real_inverse
+            && placement == rocfft_placement_notinplace
+            && flags & FFTW_PRESERVE_INPUT != 0,
+        staging: Mutex::new(Staging::default()),
         creation_in: input,
         creation_out: output,
     };
-    p.prepare(input, output)?;
+    {
+        let mut s = p.staging.lock().unwrap_or_else(|e| e.into_inner());
+        p.prepare(&mut s, input, output)?;
+    }
     Ok(p)
 }
 
@@ -607,10 +638,10 @@ pub unsafe fn fftwf_plan_dft_c2r(
 /// The plan behind a handle.
 ///
 /// # Safety
-/// `p` is null or a plan of this library no other reference uses.
-unsafe fn plan_mut<'a, T>(p: *mut T) -> Result<&'a mut FftwPlan, Error> {
+/// `p` is null or a plan of this library, not being destroyed.
+unsafe fn plan_ref<'a, T>(p: *mut T) -> Result<&'a FftwPlan, Error> {
     // SAFETY: the caller's.
-    unsafe { p.cast::<FftwPlan>().as_mut() }.ok_or(Error::InvalidArg("plan argument cannot be nullptr."))
+    unsafe { p.cast::<FftwPlan>().as_ref() }.ok_or(Error::InvalidArg("plan argument cannot be nullptr."))
 }
 
 /// Executes the plan on the buffers it was made with.
@@ -619,7 +650,7 @@ unsafe fn plan_mut<'a, T>(p: *mut T) -> Result<&'a mut FftwPlan, Error> {
 /// As `fftw_execute`'s.
 unsafe fn execute<T>(function: &str, p: *mut T) {
     // SAFETY: the caller's.
-    let r = unsafe { plan_mut(p) }.and_then(|p| p.execute(p.creation_in, p.creation_out));
+    let r = unsafe { plan_ref(p) }.and_then(|p| p.execute(p.creation_in, p.creation_out));
     if let Err(e) = r {
         report(function, e);
     }
@@ -638,7 +669,7 @@ unsafe fn execute_new<T>(
     kind_error: &'static str,
 ) {
     // SAFETY: the caller's.
-    let r = unsafe { plan_mut(p) }.and_then(|p| {
+    let r = unsafe { plan_ref(p) }.and_then(|p| {
         if !kind_ok(p.kind) {
             return Err(Error::InvalidArg(kind_error));
         }
@@ -648,7 +679,6 @@ unsafe fn execute_new<T>(
                 "I/O data pointers used at execution must use the same placement as defined at plan creation.",
             ));
         }
-        p.prepare(input, output)?;
         p.execute(input, output)
     });
     if let Err(e) = r {
@@ -719,22 +749,43 @@ pub unsafe fn fftwf_destroy_plan(plan: fftwf_plan) {
     unsafe { fftw_destroy_plan(plan.cast()) }
 }
 
-/// `bytes` of host memory: page-locked within its limit, else pageable within its, else null.
+/// How `fftw_malloc` allocated a block, which `fftw_free` frees it with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostAlloc {
+    Pinned,
+    Pageable,
+}
+
+/// The blocks of `fftw_malloc` not yet freed, by address.
+static HOST_ALLOCS: Mutex<Option<HashMap<usize, HostAlloc>>> = Mutex::new(None);
+
+fn host_allocs() -> std::sync::MutexGuard<'static, Option<HashMap<usize, HostAlloc>>> {
+    HOST_ALLOCS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `bytes` of host memory: page-locked within its limit, else pageable within its, else null (also when the size
+/// rounded up to the alignment does not fit).
 fn alloc_host(function: &str, bytes: usize) -> *mut c_void {
     if bytes == 0 {
         return std::ptr::null_mut();
     }
-    if bytes <= env_bytes("HIPFFTW_BYTE_SIZE_LIMIT_PINNED_HOST_ALLOC", usize::MAX) {
-        return device::alloc_host(bytes).unwrap_or_else(|_| {
+    let (p, kind) = if bytes <= env_bytes("HIPFFTW_BYTE_SIZE_LIMIT_PINNED_HOST_ALLOC", usize::MAX) {
+        let p = device::alloc_host(bytes).unwrap_or_else(|_| {
             report(function, Error::Alloc("allocation for pinned host memory failed."));
             std::ptr::null_mut()
         });
-    }
-    if bytes <= env_bytes("HIPFFTW_BYTE_SIZE_LIMIT_PAGEABLE_HOST_ALLOC", usize::MAX) {
+        (p, HostAlloc::Pinned)
+    } else if bytes <= env_bytes("HIPFFTW_BYTE_SIZE_LIMIT_PAGEABLE_HOST_ALLOC", usize::MAX) {
+        let Some(size) = bytes.checked_next_multiple_of(64) else { return std::ptr::null_mut() };
         // SAFETY: a size that is a multiple of the alignment, as aligned_alloc wants.
-        return unsafe { aligned_alloc(64, bytes.div_ceil(64) * 64) };
+        (unsafe { aligned_alloc(64, size) }, HostAlloc::Pageable)
+    } else {
+        return std::ptr::null_mut();
+    };
+    if !p.is_null() {
+        host_allocs().get_or_insert_with(HashMap::new).insert(p as usize, kind);
     }
-    std::ptr::null_mut()
+    p
 }
 
 pub fn fftw_malloc(n: usize) -> *mut c_void {
@@ -761,18 +812,24 @@ pub fn fftwf_alloc_complex(n: usize) -> *mut fftwf_complex {
     alloc_host("fftwf_alloc_complex", n.saturating_mul(8)).cast()
 }
 
-/// Frees memory of any kind, as hipFFTW does: device and managed memory, page-locked host memory, or memory of
-/// the C allocator.
+/// Frees memory with the function that allocated it: `fftw_malloc`'s page-locked or pageable blocks; otherwise,
+/// as hipFFTW does, device and managed memory with the device's free and unregistered memory with the C
+/// allocator's. Page-locked memory `fftw_malloc` did not allocate (registered by the program) is left to the
+/// program, as hipFFTW's `hipHostFree` refuses it.
 pub unsafe fn fftw_free(p: *mut c_void) {
     if p.is_null() {
         return;
     }
-    match device::memory(p) {
-        Memory::Device(_) | Memory::Managed => device::free(p as u64),
-        // SAFETY: page-locked memory of this library's allocations (or the caller's), freed once.
-        Memory::Host => unsafe { device::free_host(p) },
+    let ours = host_allocs().as_mut().and_then(|m| m.remove(&(p as usize)));
+    match (ours, device::memory(p)) {
+        // SAFETY: page-locked memory of `alloc_host`, freed once.
+        (Some(HostAlloc::Pinned), _) => unsafe { device::free_host(p) },
+        // SAFETY: memory of `aligned_alloc`, freed once.
+        (Some(HostAlloc::Pageable), _) => unsafe { free(p) },
+        (None, Memory::Device(_) | Memory::Managed) => device::free(p as u64),
+        (None, Memory::Host) => {}
         // SAFETY: memory of the C allocator, freed once.
-        Memory::Unregistered => unsafe { free(p) },
+        (None, Memory::Unregistered) => unsafe { free(p) },
     }
 }
 

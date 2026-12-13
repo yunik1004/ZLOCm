@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+description = "zlocm's code generators and development helpers: `cargo xtask help`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+libloading = "0.8"
+regex = "1"
+zstd.workspace = true
+zlocm-libs = { path = "../crates/zlocm-libs" }
+
+[lints]
+workspace = true

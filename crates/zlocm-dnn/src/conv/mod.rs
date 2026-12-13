@@ -4,7 +4,22 @@
 
 pub mod algo;
 pub(crate) mod api;
+pub mod asm;
+pub mod ck;
+pub mod ck_ai;
+pub mod ck_grouped;
+mod ck_table;
 pub mod desc;
+pub mod fft;
+pub(crate) mod finddb;
+pub mod gemm;
+pub mod gfx950;
+pub mod gtc;
+mod gtc_table;
+pub mod solve;
+pub mod tunanet;
+pub mod view;
+pub mod wino;
 
 pub use api::*;
 pub use desc::*;

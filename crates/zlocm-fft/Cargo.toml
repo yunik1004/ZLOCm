@@ -8,9 +8,8 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_fft"
-# Linked three times by tools/build-math.sh: into libhipfft.so.0, libhipfftw.so and librocfft.so.0, each exporting
+# Linked three times by crates/zlocm-so: into libhipfft.so.0, libhipfftw.so and librocfft.so.0, each exporting
 # exactly its list (exports-hipfft.txt, exports-hipfftw.txt, exports-rocfft.txt).
-crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 zlocm-fft-sys = { path = "../zlocm-fft-sys" }
@@ -21,9 +20,12 @@ zlocm-kernels = { path = "../zlocm-kernels" }
 libloading = "0.8"
 
 [dev-dependencies]
-# The callback tests load their HIP code object with zlocm's HIP runtime, linked in (build.rs exports its symbols).
+# The tests run ROCm's librocfft (fetched by zlocm-cli) on zlocm's HIP runtime, linked in (build.rs exports its
+# symbols); the callback tests load their HIP code object with it.
 zlocm-hip = { path = "../zlocm-hip" }
 zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+zlocm-cli = { path = "../zlocm-cli" }
+zlocm-rtc = { path = "../zlocm-rtc" }
 
 [build-dependencies]
 zlocm-kernels-build = { path = "../zlocm-kernels-build" }

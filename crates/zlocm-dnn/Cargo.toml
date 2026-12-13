@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_dnn"
-# Linked by tools/build-math.sh into libMIOpen.so.1, exporting exactly exports-MIOpen.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into libMIOpen.so.1, exporting exactly exports-MIOpen.txt.
 
 [dependencies]
 zlocm-dnn-sys = { path = "../zlocm-dnn-sys" }
@@ -17,7 +16,26 @@ zlocm-hip-macros = { path = "../zlocm-hip-macros" }
 zlocm-entry = { path = "../zlocm-entry" }
 zlocm-cuda = { path = "../zlocm-cuda" }
 zlocm-kernels = { path = "../zlocm-kernels" }
+zlocm-isa = { path = "../zlocm-isa" }
 libloading = "0.8"
+zstd.workspace = true
+zlocm-rocblas-sys = { path = "../zlocm-rocblas-sys" }
+zlocm-blas-sys = { path = "../zlocm-blas-sys" }
+
+[dev-dependencies]
+# The rocBLAS the tests run MIOpen's GEMMs on, linked into the test binary (tests/integration/common/rocblas_links.rs).
+zlocm-rocblas = { path = "../zlocm-rocblas" }
+# The hipBLASLt the tests run MIOpen's hipBLASLt GEMMs on (tests/integration/common/hipblaslt_links.rs).
+zlocm-blas = { path = "../zlocm-blas" }
+# composable_kernel's own instances (tests/integration/dnn_conv_ck_amd.rs): compiled by zlocm's hipRTC with ROCm's
+# packages (fetched by zlocm-cli), run through zlocm's HIP runtime.
+zlocm-hip = { path = "../zlocm-hip" }
+zlocm-hip-sys = { path = "../zlocm-hip-sys" }
+zlocm-rtc = { path = "../zlocm-rtc" }
+zlocm-cli = { path = "../zlocm-cli" }
+zlocm-loader.workspace = true
+# The translator also checks every shipped MIOpen assembly kernel.
+zlocm-ptx = { path = "../zlocm-ptx" }
 
 [build-dependencies]
 zlocm-kernels-build = { path = "../zlocm-kernels-build" }
@@ -35,8 +53,36 @@ name = "conv"
 path = "../../tests/integration/dnn_conv.rs"
 
 [[test]]
+name = "conv_asm"
+path = "../../tests/integration/dnn_conv_asm.rs"
+
+[[test]]
+name = "conv_naive"
+path = "../../tests/integration/dnn_conv_naive.rs"
+
+[[test]]
+name = "conv_solvers"
+path = "../../tests/integration/dnn_conv_solvers.rs"
+
+[[test]]
+name = "conv_ck"
+path = "../../tests/integration/dnn_conv_ck.rs"
+
+[[test]]
+name = "conv_ck_amd"
+path = "../../tests/integration/dnn_conv_ck_amd.rs"
+
+[[test]]
+name = "env"
+path = "../../tests/integration/dnn_env.rs"
+
+[[test]]
 name = "rnn"
 path = "../../tests/integration/dnn_rnn.rs"
+
+[[test]]
+name = "dropout_ctc"
+path = "../../tests/integration/dnn_dropout_ctc.rs"
 
 [[test]]
 name = "memvfs"
@@ -45,6 +91,46 @@ path = "../../tests/integration/dnn_memvfs.rs"
 [[test]]
 name = "find"
 path = "../../tests/integration/dnn_find.rs"
+
+[[test]]
+name = "find_db"
+path = "../../tests/integration/dnn_find_db.rs"
+
+[[test]]
+name = "find_db_enforce"
+path = "../../tests/integration/dnn_find_db_enforce.rs"
+
+[[test]]
+name = "find_db_disabled"
+path = "../../tests/integration/dnn_find_db_disabled.rs"
+
+[[test]]
+name = "find_fallback_ai"
+path = "../../tests/integration/dnn_find_fallback_ai.rs"
+
+[[test]]
+name = "find_fallback_wti"
+path = "../../tests/integration/dnn_find_fallback_wti.rs"
+
+[[test]]
+name = "find_fallback_off"
+path = "../../tests/integration/dnn_find_fallback_off.rs"
+
+[[test]]
+name = "find_force_fallback"
+path = "../../tests/integration/dnn_find_force_fallback.rs"
+
+[[test]]
+name = "find_trust_verify"
+path = "../../tests/integration/dnn_find_trust_verify.rs"
+
+[[test]]
+name = "find_ws_update"
+path = "../../tests/integration/dnn_find_ws_update.rs"
+
+[[test]]
+name = "fusion_find_db"
+path = "../../tests/integration/dnn_fusion_find_db.rs"
 
 [[test]]
 name = "miopen_formats"
@@ -63,6 +149,14 @@ name = "ops_nn"
 path = "../../tests/integration/dnn_ops_nn.rs"
 
 [[test]]
+name = "batchnorm"
+path = "../../tests/integration/dnn_batchnorm.rs"
+
+[[test]]
+name = "bn_fused"
+path = "../../tests/integration/dnn_bn_fused.rs"
+
+[[test]]
 name = "newops"
 path = "../../tests/integration/dnn_newops.rs"
 
@@ -71,5 +165,21 @@ name = "fusion"
 path = "../../tests/integration/dnn_fusion.rs"
 
 [[test]]
+name = "fusion_ck"
+path = "../../tests/integration/dnn_fusion_ck.rs"
+
+[[test]]
 name = "backend"
 path = "../../tests/integration/dnn_backend.rs"
+
+[[test]]
+name = "numerics"
+path = "../../tests/integration/dnn_numerics.rs"
+
+[[test]]
+name = "cxx"
+path = "../../tests/integration/dnn_cxx.rs"
+
+[[test]]
+name = "rocblas"
+path = "../../tests/integration/dnn_rocblas.rs"

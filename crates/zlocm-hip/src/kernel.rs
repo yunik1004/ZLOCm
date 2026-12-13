@@ -26,6 +26,10 @@ struct FatBinaryWrapper {
 /// "HIPF".
 const WRAPPER_MAGIC: u32 = 0x4849_5046;
 
+/// What a derived program is made of: its code's hash, the functions it calls and the other programs whose images
+/// it places beside the parent's (their hashes), by their distance in device memory from the parent's image.
+type Derivation = (u64, Vec<u64>, Vec<(u64, u64)>);
+
 /// The kernels of one code object, for the reported architecture, its copies in device memory and its kernels
 /// loaded so far. Dropping it frees what no launch holds any more; fields drop in order, so the copies are freed
 /// first, and cuMemFree waits for the device's work: launches made have finished when the modules are unloaded.
@@ -40,11 +44,15 @@ pub struct Program {
     loaded: Mutex<HashMap<(String, c_int), Arc<Loaded>>>,
     /// The modules handle of the fat binary it is the program of, whose managed variables it points at.
     fat_binary: std::sync::OnceLock<usize>,
-    /// For a program made of another's image and code of zlocm's own (`with_code`): that program, whose image in
-    /// device memory it runs on.
+    /// For a program made of another's image and a module's code (`with_code_calling`): that program, whose image
+    /// in device memory it runs on.
     parent: Option<Weak<Program>>,
-    /// The programs made of this one's image and code of zlocm's own, by that code's hash and the function it calls.
-    derived: Mutex<HashMap<(u64, u64), Arc<Program>>>,
+    /// The programs made of this one's image and a module's code, by that code's hash and the functions it
+    /// calls.
+    derived: Mutex<HashMap<Derivation, Arc<Program>>>,
+    /// The code object a module was loaded from (`hipModuleLoadData`, `hipModuleLoad`), for its kernels to be
+    /// translated with another program's functions they call (`with_code_calling`).
+    pub source: std::sync::OnceLock<Arc<Vec<u8>>>,
 }
 
 /// A code object's image in one device's memory: its segments copied, relocations applied. Freed on drop.
@@ -93,7 +101,7 @@ pub struct Loaded {
     func: CUfunction,
     /// The module of `func`, loaded while the kernel is.
     _module: Arc<Module>,
-    kernel: Arc<Kernel>,
+    pub kernel: Arc<Kernel>,
     kernarg_bytes: u32,
     group_segment_bytes: u32,
     threads_per_wave: u32,
@@ -104,13 +112,12 @@ pub struct Loaded {
     program: Weak<Program>,
 }
 
-/// A kernel translated with its LDS in global memory (`zlocm_ptx::Module::global_lds`), and the pools of LDS slots
-/// (`zlocm_ptx::LDS_POOL_FLAGS`) its launches take: (device address, slots, bytes per slot), the last the
-/// largest. Earlier pools are kept, as launches still running may use them; all are freed on drop.
+/// A kernel translated with its LDS in global memory (`zlocm_ptx::Module::global_lds`), and the device's pool of
+/// LDS slots (`zlocm_ptx::LDS_POOL_FLAGS`) its launches take.
 struct GlobalLds {
     func: CUfunction,
-    module: Arc<Module>,
-    pools: Mutex<Vec<(u64, u32, u32)>>,
+    _module: Arc<Module>,
+    pool: u64,
 }
 
 // SAFETY: CUDA function handles may be used from any thread.
@@ -119,18 +126,6 @@ unsafe impl Sync for Loaded {}
 // SAFETY: as for `Loaded`.
 unsafe impl Send for GlobalLds {}
 unsafe impl Sync for GlobalLds {}
-
-impl Drop for GlobalLds {
-    fn drop(&mut self) {
-        let pools = std::mem::take(self.pools.get_mut().unwrap());
-        // SAFETY: allocated on the module's device by `pool`; cuMemFree waits for the launches using them.
-        ctx::on_device(self.module.device, |d| {
-            for (at, _, _) in pools {
-                unsafe { (d.cuMemFree_v2)(at) };
-            }
-        });
-    }
-}
 
 /// The program of each registered fat binary, by its modules handle.
 static FAT_BINARY_PROGRAMS: Mutex<Option<HashMap<usize, Arc<Program>>>> = Mutex::new(None);
@@ -191,6 +186,7 @@ impl Program {
             fat_binary: Default::default(),
             parent: None,
             derived: Mutex::default(),
+            source: Default::default(),
         })
     }
 
@@ -211,25 +207,63 @@ impl Program {
         self.image.functions.contains(&offset)
     }
 
-    /// This program's image with the kernels of the code object `code` (one of zlocm's own, which reads no memory
-    /// of its own) placed past it, to be translated as one program: their calls through a pointer may go to the
-    /// function at `target` in this image, as to any whose address the image holds. It runs on this program's image
-    /// in device memory.
-    pub fn with_code(self: &Arc<Self>, code: &[u8], target: u64) -> Result<Arc<Program>, hipError_t> {
+    /// This program's image with the kernels of the code object `code` (a module's) placed past it, to be
+    /// translated as one program: their calls through a pointer may go to any of the functions at `targets`
+    /// (addresses on the current device, in this program's image or in one of `beside`'s), as to any whose address
+    /// the image holds. Each program beside has its image placed between the two, its code displaced
+    /// (`Image::displaced`) by the distance of its own copy in device memory, wherever that lies: its functions run
+    /// at their addresses, on their program's memory. The kernels run on this program's image in device memory.
+    pub fn with_code_calling(
+        self: &Arc<Self>,
+        code: &[u8],
+        targets: &[u64],
+        beside: &[Arc<Program>],
+    ) -> Result<Arc<Program>, hipError_t> {
+        let base = self.device_image()?;
+        let bases = beside.iter().map(|p| p.device_image()).collect::<Result<Vec<u64>, _>>()?;
         let mut h = DefaultHasher::new();
         code.hash(&mut h);
-        let key = (h.finish(), target);
+        let placed = beside.iter().zip(&bases).map(|(p, &b)| (p.hash, b.wrapping_sub(base))).collect();
+        let key = (h.finish(), targets.iter().map(|t| t.wrapping_sub(base)).collect(), placed);
         if let Some(p) = self.derived.lock().unwrap().get(&key) {
             return Ok(p.clone());
         }
         let own = Program::new(code)?;
-        let shift = self.image.size.next_multiple_of(0x1_0000);
         let mut image = self.image.clone();
+        let mut at = self.image.size.next_multiple_of(0x1_0000);
+        // Each program beside: (its base on the device, where it lies in the image, its size).
+        let mut regions = Vec::new();
+        for (other, &b) in beside.iter().zip(&bases) {
+            let o = &other.image;
+            image.segments.extend(o.segments.iter().map(|(a, d)| (a + at, d.clone())));
+            image.executable.extend(o.executable.iter().map(|(a, e)| (a + at, e + at)));
+            image.functions.extend(o.functions.iter().map(|f| f + at));
+            image.displaced.push((at, at + o.size, b.wrapping_sub(base).wrapping_sub(at) as i64));
+            if crate::entry::tracing() {
+                eprintln!("zlocm: calling into a program {} bytes from the kernel's", b.wrapping_sub(base) as i64);
+            }
+            regions.push((b, at, o.size));
+            at = (at + o.size).next_multiple_of(0x1_0000);
+        }
+        let shift = at;
+        // Offsets are 32-bit in translation; the images are far smaller.
+        if shift + own.image.size > u64::from(u32::MAX) {
+            return Err(hipErrorInvalidDeviceFunction);
+        }
+        let offset = |t: u64| {
+            if (base..base + self.image.size).contains(&t) {
+                return Some(t - base);
+            }
+            regions.iter().find(|&&(b, _, n)| (b..b + n).contains(&t)).map(|&(b, at, _)| at + (t - b))
+        };
+        let offsets = targets.iter().map(|&t| offset(t)).collect::<Option<Vec<u64>>>();
+        let offsets = offsets.ok_or(hipErrorInvalidDeviceFunction)?;
         image.segments.extend(own.image.segments.iter().map(|(a, d)| (a + shift, d.clone())));
+        image.executable.extend(own.image.executable.iter().map(|(a, e)| (a + shift, e + shift)));
         image.functions.extend(own.image.functions.iter().map(|f| f + shift));
-        // Not loaded (the program's own image is): the relocation only names the target as a function whose address
-        // the code may hold.
-        image.relative.push((u64::MAX, target as i64));
+        // Not loaded (each program's own image is): the relocation only names the target as a function whose address
+        // the code may hold; of the programs beside, only the targets are candidates.
+        image.relative.extend(offsets.iter().map(|&t| (u64::MAX, t as i64)));
         image.size = shift + own.image.size;
         let kernels = own
             .kernels
@@ -241,7 +275,7 @@ impl Program {
             })
             .collect();
         let mut h = DefaultHasher::new();
-        (self.hash, key).hash(&mut h);
+        (self.hash, &key).hash(&mut h);
         let p = Arc::new(Program {
             kernels,
             hash: h.finish(),
@@ -251,6 +285,7 @@ impl Program {
             fat_binary: Default::default(),
             parent: Some(Arc::downgrade(self)),
             derived: Mutex::default(),
+            source: Default::default(),
         });
         Ok(self.derived.lock().unwrap().entry(key).or_insert(p).clone())
     }
@@ -288,11 +323,14 @@ impl Program {
         if let Some(c) = copies.get(&device) {
             return Ok(c.base);
         }
-        if !self.image.unsupported_relocations.is_empty() {
-            eprintln!(
-                "zlocm: code object {:016x}: relocation types {:?} not applied",
+        // ROCr's loader refuses these (and a relocation to an undefined symbol), failing the program's build: CLR's
+        // `hipErrorNoBinaryForGpu` (hip_fatbin.cpp, `BuildProgram`).
+        if !self.image.unsupported_relocations.is_empty() || self.image.symbolic.iter().any(|r| r.target.is_none()) {
+            crate::entry::warn_once(&format!(
+                "zlocm: code object {:016x}: relocation types {:?} or undefined symbols: not loaded",
                 self.hash, self.image.unsupported_relocations
-            );
+            ));
+            return Err(hipErrorNoBinaryForGpu);
         }
         let mut bytes = vec![0u8; self.image.size.max(1) as usize];
         for (addr, data) in &self.image.segments {
@@ -308,6 +346,18 @@ impl Program {
             let v = base.wrapping_add(addend as u64);
             if let Some(w) = bytes.get_mut(off as usize..off as usize + 8) {
                 w.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        for r in &self.image.symbolic {
+            use zlocm_loader::kernel::SymbolicKind::*;
+            let v = base.wrapping_add(r.target.unwrap_or_default()).wrapping_add(r.addend as u64);
+            let (word, at) = match r.kind {
+                Abs64 => (v.to_le_bytes().to_vec(), 8),
+                Abs32Lo | Abs32 => ((v as u32).to_le_bytes().to_vec(), 4),
+                Abs32Hi => (((v >> 32) as u32).to_le_bytes().to_vec(), 4),
+            };
+            if let Some(w) = bytes.get_mut(r.offset as usize..r.offset as usize + at) {
+                w.copy_from_slice(&word);
             }
         }
         // The device pointers of managed variables, to their memory.
@@ -376,7 +426,10 @@ impl Program {
         let made = stack.map(|s| crate::stack::sized(&kernel, s));
         let (module, func, m) = self.function(d, made.as_deref().unwrap_or(&kernel), global)?;
         let module = Arc::new(module);
-        let made = global.then(|| Arc::new(GlobalLds { func, module: module.clone(), pools: Mutex::default() }));
+        let made = match global {
+            true => Some(Arc::new(GlobalLds { func, _module: module.clone(), pool: lds_pool(d)? })),
+            false => None,
+        };
         let l = Arc::new(Loaded {
             func,
             _module: module,
@@ -444,7 +497,7 @@ fn cubin_module(
         true => crate::cache::parts_key(&m.parts, sm, driver_version(d)),
         false => crate::cache::key(&m.ptx, sm, driver_version(d)),
     };
-    if let Some(module) = crate::cache::load(&entry).and_then(|cubin| load_image(d, &cubin).ok()) {
+    if let Some(module) = crate::cache::load(&entry).and_then(|cubin| load_image(d, &cubin, m.uses_clock).ok()) {
         return Ok(module);
     }
     let translated = started.elapsed();
@@ -470,7 +523,7 @@ fn cubin_module(
             compiled.as_secs_f64()
         );
     }
-    load_image(d, &cubin)
+    load_image(d, &cubin, m.uses_clock)
 }
 
 /// The program and kernel name registered for `host_stub`.
@@ -660,18 +713,26 @@ impl Prepared {
         if unsafe { (d.cuStreamIsCapturing)(stream, &mut capturing) } == 0 && capturing != 0 {
             self.pin();
         }
+        // A CU-masked stream's kernels run on its SM partition (`imp::cumask`), unless captured.
+        let partition = if capturing == 0 { crate::imp::cumask::partition_of(d, stream, cooperative) } else { None };
         let (func, g, threads, lds) = (self.func, self.grid, self.threads, self.lds);
+        let loaded = self.loaded.clone();
         let mut params = self.params();
         let p = params.as_mut_ptr();
-        // SAFETY: the parameters match the entry's; CUDA copies them at launch.
-        let r = unsafe {
-            if cooperative {
-                (d.cuLaunchCooperativeKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, stream, p)
-            } else {
-                (d.cuLaunchKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, stream, p, std::ptr::null_mut())
-            }
-        };
-        ctx::hip(r)
+        crate::tracer::dispatch(stream, &loaded.kernel.name, || {
+            // SAFETY: the parameters match the entry's; CUDA copies them at launch.
+            let launch = |on: CUstream| unsafe {
+                if cooperative {
+                    (d.cuLaunchCooperativeKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, on, p)
+                } else {
+                    (d.cuLaunchKernel)(func, g.x, g.y, g.z, threads, 1, 1, lds, on, p, std::ptr::null_mut())
+                }
+            };
+            ctx::hip(match &partition {
+                Some(part) => part.run(d, stream, launch),
+                None => launch(stream),
+            })
+        })
     }
 }
 
@@ -680,6 +741,46 @@ pub fn launch(l: &Arc<Loaded>, grid: dim3, block: dim3, shared: u32, stream: CUs
     match prepare(l, grid, block, shared, args, 0) {
         Ok(mut p) => p.launch(stream, false),
         Err(e) => e,
+    }
+}
+
+/// Launches `l` over `global` work-items in workgroups of `block`, as OpenCL counts sizes
+/// (`hipExtModuleLaunchKernel`): a size that is not a multiple of the workgroup's ends in a partial workgroup.
+pub fn launch_global(
+    l: &Arc<Loaded>,
+    global: [u32; 3],
+    block: dim3,
+    shared: u32,
+    stream: CUstream,
+    args: Args,
+) -> hipError_t {
+    match prepare_sized(l, Sizes::global(global, block), shared, args, 0) {
+        Ok(mut p) => p.launch(stream, false),
+        Err(e) => e,
+    }
+}
+
+/// The sizes of a launch: its workgroups, their work-items, and the grid's work-items (a multiple of the
+/// workgroup size in each dimension, unless the launch gave the grid in work-items).
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub grid: dim3,
+    pub block: dim3,
+    pub items: [u64; 3],
+}
+
+impl Sizes {
+    /// `grid` whole workgroups of `block`.
+    pub fn whole(grid: dim3, block: dim3) -> Sizes {
+        let items = [grid.x as u64 * block.x as u64, grid.y as u64 * block.y as u64, grid.z as u64 * block.z as u64];
+        Sizes { grid, block, items }
+    }
+
+    /// `global` work-items in workgroups of `block`, the last of a dimension partial where it does not divide.
+    pub fn global(global: [u32; 3], block: dim3) -> Sizes {
+        let groups = |g: u32, b: u32| if b == 0 { 0 } else { g.div_ceil(b) };
+        let grid = dim(groups(global[0], block.x), groups(global[1], block.y), groups(global[2], block.z));
+        Sizes { grid, block, items: global.map(u64::from) }
     }
 }
 
@@ -706,6 +807,18 @@ pub fn prepare(
     args: Args,
     grid_sync: u64,
 ) -> Result<Prepared, hipError_t> {
+    prepare_sized(l, Sizes::whole(grid, block), shared, args, grid_sync)
+}
+
+/// `prepare` for sizes that may end in partial workgroups.
+pub fn prepare_sized(
+    l: &Arc<Loaded>,
+    sizes: Sizes,
+    shared: u32,
+    args: Args,
+    grid_sync: u64,
+) -> Result<Prepared, hipError_t> {
+    let Sizes { grid, block, items } = sizes;
     let d = ctx::bind()?;
     // A module unloaded meanwhile is a handle no longer valid, not a launch on freed memory.
     let program = l.program.upgrade().ok_or(hipErrorInvalidResourceHandle)?;
@@ -718,7 +831,6 @@ pub fn prepare(
     }
     let threads = block.x as u64 * block.y as u64 * block.z as u64;
     // The grid in work-items, which the dispatch packet holds in 32 bits.
-    let items = [grid.x as u64 * block.x as u64, grid.y as u64 * block.y as u64, grid.z as u64 * block.z as u64];
     if threads == 0
         || threads > max_threads(k) as u64
         || items.contains(&0)
@@ -728,7 +840,7 @@ pub fn prepare(
     }
     let mut kernarg = vec![0u8; l.kernarg_bytes as usize];
     args.write(k, &mut kernarg)?;
-    write_hidden(k, &mut kernarg, grid, block, shared, grid_sync);
+    write_hidden(k, &mut kernarg, &sizes, shared, grid_sync)?;
     let lds = l.group_segment_bytes + shared;
     // As AMD's runtime: no more LDS than the architecture's.
     if lds > ctx::profile().lds_per_workgroup {
@@ -736,10 +848,7 @@ pub fn prepare(
     }
     let cuda_threads = l.cuda_threads(threads as u32);
     let (func, shared, global) = l.entry(d, lds)?;
-    let lds_pool = match global {
-        Some(g) => g.pool(lds, cuda_threads)?,
-        None => 0,
-    };
+    let lds_pool = global.map_or(0, |g| g.pool);
     let packet = packet(block, items, lds);
     let code_base = l.code_base;
     Ok(Prepared {
@@ -756,39 +865,50 @@ pub fn prepare(
     })
 }
 
-/// Writes the hidden arguments of `k` a launch of `grid` workgroups of `block` work-items sets.
-fn write_hidden(k: &Kernel, kernarg: &mut [u8], grid: dim3, block: dim3, shared: u32, grid_sync: u64) {
-    let dims = if grid.z > 1 || block.z > 1 {
-        3
-    } else if grid.y > 1 || block.y > 1 {
-        2
-    } else {
-        1
-    };
+/// Writes the hidden arguments of `k` a launch of `sizes` sets, as AMD's runtime does (CLR's
+/// `VirtualGPU::submitKernelInternal`): workgroup counts are whole workgroups and the remainders the partial one's
+/// size; the hostcall buffer and malloc heap are made on first use; the default queue and completion action,
+/// which only OpenCL's device enqueue uses, are 0, as for any HIP kernel; the printf buffer is 0 (HIP's printf is
+/// the hostcall's).
+fn write_hidden(k: &Kernel, kernarg: &mut [u8], sizes: &Sizes, shared: u32, grid_sync: u64) -> Result<(), hipError_t> {
+    let Sizes { block, items, .. } = *sizes;
+    // Every HIP launch is a 3-dimensional NDRange (CLR's `ihipLaunchKernelCommand`).
+    let dims = 3;
     let put = |b: &mut [u8], a: &Arg, v: u64| {
         let n = a.size.min(8) as usize;
         b[a.offset as usize..a.offset as usize + n].copy_from_slice(&v.to_le_bytes()[..n]);
     };
+    let local = [block.x as u64, block.y as u64, block.z as u64];
     for a in k.args.iter().filter(|a| a.hidden()) {
         let v = match a.kind.as_str() {
-            "hidden_block_count_x" => grid.x as u64,
-            "hidden_block_count_y" => grid.y as u64,
-            "hidden_block_count_z" => grid.z as u64,
-            "hidden_group_size_x" => block.x as u64,
-            "hidden_group_size_y" => block.y as u64,
-            "hidden_group_size_z" => block.z as u64,
+            "hidden_block_count_x" => items[0] / local[0],
+            "hidden_block_count_y" => items[1] / local[1],
+            "hidden_block_count_z" => items[2] / local[2],
+            "hidden_group_size_x" => local[0],
+            "hidden_group_size_y" => local[1],
+            "hidden_group_size_z" => local[2],
+            "hidden_remainder_x" => items[0] % local[0],
+            "hidden_remainder_y" => items[1] % local[1],
+            "hidden_remainder_z" => items[2] % local[2],
             "hidden_grid_dims" => dims,
             "hidden_dynamic_lds_size" => shared as u64,
             "hidden_multigrid_sync_arg" => grid_sync,
+            "hidden_hostcall_buffer" => crate::hostcall::buffer(ctx::current())?,
+            "hidden_heap_v1" => crate::hostcall::heap(ctx::current())?,
+            "hidden_private_base" => zlocm_ptx::PRIVATE_APERTURE >> 32,
+            "hidden_shared_base" => zlocm_ptx::SHARED_APERTURE >> 32,
             _ => 0,
         };
         put(kernarg, a, v);
     }
+    Ok(())
 }
 
 /// The HSA kernel dispatch packet of a launch: workgroup size, grid size in work-items, group segment size.
 fn packet(block: dim3, items: [u64; 3], lds: u32) -> [u8; zlocm_ptx::PACKET_BYTES] {
     let mut packet = [0u8; zlocm_ptx::PACKET_BYTES];
+    // setup: three dimensions, as every HIP launch has.
+    packet[2] = 3;
     for (o, v) in [(4, block.x), (6, block.y), (8, block.z)] {
         packet[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
     }
@@ -798,44 +918,52 @@ fn packet(block: dim3, items: [u64; 3], lds: u32) -> [u8; zlocm_ptx::PACKET_BYTE
     packet
 }
 
-impl GlobalLds {
-    /// A pool with a slot of `lds` bytes for each workgroup of `threads` CUDA threads that can be resident on the
-    /// device at once: the last made, or a new one.
-    fn pool(&self, lds: u32, threads: u32) -> Result<u64, hipError_t> {
-        let d = ctx::bind()?;
-        let mut per_sm = 0;
-        let shared = zlocm_ptx::LDS_SHARED_BYTES as usize;
-        // SAFETY: a plain query of a loaded function.
-        ctx::check(unsafe {
-            (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut per_sm, self.func, threads as c_int, shared)
-        })?;
-        let sms = ctx::attribute(ctx::current(), zlocm_cuda::attr::MULTIPROCESSOR_COUNT)?;
-        let slots = (per_sm.max(1) * sms.max(1)) as u32;
-        let stride = lds.next_multiple_of(256);
-        let mut pools = self.pools.lock().unwrap();
-        let (slots, stride) = match pools.last() {
-            Some(&(at, n, s)) if n >= slots && s >= stride => return Ok(at),
-            Some(&(_, n, s)) => (slots.max(n), stride.max(s)),
-            None => (slots, stride),
-        };
-        let first = (zlocm_ptx::LDS_POOL_FLAGS + 4 * slots).next_multiple_of(256);
-        let bytes = first as usize + slots as usize * stride as usize;
-        let _relaxed = ctx::RelaxedCapture::new(d);
-        let mut at = 0;
-        let header = [slots, stride, first];
-        // SAFETY: a new allocation of `bytes`, its flags zeroed and its header written from `header`.
-        ctx::check(unsafe {
-            match (d.cuMemAlloc_v2)(&mut at, bytes) {
-                zlocm_cuda::CUDA_SUCCESS => match (d.cuMemsetD8_v2)(at, 0, first as usize) {
-                    zlocm_cuda::CUDA_SUCCESS => (d.cuMemcpy)(at, header.as_ptr() as u64, size_of_val(&header)),
-                    r => r,
-                },
-                r => r,
-            }
-        })?;
-        pools.push((at, slots, stride));
-        Ok(at)
+/// The factor from `device`'s SM clocks to the 1 GHz counter AMD's runtime reports for `s_memtime`
+/// (`clockInstructionRate`, CLR's `timeStampFrequency_`), 32.32 fixed point; from the clock rate CUDA reports.
+fn clock_scale(device: c_int) -> u64 {
+    static SCALES: Mutex<Vec<(c_int, u64)>> = Mutex::new(Vec::new());
+    let mut all = SCALES.lock().unwrap();
+    if let Some(&(_, k)) = all.iter().find(|(d, _)| *d == device) {
+        return k;
     }
+    let khz = ctx::attribute(device, zlocm_cuda::attr::CLOCK_RATE).unwrap_or(1_000_000).max(1) as u64;
+    let k = (1_000_000u64 << 32) / khz;
+    all.push((device, k));
+    k
+}
+
+/// The current device's pool of LDS slots for translations with LDS in global memory, made when the first is
+/// loaded: a slot of the architecture's LDS for every block the device can hold at once, which bounds the
+/// workgroups of all such kernels running together. Launches take a free slot each (`zlocm_ptx::LDS_POOL_FLAGS`);
+/// nothing is allocated at a launch.
+fn lds_pool(d: &'static Driver) -> Result<u64, hipError_t> {
+    static POOLS: Mutex<Vec<(c_int, u64)>> = Mutex::new(Vec::new());
+    let device = ctx::current();
+    let mut pools = POOLS.lock().unwrap();
+    if let Some(&(_, at)) = pools.iter().find(|(dev, _)| *dev == device) {
+        return Ok(at);
+    }
+    let per_sm = ctx::attribute(device, zlocm_cuda::attr::MAX_BLOCKS_PER_MULTIPROCESSOR)?;
+    let sms = ctx::attribute(device, zlocm_cuda::attr::MULTIPROCESSOR_COUNT)?;
+    let slots = (per_sm.max(1) * sms.max(1)) as u32;
+    let stride = ctx::profile().lds_per_workgroup.next_multiple_of(256);
+    let first = (zlocm_ptx::LDS_POOL_FLAGS + 4 * slots).next_multiple_of(256);
+    let bytes = first as usize + slots as usize * stride as usize;
+    let _relaxed = ctx::RelaxedCapture::new(d);
+    let mut at = 0;
+    let header = [slots, stride, first];
+    // SAFETY: a new allocation of `bytes`, its flags zeroed and its header written from `header`.
+    ctx::check(unsafe {
+        match (d.cuMemAlloc_v2)(&mut at, bytes) {
+            zlocm_cuda::CUDA_SUCCESS => match (d.cuMemsetD8_v2)(at, 0, first as usize) {
+                zlocm_cuda::CUDA_SUCCESS => (d.cuMemcpy)(at, header.as_ptr() as u64, size_of_val(&header)),
+                r => r,
+            },
+            r => r,
+        }
+    })?;
+    pools.push((device, at));
+    Ok(at)
 }
 
 impl Loaded {
@@ -868,7 +996,7 @@ impl Loaded {
         ));
         let program = self.program.upgrade().ok_or(hipErrorInvalidResourceHandle)?;
         let (module, func, _) = program.function(d, &self.kernel, true)?;
-        let made = Arc::new(GlobalLds { func, module: Arc::new(module), pools: Mutex::default() });
+        let made = Arc::new(GlobalLds { func, _module: Arc::new(module), pool: lds_pool(d)? });
         *g = Some(made.clone());
         Ok(made)
     }
@@ -1102,11 +1230,21 @@ fn link(d: &Driver, name: &str, ptx: String, objects: &[Vec<u8>]) -> Result<Vec<
 }
 
 /// Loads a compiled module.
-fn load_image(d: &Driver, cubin: &[u8]) -> Result<CUmodule, hipError_t> {
+fn load_image(d: &Driver, cubin: &[u8], uses_clock: bool) -> Result<CUmodule, hipError_t> {
     let mut module = std::ptr::null_mut();
     let (none, values) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: `cubin` is a whole cubin; no options.
     ctx::check(unsafe { (d.cuModuleLoadDataEx)(&mut module, cubin.as_ptr() as *const c_void, 0, none, values) })?;
+    if !uses_clock {
+        return Ok(module);
+    }
+    let name = std::ffi::CString::new(zlocm_ptx::CLOCK_SCALE).unwrap();
+    let (mut at, mut bytes) = (0, 0);
+    // SAFETY: a lookup in the module just loaded; the constant is there when a kernel reads the clock.
+    if unsafe { (d.cuModuleGetGlobal_v2)(&mut at, &mut bytes, module, name.as_ptr()) } == zlocm_cuda::CUDA_SUCCESS {
+        // Written once as the module loads, as its other data is, not waiting for the device's work.
+        copy_apart(d, at, &clock_scale(ctx::current()).to_le_bytes())?;
+    }
     Ok(module)
 }
 
@@ -1171,6 +1309,39 @@ impl Function {
     pub fn load(&self) -> Result<Arc<Loaded>, hipError_t> {
         self.program()?.load(&self.name)
     }
+}
+
+/// The HIP handle a launch of the translation `func` was most likely given, and the kernel: for a kernel of a
+/// registered fat binary its host stub, for a module's kernel a function handle handed out for it. For reading back
+/// captured launches; a search through every loaded kernel.
+pub fn handle_of(func: CUfunction) -> Option<(*const c_void, Arc<Kernel>)> {
+    let runs = |l: &Loaded| l.func == func || l.global.lock().unwrap().as_ref().is_some_and(|g| g.func == func);
+    let found = |p: &Arc<Program>| {
+        let loaded = p.loaded.lock().unwrap();
+        loaded.iter().find(|(_, l)| runs(l)).map(|((name, _), l)| (name.clone(), l.kernel.clone()))
+    };
+    let fat: Vec<(usize, Arc<Program>)> =
+        FAT_BINARY_PROGRAMS.lock().unwrap().iter().flatten().map(|(&m, p)| (m, p.clone())).collect();
+    for (modules, p) in fat {
+        if let Some((name, k)) = found(&p) {
+            let registry = crate::extra::REGISTRY.lock().unwrap();
+            let stub = registry.functions.iter().find(|(m, _, n)| *m == modules && *n == name).map(|f| f.1);
+            return stub.map(|s| (s as *const c_void, k));
+        }
+    }
+    let modules: Vec<Arc<Program>> = MODULES.lock().unwrap().iter().flatten().map(|(_, p)| p.clone()).collect();
+    for p in modules {
+        if let Some((name, k)) = found(&p) {
+            let handles = FUNCTIONS.lock().unwrap();
+            // SAFETY: a recorded address is a Box of Function that is never freed.
+            let h = handles.iter().flatten().copied().find(|&h| {
+                let f = unsafe { &*(h as *const Function) };
+                f.name == name && std::ptr::eq(f.program.as_ptr(), Arc::as_ptr(&p))
+            });
+            return h.map(|h| (h as *const c_void, k));
+        }
+    }
+    None
 }
 
 /// Name of a NUL-terminated C string.

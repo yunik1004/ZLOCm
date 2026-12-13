@@ -1,4 +1,4 @@
-"""zlocm under torch in a ROCm image: device discovery, then host <-> device copies. Run by tools/test.sh --image."""
+"""zlocm under torch in a ROCm image: device discovery, then host <-> device copies. Run by the image tests."""
 import torch
 
 print("is_available", torch.cuda.is_available(), "count", torch.cuda.device_count())

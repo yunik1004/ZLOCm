@@ -1,14 +1,17 @@
 //! Exports of the real libamdhip64 that no public header declares: the registration calls hipcc puts in every
 //! HIP binary's constructors, launch configuration for `<<<>>>`, two C++-mangled launch functions, legacy `R0000`
-//! variants, GL interop, and helpers. Signatures follow ROCm's CLR (hipamd/src).
+//! variants, GL interop, and helpers. Signatures follow ROCm's CLR (hipamd/src). Those HIP's dispatch tables hold are
+//! `#[dispatched]`: the export calls through the table, as the generated ones do.
 //!
 //! Not exported: `__gnu_f2h_ieee` and `__gnu_h2f_ieee`. Rust's compiler_builtins defines both hidden, which wins at
 //! link time, and no binary in the ROCm 7.2.4 image imports them from libamdhip64.
 
 use crate::entry::call;
+use crate::tracer::traced;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::Mutex;
+use zlocm_hip_macros::dispatched;
 use zlocm_hip_sys::*;
 
 /// What hipcc-compiled binaries registered: per kernel, host stub and device name; per variable, its shadow.
@@ -24,6 +27,7 @@ pub static REGISTRY: Mutex<Registry> = Mutex::new(Registry { functions: Vec::new
 
 /// # Safety
 /// `data` is a `__CudaFatBinaryWrapper` that outlives the program, as hipcc emits it.
+#[dispatched]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipRegisterFatBinary(data: *const c_void) -> *mut *mut c_void {
     call("__hipRegisterFatBinary", || {
@@ -40,6 +44,7 @@ impl zlocm_entry::Ret<crate::entry::Hip> for *mut *mut c_void {
 
 /// # Safety
 /// `device_function` is a NUL-terminated string.
+#[dispatched]
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __hipRegisterFunction(
@@ -64,6 +69,7 @@ pub unsafe extern "C" fn __hipRegisterFunction(
 ///
 /// # Safety
 /// `device_var` is a NUL-terminated string, as hipcc emits it.
+#[dispatched]
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __hipRegisterVar(
@@ -84,6 +90,7 @@ pub unsafe extern "C" fn __hipRegisterVar(
 
 /// # Safety
 /// Called by hipcc-generated code only.
+#[dispatched]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipRegisterManagedVar(
     hip_module: *mut c_void,
@@ -105,6 +112,7 @@ pub unsafe extern "C" fn __hipRegisterManagedVar(
 ///
 /// # Safety
 /// Called by hipcc-generated code only.
+#[dispatched]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipRegisterSurface(
     _modules: *mut *mut c_void,
@@ -117,26 +125,29 @@ pub unsafe extern "C" fn __hipRegisterSurface(
     call("__hipRegisterSurface", || ())
 }
 
-/// A texture reference: as `__hipRegisterSurface`.
+/// A texture reference, recorded as AMD's runtime records it (`registerStatGlobalVar`): binding it looks it up before
+/// refusing (`imp::texture`).
 ///
 /// # Safety
 /// Called by hipcc-generated code only.
+#[dispatched]
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn __hipRegisterTexture(
     _modules: *mut *mut c_void,
-    _var: *mut c_void,
+    var: *mut c_void,
     _host_var: *mut c_char,
     _device_var: *mut c_char,
     _type: c_int,
     _norm: c_int,
     _ext: c_int,
 ) {
-    call("__hipRegisterTexture", || ())
+    call("__hipRegisterTexture", || crate::imp::texture::register(var))
 }
 
 /// # Safety
 /// `modules` came from `__hipRegisterFatBinary`.
+#[dispatched]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipUnregisterFatBinary(modules: *mut *mut c_void) {
     call("__hipUnregisterFatBinary", || {
@@ -159,6 +170,7 @@ thread_local! {
 
 /// # Safety
 /// Called by hipcc-generated code only.
+#[dispatched]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipPushCallConfiguration(
     grid_dim: dim3,
@@ -167,6 +179,15 @@ pub unsafe extern "C" fn __hipPushCallConfiguration(
     stream: hipStream_t,
 ) -> hipError_t {
     call("__hipPushCallConfiguration", || {
+        traced!(
+            HIP_API_ID___hipPushCallConfiguration,
+            __hipPushCallConfiguration {
+                gridDim: grid_dim,
+                blockDim: block_dim,
+                sharedMem: shared_mem,
+                stream: stream,
+            }
+        );
         CALL_CONFIG.with(|c| c.borrow_mut().push((grid_dim, block_dim, shared_mem, stream)));
         hipSuccess
     })
@@ -174,6 +195,7 @@ pub unsafe extern "C" fn __hipPushCallConfiguration(
 
 /// # Safety
 /// Each pointer is valid for one write.
+#[dispatched]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipPopCallConfiguration(
     grid_dim: *mut dim3,
@@ -181,43 +203,60 @@ pub unsafe extern "C" fn __hipPopCallConfiguration(
     shared_mem: *mut usize,
     stream: *mut hipStream_t,
 ) -> hipError_t {
-    call("__hipPopCallConfiguration", || match CALL_CONFIG.with(|c| c.borrow_mut().pop()) {
-        Some((g, b, s, st)) => {
-            unsafe {
-                grid_dim.write(g);
-                block_dim.write(b);
-                shared_mem.write(s);
-                stream.write(st);
+    call("__hipPopCallConfiguration", || {
+        traced!(
+            HIP_API_ID___hipPopCallConfiguration,
+            __hipPopCallConfiguration { gridDim: grid_dim, blockDim: block_dim, sharedMem: shared_mem, stream: stream }
+        );
+        match CALL_CONFIG.with(|c| c.borrow_mut().pop()) {
+            Some((g, b, s, st)) => {
+                unsafe {
+                    grid_dim.write(g);
+                    block_dim.write(b);
+                    shared_mem.write(s);
+                    stream.write(st);
+                }
+                hipSuccess
             }
-            hipSuccess
+            None => hipErrorInvalidConfiguration,
         }
-        None => hipErrorInvalidConfiguration,
     })
 }
 
+/// The precompiled HIP headers for the current device's wave size (`zlocm_comgr::pch`, built as AMD's runtime
+/// embeds them); null and 0 when the ROCm image's clang cannot build them.
+///
 /// # Safety
 /// Each pointer is valid for one write.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __hipGetPCH(pch: *mut *const c_char, size: *mut c_uint) {
-    call("__hipGetPCH", || unsafe {
-        pch.write(std::ptr::null());
-        size.write(0);
+    call("__hipGetPCH", || {
+        let bytes = zlocm_comgr::pch::pch(crate::imp::ctx::profile().wave_size == 64).unwrap_or_default();
+        // SAFETY: the caller's; the headers live as long as the process.
+        unsafe {
+            pch.write(if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr().cast() });
+            size.write(bytes.len() as c_uint);
+        }
     })
 }
 
+/// The debugger's identification of the runtime: ROCm 7.2.4's `hip_version.h` values, which CLR's `hip_global.cpp`
+/// returns (`HIP_VERSION_BUILD_ID`, a number).
 #[unsafe(no_mangle)]
-pub extern "C" fn amd_dbgapi_get_build_id() -> *const c_char {
-    c"zlocm".as_ptr()
+pub extern "C" fn amd_dbgapi_get_build_id() -> usize {
+    0
 }
 
+/// `HIP_VERSION_BUILD_NAME`.
 #[unsafe(no_mangle)]
 pub extern "C" fn amd_dbgapi_get_build_name() -> *const c_char {
-    c"zlocm".as_ptr()
+    c"".as_ptr()
 }
 
+/// `HIP_VERSION_GITHASH`.
 #[unsafe(no_mangle)]
 pub extern "C" fn amd_dbgapi_get_git_hash() -> *const c_char {
-    c"zlocm".as_ptr()
+    c"97f5574fe2".as_ptr()
 }
 
 /// The name of a command kind of AMD's runtime (`amd::activity_prof::getOclCommandKindString`: OpenCL's
@@ -401,9 +440,11 @@ fn properties_r0000(device: c_int) -> Result<DevicePropR0000, hipError_t> {
 
 /// # Safety
 /// `prop` points at a writable pre-6.0 `hipDeviceProp_t`.
+#[dispatched]
 #[unsafe(export_name = "hipGetDevicePropertiesR0000")]
 pub unsafe extern "C" fn hip_get_device_properties_r0000(prop: *mut DevicePropR0000, device: c_int) -> hipError_t {
     call("hipGetDevicePropertiesR0000", || {
+        traced!(HIP_API_ID_hipGetDevicePropertiesR0000, hipGetDevicePropertiesR0000 { prop: prop, device: device });
         if prop.is_null() {
             return hipErrorInvalidValue;
         }
@@ -430,14 +471,41 @@ pub unsafe extern "C" fn hip_get_device_properties(prop: *mut DevicePropR0000, d
 ///
 /// # Safety
 /// `device` points at a writable int.
+#[dispatched]
 #[unsafe(export_name = "hipChooseDeviceR0000")]
 pub unsafe extern "C" fn hip_choose_device_r0000(device: *mut c_int, prop: *const DevicePropR0000) -> hipError_t {
     call("hipChooseDeviceR0000", || {
+        traced!(HIP_API_ID_hipChooseDeviceR0000, hipChooseDeviceR0000 { device: device, prop: prop });
         if device.is_null() || prop.is_null() {
             return hipErrorInvalidValue;
         }
-        unsafe { device.write(crate::imp::ctx::current()) };
-        hipSuccess
+        let chosen = |p: &DevicePropR0000| {
+            [
+                p.major as i128,
+                p.minor as i128,
+                p.total_global_mem as i128,
+                p.shared_mem_per_block as i128,
+                p.max_threads_per_block as i128,
+                p.total_const_mem as i128,
+                p.multi_processor_count as i128,
+                p.max_threads_per_multi_processor as i128,
+                p.memory_clock_rate as i128,
+                p.memory_bus_width as i128,
+                p.l2_cache_size as i128,
+                p.regs_per_block as i128,
+                p.max_shared_memory_per_multi_processor as i128,
+                p.warp_size as i128,
+            ]
+        };
+        // SAFETY: the caller's properties.
+        let want = chosen(unsafe { &*prop });
+        match crate::imp::choose_device(&want, |i| properties_r0000(i).ok().map(|p| chosen(&p))) {
+            Ok(d) => {
+                unsafe { device.write(d) };
+                hipSuccess
+            }
+            Err(e) => e,
+        }
     })
 }
 
@@ -448,17 +516,21 @@ pub unsafe extern "C" fn hip_choose_device(device: *mut c_int, prop: *const Devi
     unsafe { hip_choose_device_r0000(device, prop) }
 }
 
-/// roctracer's hook for API callbacks. No HIP API activity is reported under zlocm, so the callback is accepted
-/// and never called.
+/// roctracer's hook for API and operation callbacks (`crate::tracer`). Returns nothing in CLR; the `hipError_t`
+/// return lands in a register its callers do not read.
 #[unsafe(export_name = "hipRegisterTracerCallback")]
-pub extern "C" fn hip_register_tracer_callback(_function: *const c_void) -> hipError_t {
-    call("hipRegisterTracerCallback", || hipSuccess)
+pub extern "C" fn hip_register_tracer_callback(function: *const c_void) -> hipError_t {
+    call("hipRegisterTracerCallback", || {
+        crate::tracer::register(function);
+        hipSuccess
+    })
 }
 
 /// `hipGLDeviceList` is `CUGLDeviceList`.
 ///
 /// # Safety
 /// `count` and `devices` (with room for `device_count`) are writable.
+#[dispatched]
 #[unsafe(export_name = "hipGLGetDevices")]
 pub unsafe extern "C" fn hip_gl_get_devices(
     count: *mut c_uint,
@@ -467,6 +539,15 @@ pub unsafe extern "C" fn hip_gl_get_devices(
     list: c_int,
 ) -> hipError_t {
     call("hipGLGetDevices", || {
+        traced!(
+            HIP_API_ID_hipGLGetDevices,
+            hipGLGetDevices {
+                pHipDeviceCount: count,
+                pHipDevices: devices,
+                hipDeviceCount: device_count,
+                deviceList: list,
+            }
+        );
         let d = match crate::imp::ctx::bind() {
             Ok(d) => d,
             Err(e) => return e,
@@ -479,6 +560,7 @@ pub unsafe extern "C" fn hip_gl_get_devices(
 ///
 /// # Safety
 /// `resource` is writable; `buffer` is a GL buffer of the current GL context.
+#[dispatched]
 #[unsafe(export_name = "hipGraphicsGLRegisterBuffer")]
 pub unsafe extern "C" fn hip_graphics_gl_register_buffer(
     resource: *mut hipGraphicsResource_t,
@@ -486,6 +568,10 @@ pub unsafe extern "C" fn hip_graphics_gl_register_buffer(
     flags: c_uint,
 ) -> hipError_t {
     call("hipGraphicsGLRegisterBuffer", || {
+        traced!(
+            HIP_API_ID_hipGraphicsGLRegisterBuffer,
+            hipGraphicsGLRegisterBuffer { resource: resource, buffer: buffer, flags: flags }
+        );
         let d = match crate::imp::ctx::bind() {
             Ok(d) => d,
             Err(e) => return e,
@@ -496,6 +582,7 @@ pub unsafe extern "C" fn hip_graphics_gl_register_buffer(
 
 /// # Safety
 /// `resource` is writable; `image` is a GL texture or renderbuffer of the current GL context.
+#[dispatched]
 #[unsafe(export_name = "hipGraphicsGLRegisterImage")]
 pub unsafe extern "C" fn hip_graphics_gl_register_image(
     resource: *mut hipGraphicsResource_t,
@@ -504,6 +591,10 @@ pub unsafe extern "C" fn hip_graphics_gl_register_image(
     flags: c_uint,
 ) -> hipError_t {
     call("hipGraphicsGLRegisterImage", || {
+        traced!(
+            HIP_API_ID_hipGraphicsGLRegisterImage,
+            hipGraphicsGLRegisterImage { resource: resource, image: image, target: target, flags: flags }
+        );
         let d = match crate::imp::ctx::bind() {
             Ok(d) => d,
             Err(e) => return e,

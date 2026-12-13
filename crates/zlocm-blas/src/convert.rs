@@ -1,19 +1,14 @@
-//! hipBLAS and hipBLASLt values to cuBLAS's and cuBLASLt's, and back. Data types, epilogues, pointer modes,
-//! atomics modes, matrix orders, scale modes and preference attributes share their values; operations, compute
-//! types, statuses, fill modes, diagonal types, sides, GEMM algorithms and the descriptor and layout attributes
-//! are numbered differently.
+//! hipBLASLt values to cuBLASLt's, and back. Data types, epilogues, pointer modes, matrix orders, scale modes and
+//! preference attributes share their values; operations, compute types, statuses and the descriptor and layout
+//! attributes are numbered differently.
 
 use crate::nv as lt;
 use zlocm_blas_sys::hipDataType::*;
 use zlocm_blas_sys::hipblasComputeType_t::*;
-use zlocm_blas_sys::hipblasDiagType_t::*;
-use zlocm_blas_sys::hipblasFillMode_t::*;
-use zlocm_blas_sys::hipblasGemmAlgo_t::*;
 use zlocm_blas_sys::hipblasLtEpilogue_t::*;
 use zlocm_blas_sys::hipblasLtMatmulDescAttributes_t::*;
 use zlocm_blas_sys::hipblasLtMatrixLayoutAttribute_t::*;
 use zlocm_blas_sys::hipblasOperation_t::*;
-use zlocm_blas_sys::hipblasSideMode_t::*;
 use zlocm_blas_sys::hipblasStatus_t::*;
 
 /// The hipBLASLt status of a cuBLASLt one.
@@ -73,39 +68,6 @@ pub fn fnuz_compute(c: u32) -> bool {
 /// The status of a compute type `compute_type` refuses: hipBLASLt knows the FNUZ ones, which cuBLASLt cannot take.
 pub fn refused_compute(c: u32) -> u32 {
     if fnuz_compute(c) { HIPBLAS_STATUS_NOT_SUPPORTED } else { HIPBLAS_STATUS_INVALID_VALUE }
-}
-
-pub fn operation(o: u32) -> Option<u32> {
-    to(&OPS, o)
-}
-
-pub fn fill_mode(f: u32) -> Option<u32> {
-    to(
-        &[
-            (HIPBLAS_FILL_MODE_LOWER, lt::blas::FILL_LOWER),
-            (HIPBLAS_FILL_MODE_UPPER, lt::blas::FILL_UPPER),
-            (HIPBLAS_FILL_MODE_FULL, lt::blas::FILL_FULL),
-        ],
-        f,
-    )
-}
-
-pub fn diag_type(d: u32) -> Option<u32> {
-    to(&[(HIPBLAS_DIAG_NON_UNIT, lt::blas::DIAG_NON_UNIT), (HIPBLAS_DIAG_UNIT, lt::blas::DIAG_UNIT)], d)
-}
-
-pub fn side_mode(s: u32) -> Option<u32> {
-    to(&[(HIPBLAS_SIDE_LEFT, lt::blas::SIDE_LEFT), (HIPBLAS_SIDE_RIGHT, lt::blas::SIDE_RIGHT)], s)
-}
-
-/// hipBLAS has one GEMM algorithm, the default.
-pub fn gemm_algo(a: u32) -> Option<u32> {
-    (a == HIPBLAS_GEMM_DEFAULT).then_some(lt::blas::GEMM_DEFAULT)
-}
-
-/// A value both libraries number alike.
-pub fn same<T>(v: T) -> Option<T> {
-    Some(v)
 }
 
 /// A data type cuBLASLt knows: all but AMD's FNUZ 8-bit floats.

@@ -12,7 +12,7 @@
 //!
 //! On gfx1250, clamp turns V_CVT_PK_FP8_F32, V_CVT_SR_FP8_F32 and V_CVT_F32_FP8 into conversions to or from E5M3
 //! (CDNA5 ISA 7.6 and 7.12): an unsigned float of bias 15 with no infinity, 0xFF its NaN, 0xFE (114688) its largest
-//! and 0x01 (2^-17) its smallest value. Overflow follows FP16_OVFL, taken as its default 0 (as FP8's, NaN).
+//! and 0x01 (2^-17) its smallest value. Overflow is NaN, or with MODE.FP16_OVFL the largest (as FP8's).
 
 use super::mfma::{Elem, element};
 use super::{Ty, put_vector, src32, vput, vsrc};
@@ -472,7 +472,13 @@ fn encode(em: &mut Em, x: &str, field: &str, seed: Option<&str>, to: Small, from
         let (x, f, r) = (em.v(0, 0), em.v(1, 0), em.v(2, 0));
         Ok(vec![encode_inline(em, &x, &f, seed.map(|_| r.as_str()), to, from)])
     });
-    out.expect("the conversion has no failure").remove(0)
+    let code = out.expect("the conversion has no failure").remove(0);
+    match to {
+        Small::Fp8 => super::fp8_overflow(em, &code, x, Some(field), 0x7F),
+        Small::E5m3 => super::fp8_overflow(em, &code, x, Some(field), 0xFF),
+        _ => {}
+    }
+    code
 }
 
 fn encode_inline(em: &mut Em, x: &str, f: &str, seed: Option<&str>, to: Small, from: Wide) -> String {

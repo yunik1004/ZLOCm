@@ -1,6 +1,6 @@
 #![allow(clippy::macro_metavars_in_unsafe)] // ok! wraps the call it checks
 //! zlocm's rocSPARSE sums and products of sparse matrices (csrgeam, csrgemm and their BSR forms) against dense
-//! products on the CPU. Each test returns early, passing, when there is no CUDA device or no cuSPARSE.
+//! products on the CPU. Each test fails when there is no CUDA device or no cuSPARSE.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -584,5 +584,146 @@ fn csrgemm_refuses_transposes_and_no_terms() {
         )
     };
     assert_eq!(s, rocsparse_status_::rocsparse_status_invalid_pointer, "no buffer size asked with this info");
+    ok!(rocsparse_destroy_handle(h));
+}
+
+/// C = A B + D with B's and D's rows holding their columns out of order (rocSPARSE's hashed rows take them so), and
+/// rows of C wider than its other rows by far; C's rows come out sorted, the buffer's size from the dimensions alone.
+#[test]
+fn csrgemm_takes_unsorted_rows_and_sizes_its_buffer_from_dimensions() {
+    let Some(h) = setup() else { return };
+    let (m, k, n) = (6usize, 40usize, 300usize);
+    let mut r = Rng::new(5);
+    // A: row 0 full (a wide row of C), the others sparse; B: random rows, reversed; D: a reversed diagonal band.
+    let a = Csr::<f64>::random(m, k, 0.15, false, 21);
+    let mut ap = vec![0i32];
+    let (mut ai, mut av) = (Vec::new(), Vec::new());
+    for row in 0..m {
+        for c in 0..k {
+            let x = a.dense()[row * k + c];
+            if row == 0 || x != 0.0 {
+                ai.push(c as i32);
+                av.push(if x != 0.0 { x } else { 1.0 });
+            }
+        }
+        ap.push(ai.len() as i32);
+    }
+    let b = Csr::<f64>::random(k, n, 0.05, false, 22);
+    let mut bi = b.ind.clone();
+    let mut bv = b.val.clone();
+    for row in 0..k {
+        let (s, e) = (b.ptr[row] as usize, b.ptr[row + 1] as usize);
+        bi[s..e].reverse();
+        bv[s..e].reverse();
+    }
+    let dpos: Vec<i32> = (0..=m as i32).map(|x| 2 * x).collect();
+    let di: Vec<i32> = (0..m as i32).flat_map(|x| [x + 1, x]).collect();
+    let dv: Vec<f64> = (0..2 * m).map(|_| r.value()).collect();
+    let mut want = vec![0.0; m * n];
+    for row in 0..m {
+        for x in ap[row] as usize..ap[row + 1] as usize {
+            let kk = ai[x] as usize;
+            for y in b.ptr[kk] as usize..b.ptr[kk + 1] as usize {
+                want[row * n + bi[y] as usize] += av[x] * bv[y];
+            }
+        }
+        for x in dpos[row] as usize..dpos[row + 1] as usize {
+            want[row * n + di[x] as usize] += dv[x];
+        }
+    }
+    let d = descr(0);
+    let mut info = null_mut();
+    ok!(rocsparse_create_mat_info(&mut info));
+    let none = rocsparse_operation_::rocsparse_operation_none;
+    let (alpha, beta) = (1.0f64, 1.0f64);
+    let (pa, pai, pav) = (dev(&ap), dev(&ai), dev(&av));
+    let (pb, pbi, pbv) = (dev(&b.ptr), dev(&bi), dev(&bv));
+    let (pd, pdi, pdv) = (dev(&dpos), dev(&di), dev(&dv));
+    let (mi, ni, ki, na, nb, nd) = (m as i32, n as i32, k as i32, ai.len() as i32, bi.len() as i32, di.len() as i32);
+    let mut size = 0usize;
+    ok!(rocsparse_dcsrgemm_buffer_size(
+        h, none, none, mi, ni, ki, &alpha, d, na, pa, pai, d, nb, pb, pbi, &beta, d, nd, pd, pdi, info, &mut size
+    ));
+    // The same dimensions and counts over other columns ask for the same buffer.
+    let mut other = 0usize;
+    let zi = dev(&vec![0i32; ai.len()]);
+    ok!(rocsparse_dcsrgemm_buffer_size(
+        h, none, none, mi, ni, ki, &alpha, d, na, pa, zi, d, nb, pb, pbi, &beta, d, nd, pd, pdi, info, &mut other
+    ));
+    assert_eq!(size, other);
+    ok!(rocsparse_dcsrgemm_buffer_size(
+        h, none, none, mi, ni, ki, &alpha, d, na, pa, pai, d, nb, pb, pbi, &beta, d, nd, pd, pdi, info, &mut size
+    ));
+    let buf = dev(&vec![0u8; size.max(1)]);
+    let pc = dev(&vec![0i32; m + 1]);
+    let mut nnz = 0i32;
+    ok!(rocsparse_csrgemm_nnz(
+        h,
+        none,
+        none,
+        mi,
+        ni,
+        ki,
+        d,
+        na,
+        pa,
+        pai,
+        d,
+        nb,
+        pb,
+        pbi,
+        d,
+        nd,
+        pd,
+        pdi,
+        d,
+        pc,
+        &mut nnz,
+        info,
+        buf.cast()
+    ));
+    let (ci, cv) = (dev(&vec![0i32; nnz as usize]), dev(&vec![0.0f64; nnz as usize]));
+    ok!(rocsparse_dcsrgemm(
+        h,
+        none,
+        none,
+        mi,
+        ni,
+        ki,
+        &alpha,
+        d,
+        na,
+        pav,
+        pa,
+        pai,
+        d,
+        nb,
+        pbv,
+        pb,
+        pbi,
+        &beta,
+        d,
+        nd,
+        pdv,
+        pd,
+        pdi,
+        d,
+        cv,
+        pc,
+        ci,
+        info,
+        buf.cast()
+    ));
+    let (p, i, v) = (get(pc, m + 1), get(ci, nnz as usize), get(cv, nnz as usize));
+    let mut got = vec![0.0; m * n];
+    for row in 0..m {
+        let cols = &i[p[row] as usize..p[row + 1] as usize];
+        assert!(cols.windows(2).all(|w| w[0] < w[1]), "row {row} sorted and distinct");
+        for (x, &c) in cols.iter().enumerate() {
+            got[row * n + c as usize] = v[p[row] as usize + x];
+        }
+    }
+    close(&got, &want, "csrgemm");
+    ok!(rocsparse_destroy_mat_info(info));
     ok!(rocsparse_destroy_handle(h));
 }

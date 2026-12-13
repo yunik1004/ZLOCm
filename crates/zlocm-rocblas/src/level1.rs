@@ -7,6 +7,7 @@
 
 use crate::convert::elem_size;
 use crate::gemm::host_value;
+use crate::generic;
 use crate::handle::{Handle, cu_ok, driver};
 use crate::kernels::{self, code};
 use std::ffi::c_void;
@@ -151,45 +152,58 @@ pub unsafe fn rocblas_rot_ex_64(
     }
 }
 
-/// Runs the reduction `launch` writing a `result_type` to `result` (on the device, or through the handle's memory
-/// to the host); with `n_empty` the result is 0, written without it.
-unsafe fn reduce(
-    h: &mut Handle,
-    result: *mut c_void,
-    result_type: rocblas_datatype,
-    empty: bool,
-    launch: impl FnOnce(&Handle, u64) -> rocblas_status,
-) -> rocblas_status {
+/// rocBLAS's workspace for a reduction of `n` elements into `ex` (`rocblas_reduction_workspace_size` with NB 512:
+/// a partial result per 512 elements and one more), the size a query reports.
+fn rocblas_workspace(n: i64, ex: rocblas_datatype) -> usize {
+    let blocks = (n.max(1) - 1) / 512 + 1;
+    (blocks + 1) as usize * elem_size(ex) as usize
+}
+
+/// A zero result for an empty reduction: on the device (in the handle's stream) or the host.
+unsafe fn zero(h: &Handle, result: *mut c_void, result_type: rocblas_datatype) -> rocblas_status {
     let size = elem_size(result_type) as usize;
     let d = or_return!(driver());
-    if empty {
-        // SAFETY: the caller's result, of its type.
-        return unsafe {
-            if h.pointer_mode != 0 {
-                or_return!(cu_ok((d.cuMemsetD8Async)(result as u64, 0, size, h.stream)));
-            } else {
-                std::ptr::write_bytes(result.cast::<u8>(), 0, size);
-            }
-            rocblas_status_success
-        };
+    // SAFETY: the caller's result, of its type.
+    unsafe {
+        if h.pointer_mode != 0 {
+            or_return!(cu_ok((d.cuMemsetD8Async)(result as u64, 0, size, h.stream)));
+        } else {
+            std::ptr::write_bytes(result.cast::<u8>(), 0, size);
+        }
     }
-    if h.pointer_mode != 0 {
-        return launch(h, result as u64);
+    rocblas_status_success
+}
+
+/// The reduction `what` of x (and y) in `ex` into `result` (of `result_type`, on the device or the host), as
+/// rocBLAS's multi-block reduction: partial results a block in the handle's workspace, then one final block. A
+/// result for the host cannot be read back in a capture of the stream: `rocblas_status_internal_error` there,
+/// nothing run (see [`Handle::host_result_in_capture`]).
+unsafe fn reduce(
+    h: &mut Handle,
+    what: generic::Reduce,
+    ex: i32,
+    n: i64,
+    x: generic::Op,
+    y: generic::Op,
+    result: *mut c_void,
+    result_type: i32,
+) -> rocblas_status {
+    let host = h.pointer_mode == 0;
+    if host && h.host_result_in_capture() {
+        return rocblas_status_internal_error;
     }
-    let m = h.malloc(&[size]);
+    let m = h.malloc(&[generic::reduction_workspace(n, ex, 1)]);
     if !m.success {
         return rocblas_status_memory_error;
     }
-    let s = launch(h, m.pointers[0]);
-    if s != rocblas_status_success {
-        return s;
-    }
-    // SAFETY: the result into the caller's host memory, once computed.
-    unsafe {
-        or_return!(cu_ok((d.cuMemcpyDtoHAsync_v2)(result, m.pointers[0], size, h.stream)));
-        or_return!(cu_ok((d.cuStreamSynchronize)(h.stream)));
-    }
-    rocblas_status_success
+    let out = generic::Op::strided(result, 0, 1, 0, result_type);
+    // SAFETY: the workspace holds the partials; the caller's result.
+    unsafe { generic::reduce(h, ex, what, n, x, y, 1, out, host, m.pointers[0]) }
+}
+
+/// The generic type code of `t`, as the kernels take it (complex `ex` for a complex `x`: nrm2's sums of squares).
+fn ty(t: rocblas_datatype) -> i32 {
+    generic::of_datatype(t).unwrap_or(-1)
 }
 
 unsafe fn dot(
@@ -213,7 +227,7 @@ unsafe fn dot(
                 return if n <= 0 {
                     rocblas_status_size_unchanged
                 } else {
-                    h.set_optimal(&[elem_size(result_type) as usize])
+                    h.set_optimal(&[rocblas_workspace(n, execution_type)])
                 };
             }
             h.timed(|h| {
@@ -221,7 +235,7 @@ unsafe fn dot(
                     if result.is_null() {
                         return rocblas_status_invalid_pointer;
                     }
-                    return reduce(h, result, result_type, true, |_, _| rocblas_status_success);
+                    return zero(h, result, result_type);
                 }
                 if x.is_null() || y.is_null() || result.is_null() {
                     return rocblas_status_invalid_pointer;
@@ -229,13 +243,12 @@ unsafe fn dot(
                 if x_type != y_type {
                     return rocblas_status_not_implemented;
                 }
-                let Some(t) = combo(&[x_type, result_type, execution_type], DOT) else {
+                if combo(&[x_type, result_type, execution_type], DOT).is_none() {
                     return rocblas_status_not_implemented;
-                };
-                let conj = i32::from(conj);
-                reduce(h, result, result_type, false, |h, r| {
-                    kernels::launch(h, &name("dot", &t), kernels::reduction(), &args![n, x, incx, y, incy, r, conj])
-                })
+                }
+                let (xo, yo) =
+                    (generic::Op::strided(x, 0, incx, 0, ty(x_type)), generic::Op::strided(y, 0, incy, 0, ty(y_type)));
+                reduce(h, generic::Reduce::Dot(conj), ty(execution_type), n, xo, yo, result, ty(result_type))
             })
         })
     }
@@ -292,7 +305,7 @@ pub unsafe fn rocblas_nrm2_ex_64(
                 return if n <= 0 || incx <= 0 {
                     rocblas_status_size_unchanged
                 } else {
-                    h.set_optimal(&[elem_size(result_type) as usize])
+                    h.set_optimal(&[rocblas_workspace(n, execution_type)])
                 };
             }
             h.timed(|h| {
@@ -300,17 +313,18 @@ pub unsafe fn rocblas_nrm2_ex_64(
                     return rocblas_status_invalid_pointer;
                 }
                 if n <= 0 || incx <= 0 {
-                    return reduce(h, results, result_type, true, |_, _| rocblas_status_success);
+                    return zero(h, results, result_type);
                 }
                 if x.is_null() {
                     return rocblas_status_invalid_pointer;
                 }
-                let Some(t) = combo(&[x_type, result_type, execution_type], NRM2) else {
+                if combo(&[x_type, result_type, execution_type], NRM2).is_none() {
                     return rocblas_status_not_implemented;
-                };
-                reduce(h, results, result_type, false, |h, r| {
-                    kernels::launch(h, &name("nrm2", &t), kernels::reduction(), &args![n, x, incx, r])
-                })
+                }
+                // Complex x: the sums of squares in the complex type of the execution type, the result its real part.
+                let ex = if generic::complex(ty(x_type)) { ty(x_type) } else { ty(execution_type) };
+                let xo = generic::Op::strided(x, 0, incx, 0, ty(x_type));
+                reduce(h, generic::Reduce::Nrm2, ex, n, xo, xo, results, ty(result_type))
             })
         })
     }

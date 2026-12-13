@@ -8,6 +8,24 @@ rust-version.workspace = true
 
 [dependencies]
 zlocm-cuda = { path = "../zlocm-cuda" }
+libloading = "0.8"
+
+[dev-dependencies]
+# The context test calls every math library's C functions, with zlocm's HIP runtime for hipSetDevice.
+zlocm-entry = { path = "../zlocm-entry" }
+zlocm-hip = { path = "../zlocm-hip" }
+zlocm-dnn = { path = "../zlocm-dnn" }
+zlocm-fft = { path = "../zlocm-fft" }
+zlocm-rand = { path = "../zlocm-rand" }
+zlocm-rocblas = { path = "../zlocm-rocblas" }
+zlocm-rocblas-sys = { path = "../zlocm-rocblas-sys" }
+zlocm-rocsolver = { path = "../zlocm-rocsolver" }
+zlocm-rocsparse = { path = "../zlocm-rocsparse" }
+zlocm-solver = { path = "../zlocm-solver" }
+zlocm-sparse = { path = "../zlocm-sparse" }
+zlocm-sparselt = { path = "../zlocm-sparselt" }
+zlocm-cli = { path = "../zlocm-cli" }
+zlocm-rtc = { path = "../zlocm-rtc" }
 
 [build-dependencies]
 # build.rs compiles the test kernels with the helper the crates that use this one call from their own build.rs.
@@ -20,3 +38,7 @@ workspace = true
 [[test]]
 name = "kernels"
 path = "../../tests/integration/kernels_cu.rs"
+
+[[test]]
+name = "math_context"
+path = "../../tests/integration/math_context.rs"

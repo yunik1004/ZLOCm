@@ -1,6 +1,7 @@
-//! zlocm's hipFFT on this machine's cuFFT, against a CPU DFT: every function of libhipfft. Each test returns early,
-//! passing, when there is no CUDA device or no cuFFT.
+//! zlocm's hipFFT on this machine's cuFFT, against a CPU DFT: every function of libhipfft. Each test fails when there is no CUDA device or no cuFFT.
 
+#[path = "common/require.rs"]
+mod require;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use zlocm_fft::hipfft::*;
@@ -17,6 +18,8 @@ use zlocm_fft_sys::hipfftXtSubFormat_t::*;
 mod cuda;
 #[path = "common/dft.rs"]
 mod dft;
+#[path = "common/rocm.rs"]
+mod rocm;
 
 use cuda::*;
 use dft::*;
@@ -31,6 +34,7 @@ macro_rules! ok {
 
 /// The device's primary context current, or false without a device or cuFFT.
 fn setup() -> bool {
+    rocm::rocfft();
     if !context() {
         return false;
     }
@@ -41,8 +45,7 @@ fn setup() -> bool {
             true
         }
         s => {
-            eprintln!("no cuFFT (status {s}): skipped");
-            false
+            require::missing(&format!("cuFFT (status {s})"), require::TOOLKIT);
         }
     }
 }
@@ -448,6 +451,13 @@ fn callback_types_are_checked_and_an_address_of_no_function_fails() {
     ok!(hipfftXtClearCallback(h, HIPFFT_CB_LD_COMPLEX));
     ok!(hipfftExecC2C(h, i as *mut _, o as *mut _, -1));
     sync();
+    // hipFFT keeps a shared size and hands it over with every later callback until that side's is set again.
+    assert_eq!(unsafe { hipfftXtSetCallbackSharedSize(h, HIPFFT_CB_ST_COMPLEX, 32) }, HIPFFT_INVALID_VALUE);
+    assert_eq!(unsafe { hipfftXtClearCallback(h, HIPFFT_CB_LD_COMPLEX) }, HIPFFT_INVALID_VALUE);
+    ok!(hipfftXtSetCallbackSharedSize(h, HIPFFT_CB_ST_COMPLEX, 0));
+    ok!(hipfftXtClearCallback(h, HIPFFT_CB_LD_COMPLEX));
+    ok!(hipfftExecC2C(h, i as *mut _, o as *mut _, -1));
+    sync();
     ok!(hipfftDestroy(h));
     free(i);
     free(o);
@@ -548,5 +558,58 @@ fn xt_descriptors_split_over_bricks_match_the_cpu() {
     }
     for t in [HIPFFT_Z2Z, HIPFFT_C2C, HIPFFT_R2C, HIPFFT_D2Z, HIPFFT_C2R, HIPFFT_Z2D] {
         descriptors(t, 32, 4);
+    }
+}
+
+/// hipFFT's calls into rocFFT on rocFFT's trace layer, as AMD's hipFFT makes them through rocFFT's API: rocFFT set
+/// up at the first plan, four descriptions, a plan per placement and direction, their work sizes, the descriptions
+/// destroyed; the execution; the plans and the execution info destroyed (run in a child, which sets the variables).
+#[test]
+fn hipfft_calls_into_rocfft_are_traced() {
+    if std::env::var("ZLOCM_TEST_TRACE_CHILD").is_ok() || !context() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("zlocm-hipfft-trace-{}", std::process::id()));
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "trace_child", "--nocapture"])
+        .env("ZLOCM_TEST_TRACE_CHILD", "1")
+        .env("ROCFFT_LAYER", "1")
+        .env("ROCFFT_LOG_TRACE_PATH", &path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let trace = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let names: Vec<&str> = trace.lines().map(|l| l.split(',').next().unwrap()).collect();
+    let mut want = vec!["rocfft_setup"];
+    want.extend(["rocfft_plan_description_create"; 4]);
+    want.extend(["rocfft_plan_create"; 4]);
+    want.extend(["rocfft_plan_get_work_buffer_size"; 4]);
+    if names.contains(&"rocfft_execution_info_set_work_buffer") {
+        want.push("rocfft_execution_info_set_work_buffer");
+    }
+    want.extend(["rocfft_plan_description_destroy"; 4]);
+    want.extend(["rocfft_execution_info_set_stream", "rocfft_execute"]);
+    want.extend(["rocfft_plan_destroy"; 4]);
+    want.push("rocfft_execution_info_destroy");
+    assert_eq!(names, want, "{trace}");
+    assert!(trace.contains("rocfft_plan_create,plan,0x") && trace.contains(",lengths,[16],number_of_transforms,2,"));
+}
+
+#[test]
+fn trace_child() {
+    // No plan before this one: rocFFT is set up, and its trace opened, at hipFFT's first.
+    if std::env::var("ZLOCM_TEST_TRACE_CHILD").is_err() || !context() {
+        return;
+    }
+    rocm::rocfft();
+    let mut plan: hipfftHandle = null_mut();
+    assert_eq!(hipfftPlan1d(Some(&mut plan), 16, HIPFFT_C2C, 2), HIPFFT_SUCCESS);
+    let x = complex(32, 1);
+    let (i, o) = (upload(&interleave::<f32>(&x)), upload(&vec![0f32; 64]));
+    unsafe {
+        assert_eq!(hipfftSetStream(plan, null_mut()), HIPFFT_SUCCESS);
+        assert_eq!(hipfftExecC2C(plan, i as _, o as _, -1), HIPFFT_SUCCESS);
+        assert_eq!(hipfftDestroy(plan), HIPFFT_SUCCESS);
     }
 }

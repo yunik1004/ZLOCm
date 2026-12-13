@@ -1,5 +1,5 @@
-//! Drop-in `libhipfft.so.0`, `libhipfftw.so` and `librocfft.so.0` over NVIDIA's cuFFT, from one static library that
-//! `tools/build-math.sh` links into each, exporting its own list.
+//! Drop-in `libhipfft.so.0`, `libhipfftw.so` and `librocfft.so.0` over NVIDIA's cuFFT, from one crate that
+//! zlocm-so links into each, exporting its own list.
 
 mod cufft;
 mod device;
@@ -7,6 +7,9 @@ mod device;
 mod entry;
 pub mod hipfft;
 pub mod hipfftw;
+mod log;
+mod multi;
+mod real;
 pub mod rocfft;
 mod transform;
 

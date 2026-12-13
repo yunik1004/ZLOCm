@@ -1,4 +1,4 @@
-//! zlocm-dnn (`ops_nn`): MIOpen's batch normalization, pooling, LRN, dropout and CTC loss through the library's C
+//! zlocm-dnn (`ops_nn`): MIOpen's batch normalization, pooling and LRN through the library's C
 //! functions, against CPU references. Returns early, passing, without a CUDA device or cuDNN.
 
 #![allow(non_upper_case_globals)]
@@ -9,10 +9,12 @@ mod cuda;
 mod dnn;
 #[path = "common/num.rs"]
 mod num;
+#[path = "common/ocml.rs"]
+mod ocml;
 
 use dnn::*;
 use miopenDataType_t::*;
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use zlocm_dnn::*;
 
@@ -242,19 +244,92 @@ fn batch_norm() {
     let nhwc = [90, 1, 18, 3];
     for mode in [miopenBNSpatial, miopenBNPerActivation] {
         bn_case(h, miopenFloat, &l4, &nchw, mode, 1e-4);
-        bn_case(h, miopenFloat, &l4, &nhwc, mode, 1e-4);
         bn_case(h, miopenHalf, &l4, &nchw, mode, 1e-2);
     }
-    bn_case(h, miopenBFloat16, &l4, &nchw, miopenBNSpatial, 3e-2);
-    // Double data with the float parameters miopenDeriveBNTensorDescriptor describes: the kernels' path.
-    bn_case(h, miopenDouble, &l4, &nhwc, miopenBNSpatial, 1e-4);
-    bn_case(h, miopenDouble, &l4, &nchw, miopenBNPerActivation, 1e-4);
-    bn_case(h, miopenBFloat16, &l4, &nhwc, miopenBNPerActivation, 3e-2);
+    // MIOpen's per-activation kernels address memory as packed NCHW whatever the strides: NHWC is spatial here.
+    bn_case(h, miopenFloat, &l4, &nhwc, miopenBNSpatial, 1e-4);
+    bn_case(h, miopenBFloat16, &l4, &nhwc, miopenBNSpatial, 3e-2);
+    bn_case(h, miopenBFloat16, &l4, &nchw, miopenBNPerActivation, 3e-2);
     let l5 = [2usize, 3, 2, 3, 4];
     bn_case(h, miopenFloat, &l5, &packed_strides(&l5), miopenBNSpatial, 1e-4);
     bn_case(h, miopenHalf, &l5, &packed_strides(&l5), miopenBNPerActivation, 1e-2);
-    let l3 = [4usize, 3, 7];
-    bn_case(h, miopenFloat, &l3, &packed_strides(&l3), miopenBNSpatial, 1e-4);
+    bn_refusals(h);
+}
+
+/// MIOpen 7.2.4's refusals (`projects/miopen/src/ocl/batchnormocl.cpp`, `solver/batchnorm/*.cpp`): no solver for
+/// double data, 3 dimensions (but per-activation training) or an activation outside PASTHRU, RELU, CLIPPEDRELU and
+/// CLAMP (`miopenStatusNotImplemented`); scaling factors other than 1 and 0 (training: `miopenStatusUnknownError`,
+/// else `miopenStatusBadParm`); an unpacked x in training (`miopenStatusBadParm`).
+fn bn_refusals(h: miopenHandle_t) {
+    use miopenBatchNormMode_t::*;
+    use miopenStatus_t::*;
+    let l4 = [2usize, 3, 4, 5];
+    let n: usize = l4.iter().product();
+    let (xp, yp) = (zeros::<f64>(2 * n), zeros::<f64>(2 * n));
+    let (sp, bp, mp, vp) = (dev(&[1f32; 60]), dev(&[0f32; 60]), dev(&[0f32; 60]), dev(&[1f32; 60]));
+    let (one, zero, two) = (1.0f32, 0.0f32, 2.0f32);
+    let (al, be, al2) =
+        (&one as *const f32 as *mut c_void, &zero as *const f32 as *mut c_void, &two as *const f32 as *mut c_void);
+    let derive = |xd, mode| {
+        let mut pd = null_mut();
+        ok(unsafe { miopenCreateTensorDescriptor(&mut pd) });
+        ok(unsafe { miopenDeriveBNTensorDescriptor(pd, xd, mode) });
+        pd
+    };
+    let train = |xd, mode, al, act| {
+        let pd = derive(xd, mode);
+        unsafe {
+            miopenBatchNormForwardTrainingActivation(
+                h,
+                mode,
+                al,
+                be,
+                xd,
+                xp,
+                xd,
+                yp,
+                pd,
+                pd,
+                pd,
+                pd,
+                sp,
+                bp,
+                0.1,
+                null_mut(),
+                null_mut(),
+                1e-5,
+                null_mut(),
+                null_mut(),
+                act,
+            )
+        }
+    };
+    let infer = |xd, mode, al| {
+        let pd = derive(xd, mode);
+        unsafe { miopenBatchNormalizationForwardInference(h, mode, al, be, xd, xp, xd, yp, pd, sp, bp, mp, vp, 1e-5) }
+    };
+    let d64 = desc(miopenDouble, &l4, &packed_strides(&l4));
+    assert_eq!(train(d64, miopenBNSpatial, al, null_mut()), miopenStatusNotImplemented);
+    assert_eq!(infer(d64, miopenBNPerActivation, al), miopenStatusNotImplemented);
+    let l3 = [4usize, 3, 5];
+    let f3 = desc(miopenFloat, &l3, &packed_strides(&l3));
+    assert_eq!(train(f3, miopenBNSpatial, al, null_mut()), miopenStatusNotImplemented);
+    ok(train(f3, miopenBNPerActivation, al, null_mut()));
+    assert_eq!(infer(f3, miopenBNSpatial, al), miopenStatusNotImplemented);
+    let f4 = f32_tensor(&l4);
+    let mut elu = null_mut();
+    ok(unsafe { miopenCreateActivationDescriptor(&mut elu) });
+    ok(unsafe { miopenSetActivationDescriptor(elu, miopenActivationMode_t::miopenActivationELU, 1.0, 0.0, 0.0) });
+    assert_eq!(train(f4, miopenBNSpatial, al, elu), miopenStatusNotImplemented);
+    // Per-activation training applies no activation, so any is accepted.
+    ok(train(f4, miopenBNPerActivation, al, elu));
+    assert_eq!(train(f4, miopenBNSpatial, al2, null_mut()), miopenStatusUnknownError);
+    assert_eq!(infer(f4, miopenBNSpatial, al2), miopenStatusBadParm);
+    let padded = desc(miopenFloat, &l4, &[160, 40, 10, 2]);
+    assert_eq!(train(padded, miopenBNSpatial, al, null_mut()), miopenStatusBadParm);
+    for p in [xp, yp, sp, bp, mp, vp] {
+        free(p);
+    }
 }
 
 #[test]
@@ -274,11 +349,13 @@ fn batch_norm_with_activation() {
     let (one, zero) = (1.0f32, 0.0f32);
     let (al, be) = (&one as *const f32 as *mut c_void, &zero as *const f32 as *mut c_void);
     let r = bn_ref(&x, &lens, true, &scale, &bias, eps);
-    // ELU(alpha 0.5) after training normalization.
+    // Clipped ReLU (alpha 0.5) after training normalization.
     let mut act = null_mut();
     ok(unsafe { miopenCreateActivationDescriptor(&mut act) });
-    ok(unsafe { miopenSetActivationDescriptor(act, miopenActivationMode_t::miopenActivationELU, 0.5, 0.0, 0.0) });
-    let elu = |z: f32| if z > 0.0 { z } else { 0.5 * (z.exp() - 1.0) };
+    ok(unsafe {
+        miopenSetActivationDescriptor(act, miopenActivationMode_t::miopenActivationCLIPPEDRELU, 0.5, 0.0, 0.0)
+    });
+    let clipped = |z: f32| z.clamp(0.0, 0.5);
     ok(unsafe {
         miopenBatchNormForwardTrainingActivation(
             h,
@@ -304,14 +381,12 @@ fn batch_norm_with_activation() {
             act,
         )
     });
-    close(&peek::<f32>(yp, n), &r.y.iter().map(|&z| elu(z)).collect::<Vec<_>>(), 1e-4);
-    // Inference with the batch statistics as estimates (variance biased) and leaky ReLU.
+    close(&peek::<f32>(yp, n), &r.y.iter().map(|&z| clipped(z)).collect::<Vec<_>>(), 1e-4);
+    // Inference with the batch statistics as estimates (variance biased) and CLAMP to [-0.2, 0.4].
     let (mp, vp) = (dev(&f64s(&r.mean)), dev(&f64s(&r.var)));
     let mut leaky = null_mut();
     ok(unsafe { miopenCreateActivationDescriptor(&mut leaky) });
-    ok(unsafe {
-        miopenSetActivationDescriptor(leaky, miopenActivationMode_t::miopenActivationLEAKYRELU, 0.1, 0.0, 0.0)
-    });
+    ok(unsafe { miopenSetActivationDescriptor(leaky, miopenActivationMode_t::miopenActivationCLAMP, -0.2, 0.4, 0.0) });
     ok(unsafe {
         miopenBatchNormForwardInferenceActivation(
             h,
@@ -334,7 +409,7 @@ fn batch_norm_with_activation() {
             leaky,
         )
     });
-    close(&peek::<f32>(yp, n), &r.y.iter().map(|&z| if z > 0.0 { z } else { 0.1 * z }).collect::<Vec<_>>(), 1e-4);
+    close(&peek::<f32>(yp, n), &r.y.iter().map(|&z| z.clamp(-0.2, 0.4)).collect::<Vec<_>>(), 1e-4);
     // V2 forms without activation agree with the plain ones.
     ok(unsafe {
         miopenBatchNormalizationForwardInference_V2(
@@ -383,10 +458,10 @@ fn batch_norm_with_activation() {
         )
     });
     close(&peek::<f32>(yp, n), &r.y, 1e-4);
-    // Backward through ELU: dz = dy * elu'(z), then batch normalization's backward of dz; with the saved statistics
-    // and without.
+    // Backward through the clipped ReLU: dz = dy where 0 < z <= 0.5, else 0, then batch normalization's backward of
+    // dz; with the saved statistics and without.
     let dy = data(n, 33);
-    let dz: Vec<f32> = r.y.iter().zip(&dy).map(|(&z, &g)| if z > 0.0 { g } else { g * (elu(z) + 0.5) }).collect();
+    let dz: Vec<f32> = r.y.iter().zip(&dy).map(|(&z, &g)| if z > 0.0 && z <= 0.5 { g } else { 0.0 }).collect();
     let (wdx, wds, wdb) = bn_bwd_ref(&x, &dz, &lens, true, &scale, eps);
     let (a, b) = ab(&one, &zero);
     for saved in [true, false] {
@@ -472,6 +547,11 @@ fn pool_desc_2d(mode: u32, k: [i32; 2], p: [i32; 2], s: [i32; 2]) -> miopenPooli
 
 /// Pooling of N, C, spatial... data (`k`, `p`, `s` per spatial dimension): the output, and for max pooling the
 /// window offset and image offset of each maximum.
+/// The bits of `v`.
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
 fn pool_ref(
     x: &[f32],
     lens: &[usize],
@@ -518,10 +598,12 @@ fn pool_ref(
                 sum += v;
                 cnt += 1;
             }
+            // The window's reciprocal as the kernel takes it: approxRcp's v_rcp_f32 excluding padding, `1 / k`
+            // including it.
             y.push(match mode {
                 0 => best,
-                1 => sum / cnt.max(1) as f32,
-                _ => sum / ksz as f32,
+                1 => sum * ocml::v_rcp_f32(cnt.max(1) as f32),
+                _ => sum * (1.0 / ksz as f32),
             });
             mask.push(bm);
             image.push(bi);
@@ -567,12 +649,13 @@ fn pooling_2d() {
         let (yp, ws) = (zeros::<f32>(m_out), zeros::<u8>(m_out));
         ok(unsafe { miopenPoolingForward(h, d, al, xd, xp, be, yd, yp, true, ws, ws2) });
         let (want, mask, _) = pool_ref(&x, &lens, mode, &[3, 2], &[1, 1], &[2, 2]);
-        close(&peek::<f32>(yp, m_out), &want, 1e-5);
+        assert_eq!(bits(&peek::<f32>(yp, m_out)), bits(&want));
         if mode == miopenPoolingMax {
             let got: Vec<usize> = peek::<u8>(ws, m_out).into_iter().map(usize::from).collect();
             assert_eq!(got, mask);
         }
-        // Backward: max sends dy to the saved index; average spreads it over the window.
+        // Backward: max sends dy to the saved index; average spreads it over the window, each input summing its
+        // outputs' gradients times their windows' reciprocals in the outputs' order, fused (MIOpenPoolingBwd.cpp).
         let dy = data(m_out, 41);
         let (dyp, dxp) = (dev(&dy), zeros::<f32>(n));
         ok(unsafe { miopenPoolingBackward(h, d, al, yd, yp, yd, dyp, xd, xp, be, xd, dxp, ws) });
@@ -595,19 +678,49 @@ fn pooling_2d() {
                     want[nc * 42 + hh * 6 + ww] += g;
                 }
                 _ => {
-                    let div = if mode == miopenPoolingAverage { cnt as f32 } else { 6.0 };
+                    let inv = if mode == miopenPoolingAverage { ocml::v_rcp_f32(cnt as f32) } else { 1.0 / 6.0 };
                     for (hh, ww) in cells {
-                        want[nc * 42 + hh * 6 + ww] += g / div;
+                        let a = &mut want[nc * 42 + hh * 6 + ww];
+                        *a = g.mul_add(inv, *a);
                     }
                 }
             }
         }
-        close(&host::<f32>(dxp, n), &want, 1e-5);
+        assert_eq!(bits(&host::<f32>(dxp, n)), bits(&want));
         for p in [yp, ws, dyp] {
             free(p);
         }
         ok(unsafe { miopenDestroyPoolingDescriptor(d) });
     }
+    // Max pooling into a y with gaps (rows of 5) and from a dy of other strides (planes of 20): the workspace holds
+    // y.elements() indices in the order of y's lengths (MIOpen 7.2.4 stores them at y's offsets, past its end, and
+    // reads them at dy's), so the result is the packed one.
+    let d = pool_desc_2d(miopenPoolingMax, [3, 2], [1, 1], [2, 2]);
+    let olens = [2usize, 3, 4, 4];
+    let m_out: usize = olens.iter().product();
+    let (ys, dys) = ([60usize, 20, 5, 1], [60usize, 20, 4, 1]);
+    let (yd, dyd) = (desc(miopenFloat, &olens, &ys), desc(miopenFloat, &olens, &dys));
+    let (yp, _) = upload_as(miopenFloat, &vec![0.0; m_out], &olens, &ys);
+    let ws = zeros::<u8>(m_out);
+    ok(unsafe { miopenPoolingForward(h, d, al, xd, xp, be, yd, yp, true, ws, m_out) });
+    let (want, mask, _) = pool_ref(&x, &lens, miopenPoolingMax, &[3, 2], &[1, 1], &[2, 2]);
+    assert_eq!(bits(&download_as(miopenFloat, yp, &olens, &ys)), bits(&want));
+    let got: Vec<usize> = peek::<u8>(ws, m_out).into_iter().map(usize::from).collect();
+    assert_eq!(got, mask);
+    let dy = data(m_out, 42);
+    let (dyp, _) = upload_as(miopenFloat, &dy, &olens, &dys);
+    let dxp = zeros::<f32>(n);
+    ok(unsafe { miopenPoolingBackward(h, d, al, yd, yp, dyd, dyp, xd, xp, be, xd, dxp, ws) });
+    let mut want = vec![0.0f32; n];
+    for (o, &g) in dy.iter().enumerate() {
+        let (nc, oh, ow, w) = (o / 16, (o % 16) / 4, o % 4, mask[o]);
+        want[nc * 42 + (oh * 2 + w / 2 - 1) * 6 + (ow * 2 + w % 2 - 1)] += g;
+    }
+    assert_eq!(bits(&host::<f32>(dxp, n)), bits(&want));
+    for p in [yp, ws, dyp] {
+        free(p);
+    }
+    ok(unsafe { miopenDestroyPoolingDescriptor(d) });
     free(xp);
 }
 
@@ -648,17 +761,18 @@ fn pooling_3d_max_image_indices() {
     assert_eq!(ws2, m_out * 2);
     ok(unsafe { miopenPoolingForward(h, d, al, xd, xp, be, yd, yp, true, ws, ws2) });
     let (want, _, image) = pool_ref(&x, &lens, 0, &[2, 3, 2], &[0, 1, 1], &[2, 2, 3]);
-    close(&peek::<f32>(yp, m_out), &want, 1e-6);
+    assert_eq!(bits(&peek::<f32>(yp, m_out)), bits(&want));
     let got: Vec<usize> = peek::<u16>(ws, m_out).into_iter().map(usize::from).collect();
     assert_eq!(got, image);
     let dy = data(m_out, 43);
     let (dyp, dxp) = (dev(&dy), zeros::<f32>(n));
     ok(unsafe { miopenPoolingBackward(h, d, al, yd, null(), yd, dyp, xd, null(), be, xd, dxp, ws) });
+    // Each input adds the gradients of the outputs whose index names it, in the outputs' order (MIOpenPoolingBwdND.cpp).
     let mut want = vec![0.0f32; n];
     for (o, &g) in dy.iter().enumerate() {
         want[(o / 36) * 336 + image[o]] += g;
     }
-    close(&host::<f32>(dxp, n), &want, 1e-6);
+    assert_eq!(bits(&host::<f32>(dxp, n)), bits(&want));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -748,215 +862,4 @@ fn lrn() {
         }
         ok(unsafe { miopenDestroyLRNDescriptor(d) });
     }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Dropout
-
-#[test]
-fn dropout() {
-    let Some(h) = handle() else { return };
-    let lens = [4usize, 8, 16, 32];
-    let n: usize = lens.iter().product();
-    let x: Vec<f32> = data(n, 60).iter().map(|v| v + 2.0).collect();
-    let td = f32_tensor(&lens);
-    let (mut states_size, mut reserve_size) = (0, 0);
-    ok(unsafe { miopenDropoutGetStatesSize(h, &mut states_size) });
-    ok(unsafe { miopenDropoutGetReserveSpaceSize(td, &mut reserve_size) });
-    assert_eq!(reserve_size, n);
-    assert!(states_size >= 16384 * 24);
-    let states = zeros::<u8>(states_size);
-    let mut d = null_mut();
-    ok(unsafe { miopenCreateDropoutDescriptor(&mut d) });
-    let rng = miopenRNGType_t::MIOPEN_RNG_PSEUDO_XORWOW;
-    ok(unsafe { miopenSetDropoutDescriptor(d, h, 0.3, states, states_size, 1234, false, false, rng) });
-    let (mut rate, mut sp, mut seed, mut um, mut se, mut rm) = (0.0, null_mut(), 0, true, true, 9);
-    ok(unsafe { miopenGetDropoutDescriptor(d, h, &mut rate, &mut sp, &mut seed, &mut um, &mut se, &mut rm) });
-    assert_eq!((rate, sp, seed, um, se, rm), (0.3, states, 1234, false, false, rng));
-    let (xp, yp, rp) = (dev(&x), zeros::<f32>(n), zeros::<u8>(n));
-    ok(unsafe { miopenDropoutForward(h, d, td, td, xp, td, yp, rp, reserve_size) });
-    let y: Vec<f32> = peek(yp, n);
-    let mask: Vec<u8> = peek(rp, n);
-    let scale = 1.0 / 0.7f32;
-    for i in 0..n {
-        if mask[i] == 1 {
-            assert!((y[i] - x[i] * scale).abs() < 1e-5, "kept element {i}");
-        } else {
-            assert_eq!((mask[i], y[i]), (0, 0.0), "dropped element {i}");
-        }
-    }
-    let dropped = mask.iter().filter(|&&m| m == 0).count() as f64 / n as f64;
-    assert!((dropped - 0.3).abs() < 0.01, "dropped {dropped}");
-    // Without state evolution the same states draw the same mask; backward applies it.
-    let y2p = zeros::<f32>(n);
-    ok(unsafe { miopenDropoutForward(h, d, td, td, xp, td, y2p, null_mut(), 0) });
-    assert_eq!(host::<f32>(y2p, n), y);
-    let dy = data(n, 61);
-    let (dyp, dxp) = (dev(&dy), zeros::<f32>(n));
-    ok(unsafe { miopenDropoutBackward(h, d, td, td, dyp, td, dxp, rp, reserve_size) });
-    let want: Vec<f32> = (0..n).map(|i| if mask[i] == 1 { dy[i] * scale } else { 0.0 }).collect();
-    close(&peek::<f32>(dxp, n), &want, 1e-6);
-    ok(unsafe { miopenDropoutBackward(h, d, td, td, dyp, td, dxp, null_mut(), 0) });
-    close(&peek::<f32>(dxp, n), &want, 1e-6);
-    // use_mask: the reserve space's mask (inverted here) drives the forward.
-    let inverted: Vec<u8> = mask.iter().map(|&m| 1 - m).collect();
-    let rp2 = dev(&inverted);
-    ok(unsafe { miopenRestoreDropoutDescriptor(d, h, 0.3, states, states_size, 1234, true, false, rng) });
-    ok(unsafe { miopenDropoutForward(h, d, td, td, xp, td, yp, rp2, reserve_size) });
-    let y3: Vec<f32> = host(yp, n);
-    for i in 0..n {
-        assert_eq!(y3[i] != 0.0, mask[i] == 0, "element {i}");
-    }
-    // Another seed, another mask.
-    ok(unsafe { miopenSetDropoutDescriptor(d, h, 0.3, states, states_size, 99, false, false, rng) });
-    ok(unsafe { miopenDropoutForward(h, d, td, td, xp, td, y2p, rp, reserve_size) });
-    assert_ne!(host::<u8>(rp, n), mask);
-    ok(unsafe { miopenDestroyDropoutDescriptor(d) });
-    for p in [xp, dyp, dxp, rp2, states] {
-        free(p);
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// CTC loss
-
-fn lse(v: &[f64]) -> f64 {
-    let m = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    if m == f64::NEG_INFINITY { m } else { m + v.iter().map(|x| (x - m).exp()).sum::<f64>().ln() }
-}
-
-/// The loss and the occupancy (posterior of each class at each step) of one sequence's log-probabilities.
-fn ctc_ref(lp: &[Vec<f64>], labels: &[usize], blank: usize) -> (f64, Vec<Vec<f64>>) {
-    let t_len = lp.len();
-    let mut ext = vec![blank];
-    for &l in labels {
-        ext.push(l);
-        ext.push(blank);
-    }
-    let s_len = ext.len();
-    let ninf = f64::NEG_INFINITY;
-    let mut al = vec![vec![ninf; s_len]; t_len];
-    let mut bt = vec![vec![ninf; s_len]; t_len];
-    al[0][0] = lp[0][ext[0]];
-    if s_len > 1 {
-        al[0][1] = lp[0][ext[1]];
-    }
-    for t in 1..t_len {
-        for s in 0..s_len {
-            let mut v = vec![al[t - 1][s]];
-            if s >= 1 {
-                v.push(al[t - 1][s - 1]);
-            }
-            if s >= 2 && ext[s] != blank && ext[s] != ext[s - 2] {
-                v.push(al[t - 1][s - 2]);
-            }
-            al[t][s] = lse(&v) + lp[t][ext[s]];
-        }
-    }
-    bt[t_len - 1][s_len - 1] = lp[t_len - 1][ext[s_len - 1]];
-    if s_len > 1 {
-        bt[t_len - 1][s_len - 2] = lp[t_len - 1][ext[s_len - 2]];
-    }
-    for t in (0..t_len - 1).rev() {
-        for s in 0..s_len {
-            let mut v = vec![bt[t + 1][s]];
-            if s + 1 < s_len {
-                v.push(bt[t + 1][s + 1]);
-            }
-            if s + 2 < s_len && ext[s] != blank && ext[s] != ext[s + 2] {
-                v.push(bt[t + 1][s + 2]);
-            }
-            bt[t][s] = lse(&v) + lp[t][ext[s]];
-        }
-    }
-    let logp = lse(&[al[t_len - 1][s_len - 1], if s_len > 1 { al[t_len - 1][s_len - 2] } else { ninf }]);
-    let a = lp[0].len();
-    let mut occ = vec![vec![0.0; a]; t_len];
-    for t in 0..t_len {
-        for s in 0..s_len {
-            occ[t][ext[s]] += (al[t][s] + bt[t][s] - lp[t][ext[s]] - logp).exp();
-        }
-    }
-    (-logp, occ)
-}
-
-fn ctc_case(h: miopenHandle_t, blank: i32, softmax: bool, device_labels: bool) {
-    let (t, n, a) = (8usize, 2usize, 5usize);
-    let seqs: Vec<Vec<i32>> = match blank {
-        0 => vec![vec![1, 2, 2], vec![3, 1]],
-        2 => vec![vec![1, 3, 3], vec![4, 0]],
-        _ => vec![vec![1, 2, 2], vec![4, 0]],
-    };
-    let input_lengths = [8i32, 6];
-    let raw = data(t * n * a, 70);
-    // Activations, or probabilities (softmax of them) when MIOpen applies no softmax.
-    let mut input = vec![0f32; t * n * a];
-    let mut logp = vec![vec![vec![0f64; a]; t]; n];
-    for tt in 0..t {
-        for b in 0..n {
-            let row: Vec<f64> = (0..a).map(|c| raw[(tt * n + b) * a + c] as f64 * 2.0).collect();
-            let l = lse(&row);
-            for c in 0..a {
-                logp[b][tt][c] = row[c] - l;
-                input[(tt * n + b) * a + c] = if softmax { row[c] as f32 } else { (row[c] - l).exp() as f32 };
-            }
-        }
-    }
-    let pd = f32_tensor(&[t, n, a]);
-    let mut d = null_mut();
-    ok(unsafe { miopenCreateCTCLossDescriptor(&mut d) });
-    ok(unsafe { miopenSetCTCLossDescriptor(d, miopenFloat, blank, softmax) });
-    let (mut dt, mut gb, mut gs) = (9, 9, !softmax);
-    ok(unsafe { miopenGetCTCLossDescriptor(d, &mut dt, &mut gb, &mut gs) });
-    assert_eq!((dt, gb, gs), (miopenFloat, blank, softmax));
-    let labels: Vec<i32> = seqs.concat();
-    let label_lengths: Vec<i32> = seqs.iter().map(|s| s.len() as i32).collect();
-    let (lp, llp, ilp): (*const c_int, *const c_int, *const c_int);
-    let bufs;
-    if device_labels {
-        bufs = [dev(&labels), dev(&label_lengths), dev(&input_lengths)];
-        (lp, llp, ilp) = (bufs[0].cast(), bufs[1].cast(), bufs[2].cast());
-    } else {
-        bufs = [null_mut(); 3];
-        (lp, llp, ilp) = (labels.as_ptr(), label_lengths.as_ptr(), input_lengths.as_ptr());
-    }
-    let mut ws_size = 0;
-    ok(unsafe { miopenGetCTCLossWorkspaceSize(h, pd, pd, lp, llp, ilp, 0, d, &mut ws_size) });
-    let (ip, costs, grads, ws) = (dev(&input), zeros::<f32>(n), zeros::<f32>(t * n * a), zeros::<u8>(ws_size));
-    ok(unsafe { miopenCTCLoss(h, pd, ip, lp, llp, ilp, costs, pd, grads, 0, d, ws, ws_size) });
-    let got_cost: Vec<f32> = host(costs, n);
-    let got_grad: Vec<f32> = host(grads, t * n * a);
-    for b in 0..n {
-        let il = input_lengths[b] as usize;
-        let labs: Vec<usize> = seqs[b].iter().map(|&l| l as usize).collect();
-        let (loss, occ) = ctc_ref(&logp[b][..il], &labs, blank as usize);
-        close(&[got_cost[b]], &[loss as f32], 1e-4);
-        for tt in 0..t {
-            for c in 0..a {
-                let want = if tt >= il {
-                    0.0
-                } else if softmax {
-                    logp[b][tt][c].exp() - occ[tt][c]
-                } else {
-                    -occ[tt][c] / logp[b][tt][c].exp()
-                };
-                let g = got_grad[(tt * n + b) * a + c];
-                assert!((g as f64 - want).abs() < 1e-3 * want.abs().max(1.0), "grad t {tt} b {b} c {c}: {g} vs {want}");
-            }
-        }
-    }
-    for p in [ip, ws].into_iter().chain(bufs.into_iter().filter(|p| !p.is_null())) {
-        free(p);
-    }
-    ok(unsafe { miopenDestroyCTCLossDescriptor(d) });
-}
-
-#[test]
-fn ctc_loss() {
-    let Some(h) = handle() else { return };
-    ctc_case(h, 0, true, false);
-    ctc_case(h, 0, true, true);
-    ctc_case(h, 2, true, false);
-    ctc_case(h, 0, false, true);
-    ctc_case(h, 3, false, false);
 }

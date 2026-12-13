@@ -1,7 +1,7 @@
 """torch.fft on zlocm's hipFFT (cuFFT), each transform compared with the same one on the CPU: fft, ifft, rfft, irfft,
 fft2, fftn, hfft, ihfft, in half, float and double (half on power-of-two sizes only, as torch allows), batched,
 strided (non-contiguous inputs and dims other than the last), with each normalization.
-usage: tools/run.sh IMAGE python /zlocm/tests/image/torch_fft.py; exits 1 on a mismatch."""
+usage: cargo zlocm-run IMAGE python /zlocm/tests/image/torch_fft.py; exits 1 on a mismatch."""
 import sys
 import torch
 

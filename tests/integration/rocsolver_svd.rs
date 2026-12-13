@@ -1,5 +1,5 @@
 //! zlocm's rocSOLVER: the singular value decomposition drivers (gesvd, gesdd, gesvdj, gesvdx and the forms with V not
-//! transposed) in every precision and form, against CPU references. The tests pass, skipped, without a CUDA device.
+//! transposed) in every precision and form, against CPU references. The tests fail without a CUDA device.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -223,7 +223,7 @@ fn gesvdx_and_gesvdx_notransv_select_singular_triplets() {
         let r = |x: f64| <T::R as S>::from(Z::r(x));
         for (name_, forms) in [("gesvdx", &FORMS[..]), ("gesvdx_notransv", &[Form::Strided][..])] {
             for &form in forms {
-                for (m, n) in [(7, 5), (5, 7), (36, 34)] {
+                for (m, n) in [(7, 5), (5, 7), (36, 34), (20, 6), (6, 20)] {
                     let k: usize = m.min(n);
                     for (srange, vl, vu, il, iu) in
                         [(261u32, 0.0, 0.0, 0, 0), (262, 0.8, 2.0, 0, 0), (263, 0.0, 0.0, 2, k.div_ceil(2))]
@@ -316,4 +316,62 @@ fn gesvdx_and_gesvdx_notransv_select_singular_triplets() {
         }
     }
     each_type!(all, h);
+}
+
+/// gesvd's workspace for `jobs` on an m x n problem, by the size query.
+fn gesvd_size(h: H, m: usize, n: usize, left: u32, right: u32) -> usize {
+    let k = m.min(n);
+    let p = std::ptr::null_mut::<f64>();
+    let mut e = 0i32;
+    size_query(h, true);
+    let st = rs!("rocsolver_dgesvd", (H, u32, u32, i32, i32, *mut f64, i32, *mut f64, *mut f64, i32, *mut f64, i32, *mut f64, u32, *mut i32);
+        h, left, right, m as i32, n as i32, p, m as i32, p, p, m as i32, p, if right == ALL { n as i32 } else { k as i32 }, p, 0, &mut e);
+    assert!(st == 9 || st == 10, "size query status {st}");
+    size_query(h, false)
+}
+
+#[test]
+fn gesvd_workspace_holds_only_the_vectors_the_jobs_ask_for() {
+    let (_g, h) = setup!();
+    // 100000 x 10 and its transpose: no max(m, n)^2 buffer for jobs S or N
+    for (m, n) in [(100_000, 10), (10, 100_000)] {
+        for (l, r) in [(SINGULAR, SINGULAR), (NONE, NONE), (SINGULAR, NONE), (NONE, SINGULAR), (OVERWRITE, NONE)] {
+            let size = gesvd_size(h, m, n, l, r);
+            assert!(size < 64 << 20, "{m}x{n} jobs {l} {r}: {size} bytes");
+        }
+    }
+    // and the tall-skinny problem computes
+    let (m, n) = (20_000, 10);
+    let a0 = mats::<f64>(1, m, n, 3).remove(0);
+    for (l, r) in [(SINGULAR, SINGULAR), (NONE, SINGULAR), (SINGULAR, NONE)] {
+        for (mm, nn, a0) in [(m, n, a0.clone()), (n, m, a0.h())] {
+            let k = mm.min(nn);
+            let a = dev_mats::<f64>(std::slice::from_ref(&a0), mm);
+            let s = Dev::<f64>::zeros(k, 1);
+            let u = Dev::<f64>::zeros(mm * k, 1);
+            let v = Dev::<f64>::zeros(k * nn, 1);
+            let e = dev_reals::<f64>(&[vec![7.0; k]], k);
+            let info = dev_info::<i32>(1);
+            let st = rs!("rocsolver_dgesvd", (H, u32, u32, i32, i32, *mut f64, i32, *mut f64, *mut f64, i32, *mut f64, i32, *mut f64, u32, *mut i32);
+                h, l, r, mm as i32, nn as i32, a.ptr(), mm as i32, s.ptr(), u.ptr(), mm as i32, v.ptr(), k as i32, e.ptr(), 0, info.ptr());
+            assert_eq!(st, 0);
+            assert_eq!(get_ints(&info, 0, 1)[0], 0);
+            // rocSOLVER's E: bdsqr's off-diagonal, converged to zero
+            assert!(get_reals::<f64>(&e, 0, k - 1).iter().all(|&x| x == 0.0), "E");
+            let sv = get_reals::<f64>(&s, 0, k);
+            let um = (l == SINGULAR).then(|| get_mat::<f64>(&u, 0, mm, k, mm));
+            let vm = (r == SINGULAR).then(|| get_mat::<f64>(&v, 0, k, nn, k));
+            let what = format!("dgesvd {mm}x{nn} jobs {l} {r}");
+            close_v(&sv, &svals(&a0), 1e-9 * a0.norm(), &what);
+            if let (Some(u), Some(vh)) = (&um, &vm) {
+                close(&u.mul(&M::diag(&sv)).mul(vh), &a0, 1e-9 * a0.norm(), &what);
+            }
+            if let Some(u) = &um {
+                orthonormal::<f64>(u, &what);
+            }
+            if let Some(vh) = &vm {
+                orthonormal::<f64>(&vh.h(), &what);
+            }
+        }
+    }
 }

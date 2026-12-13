@@ -69,6 +69,8 @@ fn dpp16_modifiers_skip_vop3p() {
         for k in 0..2 {
             vsrc(&mut em, &i, k, 0, Ty::F32).unwrap();
         }
-        assert_eq!(em.body.contains("abs.f32") && em.body.contains("neg.f32"), mods, "{format:?}");
+        // abs and neg are sign-bit operations.
+        let (abs, neg) = (em.body.contains("0x7FFFFFFF"), em.body.contains("0x80000000"));
+        assert_eq!(abs && neg, mods, "{format:?}");
     }
 }

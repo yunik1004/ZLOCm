@@ -1,5 +1,5 @@
-//! zlocm's HIP API on the CUDA driver of this machine. Each test returns early, passing, when no CUDA device is
-//! present (`hipGetDeviceCount` reports none), so the suite also runs where there is no NVIDIA GPU.
+//! zlocm's HIP API on the CUDA driver of this machine. Each test fails when no CUDA device is
+//! present (`hipGetDeviceCount` reports none).
 
 #![allow(clippy::macro_metavars_in_unsafe)]
 
@@ -7,30 +7,12 @@ mod common;
 
 use amdhip64::*;
 use common::have_device;
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::ptr::null_mut;
 use zlocm_hip_sys::{
-    hipDeviceAttributeWarpSize, hipDeviceProp_tR0600, hipErrorInvalidDevice, hipEvent_t, hipMemcpyDefault,
-    hipMemoryTypeDevice, hipMemoryTypeHost, hipPointerAttribute_t, hipStream_t, hipSuccess,
+    hipErrorInvalidDevice, hipEvent_t, hipMemcpyDefault, hipMemoryTypeDevice, hipMemoryTypeHost, hipPointerAttribute_t,
+    hipStream_t, hipSuccess,
 };
-
-#[test]
-fn device_reports_the_gfx950_profile() {
-    if !have_device() {
-        return;
-    }
-    let mut p = hipDeviceProp_tR0600::default();
-    ok!(hipGetDevicePropertiesR0600(&mut p, 0));
-    let s = |c: &[std::ffi::c_char]| unsafe { CStr::from_ptr(c.as_ptr()) }.to_str().unwrap().to_owned();
-    assert_eq!(s(&p.name), "AMD Instinct MI355X");
-    assert_eq!(s(&p.gcnArchName), "gfx950:sramecc+:xnack-");
-    assert_eq!((p.warpSize, p.major, p.minor, p.multiProcessorCount), (64, 9, 5, 256));
-    assert_eq!(p.sharedMemPerBlock, 160 * 1024, "gfx950's LDS");
-    assert!(p.totalGlobalMem > 0, "memory comes from the real device");
-    let mut warp = 0;
-    ok!(hipDeviceGetAttribute(&mut warp, hipDeviceAttributeWarpSize, 0));
-    assert_eq!(warp, 64);
-}
 
 #[test]
 fn invalid_device_is_refused() {

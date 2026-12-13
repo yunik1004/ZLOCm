@@ -1,7 +1,9 @@
 //! zlocm's hipFFTW on this machine's cuFFT, against a CPU DFT: every function of libhipfftw, on pageable host
-//! memory, page-locked host memory (`fftw_malloc`) and device memory. Each test returns early, passing, when there
+//! memory, page-locked host memory (`fftw_malloc`) and device memory. Each test fails when there
 //! is no CUDA device or no cuFFT.
 
+#[path = "common/require.rs"]
+mod require;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use zlocm_fft::hipfftw::*;
@@ -11,19 +13,21 @@ use zlocm_fft_sys::{FFTW_ESTIMATE, FFTW_MEASURE, FFTW_PRESERVE_INPUT, FFTW_WISDO
 mod cuda;
 #[path = "common/dft.rs"]
 mod dft;
+#[path = "common/rocm.rs"]
+mod rocm;
 
 use cuda::*;
 use dft::*;
 
 /// The device's primary context current, or false without a device or cuFFT.
 fn setup() -> bool {
+    rocm::rocfft();
     if !context() {
         return false;
     }
     let p = unsafe { fftw_plan_dft_1d(8, null_mut(), null_mut(), -1, FFTW_ESTIMATE) };
     if p.is_null() {
-        eprintln!("no cuFFT: skipped");
-        return false;
+        require::missing("cuFFT", require::TOOLKIT);
     }
     unsafe { fftw_destroy_plan(p) };
     true
@@ -236,4 +240,133 @@ fn allocation_flags_and_the_no_op_functions_answer_as_hipfftw_does() {
         fftw_cleanup();
         fftwf_cleanup();
     }
+}
+
+#[test]
+fn an_execution_from_page_locked_input_completes_before_returning() {
+    if !setup() {
+        return;
+    }
+    // Page-locked input, device output: the input may be refilled as soon as fftwf_execute returns.
+    let n = 1usize << 20;
+    let x = complex(n, 3);
+    let buf = fftwf_alloc_complex(n);
+    assert!(!buf.is_null());
+    let data = unsafe { std::slice::from_raw_parts_mut(buf.cast::<f32>(), 2 * n) };
+    data.copy_from_slice(&interleave::<f32>(&x));
+    let out = upload(&vec![0f32; 2 * n]);
+    let p = unsafe { fftwf_plan_dft_1d(n as i32, buf, out as *mut _, -1, FFTW_ESTIMATE) };
+    assert!(!p.is_null());
+    unsafe { fftwf_execute(p) };
+    data.fill(0.0);
+    let got = deinterleave(&download::<f32>(out, 2 * n));
+    // Spot check against the CPU: a few frequencies of the direct sum.
+    for k in [0usize, 1, 12345, n - 1] {
+        let w: C = x.iter().enumerate().fold([0.0, 0.0], |a, (j, v)| {
+            let t = -2.0 * std::f64::consts::PI * ((j * k) % n) as f64 / n as f64;
+            [a[0] + v[0] * t.cos() - v[1] * t.sin(), a[1] + v[0] * t.sin() + v[1] * t.cos()]
+        });
+        let scale = w[0].abs().max(w[1].abs()).max(1.0);
+        assert!((got[k][0] - w[0]).abs() / scale < 1e-3 && (got[k][1] - w[1]).abs() / scale < 1e-3, "bin {k}");
+    }
+    unsafe {
+        fftwf_destroy_plan(p);
+        fftwf_free(buf.cast());
+    }
+}
+
+#[test]
+fn new_array_executions_of_one_plan_from_several_threads_match_the_cpu() {
+    if !setup() {
+        return;
+    }
+    let n = 96usize;
+    let mut a = vec![0f64; 2 * n];
+    let mut b = vec![0f64; 2 * n];
+    let p = unsafe { fftw_plan_dft_1d(n as i32, a.as_mut_ptr().cast(), b.as_mut_ptr().cast(), -1, FFTW_ESTIMATE) };
+    assert!(!p.is_null());
+    let shared = p as usize;
+    let threads: Vec<_> = (0..4u32)
+        .map(|t| {
+            std::thread::spawn(move || {
+                assert!(context());
+                for round in 0..8 {
+                    let x = complex(n, 100 + 10 * t + round);
+                    let mut input = interleave::<f64>(&x);
+                    let mut output = vec![0f64; 2 * n];
+                    let p = shared as zlocm_fft_sys::fftw_plan;
+                    unsafe { fftw_execute_dft(p, input.as_mut_ptr().cast(), output.as_mut_ptr().cast()) };
+                    check(&deinterleave(&output), &dft(&x, &[n], 1, -1.0), 1e-12, "thread");
+                }
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    unsafe { fftw_destroy_plan(p) };
+}
+
+#[test]
+fn preserve_input_keeps_a_device_input_of_a_1d_c2r_plan() {
+    if !setup() {
+        return;
+    }
+    let n = 64usize;
+    let x = values(n, 5);
+    let spectrum = r2c(&x, &[n], 1);
+    let input = interleave::<f64>(&spectrum);
+    let i = upload(&input);
+    let o = upload(&vec![0f64; n]);
+    let p = unsafe { fftw_plan_dft_c2r_1d(n as i32, i as *mut _, o as *mut f64, FFTW_ESTIMATE | FFTW_PRESERVE_INPUT) };
+    assert!(!p.is_null());
+    unsafe { fftw_execute(p) };
+    let got = download::<f64>(o, n);
+    let want: Vec<f64> = x.iter().map(|v| v * n as f64).collect();
+    let e = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
+    assert!(e < 1e-9, "c2r: {e}");
+    assert_eq!(download::<f64>(i, 2 * (n / 2 + 1)), input, "the input changed");
+    unsafe { fftw_destroy_plan(p) };
+}
+
+#[test]
+fn fftw_free_frees_with_the_allocating_function() {
+    if !setup() {
+        return;
+    }
+    let d = zlocm_cuda::driver().unwrap();
+    unsafe {
+        // Page-locked and pageable blocks of fftw_malloc (the latter past a pinned limit of 0, in a child process
+        // so that the environment of the other tests stays as it is).
+        let p = fftw_malloc(1000);
+        std::ptr::write_bytes(p.cast::<u8>(), 1, 1000);
+        fftw_free(p);
+        // Memory the program registered is left to it: still registered after fftw_free.
+        let mut v = vec![0u8; 1 << 16];
+        assert_eq!((d.cuMemHostRegister_v2)(v.as_mut_ptr().cast(), v.len(), 0), zlocm_cuda::CUDA_SUCCESS);
+        fftw_free(v.as_mut_ptr().cast());
+        assert_eq!((d.cuMemHostUnregister)(v.as_mut_ptr().cast()), zlocm_cuda::CUDA_SUCCESS);
+        v[0] = 1;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "pageable_allocations_child", "--nocapture"])
+        .env("ZLOCM_TEST_PAGEABLE_CHILD", "1")
+        .env("HIPFFTW_BYTE_SIZE_LIMIT_PINNED_HOST_ALLOC", "0")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Run by `fftw_free_frees_with_the_allocating_function` in a child with a pinned limit of 0: pageable blocks, and
+/// a size whose rounding to the alignment overflows gives null.
+#[test]
+fn pageable_allocations_child() {
+    if std::env::var("ZLOCM_TEST_PAGEABLE_CHILD").is_err() || !setup() {
+        return;
+    }
+    let p = fftw_malloc(100);
+    assert!(!p.is_null());
+    unsafe {
+        std::ptr::write_bytes(p.cast::<u8>(), 2, 100);
+        fftw_free(p);
+    }
+    assert!(fftw_malloc(usize::MAX - 10).is_null());
 }

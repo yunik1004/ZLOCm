@@ -8,8 +8,8 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
 use zlocm_rocsparse_sys::*;
 
-/// `rocsparse::argdescr_st`. rocSPARSE keeps one for thread id 0 (its `get_tid` is 0); zlocm's argument checks do
-/// not record into it, so it holds its defaults.
+/// `rocsparse::argdescr_st`. rocSPARSE keeps one for thread id 0 (its `get_tid` is 0); argument checks record the
+/// refusal into it when debugging arguments (`record_arg`).
 #[repr(C)]
 struct ArgDescr {
     tid: i64,
@@ -25,6 +25,29 @@ struct ArgDescr {
 
 /// The descriptor's address, as an integer (one at a time, as rocSPARSE's map keyed by thread id 0 holds).
 static ARG: Mutex<usize> = Mutex::new(0);
+
+/// Copies `s` into `dst` as `strncpy` does, cut to the field.
+fn put(dst: &mut [c_char], s: &str) {
+    dst.fill(0);
+    for (d, b) in dst.iter_mut().zip(s.bytes().take_while(|&b| b != 0)) {
+        *d = b as c_char;
+    }
+}
+
+/// `argdescr_st::define` on the descriptor `rocsparse_argdescr_create` made, if there is one.
+pub fn record_arg(function: &str, file: &str, line: u32, arg: &str, index: c_int, status: rocsparse_status, msg: &str) {
+    let a = ARG.lock().unwrap_or_else(|e| e.into_inner());
+    if *a == 0 {
+        return;
+    }
+    // SAFETY: the live descriptor, guarded by the lock.
+    let d = unsafe { &mut *(*a as *mut ArgDescr) };
+    (d.function_line, d.arg_index, d.status) = (line as c_int, index, status);
+    put(&mut d.function_filename, file);
+    put(&mut d.function_name, function);
+    put(&mut d.arg_name, arg);
+    put(&mut d.msg, msg);
+}
 
 /// `rocsparse_argdescr_create`: the descriptor, made when there is none.
 ///

@@ -1,17 +1,17 @@
-//! Drop-in `librocrand.so.1` and `libhiprand.so.1` on NVIDIA GPUs, from one static library that
-//! `tools/build-math.sh` links into each, exporting its own list.
+//! Drop-in `librocrand.so.1` and `libhiprand.so.1` on NVIDIA GPUs, from one crate that
+//! zlocm-so links into each, exporting its own list.
 //!
 //! A generator handle is a boxed [`generator::Generator`] in both APIs, as a hipRAND generator is a rocRAND one on
 //! AMD: programs may mix the two. Every generator type runs on rocRAND's own engines and kernels, compiled for
-//! NVIDIA (`cu/`); cuRAND (`libcurand.so.10`) gives only the Sobol direction vectors, which are rocRAND's.
+//! NVIDIA (`cu/`), with rocRAND's tables (`tables`, exported as librocrand exports them).
 
 #[macro_use]
 mod entry;
-mod curand;
 pub mod discrete;
 pub mod generator;
 mod gpu;
 pub mod hiprand;
+mod host;
 pub mod rocrand;
 pub mod tables;
 
@@ -55,6 +55,14 @@ zlocm_hip_macros::library_entry_points!(
         rocrand_set_seed,
         rocrand_set_seed_uint4,
         rocrand_set_stream,
+    ],
+    // `tables`'.
+    [
+        rocrand_h_mt19937_jump,
+        rocrand_h_scrambled_sobol32_direction_vectors,
+        rocrand_h_scrambled_sobol64_direction_vectors,
+        rocrand_h_sobol32_direction_vectors,
+        rocrand_h_sobol64_direction_vectors,
     ]
 );
 
@@ -93,5 +101,7 @@ zlocm_hip_macros::library_entry_points!(
         hiprandSetPseudoRandomGeneratorSeed,
         hiprandSetQuasiRandomGeneratorDimensions,
         hiprandSetStream,
-    ]
+    ],
+    // `hiprand/typeinfo.cpp`'s.
+    [_ZTI13hiprandStatus, _ZTS13hiprandStatus]
 );

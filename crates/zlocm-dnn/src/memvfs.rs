@@ -338,6 +338,8 @@ pub unsafe extern "C" fn miopen_sqlite3_memvfs_init(
     api: *const *const c_void,
 ) -> c_int {
     API.store(api.cast_mut(), Ordering::Release);
+    // SAFETY: SQLITE_EXTENSION_INIT2, as MIOpen's build of the extension sets it; SQLite loads extensions one at a time.
+    unsafe { crate::cxx_api::sqlite3_api = api.cast() };
     unsafe {
         let find = self::api::<unsafe extern "C" fn(*const c_char) -> *mut Vfs>(slot::VFS_FIND);
         let register = self::api::<unsafe extern "C" fn(*mut Vfs, c_int) -> c_int>(slot::VFS_REGISTER);

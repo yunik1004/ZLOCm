@@ -1,6 +1,6 @@
 [package]
 name = "zlocm-sparse"
-description = "Drop-in libhipsparse.so.4 that runs on cuSPARSE"
+description = "Drop-in libhipsparse.so.4 on zlocm's rocSPARSE"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,7 @@ rust-version.workspace = true
 
 [lib]
 name = "zlocm_sparse"
-# Linked by tools/build-math.sh into libhipsparse.so.4, exporting exactly exports-hipsparse.txt.
-crate-type = ["staticlib", "rlib"]
+# Linked by crates/zlocm-so into libhipsparse.so.4, exporting exactly exports-hipsparse.txt.
 
 [dependencies]
 zlocm-sparse-sys = { path = "../zlocm-sparse-sys" }
@@ -21,7 +20,13 @@ zlocm-kernels = { path = "../zlocm-kernels" }
 libloading = "0.8"
 
 [build-dependencies]
-zlocm-kernels-build = { path = "../zlocm-kernels-build" }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[dev-dependencies]
+# The rocSPARSE the tests run hipSPARSE on, linked into the test binary (tests/integration/common/sparse_links.rs).
+zlocm-rocsparse = { path = "../zlocm-rocsparse" }
 
 [lints]
 workspace = true

@@ -1,6 +1,10 @@
 //! Helpers of the kernel tests: loading a test code object, device buffers, launches.
 #![allow(dead_code, clippy::macro_metavars_in_unsafe)]
 
+/// The shared `missing` (common/require.rs), textually: a test may also load the file as its own module.
+mod require {
+    include!("require.rs");
+}
 use amdhip64::*;
 use std::ffi::{CString, c_void};
 use std::ptr::null_mut;
@@ -47,7 +51,7 @@ pub fn have_device() -> bool {
     let mut n = 0;
     let found = unsafe { hipGetDeviceCount(&mut n) } == hipSuccess && n > 0;
     if !found {
-        eprintln!("no CUDA device: skipped");
+        require::missing("CUDA device", require::GPU);
     }
     found
 }

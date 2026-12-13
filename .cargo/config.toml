@@ -1,0 +1,7 @@
+# zlocm's programs (crates/zlocm-cli), run from the repository: each builds zlocm first; and the code generators and
+# development helpers (xtask: `cargo xtask help`).
+[alias]
+zlocm-run = "run -q --release -p zlocm-cli --bin zlocm-run --"
+zlocm-install = "run -q --release -p zlocm-cli --bin zlocm-install --"
+zlocm-check-compat = "run -q --release -p zlocm-cli --bin zlocm-check-compat --"
+xtask = "run --package xtask --"

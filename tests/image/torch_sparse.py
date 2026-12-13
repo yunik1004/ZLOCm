@@ -1,6 +1,7 @@
-"""torch.sparse on zlocm's hipSPARSE (cuSPARSE) against the same operations on dense CPU tensors: CSR, COO and BSR
+"""torch.sparse on zlocm's hipSPARSE against the same operations on dense CPU tensors: CSR, COO and BSR
 products with dense matrices and vectors, batched COO products, addmm, hspmm, sparse-sparse products and sums,
-triangular solves (CSR and BSR), sampled_addmm and layout conversions, in fp32, fp64, complex64 and complex128, and CSR products in fp16 and bf16.
+triangular solves (CSR and BSR), sampled_addmm and layout conversions, in fp32, fp64, complex64 and complex128.
+Also checks rocSPARSE 7.2.4's refusal of CSR products with fp32 computation and fp16 or bf16 output.
 Prints one line per check and exits 1 if any fails."""
 
 import sys
@@ -105,10 +106,20 @@ a, b = sparse(6, 5, torch.float32), torch.randn(5, 3)
 check("float32 coo addmm", lambda: torch.addmm(torch.ones(6, 3, device=dev), a.to(dev).to_sparse(), b.to(dev)), 1 + a @ b, 1e-4)
 check("float32 hspmm", lambda: torch.hspmm(a.to(dev).to_sparse(), b.to(dev)), a @ b, 1e-4)
 
+# PyTorch asks for fp32 computation with C in the input type. rocsparse_spmm.cpp returns
+# rocsparse_status_not_implemented when the compute type and C's type differ.
 for dt in [torch.float16, torch.bfloat16]:
-    a, b = sparse(16, 16, dt), torch.randn(16, 8, dtype=dt)
-    want = (a.float() @ b.float()).to(dt)
-    check(f"{dt} csr @ dense", lambda: a.to(dev).to_sparse_csr() @ b.to(dev), want, 0.1)
+    a = sparse(16, 16, dt).to(dev).to_sparse_csr()
+    b = torch.randn(16, 8, dtype=dt, device=dev)
+    name = f"{dt} csr @ dense with fp32 computation"
+    try:
+        a @ b
+    except RuntimeError as e:
+        message = str(e)
+        refused = "function is not implemented" in message and "hipsparseSpMM_bufferSize" in message
+        results.append((name, refused, "rocSPARSE refuses the output type" if refused else message[:300]))
+    else:
+        results.append((name, False, "expected rocSPARSE to refuse the output type"))
 
 failed = [r for r in results if not r[1]]
 for name, ok, info in results:

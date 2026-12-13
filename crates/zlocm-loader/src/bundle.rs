@@ -7,7 +7,9 @@ use crate::{Error, Result};
 pub const MAGIC: &[u8] = b"__CLANG_OFFLOAD_BUNDLE__";
 /// Magic of a compressed offload bundle.
 pub const CCOB_MAGIC: &[u8] = b"CCOB";
-const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
+/// LLVM's `compression::Format` values a compressed bundle's method field holds.
+const ZLIB: u16 = 0;
+const ZSTD: u16 = 1;
 
 /// One entry of a bundle: a target triple (e.g. `hipv4-amdgcn-amd-amdhsa--gfx950`) and its object.
 #[derive(Clone, Debug)]
@@ -83,42 +85,71 @@ pub fn parse_plain(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>
     Ok((entries, end))
 }
 
-/// The zstd stream of a compressed bundle, the plain bundle's size, and the compressed bundle's length. Versions
-/// 2 (32-bit sizes) and 3 (64-bit sizes) carry their total length; version 1 does not and is refused.
-fn compressed(b: &[u8]) -> Result<(&[u8], usize, usize)> {
+/// A compressed bundle's parts: its compression method, its compressed data, the plain bundle's size, and the
+/// compressed bundle's length. As LLVM's offload bundler writes them (`CompressedOffloadBundle`): version 1 has no
+/// length (its data runs to the end of what holds it; the length is where its zlib or zstd stream ends), version 2
+/// 32-bit sizes, version 3 64-bit ones; the method is zlib or zstd. AMD's runtime unbundles them with comgr, which
+/// takes all three versions and both methods.
+fn compressed(b: &[u8]) -> Result<(u16, &[u8], usize, usize)> {
     if !b.starts_with(CCOB_MAGIC) {
         return Err(Error::Format("not a compressed offload bundle".into()));
     }
     let version = u16_at(b, 4)?;
+    let method = u16_at(b, 6)?;
+    if method != ZLIB && method != ZSTD {
+        return Err(Error::Unsupported(format!("compressed offload bundle method {method}")));
+    }
     let (total, raw_size, payload) = match version {
-        2 => (u32_at(b, 8)? as usize, u32_at(b, 12)? as usize, 24),
-        3 => (u64_at(b, 8)? as usize, u64_at(b, 16)? as usize, 32),
+        1 => (None, u32_at(b, 8)? as usize, 20),
+        2 => (Some(u32_at(b, 8)? as usize), u32_at(b, 12)? as usize, 24),
+        3 => (Some(u64_at(b, 8)? as usize), u64_at(b, 16)? as usize, 32),
         v => return Err(Error::Unsupported(format!("compressed offload bundle version {v}"))),
     };
+    let total = match total {
+        Some(t) => t,
+        None => payload + stream_length(method, b.get(payload..).unwrap_or_default())?,
+    };
     let body = b.get(payload..total).ok_or_else(|| Error::Format(format!("CCOB length {total} past end")))?;
-    if !body.starts_with(ZSTD_MAGIC) {
-        return Err(Error::Unsupported("compressed offload bundle that is not zstd".into()));
+    Ok((method, body, raw_size, total))
+}
+
+/// The length of the zlib or zstd stream at the start of `data`.
+fn stream_length(method: u16, data: &[u8]) -> Result<usize> {
+    if method == ZSTD {
+        return zstd::zstd_safe::find_frame_compressed_size(data).map_err(|e| Error::Format(format!("zstd: {e}")));
     }
-    Ok((body, raw_size, total))
+    let mut z = flate2::bufread::ZlibDecoder::new(data);
+    std::io::copy(&mut z, &mut std::io::sink()).map_err(|e| Error::Format(format!("zlib: {e}")))?;
+    Ok(z.total_in() as usize)
+}
+
+/// A reader of the plain bundle inside compressed data.
+fn decoder<'a>(method: u16, body: &'a [u8]) -> Result<Box<dyn std::io::Read + 'a>> {
+    Ok(if method == ZSTD {
+        Box::new(zstd::stream::read::Decoder::with_buffer(body).map_err(|e| Error::Format(format!("zstd: {e}")))?)
+    } else {
+        Box::new(flate2::bufread::ZlibDecoder::new(body))
+    })
 }
 
 /// The plain bundle inside a compressed one, and the compressed bundle's length.
 pub fn decompress(b: &[u8]) -> Result<(Vec<u8>, usize)> {
-    let (body, raw_size, total) = compressed(b)?;
-    let raw = zstd::bulk::decompress(body, raw_size).map_err(|e| Error::Format(format!("zstd: {e}")))?;
+    use std::io::Read;
+    let (method, body, raw_size, total) = compressed(b)?;
+    let mut raw = vec![0; raw_size];
+    decoder(method, body)?.read_exact(&mut raw).map_err(|e| Error::Format(format!("decompressing: {e}")))?;
     Ok((raw, total))
 }
 
 /// Entries of a compressed bundle whose first `HEAD` bytes `keep` accepts, and its length: decompressed as a
 /// stream, holding only the entries kept (a bundle of many architectures' objects can decompress to tens of GB).
 pub fn parse_compressed(b: &[u8], keep: &dyn Fn(&[u8]) -> bool) -> Result<(Vec<Entry>, usize)> {
-    use std::io::Read;
-    let (body, raw_size, total) = compressed(b)?;
-    let mut z = zstd::stream::read::Decoder::with_buffer(body).map_err(|e| Error::Format(format!("zstd: {e}")))?;
+    let (method, body, raw_size, total) = compressed(b)?;
+    let mut z = decoder(method, body)?;
     let mut at = 0;
     let mut read = |n: usize| {
         let mut v = vec![0; n];
-        z.read_exact(&mut v).map_err(|e| Error::Format(format!("zstd at {at}: {e}")))?;
+        z.read_exact(&mut v).map_err(|e| Error::Format(format!("decompressing at {at}: {e}")))?;
         at += n;
         Ok(v)
     };
@@ -166,6 +197,9 @@ pub fn length(peek: impl Fn(usize, usize) -> Vec<u8>) -> Result<usize> {
     let head = peek(0, 32);
     if head.starts_with(CCOB_MAGIC) {
         return match u16_at(&head, 4)? {
+            // No length: the header and as many bytes as the plain bundle has, as AMD's runtime reads the word at 8
+            // (its version 2 length; version 1's plain size) as the length to hand comgr.
+            1 => Ok(20 + u32_at(&head, 8)? as usize),
             2 => Ok(u32_at(&head, 8)? as usize),
             3 => Ok(u64_at(&head, 8)? as usize),
             v => Err(Error::Unsupported(format!("compressed offload bundle version {v}"))),

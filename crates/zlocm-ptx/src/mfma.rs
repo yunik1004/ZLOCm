@@ -5,7 +5,7 @@
 //! them (`shfl.sync`, each register and lane pattern fetched once) and accumulates their products onto C in k order,
 //! in f32 (f32, f16, bf16 and 8-bit float inputs), i32 (i8, four products at a time) or f64.
 
-use super::{Ty, src32, src64, swmmac};
+use super::{Ty, scalar, src32, src64, swmmac};
 use crate::{Em, Result, unsupported};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -425,6 +425,10 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
     let at = output_coords(&s);
     let mut f = Fetches::default();
     let mut results = Vec::new();
+    // MODE: f32 sources flushed by its f32 input-denormal control (CDNA 4 ISA 7.4: "V_MFMA_F32_*_F32 instructions
+    // ... honor the denormal-handling flags in MODE"; C, D and smaller formats never flushed); FP16_OVFL clamps.
+    let flush = if s.a == Elem::F32 { scalar::mode_is(em, 0x10, 0) } else { "0".into() };
+    let ovfl = Overflow::new(em, s.out);
     for h in 0..2u32 {
         for e in 0..outs {
             let coords = at(h, e);
@@ -450,6 +454,7 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
                     em.line(format!("mov.b32 {acc32}, {c}"));
                 }
             }
+            let mut inf = ovfl.start(em, &acc32);
             let step = if s.out == Elem::I8 { 4 } else { 1 };
             for k in (0..s.k).step_by(step) {
                 // Where A[i][k] and B[k][j] are for each thread's output.
@@ -498,13 +503,19 @@ pub(super) fn mfma(em: &mut Em, i: &Inst) -> Result<()> {
                     Ok(f.scale(em, &x, &w, byte))
                 };
                 let x = sources(s.m, a, s.a, &mut f, em, false)?;
+                let x = flush_f32(em, &flush, x);
                 let y = sources(s.n, b, s.b, &mut f, em, true)?;
+                let y = flush_f32(em, &flush, y);
                 match s.out {
                     Elem::F64 => em.line(format!("fma.rn.f64 {acc}, {x}, {y}, {acc}")),
                     Elem::I8 => em.line(format!("dp4a.s32.s32 {acc32}, {x}, {y}, {acc32}")),
-                    _ => em.line(format!("fma.rn.f32 {acc32}, {x}, {y}, {acc32}")),
+                    _ => {
+                        ovfl.sources(em, &mut inf, &[&x, &y]);
+                        em.line(format!("fma.rn.f32 {acc32}, {x}, {y}, {acc32}"));
+                    }
                 }
             }
+            ovfl.finish(em, &acc32, inf);
             results.push((h, e, if s.out == Elem::F64 { acc } else { acc32 }));
         }
     }
@@ -535,6 +546,7 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
         return unsupported("sparse matrix instruction operands");
     };
     let packed = Shape { k: s.k / 2, ..s };
+    let ovfl = Overflow::new(em, s.out);
     // ABID picks the index set when CBSZ is zero (AMD's matrix instruction calculator).
     let abid = if i.mods.cbsz == 0 { i.mods.abid as u32 } else { 0 };
     let set = (2 * (packed.k / (64 / s.m)) * abid) % 32;
@@ -549,6 +561,7 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
             let ty = if s.out == Elem::I8 { Ty::B32 } else { Ty::F32 };
             let c = src32(em, Operand::V(d + e as u16), h as usize, ty)?;
             em.line(format!("mov.b32 {acc}, {c}"));
+            let mut inf = ovfl.start(em, &acc);
             // The register and bit of an operand element for each thread's output, and the lanes it is in.
             let place = |sh: &Shape, outer: u32, k: u32, b_side: bool| {
                 agreeing(|t| {
@@ -592,9 +605,13 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
                 }
                 match s.out {
                     Elem::I8 => em.line(format!("mad.lo.s32 {acc}, {x}, {y}, {acc}")),
-                    _ => em.line(format!("fma.rn.f32 {acc}, {x}, {y}, {acc}")),
+                    _ => {
+                        ovfl.sources(em, &mut inf, &[&x, &y]);
+                        em.line(format!("fma.rn.f32 {acc}, {x}, {y}, {acc}"));
+                    }
                 }
             }
+            ovfl.finish(em, &acc, inf);
             results.push((h, e, acc));
         }
     }
@@ -605,6 +622,84 @@ pub(super) fn smfmac(em: &mut Em, i: &Inst) -> Result<()> {
         em.pending.push(format!("{ex}mov.b32 {r}, {v}"));
     }
     Ok(())
+}
+
+/// `x`, an f32 source, flushed to a signed zero if a denormal where `flush` (a predicate, "1" or "0").
+fn flush_f32(em: &mut Em, flush: &str, x: String) -> String {
+    match flush {
+        "0" => x,
+        "1" => {
+            let y = em.t();
+            em.line(format!("add.rn.ftz.f32 {y}, {x}, 0f80000000"));
+            y
+        }
+        p => {
+            let y = em.t();
+            em.line(format!("add.rn.ftz.f32 {y}, {x}, 0f80000000; selp.b32 {y}, {y}, {x}, {p}"));
+            y
+        }
+    }
+}
+
+/// MODE.FP16_OVFL in an MFMA (CDNA 4 ISA 7.1, "Clamp: Supported. uses the FP16_OVFL bit from MODE. If set, F32
+/// Result on overflow is clamped to +/- MAX, otherwise the overflow result is normalized to +/-INF. If set, I32
+/// Result is clamped to +/-MAX on overflow/underflow, otherwise the carry out bits are dropped"; the MODE field:
+/// "while still preserving true INF values"). An f32 result is infinite by overflow when no source or C was
+/// infinite. An i32 sum saturates once, adding C last: the products' sum cannot overflow (at most 64 x 128 x 128).
+struct Overflow {
+    /// FP16_OVFL: a predicate, "1" or "0".
+    on: String,
+    out: Elem,
+}
+
+impl Overflow {
+    fn new(em: &mut Em, out: Elem) -> Overflow {
+        let on = if matches!(out, Elem::F32 | Elem::I8) { scalar::mode_is(em, 1 << 23, 1 << 23) } else { "0".into() };
+        Overflow { on, out }
+    }
+
+    /// For an f32 result, whether C (in `acc`) is infinite: the start of whether a true infinity reaches the
+    /// result. For an i32 one, C, taken out of `acc` to be added last.
+    fn start(&self, em: &mut Em, acc: &str) -> Option<String> {
+        if self.on == "0" {
+            return None;
+        }
+        if self.out == Elem::I8 {
+            let c = em.t();
+            em.line(format!("mov.b32 {c}, {acc}; mov.b32 {acc}, 0"));
+            return Some(c);
+        }
+        let p = em.p();
+        em.line(format!("testp.infinite.f32 {p}, {acc}"));
+        Some(p)
+    }
+
+    fn sources(&self, em: &mut Em, inf: &mut Option<String>, xs: &[&str]) {
+        let Some(p) = inf.as_ref().filter(|_| self.out == Elem::F32) else { return };
+        let q = em.p();
+        for x in xs {
+            em.line(format!("testp.infinite.f32 {q}, {x}; or.pred {p}, {p}, {q}"));
+        }
+    }
+
+    /// An f32 result `acc` that overflowed to infinity (`inf`: no true infinity reached it) clamped to +/-MAX; an
+    /// i32 one's C (`inf`) added, saturating.
+    fn finish(&self, em: &mut Em, acc: &str, inf: Option<String>) {
+        let Some(t) = inf else { return };
+        if self.out == Elem::I8 {
+            match self.on.as_str() {
+                "1" => em.line(format!("add.sat.s32 {acc}, {acc}, {t}")),
+                on => em.line(format!("@{on} add.sat.s32 {acc}, {acc}, {t}; @!{on} add.s32 {acc}, {acc}, {t}")),
+            }
+            return;
+        }
+        let (q, s) = (em.p(), em.t());
+        em.line(format!("testp.infinite.f32 {q}, {acc}; not.pred {t}, {t}; and.pred {q}, {q}, {t}"));
+        if self.on != "1" {
+            em.line(format!("and.pred {q}, {q}, {}", self.on));
+        }
+        em.line(format!("@{q} and.b32 {s}, {acc}, 0x80000000; @{q} or.b32 {acc}, {s}, 0x7F7FFFFF"));
+    }
 }
 
 /// The guard of an MFMA's writes: MFMA ignores exec and writes every lane (CDNA 4 ISA, "Execution Mask: ignores

@@ -1,9 +1,16 @@
 //! MIOpen's fused Adam optimizers, as `kernels/new_adam.cu`: Adam and AdamW (amsgrad, maximize) and Hugging Face
 //! Transformers' AdamW, in place or into separate outputs. Mixed precision applies when a gradient scale or a
 //! found-inf flag is given: the gradient may then be of another type than the parameters (half or float), is
-//! divided by the scale, and a set flag turns the step into a copy of the inputs. A device step counter, when given,
-//! supplies the step (its value plus one) and is advanced unless the flag is set. Tensors are contiguous;
-//! parameters are float, half or double.
+//! divided by the scale (read as its descriptor's type, int32 without one), and a set flag (nonzero in its
+//! descriptor's type, a one-byte bool without one) turns the step into a copy of the inputs. One deliberate
+//! difference (ARCHITECTURE.md): MIOpen 7.2.4's kernels read the scale as int32 and the flag as a bool whatever
+//! their descriptors say (kernels/MIOpenAdam.cpp:171, 186), so a float scale divides by its bits. A device step counter, when given,
+//! supplies the step (its value plus one) and is advanced unless the flag is set. Tensors are contiguous.
+//! Parameters and (with mixed precision) gradients are each float, half, double, int8 or int32: MIOpen's
+//! `ProblemDescription` (include/miopen/adam/problem_description.hpp:70-110) refuses only bfloat16 and mismatched
+//! types, and its solvers (solver/adam/adam.cpp, transformers_adam_w.cpp) compile `MIOpenAdam.cpp` with
+//! PTYPE/GTYPE of any type; of the other types the kernel does not compile (8-bit floats) or the build parameters
+//! throw (int64), both `miopenStatusUnknownError`.
 
 use crate::entry::{R, Status, check};
 use crate::handle::Handle;
@@ -16,7 +23,7 @@ use zlocm_dnn_sys::*;
 use zlocm_kernels::{Kernels, Shape, args};
 
 /// `kernels/new_adam.cu`.
-static ADAM: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/new_adam.fatbin")));
+pub(crate) static ADAM: Kernels = Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/new_adam.fatbin")));
 
 /// `struct AdamArgs` of `kernels/new_adam.cu`.
 #[repr(C)]
@@ -36,7 +43,6 @@ struct Step {
     found_inf: u64,
     step_in: u64,
     n: i64,
-    scale_kind: i32,
     step: u32,
     lr: f32,
     beta1: f32,
@@ -49,6 +55,8 @@ struct Step {
     adamw: i32,
     transformers: i32,
     correct_bias: i32,
+    scale_type: i32,
+    inf_type: i32,
 }
 
 /// A tensor of an optimizer step: its descriptor (null for none) and memory.
@@ -93,6 +101,30 @@ fn tensor(t: T, n: Option<usize>, dtype: Option<u32>, what: &str) -> R<&'static 
     Ok(d)
 }
 
+/// The name of a type in `kernels/new_adam.cu`'s kernel names.
+fn kernel_type(t: u32) -> R<&'static str> {
+    Ok(match t {
+        miopenFloat => "f32",
+        miopenHalf => "f16",
+        miopenDouble => "f64",
+        miopenInt8 => "i8",
+        miopenInt32 => "i32",
+        _ => return Err(miopenStatus_t::miopenStatusUnknownError),
+    })
+}
+
+/// Transformers' AdamW step size for a negative one without a device step, as MIOpen's host computes it in float
+/// (solver/adam/transformers_adam_w.cpp:159-174, 206-218): the bias corrections 1 - pow(beta, step) through the C
+/// library's double pow (`f64::powf`), then lr sqrt(bias_correction2) / bias_correction1 (`sqrt` of a float, as
+/// rocblas.h's `<math.h>` overloads it); the learning rate itself without bias correction.
+fn host_step_size(lr: f32, beta1: f32, beta2: f32, step: u32, correct_bias: bool) -> f32 {
+    if !correct_bias {
+        return lr;
+    }
+    let bc = |beta: f32| (1.0 - f64::from(beta).powf(step.into())) as f32;
+    lr * bc(beta2).sqrt() / bc(beta1)
+}
+
 fn adam(h: &Handle, p: Problem) -> R {
     let param = tensor(p.param.0, None, None, "param")?;
     let (n, dtype) = (param.elements(), param.dtype);
@@ -115,19 +147,6 @@ fn adam(h: &Handle, p: Problem) -> R {
         tensor(p.param_fp16, Some(n), Some(miopenHalf), "param out fp16")?;
         p.param_fp16.1 as u64
     };
-    let (scale, scale_kind) = match opt(p.grad_scale.0)? {
-        Some(d) if !p.grad_scale.1.is_null() => {
-            let kind = match d.dtype {
-                miopenInt32 => 0,
-                miopenFloat => 1,
-                miopenHalf => 2,
-                _ => return Err(crate::entry::BAD_PARM),
-            };
-            (p.grad_scale.1 as u64, kind)
-        }
-        _ => (0, 0),
-    };
-    let found_inf = if opt(p.found_inf.0)?.is_some() { p.found_inf.1 as u64 } else { 0 };
     let step_desc = opt(p.step_tensor.0.0)?;
     let step_in = match step_desc {
         Some(d) if !p.step_tensor.0.1.is_null() => {
@@ -136,13 +155,19 @@ fn adam(h: &Handle, p: Problem) -> R {
         }
         _ => 0,
     };
-    let name = match (dtype, grad.dtype) {
-        (miopenFloat, miopenFloat) => "adam_f32_f32",
-        (miopenFloat, miopenHalf) => "adam_f32_f16",
-        (miopenHalf, miopenHalf) => "adam_f16_f16",
-        (miopenHalf, miopenFloat) => "adam_f16_f32",
-        (miopenDouble, miopenDouble) => "adam_f64_f64",
-        _ => return Err(miopenStatus_t::miopenStatusUnsupportedOp),
+    // GTYPE is the gradient's type with mixed precision or a step tensor, else (unused) float.
+    let gtype = if amp || step_in != 0 { grad.dtype } else { dtype };
+    // Those kernels (AmpAdam*, TransformersAmpAdamW*) take the scale and the flag as given (adam_api.cpp:136,
+    // 162-163), read here in their descriptors' types (MIOpen reads `int32_t*` and `bool*` whatever those say).
+    let scale = if amp || step_in != 0 { p.grad_scale.1 as u64 } else { 0 };
+    let found_inf = if amp || step_in != 0 { p.found_inf.1 as u64 } else { 0 };
+    let scale_type = opt(p.grad_scale.0)?.map_or(miopenInt32 as i32, |d| d.dtype as i32);
+    let inf_type = opt(p.found_inf.0)?.map_or(-1, |d| d.dtype as i32);
+    let name = format!("adam_{}_{}", kernel_type(dtype)?, kernel_type(gtype)?);
+    let step_size = if p.transformers && step_in == 0 && p.step_size < 0.0 {
+        host_step_size(p.lr, p.beta1, p.beta2, p.step, p.correct_bias)
+    } else {
+        p.step_size
     };
     let a = Step {
         param_in: p.param.0.1 as u64,
@@ -159,30 +184,31 @@ fn adam(h: &Handle, p: Problem) -> R {
         found_inf,
         step_in,
         n: n as i64,
-        scale_kind,
         step: p.step,
         lr: p.lr,
         beta1: p.beta1,
         beta2: p.beta2,
         weight_decay: p.weight_decay,
         eps: p.eps,
-        step_size: p.step_size,
+        step_size,
         amsgrad: p.amsgrad.into(),
         maximize: p.maximize.into(),
         adamw: p.adamw.into(),
         transformers: p.transformers.into(),
         correct_bias: p.correct_bias.into(),
+        scale_type,
+        inf_type,
     };
     // SAFETY: the tensors were checked to have `n` elements, contiguous, of the kernel's types; the flag, scale and
     // step are single device values of the types read.
     unsafe {
         if n > 0 {
-            launch(&ADAM, h, name, crate::kernels::linear(n as u64), &args![a])?;
+            launch(&ADAM, h, &name, crate::kernels::linear(n as u64), &args![a])?;
         }
         if step_in != 0 {
             let out = if p.step_tensor.1.1.is_null() { step_in } else { p.step_tensor.1.1 as u64 };
             let one = Shape { grid: (1, 1, 1), block: (1, 1, 1), shared: 0 };
-            launch(&ADAM, h, "adam_step", one, &args![found_inf, step_in, out])?;
+            launch(&ADAM, h, "adam_step", one, &args![found_inf, inf_type, step_in, out])?;
         }
     }
     Ok(())

@@ -161,6 +161,9 @@ pub unsafe fn hipGraphExecExternalSemaphoresSignalNodeSetParams(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecExternalSemaphoresSignalNodeSetParams)(hGraphExec.cast(), hNode.cast(), nodeParams.cast()));
+    super::cumask::exec_changed(d, hGraphExec, hNode, |n| unsafe {
+        hipGraphExternalSemaphoresSignalNodeSetParams(n, nodeParams)
+    });
     hipSuccess
 }
 
@@ -171,5 +174,8 @@ pub unsafe fn hipGraphExecExternalSemaphoresWaitNodeSetParams(
 ) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuGraphExecExternalSemaphoresWaitNodeSetParams)(hGraphExec.cast(), hNode.cast(), nodeParams.cast()));
+    super::cumask::exec_changed(d, hGraphExec, hNode, |n| unsafe {
+        hipGraphExternalSemaphoresWaitNodeSetParams(n, nodeParams)
+    });
     hipSuccess
 }

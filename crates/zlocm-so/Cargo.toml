@@ -1,0 +1,153 @@
+[package]
+name = "zlocm-so"
+description = "zlocm's shared libraries, linked in place of ROCm's: one binary target per library (see build.rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Each target is a shared library: build.rs links it with -shared, the real library's soname and a version script of
+# its export list. They are binary targets, not cdylibs, because rustc gives a cdylib a version script of its own,
+# exporting every #[no_mangle] function of every crate in it without versions, which a second script cannot narrow.
+[dependencies]
+zlocm-blas = { path = "../zlocm-blas" }
+zlocm-dnn = { path = "../zlocm-dnn" }
+zlocm-fft = { path = "../zlocm-fft" }
+zlocm-hip = { path = "../zlocm-hip" }
+zlocm-hsa = { path = "../zlocm-hsa" }
+zlocm-rand = { path = "../zlocm-rand" }
+zlocm-rccl = { path = "../zlocm-rccl" }
+zlocm-rocblas = { path = "../zlocm-rocblas" }
+zlocm-rocsolver = { path = "../zlocm-rocsolver" }
+zlocm-rocsparse = { path = "../zlocm-rocsparse" }
+zlocm-rtc = { path = "../zlocm-rtc" }
+zlocm-smi = { path = "../zlocm-smi" }
+zlocm-solver = { path = "../zlocm-solver" }
+zlocm-sparse = { path = "../zlocm-sparse" }
+zlocm-sparselt = { path = "../zlocm-sparselt" }
+
+[build-dependencies]
+zlocm-libs = { path = "../zlocm-libs" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "libamdhip64"
+path = "src/bin/libamdhip64.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipblas"
+path = "src/bin/libhipblas.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipblaslt"
+path = "src/bin/libhipblaslt.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librccl"
+path = "src/bin/librccl.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhiprtc"
+path = "src/bin/libhiprtc.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipfft"
+path = "src/bin/libhipfft.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipfftw"
+path = "src/bin/libhipfftw.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librocfft"
+path = "src/bin/librocfft.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhiprand"
+path = "src/bin/libhiprand.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librocrand"
+path = "src/bin/librocrand.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipsparse"
+path = "src/bin/libhipsparse.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipsparselt"
+path = "src/bin/libhipsparselt.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librocblas"
+path = "src/bin/librocblas.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhipsolver"
+path = "src/bin/libhipsolver.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librocsolver"
+path = "src/bin/librocsolver.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librocsparse"
+path = "src/bin/librocsparse.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libMIOpen"
+path = "src/bin/libMIOpen.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libhsa-runtime64"
+path = "src/bin/libhsa-runtime64.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "libamd_smi"
+path = "src/bin/libamd_smi.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "librocm_smi64"
+path = "src/bin/librocm_smi64.rs"
+test = false
+bench = false

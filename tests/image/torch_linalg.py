@@ -1,8 +1,8 @@
-"""torch.linalg on hipSOLVER (zlocm's libhipsolver on cuSOLVER), each result checked against the CPU's or by what it
-must satisfy, for float32, float64, complex64 and complex128, single and batched (a batch of 40 too): LU (lu_factor,
+"""torch.linalg on hipSOLVER (zlocm's libhipsolver, AMD's on zlocm's rocSOLVER), each result checked against the
+CPU's or by what it must satisfy, for float32, float64, complex64 and complex128, single and batched (a batch of 40 too): LU (lu_factor,
 lu_solve, solve, inv), Cholesky (cholesky, cholesky_solve, cholesky_inverse), QR (qr, geqrf, householder_product,
 ormqr), SVD (svd and its drivers, svdvals), eigh / eigvalsh and ldl_factor, small and larger matrices.
-usage: tools/run.sh IMAGE python /zlocm/tests/image/torch_linalg.py; exits 1 on a mismatch.
+usage: cargo zlocm-run IMAGE python /zlocm/tests/image/torch_linalg.py; exits 1 on a mismatch.
 ZLOCM_LOG=trace shows the hipsolverDn calls."""
 import sys
 import torch

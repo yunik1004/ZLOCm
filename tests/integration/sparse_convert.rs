@@ -1,15 +1,19 @@
-//! zlocm's hipSPARSE format conversions, sorts and pruning (cuSPARSE's, and zlocm's own on its kernels), against
+//! zlocm's hipSPARSE format conversions, sorts and pruning (rocSPARSE's), against
 //! matrices built on the CPU: CSR to and from COO, CSC, dense, BSR, general BSR, GEBSC and HYB (all three
 //! partitions), dropping small entries (`nnz_compress`, `csr2csr_compress`), sorting CSR, CSC and COO indices with
 //! their permutations, pruning dense and CSR matrices by threshold and by percentage, and the reused SpGEMM's
-//! `nnz` step, in each precision a family has, both index bases and both pointer modes. Each test returns early,
-//! passing, when there is no CUDA device or no cuSPARSE.
+//! `nnz` step, in each precision a family has, both index bases and both pointer modes. Each test fails when there is
+//! no CUDA device or no rocSPARSE handle.
 
+#[path = "common/require.rs"]
+mod require;
+#[path = "common/sparse_links.rs"]
+mod sparse_links;
 use std::ffi::{c_int, c_void};
 use std::fmt::Debug;
 use std::ptr::{null, null_mut};
 use zlocm_cuda::{CUDA_SUCCESS, driver};
-use zlocm_sparse::hipsparse::*;
+use zlocm_sparse::*;
 use zlocm_sparse_sys::hipDataType::*;
 use zlocm_sparse_sys::hipsparseAction_t::*;
 use zlocm_sparse_sys::hipsparseCsr2CscAlg_t::*;
@@ -65,7 +69,7 @@ impl Drop for Handle {
     }
 }
 
-/// A hipSPARSE handle, or `None` (and the reason printed) without a device or cuSPARSE.
+/// A hipSPARSE handle, or `None` (and the reason printed) without a device or a rocSPARSE handle.
 fn setup() -> Option<Handle> {
     if !context() {
         return None;
@@ -74,8 +78,7 @@ fn setup() -> Option<Handle> {
     match unsafe { hipsparseCreate(&mut h) } {
         HIPSPARSE_STATUS_SUCCESS => Some(Handle(h)),
         s => {
-            eprintln!("no cuSPARSE (status {s}): skipped");
-            None
+            require::missing(&format!("a rocSPARSE handle (status {s})"), require::TOOLKIT);
         }
     }
 }
@@ -447,7 +450,7 @@ fn csr2coo_and_coo2csr_round_trip() {
     }
 }
 
-type Csr2Csc<T> = unsafe fn(H, I, I, I, *const T, CI, CI, *mut T, MI, MI, Kind, Kind) -> St;
+type Csr2Csc<T> = unsafe extern "C" fn(H, I, I, I, *const T, CI, CI, *mut T, MI, MI, Kind, Kind) -> St;
 
 /// `csr2csc` and `Csr2cscEx2` (each algorithm) in both actions and index bases.
 fn check_csr2csc<T: Num>(h: H, csr2csc: Csr2Csc<T>) {
@@ -534,9 +537,9 @@ fn csr2csc_and_csr2csc_ex2_transpose_the_structure() {
     check_csr2csc::<hipDoubleComplex>(hd.0, hipsparseZcsr2csc);
 }
 
-type Nnz<T> = unsafe fn(H, Kind, I, I, MD, *const T, I, MI, MI) -> St;
-type Dense2Sparse<T> = unsafe fn(H, I, I, MD, *const T, I, CI, *mut T, MI, MI) -> St;
-type Sparse2Dense<T> = unsafe fn(H, I, I, MD, *const T, CI, CI, *mut T, I) -> St;
+type Nnz<T> = unsafe extern "C" fn(H, Kind, I, I, MD, *const T, I, MI, MI) -> St;
+type Dense2Sparse<T> = unsafe extern "C" fn(H, I, I, MD, *const T, I, CI, *mut T, MI, MI) -> St;
+type Sparse2Dense<T> = unsafe extern "C" fn(H, I, I, MD, *const T, CI, CI, *mut T, I) -> St;
 
 /// `nnz` by rows and columns, dense to CSR and CSC and back, with a leading dimension above the rows.
 fn check_dense<T: Num>(
@@ -623,8 +626,8 @@ fn dense_to_csr_and_csc_and_back() {
     );
 }
 
-type NnzCompress<T> = unsafe fn(H, I, MD, *const T, CI, MI, MI, T) -> St;
-type CsrCompress<T> = unsafe fn(H, I, I, MD, *const T, CI, CI, I, CI, *mut T, MI, MI, T) -> St;
+type NnzCompress<T> = unsafe extern "C" fn(H, I, MD, *const T, CI, MI, MI, T) -> St;
+type CsrCompress<T> = unsafe extern "C" fn(H, I, I, MD, *const T, CI, CI, I, CI, *mut T, MI, MI, T) -> St;
 
 /// `nnz_compress` and `csr2csr_compress` dropping the entries of magnitude at most a tolerance, of a matrix of
 /// magnitudes (`positive`) or signed values.
@@ -673,15 +676,14 @@ fn check_compress<T: Num>(h: H, nnz_compress: NnzCompress<T>, csr2csr_compress: 
 fn nnz_compress_and_csr2csr_compress_drop_small_entries() {
     let Some(hd) = setup() else { return };
     let h = hd.0;
-    // cuSPARSE's real csr2csr_compress keeps the entries above the tolerance, not those of magnitude above it as its
-    // nnz_compress counts them (negative ones leave zeros at the end of their row): the real matrices are positive.
-    check_compress::<f32>(h, hipsparseSnnz_compress, hipsparseScsr2csr_compress, true);
-    check_compress::<f64>(h, hipsparseDnnz_compress, hipsparseDcsr2csr_compress, true);
+    // rocSPARSE keeps the entries of magnitude above the tolerance (csr2csr_compress_device.h): negative ones too.
+    check_compress::<f32>(h, hipsparseSnnz_compress, hipsparseScsr2csr_compress, false);
+    check_compress::<f64>(h, hipsparseDnnz_compress, hipsparseDcsr2csr_compress, false);
     check_compress::<hipComplex>(h, hipsparseCnnz_compress, hipsparseCcsr2csr_compress, false);
     check_compress::<hipDoubleComplex>(h, hipsparseZnnz_compress, hipsparseZcsr2csr_compress, false);
 }
 
-type BlockConvert<T> = unsafe fn(H, Kind, I, I, MD, *const T, CI, CI, I, MD, *mut T, MI, MI) -> St;
+type BlockConvert<T> = unsafe extern "C" fn(H, Kind, I, I, MD, *const T, CI, CI, I, MD, *mut T, MI, MI) -> St;
 
 /// `csr2bsr` (with `Xcsr2bsrNnz`) and `bsr2csr`, of rows and columns not multiples of the block size, in both
 /// block orders, index bases (also different ones for the two matrices) and pointer modes.
@@ -755,13 +757,15 @@ fn csr2bsr_and_bsr2csr_match_blocks_built_on_the_cpu() {
 /// The typed general BSR functions of one precision.
 #[allow(clippy::type_complexity)]
 struct Gebsr<T> {
-    csr2gebsr_buffer_size: unsafe fn(H, Kind, I, I, MD, *const T, CI, CI, I, I, *mut usize) -> St,
-    csr2gebsr: unsafe fn(H, Kind, I, I, MD, *const T, CI, CI, MD, *mut T, MI, MI, I, I, *mut c_void) -> St,
-    gebsr2csr: unsafe fn(H, Kind, I, I, MD, *const T, CI, CI, I, I, MD, *mut T, MI, MI) -> St,
-    gebsr2gebsc_buffer_size: unsafe fn(H, I, I, I, *const T, CI, CI, I, I, *mut usize) -> St,
-    gebsr2gebsc: unsafe fn(H, I, I, I, *const T, CI, CI, I, I, *mut T, MI, MI, Kind, Kind, *mut c_void) -> St,
-    gebsr2gebsr_buffer_size: unsafe fn(H, Kind, I, I, I, MD, *const T, CI, CI, I, I, I, I, MI) -> St,
-    gebsr2gebsr: unsafe fn(H, Kind, I, I, I, MD, *const T, CI, CI, I, I, MD, *mut T, MI, MI, I, I, *mut c_void) -> St,
+    csr2gebsr_buffer_size: unsafe extern "C" fn(H, Kind, I, I, MD, *const T, CI, CI, I, I, *mut usize) -> St,
+    csr2gebsr: unsafe extern "C" fn(H, Kind, I, I, MD, *const T, CI, CI, MD, *mut T, MI, MI, I, I, *mut c_void) -> St,
+    gebsr2csr: unsafe extern "C" fn(H, Kind, I, I, MD, *const T, CI, CI, I, I, MD, *mut T, MI, MI) -> St,
+    gebsr2gebsc_buffer_size: unsafe extern "C" fn(H, I, I, I, *const T, CI, CI, I, I, *mut usize) -> St,
+    gebsr2gebsc:
+        unsafe extern "C" fn(H, I, I, I, *const T, CI, CI, I, I, *mut T, MI, MI, Kind, Kind, *mut c_void) -> St,
+    gebsr2gebsr_buffer_size: unsafe extern "C" fn(H, Kind, I, I, I, MD, *const T, CI, CI, I, I, I, I, MI) -> St,
+    gebsr2gebsr:
+        unsafe extern "C" fn(H, Kind, I, I, I, MD, *const T, CI, CI, I, I, MD, *mut T, MI, MI, I, I, *mut c_void) -> St,
 }
 
 /// CSR to 2 x 3 general BSR (`Xcsr2gebsrNnz`, `csr2gebsr`) and back (`gebsr2csr`), to GEBSC (`gebsr2gebsc`) and to
@@ -1023,17 +1027,18 @@ fn general_bsr_conversions_match_blocks_built_on_the_cpu() {
     );
 }
 
-type Csr2Hyb<T> = unsafe fn(H, I, I, MD, *const T, CI, CI, hipsparseHybMat_t, I, Kind) -> St;
-type Hyb2Csr<T> = unsafe fn(H, MD, hipsparseHybMat_t, *mut T, MI, MI) -> St;
+type Csr2Hyb<T> = unsafe extern "C" fn(H, I, I, MD, *const T, CI, CI, hipsparseHybMat_t, I, Kind) -> St;
+type Hyb2Csr<T> = unsafe extern "C" fn(H, MD, hipsparseHybMat_t, *mut T, MI, MI) -> St;
 
 /// CSR to HYB and back, for each partition (automatic, the caller's ELL width below and above the longest row,
-/// the longest row), one HYB matrix reused, to the other index base.
+/// the longest row), one HYB matrix reused. rocSPARSE's HYB matrix keeps the indices of the CSR one, so hyb2csr takes
+/// a descriptor of the same base (rocSPARSE's hyb2csr_device.h reads and writes them under one base).
 fn check_hyb<T: Num>(h: H, csr2hyb: Csr2Hyb<T>, hyb2csr: Hyb2Csr<T>) {
     let a = dense::<T>(M, N, LD, 7);
     for base in BASES {
-        let other = 1 - base;
-        let (da, db) = (Descr::new(base), Descr::new(other));
-        let (x, want) = (compress(&a, M, N, LD, base, false), compress(&a, M, N, LD, other, false));
+        let (da, db) = (Descr::new(base), Descr::new(base));
+        let x = compress(&a, M, N, LD, base, false);
+        let want = x.clone();
         let dx = DevCsr::of(&x);
         let mut hyb = null_mut();
         ok!(hipsparseCreateHybMat(&mut hyb));
@@ -1044,7 +1049,15 @@ fn check_hyb<T: Num>(h: H, csr2hyb: Csr2Hyb<T>, hyb2csr: Hyb2Csr<T>) {
             (HIPSPARSE_HYB_PARTITION_USER, longest + 1),
             (HIPSPARSE_HYB_PARTITION_MAX, 0),
         ] {
-            ok!(csr2hyb(h, M as I, N as I, da.0, dx.val.p(), dx.ptr.p(), dx.ind.p(), hyb, width, part));
+            let st = unsafe { csr2hyb(h, M as I, N as I, da.0, dx.val.p(), dx.ptr.p(), dx.ind.p(), hyb, width, part) };
+            // rocSPARSE's ELL part is at most 2 (nnz - 1) / m + 1 wide (rocsparse_csr2hyb.cpp:166-245).
+            let cap = 2 * (x.nnz() as I - 1) / M as I + 1;
+            let ell = if part == HIPSPARSE_HYB_PARTITION_USER { width } else { longest };
+            if part != HIPSPARSE_HYB_PARTITION_AUTO && ell > cap {
+                assert_eq!(st, HIPSPARSE_STATUS_INVALID_VALUE, "partition {part}, width {width} above {cap}");
+                continue;
+            }
+            assert_eq!(st, HIPSPARSE_STATUS_SUCCESS, "partition {part}, width {width}");
             let y = DevCsr::zeroed::<T>(M, x.nnz());
             ok!(hyb2csr(h, db.0, hyb, y.val.p(), y.ptr.p(), y.ind.p()));
             assert_eq!(y.get::<T>(M, x.nnz()), want, "hyb round trip, partition {part}, width {width}, base {base}");
@@ -1176,14 +1189,15 @@ fn percentile(mut mags: Vec<f64>, percentage: f64) -> f64 {
 /// The typed dense pruning functions of one precision.
 #[allow(clippy::type_complexity)]
 struct PruneDense<T> {
-    buffer_size: unsafe fn(H, I, I, *const T, I, *const T, MD, *const T, CI, CI, *mut usize) -> St,
-    buffer_size_ext: unsafe fn(H, I, I, *const T, I, *const T, MD, *const T, CI, CI, *mut usize) -> St,
-    nnz: unsafe fn(H, I, I, *const T, I, *const T, MD, MI, MI, *mut c_void) -> St,
-    prune: unsafe fn(H, I, I, *const T, I, *const T, MD, *mut T, CI, MI, *mut c_void) -> St,
-    pct_buffer_size: unsafe fn(H, I, I, *const T, I, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
-    pct_buffer_size_ext: unsafe fn(H, I, I, *const T, I, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
-    pct_nnz: unsafe fn(H, I, I, *const T, I, T, MD, MI, MI, pruneInfo_t, *mut c_void) -> St,
-    pct_prune: unsafe fn(H, I, I, *const T, I, T, MD, *mut T, CI, MI, pruneInfo_t, *mut c_void) -> St,
+    buffer_size: unsafe extern "C" fn(H, I, I, *const T, I, *const T, MD, *const T, CI, CI, *mut usize) -> St,
+    buffer_size_ext: unsafe extern "C" fn(H, I, I, *const T, I, *const T, MD, *const T, CI, CI, *mut usize) -> St,
+    nnz: unsafe extern "C" fn(H, I, I, *const T, I, *const T, MD, MI, MI, *mut c_void) -> St,
+    prune: unsafe extern "C" fn(H, I, I, *const T, I, *const T, MD, *mut T, CI, MI, *mut c_void) -> St,
+    pct_buffer_size: unsafe extern "C" fn(H, I, I, *const T, I, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
+    pct_buffer_size_ext:
+        unsafe extern "C" fn(H, I, I, *const T, I, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
+    pct_nnz: unsafe extern "C" fn(H, I, I, *const T, I, T, MD, MI, MI, pruneInfo_t, *mut c_void) -> St,
+    pct_prune: unsafe extern "C" fn(H, I, I, *const T, I, T, MD, *mut T, CI, MI, pruneInfo_t, *mut c_void) -> St,
 }
 
 /// The nonzero count a prune `Nnz` call writes, with `call` given the count's pointer (host or device, as the
@@ -1281,16 +1295,19 @@ fn prune_dense2csr_by_threshold_and_percentage() {
 /// The typed CSR pruning functions of one precision.
 #[allow(clippy::type_complexity)]
 struct PruneCsr<T> {
-    buffer_size: unsafe fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, *const T, CI, CI, *mut usize) -> St,
-    buffer_size_ext: unsafe fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, *const T, CI, CI, *mut usize) -> St,
-    nnz: unsafe fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, MI, MI, *mut c_void) -> St,
-    prune: unsafe fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, *mut T, CI, MI, *mut c_void) -> St,
+    buffer_size:
+        unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, *const T, CI, CI, *mut usize) -> St,
+    buffer_size_ext:
+        unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, *const T, CI, CI, *mut usize) -> St,
+    nnz: unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, MI, MI, *mut c_void) -> St,
+    prune: unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, *const T, MD, *mut T, CI, MI, *mut c_void) -> St,
     pct_buffer_size:
-        unsafe fn(H, I, I, I, MD, *const T, CI, CI, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
+        unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
     pct_buffer_size_ext:
-        unsafe fn(H, I, I, I, MD, *const T, CI, CI, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
-    pct_nnz: unsafe fn(H, I, I, I, MD, *const T, CI, CI, T, MD, MI, MI, pruneInfo_t, *mut c_void) -> St,
-    pct_prune: unsafe fn(H, I, I, I, MD, *const T, CI, CI, T, MD, *mut T, CI, MI, pruneInfo_t, *mut c_void) -> St,
+        unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, T, MD, *const T, CI, CI, pruneInfo_t, *mut usize) -> St,
+    pct_nnz: unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, T, MD, MI, MI, pruneInfo_t, *mut c_void) -> St,
+    pct_prune:
+        unsafe extern "C" fn(H, I, I, I, MD, *const T, CI, CI, T, MD, *mut T, CI, MI, pruneInfo_t, *mut c_void) -> St,
 }
 
 /// CSR to CSR keeping the entries above a threshold (host or device, as the pointer mode) and above a percentile,
@@ -1530,7 +1547,7 @@ fn zlocm_checks_its_handle_and_sizes() {
     let (nf, ni) = (null_mut::<f32>(), null_mut::<c_int>());
     let (action, base) = (HIPSPARSE_ACTION_NUMERIC, HIPSPARSE_INDEX_BASE_ZERO);
     let inval = HIPSPARSE_STATUS_INVALID_VALUE;
-    let uninit = HIPSPARSE_STATUS_NOT_INITIALIZED;
+    let uninit = HIPSPARSE_STATUS_INVALID_VALUE; // rocSPARSE's invalid handle, as hipSPARSE maps it
     unsafe {
         assert_eq!(hipsparseScsr2csc(null_mut(), 2, 2, 0, nf, ni, ni, nf, ni, ni, action, base), uninit);
         assert_eq!(hipsparseScsr2csc(h, -1, 2, 0, nf, ni, ni, nf, ni, ni, action, base), inval);

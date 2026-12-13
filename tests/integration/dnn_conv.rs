@@ -1,7 +1,7 @@
 //! zlocm-dnn (`conv`): MIOpen convolutions on cuDNN against a CPU reference: forward, backward data and backward
 //! weights through Find and algorithms and through solutions and Immediate; 1-, 2- and 3-dimensional, grouped,
 //! strided, padded, dilated, transposed with output padding; NHWC strides, a strided filter, half precision, int8;
-//! bias forward and backward; descriptors, output shapes, attributes and find modes. Returns early, passing, without
+//! bias forward and backward; descriptors, output shapes, attributes and find modes. Fails without
 //! a CUDA device or cuDNN.
 
 #[path = "common/conv_ref.rs"]
@@ -89,7 +89,7 @@ fn check_find(h: miopenHandle_t, s: &Shape, tol: f32) {
         )
     });
     close(&peek::<f32>(yp, numel(&yl)), &ref_fwd(s, &x, &w), tol);
-    // Backward data, with beta = 1 adding to what dx holds.
+    // Backward data, with beta = 1 adding to what dx holds where MIOpen takes it (3 dimensions).
     let dyp = dev(&dy);
     let dx0 = data(numel(&xl), 4);
     let dxp = dev(&dx0);
@@ -115,7 +115,7 @@ fn check_find(h: miopenHandle_t, s: &Shape, tol: f32) {
     });
     let algo = unsafe { perf[0].__bindgen_anon_1.bwd_data_algo };
     ok(unsafe { cuda_copy(dxp, &dx0) });
-    ok(unsafe {
+    let bwd_data = |beta: &f32| unsafe {
         miopenConvolutionBackwardData(
             h,
             (&one as *const f32).cast(),
@@ -125,14 +125,24 @@ fn check_find(h: miopenHandle_t, s: &Shape, tol: f32) {
             wp,
             c,
             algo,
-            (&one as *const f32).cast(),
+            (beta as *const f32).cast(),
             xd,
             dxp,
             wsp2,
             perf[0].memory,
         )
-    });
-    let want: Vec<f32> = ref_bwd_data(s, &dy, &w).iter().zip(&dx0).map(|(a, b)| a + b).collect();
+    };
+    // 2-dimensional convolutions take alpha 1 and beta 0 only (MIOpen's `ValidateAlphaBeta`).
+    let two_d = s.input.len() == 2;
+    let r = bwd_data(&one);
+    let want: Vec<f32> = if two_d {
+        assert_eq!(r, miopenStatus_t::miopenStatusNotImplemented);
+        ok(bwd_data(&zero));
+        ref_bwd_data(s, &dy, &w)
+    } else {
+        ok(r);
+        ref_bwd_data(s, &dy, &w).iter().zip(&dx0).map(|(a, b)| a + b).collect()
+    };
     close(&peek::<f32>(dxp, numel(&xl)), &want, tol);
     // Backward weights.
     let dwp = zeros::<f32>(numel(&wl));
@@ -304,17 +314,22 @@ fn solutions_and_immediate() {
             close(&got, want, 1e-4);
             free(wsp);
         }
-        // An id of another direction is refused.
-        let other = sols[0].solution_id + if dir == 0 { 100 } else { 0 } - if dir != 0 { 100 } else { 0 };
-        let mut ws = 0;
-        let r = unsafe {
-            match dir {
-                0 => miopenConvolutionForwardGetSolutionWorkspaceSize(h, wd, xd, c, yd, other, &mut ws),
-                1 => miopenConvolutionBackwardDataGetSolutionWorkspaceSize(h, yd, wd, c, xd, other, &mut ws),
-                _ => miopenConvolutionBackwardWeightsGetSolutionWorkspaceSize(h, yd, xd, c, wd, other, &mut ws),
-            }
-        };
-        assert_eq!(r, 3);
+        // MIOpen 7.2.4's solver ids: the naive direct solver of the direction (zlocm's direct kernels), last.
+        assert_eq!(sols[count - 1].solution_id, [85, 86, 87][dir]);
+        // A solver of another direction (the naive direct ones), of another primitive (Softmax), no solver (10,
+        // unused) or a direct solver gfx950's MIOpen does not apply (ConvOclDirectFwdGen, ConvAsm5x10u2v2b1,
+        // ConvOclBwdWrW1x1: `conv_ocl_dir2Dfwdgen.cpp` and the like take gfx8 and gfx90x only) is refused, as MIOpen.
+        for other in [[87u64, 85, 86][dir], 157, 10, [9u64, 6, 25][dir]] {
+            let mut ws = 0;
+            let r = unsafe {
+                match dir {
+                    0 => miopenConvolutionForwardGetSolutionWorkspaceSize(h, wd, xd, c, yd, other, &mut ws),
+                    1 => miopenConvolutionBackwardDataGetSolutionWorkspaceSize(h, yd, wd, c, xd, other, &mut ws),
+                    _ => miopenConvolutionBackwardWeightsGetSolutionWorkspaceSize(h, yd, xd, c, wd, other, &mut ws),
+                }
+            };
+            assert_eq!(r, 3, "solver {other}");
+        }
     }
     for p in [xp, wp, dyp, yp, dxp, dwp] {
         free(p);
@@ -322,8 +337,40 @@ fn solutions_and_immediate() {
     ok(unsafe { miopenDestroy(h) });
 }
 
-/// Transposed convolution: MIOpen's forward is the reference's backward data (x as dy, y as dx), its backward data
-/// the reference's forward, its backward weights the reference's with x and dy exchanged.
+/// The solutions of a float NCHW problem without a find-db record, as MIOpen's WTI fallback ranks them on gfx950
+/// (`GetSolutionsFallback`): the GEMM solver of the direction, the composable-kernel grouped solver (WTI 0.02) and the
+/// naive one (WTI 0.01), by 10 / WTI ms; with the deterministic attribute the CK solvers do not apply.
+#[test]
+fn deterministic_solutions() {
+    let Some(h) = handle() else { return };
+    let s = shape2(3, 5, 7, 1, [9, 11], [3, 3], 1, 1, 1);
+    let (xl, wl, yl) = (s.xl(), s.wl(), s.yl());
+    let (xd, wd, yd) = (f32_tensor(&xl), f32_tensor(&wl), f32_tensor(&yl));
+    let c = conv_desc(&s, 0);
+    let ids = |dir: u32| {
+        let mut sols = vec![miopenConvSolution_t::default(); 32];
+        let mut got = 0;
+        ok(unsafe {
+            match dir {
+                1 => miopenConvolutionBackwardDataGetSolution(h, yd, wd, c, xd, 32, &mut got, sols.as_mut_ptr()),
+                _ => miopenConvolutionBackwardWeightsGetSolution(h, yd, xd, c, wd, 32, &mut got, sols.as_mut_ptr()),
+            }
+        });
+        sols[..got].iter().map(|s| (s.solution_id, s.time)).collect::<Vec<_>>()
+    };
+    // GemmBwdRest's WTI (`gemm_bwd.cpp:107-155`): 3 GEMM runs (0.9 * 0.9) and 3 col2im (0.4 * 0.8);
+    // GemmWrwUniversal's (`gemm_wrw.cpp:102-145`): 0.7, 3 runs, 3 im2col.
+    let (bwd, wrw) =
+        ((0.9f64 * 0.9 * 1.0 * (0.4 * 0.8)) as f32, (0.7 * (0.9f64 * 0.9) * 1.0 * 1.0 * (0.4 * 0.8)) as f32);
+    assert_eq!(ids(1), [(97, 10.0 / bwd), (155, 500.0), (86, 1000.0)]);
+    assert_eq!(ids(2), [(102, 10.0 / wrw), (156, 500.0), (87, 1000.0)]);
+    let det_attr = miopenConvolutionAttrib_t::MIOPEN_CONVOLUTION_ATTRIB_DETERMINISTIC;
+    ok(unsafe { miopenSetConvolutionAttribute(c, det_attr, 1) });
+    assert_eq!(ids(1), [(97, 10.0 / bwd), (86, 1000.0)]);
+    assert_eq!(ids(2), [(102, 10.0 / wrw), (87, 1000.0)]);
+    ok(unsafe { miopenDestroy(h) });
+}
+
 #[test]
 fn transposed() {
     let Some(h) = handle() else { return };
@@ -348,21 +395,24 @@ fn transposed() {
     let mut ws = 0;
     ok(unsafe { miopenConvolutionForwardGetWorkSpaceSize(h, wd, ind, c, outd, &mut ws) });
     let wsp = workspace(ws);
-    ok(unsafe { miopenConvolutionForward(h, a, ind, ip, wd, wp, c, 0, b, outd, op, wsp, ws) });
+    let algo = find_fwd(h, ind, ip, wd, wp, c, outd, op, wsp, ws);
+    ok(unsafe { miopenConvolutionForward(h, a, ind, ip, wd, wp, c, algo, b, outd, op, wsp, ws) });
     close(&peek::<f32>(op, numel(&big)), &ref_bwd_data(&s, &inp, &w), 1e-4);
     free(wsp);
     // Backward data: from the gradient of the output (big) to the input's (small).
     let dip = zeros::<f32>(numel(&small));
     ok(unsafe { miopenConvolutionBackwardDataGetWorkSpaceSize(h, outd, wd, c, ind, &mut ws) });
     let wsp = workspace(ws);
-    ok(unsafe { miopenConvolutionBackwardData(h, a, outd, gp, wd, wp, c, 0, b, ind, dip, wsp, ws) });
+    let algo = find_bwd_data(h, outd, gp, wd, wp, c, ind, dip, wsp, ws);
+    ok(unsafe { miopenConvolutionBackwardData(h, a, outd, gp, wd, wp, c, algo, b, ind, dip, wsp, ws) });
     close(&peek::<f32>(dip, numel(&small)), &ref_fwd(&s, &g, &w), 1e-4);
     free(wsp);
     // Backward weights.
     let dwp = zeros::<f32>(numel(&wl));
     ok(unsafe { miopenConvolutionBackwardWeightsGetWorkSpaceSize(h, outd, ind, c, wd, &mut ws) });
     let wsp = workspace(ws);
-    ok(unsafe { miopenConvolutionBackwardWeights(h, a, outd, gp, ind, ip, c, 0, b, wd, dwp, wsp, ws) });
+    let algo = find_bwd_weights(h, outd, gp, ind, ip, c, wd, dwp, wsp, ws);
+    ok(unsafe { miopenConvolutionBackwardWeights(h, a, outd, gp, ind, ip, c, algo, b, wd, dwp, wsp, ws) });
     close(&peek::<f32>(dwp, numel(&wl)), &ref_bwd_weights(&s, &inp, &g), 1e-4);
     // Solutions of the transposed forward are backward-data solutions, run with Immediate.
     let mut count = 0;
@@ -413,21 +463,23 @@ fn layouts() {
     };
     let xd = strided(miopenDataType_t::miopenFloat, &xl, &nhwc(&xl));
     let yd = strided(miopenDataType_t::miopenFloat, &yl, &nhwc(&yl));
-    // The filter padded in its last dimension: strides [C*3*4, 3*4, 4, 1] over 3 x 3 kernels.
+    // A filter padded in its last dimension (strides [C*3*4, 3*4, 4, 1], NCHW) with NHWC data: no solver of
+    // gfx950's MIOpen takes mixed layouts (the naive ones want all NCHW or all NHWC).
     let wstr = vec![wl[1] * 12, 12, 4, 1];
-    let mut wpad = vec![0f32; wl[0] * wl[1] * 12];
-    for (i, &v) in w.iter().enumerate() {
-        wpad[(i / 3) * 4 + i % 3] = v;
-    }
     let wd = strided(miopenDataType_t::miopenFloat, &wl, &wstr);
     let c = conv_desc(&s, 0);
-    let (xp, wp, yp) = (dev(&to_nhwc(&x, &xl)), dev(&wpad), zeros::<f32>(numel(&yl)));
+    let mut count = 0;
+    let r = unsafe { miopenConvolutionForwardGetSolutionCount(h, wd, xd, c, yd, &mut count) };
+    assert_eq!(r, miopenStatus_t::miopenStatusNotImplemented);
+    let wd = strided(miopenDataType_t::miopenFloat, &wl, &nhwc(&wl));
+    let (xp, wp, yp) = (dev(&to_nhwc(&x, &xl)), dev(&to_nhwc(&w, &wl)), zeros::<f32>(numel(&yl)));
     let mut ws = 0;
     ok(unsafe { miopenConvolutionForwardGetWorkSpaceSize(h, wd, xd, c, yd, &mut ws) });
     let wsp = workspace(ws + 4096);
     let (one, zero) = (1f32, 0f32);
     let (a, b) = ab(&one, &zero);
-    ok(unsafe { miopenConvolutionForward(h, a, xd, xp, wd, wp, c, 0, b, yd, yp, wsp, ws + 4096) });
+    let algo = find_fwd(h, xd, xp, wd, wp, c, yd, yp, wsp, ws + 4096);
+    ok(unsafe { miopenConvolutionForward(h, a, xd, xp, wd, wp, c, algo, b, yd, yp, wsp, ws + 4096) });
     close(&peek::<f32>(yp, numel(&yl)), &to_nhwc(&ref_fwd(&s, &x, &w), &yl), 1e-4);
     for p in [xp, wp, yp, wsp] {
         free(p);
@@ -454,7 +506,8 @@ fn half_and_int8() {
     let wsp = workspace(ws);
     let (one, zero) = (1f32, 0f32);
     let (a, b) = ab(&one, &zero);
-    ok(unsafe { miopenConvolutionForward(h, a, xd, xp, wd, wp, c, 0, b, yd, yp, wsp, ws) });
+    let algo = find_fwd(h, xd, xp, wd, wp, c, yd, yp, wsp, ws);
+    ok(unsafe { miopenConvolutionForward(h, a, xd, xp, wd, wp, c, algo, b, yd, yp, wsp, ws) });
     let got: Vec<f32> = peek::<u16>(yp, numel(&yl)).iter().map(|&v| num::from_f16(v)).collect();
     close(&got, &ref_fwd(&s, &xr, &wr), 2e-2);
     // int8 data and filter, int32 output.
@@ -466,7 +519,8 @@ fn half_and_int8() {
     let (xp8, wp8, yp32) = (dev(&xi), dev(&wi), zeros::<i32>(numel(&yl)));
     ok(unsafe { miopenConvolutionForwardGetWorkSpaceSize(h, wd8, xd8, c, yd32, &mut ws) });
     let wsp8 = workspace(ws);
-    ok(unsafe { miopenConvolutionForward(h, a, xd8, xp8, wd8, wp8, c, 0, b, yd32, yp32, wsp8, ws) });
+    let algo = find_fwd(h, xd8, xp8, wd8, wp8, c, yd32, yp32, wsp8, ws);
+    ok(unsafe { miopenConvolutionForward(h, a, xd8, xp8, wd8, wp8, c, algo, b, yd32, yp32, wsp8, ws) });
     let want = ref_fwd(
         &s,
         &xi.iter().map(|&v| v as f32).collect::<Vec<_>>(),
@@ -574,4 +628,52 @@ fn descriptors() {
     assert_eq!(size, 4 * 4 * 6 * 9);
     let _ = null::<u8>();
     ok(unsafe { miopenDestroyConvolutionDescriptor(c) });
+}
+
+/// The legacy and immediate calls' tensor checks, MIOpen's `ValidateTensors` (`convolutionocl.cpp:698-772`): null
+/// buffers, x and y of different types (but an int8 x), the stride left of C not a multiple of the group count
+/// (`miopenStatusBadParm`), and grouped problems in a layout other than NCHW, NHWC, NCDHW or NDHWC
+/// (`miopenStatusInternalError`), each before an invoker or solver is looked up.
+#[test]
+fn validate_tensors_as_miopen() {
+    let Some(h) = handle() else { return };
+    use miopenDataType_t::*;
+    const BAD_PARM: u32 = 3;
+    const INTERNAL: u32 = 5;
+    let s = |g| shape2(1, 4, 2, g, [4, 4], [1, 1], 0, 1, 1);
+    let buf = zeros::<f32>(4096);
+    let (wp, ws) = (buf, null_mut());
+    let fwd = |c, xd, wd, yd, xp: *mut c_void, yp| unsafe {
+        miopenConvolutionForward(h, null(), xd, xp, wd, wp, c, 0, null(), yd, yp, ws, 0)
+    };
+    let imm = |c, xd, wd, yd, xp: *mut c_void, yp| unsafe {
+        miopenConvolutionForwardImmediate(h, wd, wp, xd, xp, c, yd, yp, ws, 0, 1)
+    };
+    let c1 = conv_desc(&s(1), 0);
+    let (xd, wd) = (tensor(miopenFloat, &[1, 4, 4, 4]), tensor(miopenFloat, &[2, 4, 1, 1]));
+    let (yf, yh) = (tensor(miopenFloat, &[1, 2, 4, 4]), tensor(miopenHalf, &[1, 2, 4, 4]));
+    for call in [&fwd as &dyn Fn(_, _, _, _, _, _) -> u32, &imm] {
+        assert_eq!(call(c1, xd, wd, yf, null_mut(), buf), BAD_PARM, "null x");
+        assert_eq!(call(c1, xd, wd, yh, buf, buf), BAD_PARM, "x float, y half");
+    }
+    // Two groups: N's stride 65 (NCHW) is not a multiple of 2; W's stride 5 (NHWC) neither.
+    let c2 = conv_desc(&s(2), 0);
+    let w2 = tensor(miopenFloat, &[2, 2, 1, 1]);
+    let x_odd = strided(miopenFloat, &[1, 4, 4, 4], &[65, 16, 4, 1]);
+    let nhwc_odd = strided(miopenFloat, &[1, 4, 4, 4], &[81, 1, 20, 5]);
+    for call in [&fwd as &dyn Fn(_, _, _, _, _, _) -> u32, &imm] {
+        assert_eq!(call(c2, x_odd, w2, yf, buf, buf), BAD_PARM, "NCHW N stride");
+        assert_eq!(call(c2, nhwc_odd, w2, yf, buf, buf), BAD_PARM, "NHWC W stride");
+    }
+    // One spatial dimension, two groups: no layout MIOpen knows.
+    let mut c1d = null_mut();
+    ok(unsafe { miopenCreateConvolutionDescriptor(&mut c1d) });
+    let (p, st, d) = ([0], [1], [1]);
+    ok(unsafe { miopenInitConvolutionNdDescriptor(c1d, 1, p.as_ptr(), st.as_ptr(), d.as_ptr(), 0) });
+    ok(unsafe { miopenSetConvolutionGroupCount(c1d, 2) });
+    let (x3, w3, y3) =
+        (tensor(miopenFloat, &[1, 4, 8]), tensor(miopenFloat, &[2, 2, 1]), tensor(miopenFloat, &[1, 2, 8]));
+    assert_eq!(fwd(c1d, x3, w3, y3, buf, buf), INTERNAL);
+    assert_eq!(imm(c1d, x3, w3, y3, buf, buf), INTERNAL);
+    free(buf);
 }

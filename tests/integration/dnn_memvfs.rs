@@ -1,8 +1,10 @@
 //! zlocm-dnn (`memvfs`): `miopen_sqlite3_memvfs_init` registered in the host's SQLite (`libsqlite3.so.0`, loaded at
 //! run time) as an automatic extension: a database written into a caller's buffer through "memvfs", read back from
-//! a copy, refusals (a capacity too small, a missing buffer), and the VFS name. Returns early, passing, without
+//! a copy, refusals (a capacity too small, a missing buffer), and the VFS name. Fails without
 //! SQLite.
 
+#[path = "common/require.rs"]
+mod require;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 
@@ -24,10 +26,7 @@ const READWRITE_CREATE_URI: c_int = 0x2 | 0x4 | 0x40;
 fn sqlite() -> Option<Sqlite> {
     let lib = match unsafe { libloading::Library::new("libsqlite3.so.0") } {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            return None;
-        }
+        Err(e) => require::missing(&format!("libsqlite3.so.0 ({e})"), "install SQLite 3's library"),
     };
     unsafe {
         let auto: unsafe extern "C" fn(*const c_void) -> c_int = *lib.get(b"sqlite3_auto_extension").unwrap();

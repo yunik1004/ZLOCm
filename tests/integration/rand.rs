@@ -1,8 +1,9 @@
 //! zlocm-rand against real rocRAND: every generator type, device and host, through the sequence of calls that made
 //! tests/data/rand (gen.cpp there, on ROCm 7.2.4's librocrand host generators), outputs past 256-byte alignment and
-//! outputs of millions of values (compared by hash) among them. Integers, uniforms and the table-driven Poisson must
-//! be the same bits; normals and log-normals (CUDA's and the host's `sin`, `cos`, `log`, `exp` differ in the last
-//! bits) and the normal-approximated Poisson within a rounding. Returns early, passing, when there is no CUDA device.
+//! outputs of millions of values (compared by hash) among them. A host generator runs rocRAND's host code, so all its
+//! values must be the same bits. On the device, integers, uniforms and the table-driven Poisson must be the same bits;
+//! normals and log-normals (CUDA's and the host's `sin`, `cos`, `log`, `exp` differ in the last bits) and the
+//! normal-approximated Poisson within a rounding. Fails when there is no CUDA device.
 
 #[path = "common/cuda.rs"]
 mod cuda;
@@ -48,13 +49,17 @@ fn pseudo_sequence() -> Vec<(&'static str, Out, usize, usize)> {
 }
 
 /// The tolerance of an output: single-precision Sobol normals go through rocRAND's approximate `erfinv`, whose
-/// cancellation turns a contracted multiply-add (nvcc's default, as hipcc's for AMD devices) into a few 1e-4.
-fn tolerance(out: Out, quasi: bool) -> Match {
+/// cancellation turns a contracted multiply-add (nvcc's default, as hipcc's for AMD devices) into a few 1e-4. Half
+/// normals and log-normals are computed in half precision (`hlog`, `hsqrt`, `hsin`, `hcos`), as rocRAND's device
+/// code on AMD GPUs computes them, and the references in single precision, as its host generators do. A host
+/// generator's values are all exact.
+fn tolerance(out: Out, quasi: bool, host: bool) -> Match {
     match out {
+        _ if host => Match::Exact,
         Out::NormalF32(..) | Out::LogNormalF32(..) if quasi => Match::Close(1e-3),
         Out::NormalF32(..) | Out::LogNormalF32(..) => Match::Close(1e-5),
         Out::NormalF64(..) | Out::LogNormalF64(..) => Match::Close(1e-12),
-        Out::NormalF16(..) | Out::LogNormalF16(..) => Match::Close(2e-3),
+        Out::NormalF16(..) | Out::LogNormalF16(..) => Match::Close(1e-2),
         Out::Poisson(l) if l > 4000.0 => Match::PlusMinusOne,
         _ => Match::Exact,
     }
@@ -64,8 +69,8 @@ fn tolerance(out: Out, quasi: bool) -> Match {
 /// output of several values a functor call (bytes, shorts, halves, normals). rocRAND's host path of its short MT19937
 /// kernel writes those from the output array of the eighth lane it emulates, which only the lanes holding the extra
 /// vector fill (`generate_short_mt19937`: `is_extra_thread` is one flag for the eight lanes), so the reference holds
-/// uninitialized stack bytes there; its device path, which zlocm runs for both kinds of generator, writes the extra
-/// thread's values.
+/// uninitialized stack bytes there. zlocm's host generator writes the device's values there, which
+/// `mt19937_host_generator_gives_the_devices_values` checks.
 fn mt19937_host_artifact(file: &str, out: Out, skip: usize, n: usize, i: usize) -> bool {
     let width = match out {
         Out::U8 => 4,
@@ -81,7 +86,14 @@ fn mt19937_host_artifact(file: &str, out: Out, skip: usize, n: usize, i: usize) 
 /// Compares a generated line to the reference's; the number of values that differ beyond the tolerance (exact ones
 /// must all match, the others may differ in a few values where a rounding falls the other way). `skip` is the
 /// values the output starts past a 256-byte aligned address.
-fn compare(file: &str, name: &str, out: Out, (got, skip): ((u32, Vec<u64>), usize), want: &(u32, Vec<u64>)) {
+fn compare(
+    file: &str,
+    name: &str,
+    out: Out,
+    host: bool,
+    (got, skip): ((u32, Vec<u64>), usize),
+    want: &(u32, Vec<u64>),
+) {
     let quasi = file.contains("sobol");
     assert_eq!(got.0, want.0, "{file} {name}: status");
     if want.0 != ROCRAND_STATUS_SUCCESS {
@@ -90,7 +102,7 @@ fn compare(file: &str, name: &str, out: Out, (got, skip): ((u32, Vec<u64>), usiz
     let (g, w) = (values(out, &got.1), values(out, &want.1));
     assert_eq!(g.len(), w.len(), "{file} {name}: count");
     let bad: Vec<usize> = (0..g.len())
-        .filter(|&i| match tolerance(out, quasi) {
+        .filter(|&i| match tolerance(out, quasi, host) {
             Match::Exact => got.1[i] != want.1[i],
             Match::Close(t) => (g[i] - w[i]).abs() > t * (1.0 + w[i].abs()),
             Match::PlusMinusOne => (g[i] - w[i]).abs() > 1.0,
@@ -132,22 +144,16 @@ fn compare_hash(file: &str, name: &str, got: (u32, Vec<u64>), want: &(u32, Vec<u
 }
 
 fn check_pseudo(file: &str, rng: u32, host: bool) {
-    // MT19937's host generator runs the device path its device generator runs, then copies (as every type's does);
-    // each of its generators costs rocRAND's serial jump-ahead kernel, minutes under compute-sanitizer, so it is
-    // checked on the device only.
-    if host && rng == ROCRAND_RNG_PSEUDO_MT19937 {
-        return;
-    }
     let want = reference(file);
     let g = create(rng, host);
     assert_eq!(unsafe { rocrand_set_seed(g, 0x0123456789abcdef) }, ROCRAND_STATUS_SUCCESS);
     for (name, out, n, skip) in pseudo_sequence() {
-        compare(file, name, out, (generate(g, host, out, n, skip), skip), &want[name]);
+        compare(file, name, out, host, (generate(g, host, out, n, skip), skip), &want[name]);
     }
     destroy(g);
 
     let g = create(rng, host);
-    compare(file, "default_u32", Out::U32, (generate(g, host, Out::U32, 300, 0), 0), &want["default_u32"]);
+    compare(file, "default_u32", Out::U32, host, (generate(g, host, Out::U32, 300, 0), 0), &want["default_u32"]);
     destroy(g);
     for (name, offset) in [("offset_u32", 12345), ("offset_big_u32", 1000000007)] {
         // Without an offset, both are seed 42's numbers.
@@ -162,26 +168,54 @@ fn check_pseudo(file: &str, rng: u32, host: bool) {
             let no_offset = matches!(rng, ROCRAND_RNG_PSEUDO_MTGP32 | ROCRAND_RNG_PSEUDO_MT19937);
             assert_eq!(status, if no_offset { ROCRAND_STATUS_TYPE_ERROR } else { ROCRAND_STATUS_SUCCESS });
         }
-        compare(file, name, Out::U32, (generate(g, host, Out::U32, 300, 0), 0), &want[name]);
+        compare(file, name, Out::U32, host, (generate(g, host, Out::U32, 300, 0), 0), &want[name]);
         destroy(g);
     }
     let g = create(rng, host);
     assert_eq!(unsafe { rocrand_set_seed(g, 7) }, ROCRAND_STATUS_SUCCESS);
     compare_hash(file, "big_u32", generate(g, host, Out::U32, 5300001, 0), &want["big_u32"]);
-    compare(file, "after_big_u32", Out::U32, (generate(g, host, Out::U32, 300, 0), 0), &want["after_big_u32"]);
+    compare(file, "after_big_u32", Out::U32, host, (generate(g, host, Out::U32, 300, 0), 0), &want["after_big_u32"]);
     compare_hash(file, "big_f64", generate(g, host, Out::F64, 5300001 / 2, 0), &want["big_f64"]);
-    compare(file, "after_big_u8", Out::U8, (generate(g, host, Out::U8, 300, 1), 1), &want["after_big_u8"]);
+    compare(file, "after_big_u8", Out::U8, host, (generate(g, host, Out::U8, 300, 1), 1), &want["after_big_u8"]);
     destroy(g);
 
     let g = create(rng, host);
     let seed = 11u128 | (22 << 32) | (33 << 64) | (44 << 96);
     let s = unsafe { rocrand_set_seed_uint4(g, seed) };
     if s == ROCRAND_STATUS_SUCCESS {
-        compare(file, "uint4_u32", Out::U32, (generate(g, host, Out::U32, 300, 0), 0), &want["uint4_u32"]);
+        compare(file, "uint4_u32", Out::U32, host, (generate(g, host, Out::U32, 300, 0), 0), &want["uint4_u32"]);
     } else {
         assert_eq!(s, want["uint4_u32"].0, "{file} uint4_u32: status");
     }
     destroy(g);
+}
+
+/// MT19937's host generator gives the device generator's values at every position of gen.cpp's pseudo-random
+/// sequence, the heads and tails of outputs of several values a call included (exact, or within the device's
+/// tolerance where the device's math differs from the host's).
+#[test]
+fn mt19937_host_generator_gives_the_devices_values() {
+    if !context() {
+        return;
+    }
+    let rng = ROCRAND_RNG_PSEUDO_MT19937;
+    let (gh, gd) = (create(rng, true), create(rng, false));
+    for g in [gh, gd] {
+        assert_eq!(unsafe { rocrand_set_seed(g, 0x0123456789abcdef) }, ROCRAND_STATUS_SUCCESS);
+    }
+    let mut sequence = pseudo_sequence();
+    // outputs of several values a call starting past every alignment, and short ones (head and tail only)
+    sequence.extend([
+        ("u8_off3", Out::U8, 301, 3),
+        ("u16_short", Out::U16, 1, 1),
+        ("normal_f64_3", Out::NormalF64(0.0, 1.0), 3, 1),
+    ]);
+    for (name, out, n, skip) in sequence {
+        let want = generate(gd, false, out, n, skip);
+        compare("mt19937 device", name, out, false, (generate(gh, true, out, n, skip), skip), &want);
+    }
+    destroy(gh);
+    destroy(gd);
 }
 
 /// The quasi-random sequence of gen.cpp, on 3 dimensions.
@@ -190,7 +224,7 @@ fn check_quasi(file: &str, rng: u32, host: bool, sequence: &[(&str, Out)]) {
     let g = create(rng, host);
     assert_eq!(unsafe { rocrand_set_quasi_random_generator_dimensions(g, 3) }, ROCRAND_STATUS_SUCCESS);
     for &(name, out) in sequence {
-        compare(file, name, out, (generate(g, host, out, 300, 0), 0), &want[name]);
+        compare(file, name, out, host, (generate(g, host, out, 300, 0), 0), &want[name]);
     }
     destroy(g);
     let g = create(rng, host);
@@ -198,7 +232,7 @@ fn check_quasi(file: &str, rng: u32, host: bool, sequence: &[(&str, Out)]) {
         assert_eq!(rocrand_set_quasi_random_generator_dimensions(g, 3), ROCRAND_STATUS_SUCCESS);
         assert_eq!(rocrand_set_offset(g, 5), ROCRAND_STATUS_SUCCESS);
     }
-    compare(file, "offset_u32", Out::U32, (generate(g, host, Out::U32, 300, 0), 0), &want["offset_u32"]);
+    compare(file, "offset_u32", Out::U32, host, (generate(g, host, Out::U32, 300, 0), 0), &want["offset_u32"]);
     destroy(g);
     let g = create(rng, host);
     assert_eq!(unsafe { rocrand_set_quasi_random_generator_dimensions(g, 7) }, ROCRAND_STATUS_SUCCESS);

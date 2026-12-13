@@ -10,34 +10,68 @@ pub unsafe fn hipStreamCreate(stream: *mut hipStream_t) -> hipError_t {
     unsafe { hipStreamCreateWithFlags(stream, 0) }
 }
 
-pub unsafe fn hipStreamCreateWithFlags(stream: *mut hipStream_t, flags: c_uint) -> hipError_t {
-    let d = tri!(ctx::bind());
-    cu!((d.cuStreamCreate)(stream.cast(), flags));
-    hipSuccess
+/// HIP's stream priorities (CLR's `hip::Stream::Priority`): high, normal (every stream's but those created with a
+/// priority), low; `hipDeviceGetStreamPriorityRange` reports low and high.
+const HIGH: c_int = -1;
+const LOW: c_int = 1;
+
+/// The CUDA priority of a HIP one: low is CUDA's least, high its greatest, normal halfway, so that the three keep
+/// their order.
+fn cuda_priority(d: &zlocm_cuda::Driver, priority: c_int) -> Result<c_int, hipError_t> {
+    let (mut least, mut greatest) = (0, 0);
+    ctx::check(unsafe { (d.cuCtxGetStreamPriorityRange)(&mut least, &mut greatest) })?;
+    Ok(match priority {
+        HIGH => greatest,
+        LOW => least,
+        _ => (least + greatest) / 2,
+    })
 }
 
+/// As CLR's `ihipStreamCreate`: only the default and non-blocking flags; at normal priority.
+pub unsafe fn hipStreamCreateWithFlags(stream: *mut hipStream_t, flags: c_uint) -> hipError_t {
+    unsafe { hipStreamCreateWithPriority(stream, flags, 0) }
+}
+
+/// As CLR's: a priority at or above high is high, at or below low is low, between is normal.
 pub unsafe fn hipStreamCreateWithPriority(stream: *mut hipStream_t, flags: c_uint, priority: c_int) -> hipError_t {
+    if stream.is_null() || (flags != hipStreamDefault && flags != hipStreamNonBlocking) {
+        return hipErrorInvalidValue;
+    }
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamCreateWithPriority)(stream.cast(), flags, priority));
+    let priority = if priority <= HIGH {
+        HIGH
+    } else if priority >= LOW {
+        LOW
+    } else {
+        0
+    };
+    cu!((d.cuStreamCreateWithPriority)(stream.cast(), flags, tri!(cuda_priority(d, priority))));
+    super::reset::stream_created(unsafe { *stream }.cast());
     hipSuccess
 }
 
 pub unsafe fn hipStreamDestroy(stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
     cu!((d.cuStreamDestroy_v2)(stream.cast()));
+    super::reset::stream_destroyed(stream.cast());
+    super::capture::ended(stream as usize);
     // Its CU mask goes with it (CUDA may reuse the stream's address).
-    CU_MASKS.lock().unwrap().retain(|(s, _)| *s != stream as usize);
+    super::cumask::forget_cu_mask(stream as usize);
     hipSuccess
 }
 
+/// As CLR's: refused during a capture as `capture::ongoing` says.
 pub unsafe fn hipStreamSynchronize(stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    let _capture = tri!(super::capture::ongoing(stream));
     cu!((d.cuStreamSynchronize)(stream.cast()));
     hipSuccess
 }
 
+/// As CLR's: refused during a capture as `capture::ongoing` says.
 pub unsafe fn hipStreamQuery(stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
+    let _capture = tri!(super::capture::ongoing(stream));
     ctx::hip(unsafe { (d.cuStreamQuery)(stream.cast()) })
 }
 
@@ -47,9 +81,21 @@ pub unsafe fn hipStreamWaitEvent(stream: hipStream_t, event: hipEvent_t, flags: 
     hipSuccess
 }
 
+/// The HIP priority of a stream: normal for the null, legacy and per-thread streams (as CLR's), else the one whose
+/// CUDA priority it has.
 pub unsafe fn hipStreamGetPriority(stream: hipStream_t, priority: *mut c_int) -> hipError_t {
+    if priority.is_null() {
+        return hipErrorInvalidValue;
+    }
+    if stream as usize <= 2 {
+        unsafe { priority.write(0) };
+        return hipSuccess;
+    }
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamGetPriority)(stream.cast(), priority));
+    let mut p = 0;
+    cu!((d.cuStreamGetPriority)(stream.cast(), &mut p));
+    let hip = [HIGH, LOW, 0].into_iter().find(|&h| cuda_priority(d, h) == Ok(p)).unwrap_or(0);
+    unsafe { priority.write(hip) };
     hipSuccess
 }
 
@@ -81,26 +127,49 @@ pub unsafe fn hipEventCreate(event: *mut hipEvent_t) -> hipError_t {
     unsafe { hipEventCreateWithFlags(event, 0) }
 }
 
+/// As CLR's `ihipEventCreateWithFlags`: only HIP's event flags, at most one of the release flags, interprocess only
+/// with timing disabled; anything else is `hipErrorInvalidValue`. The release flags choose how far the event's
+/// record makes earlier writes visible; a CUDA event's record makes them visible to the host and every device, which
+/// is what each of them asks for or more.
 pub unsafe fn hipEventCreateWithFlags(event: *mut hipEvent_t, flags: c_uint) -> hipError_t {
+    let release = hipEventReleaseToDevice | hipEventReleaseToSystem | hipEventDisableSystemFence;
+    let supported = hipEventBlockingSync | hipEventDisableTiming | hipEventInterprocess | release;
+    if event.is_null()
+        || flags & !supported != 0
+        || (flags & release).count_ones() > 1
+        || (flags & hipEventInterprocess != 0 && flags & hipEventDisableTiming == 0)
+    {
+        return hipErrorInvalidValue;
+    }
     let d = tri!(ctx::bind());
-    cu!((d.cuEventCreate)(event.cast(), flags & 0x7));
+    // HIP's blocking-sync, disable-timing and interprocess flags are CUDA's.
+    cu!((d.cuEventCreate)(event.cast(), flags & (hipEventBlockingSync | hipEventDisableTiming | hipEventInterprocess)));
     hipSuccess
 }
 
 pub unsafe fn hipEventRecord(event: hipEvent_t, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuEventRecord)(event.cast(), stream.cast()));
-    hipSuccess
+    crate::tracer::marker(stream.cast(), || ctx::hip(unsafe { (d.cuEventRecord)(event.cast(), stream.cast()) }))
 }
 
+/// As CLR's: a null event is `hipErrorInvalidHandle`; refused during a capture as `capture::event` says.
 pub unsafe fn hipEventSynchronize(event: hipEvent_t) -> hipError_t {
+    if event.is_null() {
+        return hipErrorInvalidHandle;
+    }
     let d = tri!(ctx::bind());
+    let _capture = tri!(super::capture::event(event));
     cu!((d.cuEventSynchronize)(event.cast()));
     hipSuccess
 }
 
+/// As CLR's: a null event is `hipErrorInvalidHandle`; refused during a capture as `capture::event` says.
 pub unsafe fn hipEventQuery(event: hipEvent_t) -> hipError_t {
+    if event.is_null() {
+        return hipErrorInvalidHandle;
+    }
     let d = tri!(ctx::bind());
+    let _capture = tri!(super::capture::event(event));
     ctx::hip(unsafe { (d.cuEventQuery)(event.cast()) })
 }
 
@@ -135,9 +204,18 @@ pub unsafe fn hipStreamGetCaptureInfo(
     hipSuccess
 }
 
+/// As CLR's: one of the three modes, else `hipErrorInvalidValue`; CUDA's mode of the thread is HIP's, and kept for
+/// CLR's capture checks (`capture`).
 pub unsafe fn hipThreadExchangeStreamCaptureMode(mode: *mut hipStreamCaptureMode) -> hipError_t {
     let d = tri!(ctx::initialized());
+    // SAFETY: the caller's mode, when not null.
+    if mode.is_null() || unsafe { *mode } > hipStreamCaptureModeRelaxed {
+        return hipErrorInvalidValue;
+    }
+    // SAFETY: as above.
+    let new = unsafe { *mode };
     cu!((d.cuThreadExchangeStreamCaptureMode)(mode));
+    super::capture::set_mode(new);
     hipSuccess
 }
 
@@ -161,7 +239,11 @@ pub unsafe fn hipStreamAddCallback(
     flags: c_uint,
 ) -> hipError_t {
     let Some(cb) = callback else { return hipErrorInvalidValue };
+    if flags != 0 {
+        return hipErrorInvalidValue;
+    }
     let d = tri!(ctx::bind());
+    let _capture = tri!(super::capture::callback(stream));
     // The callback's stream and status arguments are CUDA's, which are HIP's.
     // SAFETY: the two function types differ only in the names of their pointer and integer arguments.
     let cb: unsafe extern "C" fn(zlocm_cuda::CUstream, zlocm_cuda::CUresult, *mut c_void) =
@@ -194,7 +276,7 @@ pub unsafe fn hipStreamWaitValue32(
 ) -> hipError_t {
     tri!(wait_checked(ptr, flags));
     tri!(super::wait::ready());
-    if !super::wait::native(flags, mask as u64, u32::MAX as u64) {
+    if !super::wait::native(flags, mask as u64, u32::MAX as u64) || !super::wait::cuda_reaches(ptr) {
         // SAFETY: the caller's memory, as the API requires.
         return unsafe { super::wait::poll(stream, ptr, value as u64, mask as u64, flags, false) };
     }
@@ -214,7 +296,7 @@ pub unsafe fn hipStreamWaitValue64(
 ) -> hipError_t {
     tri!(wait_checked(ptr, flags));
     tri!(super::wait::ready());
-    if !super::wait::native(flags, mask, u64::MAX) {
+    if !super::wait::native(flags, mask, u64::MAX) || !super::wait::cuda_reaches(ptr) {
         // SAFETY: the caller's memory, as the API requires.
         return unsafe { super::wait::poll(stream, ptr, value, mask, flags, true) };
     }
@@ -225,12 +307,22 @@ pub unsafe fn hipStreamWaitValue64(
 }
 
 pub unsafe fn hipStreamWriteValue32(stream: hipStream_t, ptr: *mut c_void, value: u32, flags: c_uint) -> hipError_t {
+    if !super::wait::cuda_reaches(ptr) {
+        tri!(super::wait::ready());
+        // SAFETY: the caller's memory, as the API requires.
+        return unsafe { super::wait::write(stream, ptr, value as u64, false) };
+    }
     let d = tri!(ctx::bind());
     cu!((d.cuStreamWriteValue32_v2)(stream.cast(), dptr(ptr), value, flags));
     hipSuccess
 }
 
 pub unsafe fn hipStreamWriteValue64(stream: hipStream_t, ptr: *mut c_void, value: u64, flags: c_uint) -> hipError_t {
+    if !super::wait::cuda_reaches(ptr) {
+        tri!(super::wait::ready());
+        // SAFETY: the caller's memory, as the API requires.
+        return unsafe { super::wait::write(stream, ptr, value, true) };
+    }
     let d = tri!(ctx::bind());
     cu!((d.cuStreamWriteValue64_v2)(stream.cast(), dptr(ptr), value, flags));
     hipSuccess
@@ -244,21 +336,83 @@ pub unsafe fn hipStreamBatchMemOp(
     flags: c_uint,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
+    if count > 0 && !paramArray.is_null() {
+        // SAFETY: the caller's `count` operations.
+        let ops = unsafe { std::slice::from_raw_parts(paramArray, count as usize) };
+        // SAFETY: every member starts with the operation's type, then its address (unused by barriers).
+        let managed = ops.iter().any(|o| unsafe {
+            matches!(o.operation, 1 | 2 | 4 | 5) && !super::wait::cuda_reaches(o.waitValue.address)
+        });
+        if managed {
+            // CUDA refuses managed memory, which AMD's runtime takes: zlocm's batch kernel, in order.
+            let mut list = Vec::with_capacity(ops.len());
+            for o in ops {
+                // SAFETY: as above; waits and writes share their layout, their value's width set by the type.
+                let (kind, w) = unsafe { (o.operation, o.writeValue) };
+                let value = unsafe {
+                    if matches!(kind, 4 | 5) { w.__bindgen_anon_1.value64 } else { w.__bindgen_anon_1.value as u64 }
+                };
+                match kind {
+                    1 | 2 | 4 | 5 => list.push((kind, w.flags, w.address as u64, value)),
+                    3 | 6 => list.push((kind, 0, 0, 0)),
+                    _ => return hipErrorInvalidValue,
+                }
+            }
+            tri!(super::wait::ready());
+            for chunk in list.chunks(super::wait::BATCH_OPS) {
+                // SAFETY: the caller's memory, as the API requires.
+                let r = unsafe { super::wait::batch(stream, chunk) };
+                if r != hipSuccess {
+                    return r;
+                }
+            }
+            return hipSuccess;
+        }
+    }
     cu!((d.cuStreamBatchMemOp_v2)(stream.cast(), count, paramArray.cast(), flags));
     hipSuccess
 }
 
+/// As CLR's: a stream in capture is `hipErrorIllegalState`, its capture untouched. The capture is recorded as CLR's
+/// (`capture`), for the functions refused while it lasts.
 pub unsafe fn hipStreamBeginCapture(stream: hipStream_t, mode: hipStreamCaptureMode) -> hipError_t {
     let d = tri!(ctx::bind());
+    tri!(not_capturing(d, stream));
+    let blocking = blocking(d, stream);
     cu!((d.cuStreamBeginCapture_v2)(stream.cast(), mode));
+    super::capture::begun(stream as usize, mode, blocking);
     hipSuccess
+}
+
+/// `hipErrorIllegalState` for a stream in capture, as CLR's `hipStreamBeginCapture_common` (CUDA's beginning or a
+/// query of its flags would invalidate the capture).
+fn not_capturing(d: &zlocm_cuda::Driver, stream: hipStream_t) -> Result<(), hipError_t> {
+    if stream as usize <= 1 {
+        return Ok(());
+    }
+    let mut status = hipStreamCaptureStatusNone;
+    // SAFETY: writes one status.
+    unsafe { (d.cuStreamIsCapturing)(stream.cast(), &mut status) };
+    if status == hipStreamCaptureStatusActive { Err(hipErrorIllegalState) } else { Ok(()) }
+}
+
+/// Whether `stream` is a blocking one, asked in relaxed mode: in another, CUDA's query of a capturing stream's flags
+/// invalidates captures.
+fn blocking(d: &'static zlocm_cuda::Driver, stream: hipStream_t) -> bool {
+    let _relaxed = ctx::RelaxedCapture::new(d);
+    let mut flags = 0;
+    // SAFETY: writes one flags word.
+    unsafe { (d.cuStreamGetFlags)(stream.cast(), &mut flags) };
+    flags & hipStreamNonBlocking == 0
 }
 
 pub unsafe fn hipStreamBeginCapture_spt(stream: hipStream_t, mode: hipStreamCaptureMode) -> hipError_t {
     unsafe { hipStreamBeginCapture(per_thread(stream).cast(), mode) }
 }
 
-/// Edge data (`hipGraphEdgeData`, the same 8 bytes as `CUgraphEdgeData`) passes through.
+/// As CLR's: edge data is `hipErrorNotSupported` before anything else is looked at; a null graph, or dependencies
+/// without a count or a count without them, `hipErrorInvalidValue`. The capture is recorded as
+/// `hipStreamBeginCapture`'s.
 pub unsafe fn hipStreamBeginCaptureToGraph(
     stream: hipStream_t,
     graph: hipGraph_t,
@@ -267,22 +421,41 @@ pub unsafe fn hipStreamBeginCaptureToGraph(
     numDependencies: usize,
     mode: hipStreamCaptureMode,
 ) -> hipError_t {
+    if !dependencyData.is_null() {
+        return hipErrorNotSupported;
+    }
+    if graph.is_null() || dependencies.is_null() != (numDependencies == 0) {
+        return hipErrorInvalidValue;
+    }
     let d = tri!(ctx::bind());
+    tri!(not_capturing(d, stream));
+    let blocking = blocking(d, stream);
     cu!((d.cuStreamBeginCaptureToGraph)(
         stream.cast(),
         graph.cast(),
         dependencies.cast(),
-        dependencyData.cast(),
+        std::ptr::null(),
         numDependencies,
         mode
     ));
+    super::capture::begun(stream as usize, mode, blocking);
     hipSuccess
 }
 
+/// A recorded capture is forgotten once CUDA's has ended, which an invalidated or unjoined one has too.
 pub unsafe fn hipStreamEndCapture(stream: hipStream_t, pGraph: *mut hipGraph_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuStreamEndCapture)(stream.cast(), pGraph.cast()));
-    hipSuccess
+    let r = unsafe { (d.cuStreamEndCapture)(stream.cast(), pGraph.cast()) };
+    if super::capture::recorded(stream as usize) {
+        let mut status = hipStreamCaptureStatusActive;
+        // SAFETY: writes one status.
+        if unsafe { (d.cuStreamIsCapturing)(stream.cast(), &mut status) } == zlocm_cuda::CUDA_SUCCESS
+            && status == hipStreamCaptureStatusNone
+        {
+            super::capture::ended(stream as usize);
+        }
+    }
+    ctx::hip(r)
 }
 
 pub unsafe fn hipStreamEndCapture_spt(stream: hipStream_t, pGraph: *mut hipGraph_t) -> hipError_t {
@@ -363,12 +536,17 @@ pub unsafe fn hipStreamGetAttribute(
     hipSuccess
 }
 
+/// As CLR's: refused during a capture as `capture::ongoing` says, after a null value.
 pub unsafe fn hipStreamSetAttribute(
     stream: hipStream_t,
     attr: hipLaunchAttributeID,
     value: *const hipLaunchAttributeValue,
 ) -> hipError_t {
+    if value.is_null() {
+        return hipErrorInvalidValue;
+    }
     let d = tri!(ctx::bind());
+    let _capture = tri!(super::capture::ongoing(stream));
     cu!((d.cuStreamSetAttribute)(stream.cast(), attr as c_int, value.cast()));
     hipSuccess
 }
@@ -393,52 +571,6 @@ pub unsafe fn hipGetStreamDeviceId(stream: hipStream_t) -> c_int {
         return -1;
     }
     device
-}
-
-/// A stream for a CU mask. NVIDIA has no way to confine a stream to some SMs, so the mask is kept only to be read
-/// back.
-pub unsafe fn hipExtStreamCreateWithCUMask(
-    stream: *mut hipStream_t,
-    cuMaskSize: u32,
-    cuMask: *const u32,
-) -> hipError_t {
-    if stream.is_null() || (cuMaskSize > 0 && cuMask.is_null()) {
-        return hipErrorInvalidValue;
-    }
-    let r = unsafe { hipStreamCreate(stream) };
-    if r == hipSuccess {
-        let mask = unsafe { std::slice::from_raw_parts(cuMask, cuMaskSize as usize) }.to_vec();
-        CU_MASKS.lock().unwrap().push((unsafe { *stream } as usize, mask));
-    }
-    r
-}
-
-/// CU masks given at stream creation, by stream.
-static CU_MASKS: std::sync::Mutex<Vec<(usize, Vec<u32>)>> = std::sync::Mutex::new(Vec::new());
-
-/// The CU mask of a stream: the one it was created with, or every CU.
-pub unsafe fn hipExtStreamGetCUMask(stream: hipStream_t, cuMaskSize: u32, cuMask: Option<&mut u32>) -> hipError_t {
-    let Some(cuMask) = cuMask else { return hipErrorInvalidValue };
-    let out = unsafe { std::slice::from_raw_parts_mut(cuMask, cuMaskSize as usize) };
-    out.fill(0);
-    let masks = CU_MASKS.lock().unwrap();
-    if let Some((_, m)) = masks.iter().rev().find(|(s, _)| *s == stream as usize) {
-        for (o, v) in out.iter_mut().zip(m) {
-            *o = *v;
-        }
-        return hipSuccess;
-    }
-    let mut n = 0;
-    let r = super::hipDeviceGetAttribute(Some(&mut n), hipDeviceAttributeMultiprocessorCount, ctx::current());
-    if r != hipSuccess {
-        return r;
-    }
-    for k in 0..n.max(0) as usize {
-        if let Some(o) = out.get_mut(k / 32) {
-            *o |= 1 << (k % 32);
-        }
-    }
-    hipSuccess
 }
 
 pub unsafe fn hipStreamSynchronize_spt(stream: hipStream_t) -> hipError_t {
@@ -468,6 +600,7 @@ pub unsafe fn hipEventRecord_spt(event: hipEvent_t, stream: hipStream_t) -> hipE
 /// `hipEventRecordDefault` and `hipEventRecordExternal` are CUDA's 0 and 1.
 pub unsafe fn hipEventRecordWithFlags(event: hipEvent_t, stream: hipStream_t, flags: c_uint) -> hipError_t {
     let d = tri!(ctx::bind());
-    cu!((d.cuEventRecordWithFlags)(event.cast(), stream.cast(), flags));
-    hipSuccess
+    crate::tracer::marker(stream.cast(), || {
+        ctx::hip(unsafe { (d.cuEventRecordWithFlags)(event.cast(), stream.cast(), flags) })
+    })
 }

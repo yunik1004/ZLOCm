@@ -10,21 +10,33 @@ use std::rc::Rc;
 use zlocm_cuda::CUstream;
 use zlocm_rocsparse_sys::*;
 
-/// `rocsparse_handle`: the stream work goes to, how scalars are passed, and the cuSPARSE handle calls forward to.
+/// `rocsparse_handle`: the stream work goes to, how scalars are passed, the cuSPARSE handle calls forward to, and
+/// the context it was made in (the HIP device's then, as rocSPARSE's handle keeps its device), current for its calls.
 pub struct Handle {
     pub stream: CUstream,
     pub pointer_mode: rocsparse_pointer_mode,
     pub cusparse: crate::nv::cusparseHandle_t,
+    pub ctx: zlocm_cuda::CUcontext,
+    /// Device memory of the handle (rocSPARSE's handle allocates its own buffer too), where results returned to
+    /// the host are computed.
+    pub scratch: DevMem,
+    /// The rocBLAS handle (`blas_handle`), on this handle's stream and pointer mode; null without rocBLAS.
+    pub blas: crate::rocblas::Blas,
 }
 
 impl Handle {
-    /// The handle `h` points at.
+    /// The handle `h` points at; its context is current until the entry point returns.
     ///
     /// # Safety
     /// `h` is null or a handle `rocsparse_create_handle` made and not destroyed.
     pub unsafe fn get<'a>(h: rocsparse_handle) -> Result<&'a mut Handle> {
+        if h.is_null() {
+            crate::debug::arg_error("handle", INVALID_HANDLE, crate::debug::Wrong::Handle, file!(), line!());
+        }
         // SAFETY: the caller's.
-        unsafe { obj(h, INVALID_HANDLE) }
+        let h: &mut Handle = unsafe { obj(h, INVALID_HANDLE) }?;
+        zlocm_kernels::device::bind(h.ctx).map_err(|_| INTERNAL_ERROR)?;
+        Ok(h)
     }
 
     /// Whether scalars are device pointers.
@@ -58,9 +70,9 @@ impl Handle {
         if self.device_scalars() {
             return f(dst);
         }
-        let tmp = DevMem::new(self.stream, size_of::<T>())?;
-        f(tmp.as_ptr())?;
-        let v = download1(self.stream, tmp.as_ptr::<T>())?;
+        debug_assert!(size_of::<T>() <= SCRATCH);
+        f(self.scratch.as_ptr())?;
+        let v = download1(self.stream, self.scratch.as_ptr::<T>())?;
         // SAFETY: a host pointer, the API's contract.
         unsafe { dst.write(v) };
         Ok(())
@@ -81,7 +93,9 @@ impl Handle {
         unsafe { self.launch_shape(kernels, name, zlocm_kernels::Shape::linear(n.max(1), 256), args) }
     }
 
-    /// A launch of the kernel `name` of `kernels` with `shape` on this handle's stream.
+    /// A launch of the kernel `name` of `kernels` with `shape` on this handle's stream. What a failed launch reports
+    /// is returned only when launches are debugged (`ROCSPARSE_DEBUG_KERNEL_LAUNCH`), as rocSPARSE's
+    /// `RETURN_IF_HIPLAUNCHKERNELGGL_ERROR` does.
     ///
     /// # Safety
     /// `args` are the kernel's parameters, as `zlocm_kernels::Kernels::launch` requires.
@@ -92,13 +106,26 @@ impl Handle {
         shape: zlocm_kernels::Shape,
         args: &[*const c_void],
     ) -> Result {
+        let debug = crate::debug::kernel_launch();
+        if debug {
+            crate::debug::hip_check(crate::debug::hip_last_error(), Some("prior to hipLaunchKernelGGL"))?;
+        }
         // SAFETY: the caller's.
-        unsafe { kernels.launch(name, shape, self.stream, args) }.map_err(|e| {
-            zlocm_entry::warn_once(&format!("rocsparse kernel {name}: CUDA error {e}"));
-            if e == 2 { MEMORY_ERROR } else { INTERNAL_ERROR }
-        })
+        let Err(e) = (unsafe { kernels.launch(name, shape, self.stream, args) }) else { return Ok(()) };
+        zlocm_entry::warn_once(&format!("rocsparse kernel {name}: CUDA error {e}"));
+        if !debug {
+            // rocSPARSE's RETURN_IF_HIPLAUNCHKERNELGGL_ERROR drops what the launch reports.
+            return Ok(());
+        }
+        // HIP's error codes are CUDA's (as zlocm-hip returns them).
+        crate::debug::hip_check(e, None)
     }
 }
+
+/// The bytes of a handle's device memory: rocSPARSE's handle buffer (rocsparse_handle.cpp: the larger of 1 MiB and
+/// what coomv's segmented algorithm needs, 40 KiB on gfx950), whose first 256 bytes also hold results returned to
+/// the host.
+pub const SCRATCH: usize = 1 << 20;
 
 /// `rocsparse_mat_descr`.
 #[derive(Clone, Copy, Debug)]
@@ -281,6 +308,11 @@ pub struct SpMat {
     pub columns_values_batch_stride: i64,
     /// Made by a `const` constructor: its data is read only.
     pub constant: bool,
+    /// rocSPARSE's `analysed`: an SpMV analysis of the matrix is kept (in `info`); setting the CSR, CSC or BSR
+    /// pointers clears it.
+    pub analysed: bool,
+    /// rocSPARSE's `descr->max_nnz_per_row` of the matrix: set by the atomic COO SpMV analysis, 0 until then.
+    pub max_nnz_per_row: std::cell::Cell<i64>,
 }
 
 impl SpMat {
@@ -312,6 +344,8 @@ impl SpMat {
             offsets_batch_stride: 0,
             columns_values_batch_stride: 0,
             constant: false,
+            analysed: false,
+            max_nnz_per_row: std::cell::Cell::new(0),
         }
     }
 

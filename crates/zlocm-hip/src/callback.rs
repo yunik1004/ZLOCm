@@ -1,77 +1,78 @@
-//! Kernels of zlocm's own libraries that call a device function of the program's code (rocFFT's and hipFFT's load
-//! and store callbacks): `zlocmLaunchWithFunction`, which those libraries get from `hipGetProcAddress`, as no HIP
-//! export may be added. The function's address is in a program's image on the current device; the caller's code
-//! object is translated with that image (`Program::with_code`), so its calls through the function's address go to
-//! the function's translation, with the calling convention every call has, and it runs on the program's memory.
+//! Module kernels that call device functions of the program's code through pointers (rocFFT's and hipFFT's load and
+//! store callbacks, which ROCm's librocfft, run by zlocm's, fuses into its kernels): `zlocmCalling`, which zlocm's
+//! librocfft gets from `hipGetProcAddress`, as no HIP export may be added, names the functions for the module kernels
+//! the thread launches until it is called with none. Each such kernel is translated with the programs whose images on
+//! the current device hold them (`Program::with_code_calling`), so its calls through their addresses go to their
+//! translations, with the calling convention every call has, and it runs on the programs' memory. A function pointer
+//! the thread reads from a device variable meanwhile is named too (`note_read`): rocFFT's default callback.
 
-use crate::kernel::{self, Args, Program};
-use std::ffi::{c_char, c_void};
+use crate::kernel::{self, Program};
 use zlocm_hip_sys::*;
 
-/// The name `hipGetProcAddress` gives `launch_with_function` under.
-pub const NAME: &str = "zlocmLaunchWithFunction";
+/// The name `hipGetProcAddress` gives `calling` under.
+pub const CALLING: &str = "zlocmCalling";
 
-/// What `launch_with_function` launches.
-#[repr(C)]
-pub struct Request {
-    /// The code object (or offload bundle) holding the kernel, for the architectures zlocm runs as.
-    pub code: *const u8,
-    pub code_bytes: usize,
-    /// The kernel's name, NUL-terminated.
-    pub kernel: *const c_char,
-    /// The device function the kernel calls: an address in a program's image on the current device.
-    pub function: u64,
-    /// The kernel's explicit arguments, laid out as its kernarg segment has them.
-    pub args: *const u8,
-    pub args_bytes: usize,
-    pub grid: u32,
-    pub block: u32,
-    pub stream: hipStream_t,
+thread_local! {
+    /// The device functions the module kernels the thread launches may call (`calling`).
+    static TARGETS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Launches `request`'s kernel, translated with the program holding its function, on its stream.
-/// `hipErrorInvalidDeviceFunction` when no program's image on the current device has a function at that address.
+/// Names the device functions (`count` addresses at `functions`, each in a program's image on the current device)
+/// that the module kernels this thread launches call through pointers, until called with none.
 ///
 /// # Safety
-/// `request` points at a `Request` whose pointers are valid for their sizes; the arguments are what the kernel
-/// takes.
-pub unsafe extern "C" fn launch_with_function(request: *const Request) -> hipError_t {
-    crate::entry::call(NAME, || {
-        // SAFETY: the caller's.
-        let Some(r) = (unsafe { request.as_ref() }) else { return hipErrorInvalidValue };
-        if r.code.is_null() || r.kernel.is_null() || r.args.is_null() {
-            return hipErrorInvalidValue;
-        }
-        // SAFETY: the caller's.
-        let (code, args) = unsafe {
-            (std::slice::from_raw_parts(r.code, r.code_bytes), std::slice::from_raw_parts(r.args, r.args_bytes))
-        };
-        let Ok(name) = kernel::c_name(r.kernel) else { return hipErrorInvalidValue };
-        match run(code, &name, r.function, args, r.grid, r.block, r.stream) {
-            Ok(()) => hipSuccess,
-            Err(e) => e,
-        }
-    })
+/// `functions` holds `count` addresses, or `count` is 0.
+pub unsafe extern "C" fn calling(functions: *const u64, count: usize) -> hipError_t {
+    // SAFETY: the caller's.
+    let list = if count == 0 || functions.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(functions, count) }
+    };
+    TARGETS.with(|t| *t.borrow_mut() = list.iter().copied().filter(|&f| f != 0).collect());
+    hipSuccess
 }
 
-fn run(
-    code: &[u8],
+/// The functions the thread's module kernels call, when `calling` named some.
+pub fn targets() -> Option<Vec<u64>> {
+    TARGETS.with(|t| (!t.borrow().is_empty()).then(|| t.borrow().clone()))
+}
+
+/// Kernel `name` of the module `module`, translated with the programs holding `targets` (each a function of a
+/// program's image on the current device), loaded on the current device. With functions of several programs (a
+/// callback of the program's and rocFFT's default one, which it fills in for a side without), the first holding
+/// one is the base, the others placed beside it wherever they lie in device memory.
+pub fn module_kernel_calling(
+    module: &std::sync::Arc<Program>,
     name: &str,
-    function: u64,
-    args: &[u8],
-    grid: u32,
-    block: u32,
-    stream: hipStream_t,
-) -> Result<(), hipError_t> {
-    let (program, offset) = Program::containing(function).ok_or(hipErrorInvalidDeviceFunction)?;
-    if !program.has_function(offset) {
-        return Err(hipErrorInvalidDeviceFunction);
+    targets: &[u64],
+) -> Result<std::sync::Arc<kernel::Loaded>, hipError_t> {
+    let code = module.source.get().ok_or(hipErrorInvalidDeviceFunction)?;
+    let mut programs: Vec<std::sync::Arc<Program>> = Vec::new();
+    for &t in targets {
+        let (p, offset) = Program::containing(t).ok_or(hipErrorInvalidDeviceFunction)?;
+        if !p.has_function(offset) {
+            return Err(hipErrorInvalidDeviceFunction);
+        }
+        if !programs.iter().any(|q| std::sync::Arc::ptr_eq(q, &p)) {
+            programs.push(p);
+        }
     }
-    let derived = program.with_code(code, offset)?;
-    let loaded = derived.load(name)?;
-    let mut arg = args.as_ptr() as *mut c_void;
-    let dims = |n: u32| dim3 { x: n, y: 1, z: 1 };
-    let args = Args::Pointers(&mut arg);
-    let r = kernel::launch(&loaded, dims(grid), dims(block), 0, stream.cast(), args);
-    if r == hipSuccess { Ok(()) } else { Err(r) }
+    let Some(program) = programs.first().cloned() else { return Err(hipErrorInvalidDeviceFunction) };
+    let mut targets = targets.to_vec();
+    targets.sort_unstable();
+    targets.dedup();
+    program.with_code_calling(code, &targets, &programs[1..])?.load(name)
+}
+
+/// Notes a function pointer the thread read from a device variable while it names its callbacks (`calling`): the
+/// default callback rocFFT reads for a side without one (`SetDefaultCallback`, powX.cpp:441-524, of ROCm 7.2.4), which its kernel
+/// then calls as it does the program's.
+pub fn note_read(value: u64) {
+    if TARGETS.with(|t| t.borrow().is_empty() || t.borrow().contains(&value)) {
+        return;
+    }
+    if Program::containing(value).is_some_and(|(p, offset)| p.has_function(offset)) {
+        TARGETS.with(|t| t.borrow_mut().push(value));
+    }
 }

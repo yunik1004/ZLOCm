@@ -3,6 +3,23 @@
 //! `cuda.rs` and `num.rs`.
 #![allow(dead_code)]
 
+/// The shared `missing` (common/require.rs), textually: a test may also load the file as its own module.
+mod require {
+    include!("require.rs");
+}
+
+/// zlocm's rocBLAS in the process, which the GEMMs run on.
+mod rocblas_links {
+    include!("rocblas_links.rs");
+}
+/// zlocm's HIP runtime in the process, which MIOpen's assembly kernels run on.
+mod hip_links {
+    include!("hip_links.rs");
+}
+/// zlocm's hipBLASLt in the process, which `MIOPEN_GEMM_ENFORCE_BACKEND=5` and hipBLASLt-backend GEMMs run on.
+mod hipblaslt_links {
+    include!("hipblaslt_links.rs");
+}
 use std::ffi::c_void;
 use zlocm_dnn::*;
 
@@ -24,19 +41,35 @@ thread_local! {
 }
 
 /// A MIOpen handle on device 0 (the null stream), or `None` (the reason printed) without a GPU or cuDNN. The calling
-/// test holds the GPU until its thread ends.
+/// test holds the GPU until its thread ends. Unless the environment names one, the user databases are new for the
+/// process, under the build's temporary directory (`MIOPEN_USER_DB_PATH`): Find starts from no records, and the
+/// user's are left alone.
 pub fn handle() -> Option<miopenHandle_t> {
     HOLD.with(|h| {
         if h.borrow().is_none() {
             *h.borrow_mut() = Some(GPU.lock().unwrap_or_else(|e| e.into_inner()));
         }
     });
+    static USER_DB: std::sync::Once = std::sync::Once::new();
+    USER_DB.call_once(|| {
+        if std::env::var_os("MIOPEN_USER_DB_PATH").is_none() {
+            let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join("miopen-user-db")
+                .join(std::process::id().to_string());
+            // SAFETY: set under the GPU lock before the binary's first MIOpen call, which reads it.
+            unsafe { std::env::set_var("MIOPEN_USER_DB_PATH", dir) };
+        }
+    });
+    handle_on_device()
+}
+
+/// Creates a handle on this thread when the calling test already holds the GPU guard.
+pub fn handle_on_device() -> Option<miopenHandle_t> {
     if !cuda::context() {
         return None;
     }
     if zlocm_entry::open_nvidia("libcudnn.so.9").is_err() {
-        eprintln!("no cuDNN (set ZLOCM_NVIDIA_LIBS): skipped");
-        return None;
+        require::missing("cuDNN", require::NVIDIA_LIBS);
     }
     let mut h = std::ptr::null_mut();
     ok(unsafe { miopenCreate(&mut h) });
@@ -114,4 +147,116 @@ pub fn data(n: usize, seed: u32) -> Vec<f32> {
 /// The scaling factors MIOpen reads: `alpha` and `beta` as floats.
 pub fn ab(alpha: &f32, beta: &f32) -> (*const c_void, *const c_void) {
     ((alpha as *const f32).cast(), (beta as *const f32).cast())
+}
+
+/// The algorithm `miopenFindConvolutionForwardAlgorithm` puts first for `y = conv(x, w)` (which registers it for
+/// `miopenConvolutionForward`, as MIOpen's Find does).
+#[allow(clippy::too_many_arguments)]
+pub fn find_fwd(
+    h: miopenHandle_t,
+    xd: miopenTensorDescriptor_t,
+    xp: *mut c_void,
+    wd: miopenTensorDescriptor_t,
+    wp: *mut c_void,
+    c: miopenConvolutionDescriptor_t,
+    yd: miopenTensorDescriptor_t,
+    yp: *mut c_void,
+    ws: *mut c_void,
+    ws_size: usize,
+) -> miopenConvFwdAlgorithm_t::Type {
+    let mut perf = [miopenConvAlgoPerf_t::default(); 1];
+    let mut got = 0;
+    ok(unsafe {
+        miopenFindConvolutionForwardAlgorithm(
+            h,
+            xd,
+            xp,
+            wd,
+            wp,
+            c,
+            yd,
+            yp,
+            1,
+            &mut got,
+            perf.as_mut_ptr(),
+            ws,
+            ws_size,
+            false,
+        )
+    });
+    unsafe { perf[0].__bindgen_anon_1.fwd_algo }
+}
+
+/// `find_fwd` of backward data: `dx` from `dy` and `w`.
+#[allow(clippy::too_many_arguments)]
+pub fn find_bwd_data(
+    h: miopenHandle_t,
+    yd: miopenTensorDescriptor_t,
+    yp: *mut c_void,
+    wd: miopenTensorDescriptor_t,
+    wp: *mut c_void,
+    c: miopenConvolutionDescriptor_t,
+    xd: miopenTensorDescriptor_t,
+    xp: *mut c_void,
+    ws: *mut c_void,
+    ws_size: usize,
+) -> miopenConvBwdDataAlgorithm_t::Type {
+    let mut perf = [miopenConvAlgoPerf_t::default(); 1];
+    let mut got = 0;
+    ok(unsafe {
+        miopenFindConvolutionBackwardDataAlgorithm(
+            h,
+            yd,
+            yp,
+            wd,
+            wp,
+            c,
+            xd,
+            xp,
+            1,
+            &mut got,
+            perf.as_mut_ptr(),
+            ws,
+            ws_size,
+            false,
+        )
+    });
+    unsafe { perf[0].__bindgen_anon_1.bwd_data_algo }
+}
+
+/// `find_fwd` of backward weights: `dw` from `dy` and `x`.
+#[allow(clippy::too_many_arguments)]
+pub fn find_bwd_weights(
+    h: miopenHandle_t,
+    yd: miopenTensorDescriptor_t,
+    yp: *mut c_void,
+    xd: miopenTensorDescriptor_t,
+    xp: *mut c_void,
+    c: miopenConvolutionDescriptor_t,
+    wd: miopenTensorDescriptor_t,
+    wp: *mut c_void,
+    ws: *mut c_void,
+    ws_size: usize,
+) -> miopenConvBwdWeightsAlgorithm_t::Type {
+    let mut perf = [miopenConvAlgoPerf_t::default(); 1];
+    let mut got = 0;
+    ok(unsafe {
+        miopenFindConvolutionBackwardWeightsAlgorithm(
+            h,
+            yd,
+            yp,
+            xd,
+            xp,
+            c,
+            wd,
+            wp,
+            1,
+            &mut got,
+            perf.as_mut_ptr(),
+            ws,
+            ws_size,
+            false,
+        )
+    });
+    unsafe { perf[0].__bindgen_anon_1.bwd_weights_algo }
 }

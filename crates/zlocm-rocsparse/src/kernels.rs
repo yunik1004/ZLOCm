@@ -11,14 +11,18 @@ macro_rules! fatbins {
                 Kernels::new(include_bytes!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".fatbin")));
         )*
 
-        /// Loads every module into the current context (`rocsparse_create_handle`), so that no later call loads one
-        /// while its stream is being captured. Kernels that fail to load fail when launched.
+        /// Loads every module into the current context with all its functions (`rocsparse_create_handle`), as HIP
+        /// loads rocSPARSE's code object whole: no later call loads one while its stream is being captured, nor
+        /// fails a launch (which rocSPARSE does not report) for want of memory to load its kernel. Kernels that fail
+        /// to load here are loaded when launched.
         pub fn ready() {
             $(
-                let _ = $name.ready("zlocm_ready");
+                let _ = $name.ready_all();
             )*
         }
     };
 }
 
-fatbins!(conversion, extra, generic, hyb, level1, level2, level3, prec, util);
+fatbins!(
+    conversion, extra, generic, gtsv, hyb, level1, level2, level3, prec, sconv, sddmm, spmm, spmv, spmvf, trsv, util
+);

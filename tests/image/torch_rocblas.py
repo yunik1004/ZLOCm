@@ -3,7 +3,7 @@ rocBLAS when it prefers it to hipBLASLt (rocblas_gemm_ex and rocblas_gemm_stride
 float64 and complex), TunableOp's rocBLAS candidates (rocblas_gemm_ex_get_solutions_by_type and solution indices), int8
 matmuls (torch._int_mm, which this torch sends to hipBLASLt), and the versions, statuses and workspaces torch gives and
 asks rocBLAS for.
-usage: tools/run.sh -e TORCH_BLAS_PREFER_HIPBLASLT=0 IMAGE python /zlocm/tests/image/torch_rocblas.py; exits 1 on a
+usage: cargo zlocm-run -e TORCH_BLAS_PREFER_HIPBLASLT=0 IMAGE python /zlocm/tests/image/torch_rocblas.py; exits 1 on a
 mismatch. ZLOCM_LOG=trace shows the rocblas calls. zlocm's rocSOLVER, mounted with it, needs only rocBLAS's C API, so
 torch loads with immediate binding."""
 import ctypes

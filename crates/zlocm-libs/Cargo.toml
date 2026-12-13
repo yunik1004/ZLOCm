@@ -1,0 +1,10 @@
+[package]
+name = "zlocm-libs"
+description = "The libraries zlocm builds in place of ROCm's: sonames, crates, export lists, NVIDIA dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
