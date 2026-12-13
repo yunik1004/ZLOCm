@@ -1,8 +1,9 @@
-//! The LLVM v1 OffloadBinary wrapper used by clang-offload-packager.
+//! LLVM OffloadBinary v1 and v2 records used by clang-offload-packager and llvm-offload-binary.
 
 use crate::{Error, Result};
 
 pub(crate) const MAGIC: &[u8] = &[0x10, 0xff, 0x10, 0xad];
+const ENTRY_SIZE: usize = 40;
 
 /// Object payloads in the raw package or in the concatenated records of `.llvm.offloading`.
 pub(crate) fn images(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
@@ -13,26 +14,33 @@ pub(crate) fn images(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
             return Err(malformed("invalid magic"));
         }
         let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        if version != 1 {
-            return Err(Error::Unsupported(format!("LLVM offload package version {version}")));
-        }
+        let entry_offset = field(header, 16)?;
+        // The final header field is a byte size in v1 and an entry count in v2.
+        let layout = field(header, 24)?;
+        let (entry_count, entry_bytes) = match version {
+            1 => (1, layout),
+            2 => (layout, layout.checked_mul(ENTRY_SIZE).ok_or_else(|| malformed("entry table size overflow"))?),
+            _ => return Err(Error::Unsupported(format!("LLVM offload package version {version}"))),
+        };
         let total = field(header, 8)?;
         let record = bytes.get(..total).ok_or_else(|| malformed("truncated record"))?;
-        let entry_offset = field(header, 16)?;
-        let entry_size = field(header, 24)?;
-        if entry_offset < header.len() || entry_size < 40 {
+        if entry_offset < header.len() || entry_bytes < ENTRY_SIZE {
             return Err(malformed("invalid entry layout"));
         }
-        let entry = slice(record, entry_offset, entry_size)?;
-        // The packager derives the kind from the extension, so an input ending in .co has IMG_None.
-        let kind = u16::from_le_bytes(entry[..2].try_into().unwrap());
-        if matches!(kind, 0 | 1) {
-            let offset = field(entry, 24)?;
-            let size = field(entry, 32)?;
-            if offset < entry_offset + entry_size {
-                return Err(malformed("image overlaps metadata"));
+        let entries = slice(record, entry_offset, entry_bytes)?;
+        let (entries, _) = entries.as_chunks::<ENTRY_SIZE>();
+        for entry in &entries[..entry_count] {
+            // The packager derives the kind from the extension, so an input ending in .co has IMG_None.
+            let kind = u16::from_le_bytes(entry[..2].try_into().unwrap());
+            let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            if matches!(kind, 0 | 1) && !(version == 2 && flags & 1 != 0) {
+                let offset = field(entry, 24)?;
+                let size = field(entry, 32)?;
+                if offset < entry_offset + entry_bytes {
+                    return Err(malformed("image overlaps metadata"));
+                }
+                objects.push(slice(record, offset, size)?);
             }
-            objects.push(slice(record, offset, size)?);
         }
         bytes = &bytes[total..];
     }

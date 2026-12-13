@@ -321,9 +321,12 @@ code object, a bundle or a fat binary. `zlocm-loader` selects the object for the
 reads kernels' code, 64-byte descriptors and `NT_AMDGPU_METADATA` records, including arguments, hidden arguments
 and sizes.
 
-File inputs to `hipModuleLoad` and `zlocm` also accept linked AMD GPU ELFs in Clang v1 offload packages and in
-host ELF `.llvm.offloading` sections. The loader skips device bitcode and relocatable objects that still need the
-offload linker. [Clang offload package format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html)
+File inputs to `hipModuleLoad` and `zlocm` accept linked AMD GPU ELFs in Clang v1 and v2 offload packages,
+including packages embedded in host ELF `.llvm.offloading` sections. Version 2 stores an entry table, so one
+record can carry images for several architectures. The package loader skips bitcode and relocatable objects
+that still need offload linking.
+[Clang v1 format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html) ·
+[ROCm v2 format](https://github.com/ROCm/llvm-project/blob/f30ae3e6b680ad23dcf522e668c6d4c5c90838d0/llvm/include/llvm/Object/OffloadBinary.h#L67-L107)
 
 At fat-binary registration, a HIPK entry uses ROCm's kernel archive library to read the registered code
 object for the current architecture. The matching device archive must be installed alongside its host package.
