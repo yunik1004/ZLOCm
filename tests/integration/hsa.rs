@@ -63,6 +63,7 @@ fn link_hip() {
         hipDeviceCanAccessPeer as *const (),
         hipDeviceEnablePeerAccess as *const (),
         hipDeviceGetAttribute as *const (),
+        hipDeviceGetStreamPriorityRange as *const (),
         hipDeviceGetUuid as *const (),
         hipEventCreateWithFlags as *const (),
         hipEventDestroy as *const (),
@@ -86,6 +87,7 @@ fn link_hip() {
         hipMemAddressReserve as *const (),
         hipMemAdvise as *const (),
         hipMemcpy as *const (),
+        hipMemcpyAsync as *const (),
         hipMemCreate as *const (),
         hipMemExportToShareableHandle as *const (),
         hipMemGetAccess as *const (),
@@ -107,6 +109,7 @@ fn link_hip() {
         hipPointerGetAttributes as *const (),
         hipSetDevice as *const (),
         hipStreamCreateWithFlags as *const (),
+        hipStreamCreateWithPriority as *const (),
         hipStreamDestroy as *const (),
         hipStreamSynchronize as *const (),
     ]);

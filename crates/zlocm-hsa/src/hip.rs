@@ -51,10 +51,13 @@ hip_functions! {
     hipPointerGetAttributes: fn(*mut hipPointerAttribute_t, *const c_void) -> hipError_t;
     hipMemGetAddressRange: fn(*mut hipDeviceptr_t, *mut usize, hipDeviceptr_t) -> hipError_t;
     hipMemcpy: fn(*mut c_void, *const c_void, usize, hipMemcpyKind) -> hipError_t;
+    hipMemcpyAsync: fn(*mut c_void, *const c_void, usize, hipMemcpyKind, hipStream_t) -> hipError_t;
     hipMemsetD32: fn(hipDeviceptr_t, c_int, usize) -> hipError_t;
     hipMemPrefetchAsync: fn(*const c_void, usize, c_int, hipStream_t) -> hipError_t;
     hipMemAdvise: fn(*const c_void, usize, hipMemoryAdvise, c_int) -> hipError_t;
     hipStreamCreateWithFlags: fn(*mut hipStream_t, c_uint) -> hipError_t;
+    hipStreamCreateWithPriority: fn(*mut hipStream_t, c_uint, c_int) -> hipError_t;
+    hipDeviceGetStreamPriorityRange: fn(*mut c_int, *mut c_int) -> hipError_t;
     hipStreamDestroy: fn(hipStream_t) -> hipError_t;
     hipStreamSynchronize: fn(hipStream_t) -> hipError_t;
     hipEventCreateWithFlags: fn(*mut hipEvent_t, c_uint) -> hipError_t;

@@ -409,6 +409,15 @@ unsafe fn deps(
     list: *const hsa_signal_t,
     completion: hsa_signal_t,
 ) -> Result<Vec<hsa_signal_t>, hsa_status_t> {
+    // SAFETY: the caller supplies num dependency signals.
+    let dependencies = unsafe { dependency_signals(num, list) }?;
+    if signal::of(completion).is_none() {
+        return Err(HSA_STATUS_ERROR_INVALID_SIGNAL);
+    }
+    Ok(dependencies)
+}
+
+unsafe fn dependency_signals(num: u32, list: *const hsa_signal_t) -> Result<Vec<hsa_signal_t>, hsa_status_t> {
     if (num == 0 && !list.is_null()) || (num > 0 && list.is_null()) {
         return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
     }
@@ -418,7 +427,7 @@ unsafe fn deps(
         // SAFETY: the caller's `num` signals.
         unsafe { std::slice::from_raw_parts(list, num as usize) }.to_vec()
     };
-    if d.iter().any(|s| signal::of(*s).is_none()) || signal::of(completion).is_none() {
+    if d.iter().any(|s| signal::of(*s).is_none()) {
         return Err(HSA_STATUS_ERROR_INVALID_SIGNAL);
     }
     Ok(d)
@@ -458,30 +467,35 @@ fn after(d: Vec<hsa_signal_t>, completion: hsa_signal_t, work: impl FnOnce() + S
 }
 
 /// Schedules an already validated batch. Each completed operation decrements the shared signal once.
-pub(crate) unsafe fn async_linear_batch(
-    operations: Vec<Vec<(usize, usize, usize)>>,
+pub(crate) unsafe fn async_batch<T: Send + 'static>(
+    batches: impl IntoIterator<Item = Vec<T>>,
     count: u32,
     dependencies: *const hsa_signal_t,
     completion: hsa_signal_t,
+    execute: impl Fn(T) -> bool + Copy + Send + 'static,
 ) -> hsa_status_t {
+    if completion.handle != 0 && signal::of(completion).is_none() {
+        return HSA_STATUS_ERROR_INVALID_SIGNAL;
+    }
     // SAFETY: the caller supplies the dependency signal array.
-    let dependencies = match unsafe { deps(count, dependencies, completion) } {
+    let dependencies = match unsafe { dependency_signals(count, dependencies) } {
         Ok(dependencies) => dependencies,
         Err(status) => return status,
     };
-    signal::spawn(move || {
-        wait_dependencies(&dependencies);
-        for copies in operations {
-            let start = crate::system::system_clock();
-            let success = copies
-                .into_iter()
-                .all(|(dst, src, size)| copy(dst as *mut c_void, src as *const c_void, size) == HSA_STATUS_SUCCESS);
-            complete_copy(completion, start, success);
-            if !success {
-                break;
+    for operations in batches {
+        let dependencies = dependencies.clone();
+        signal::spawn(move || {
+            wait_dependencies(&dependencies);
+            for operation in operations {
+                let start = crate::system::system_clock();
+                let success = execute(operation);
+                complete_copy(completion, start, success);
+                if !success {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
     HSA_STATUS_SUCCESS
 }
 
@@ -700,6 +714,16 @@ pub unsafe fn hsa_amd_pointer_info(
             }
         }
         owners = t.agents.iter().map(|a| a.handle()).collect();
+    } else if let Some((base, reservation)) = reservation_at(ptr as usize) {
+        r.type_ = HSA_EXT_POINTER_TYPE_RESERVED_ADDR;
+        r.registered = !reservation.host;
+        r.sizeInBytes = reservation.size;
+        r.agentBaseAddress = base as _;
+        if reservation.host {
+            r.hostBaseAddress = base as _;
+            r.agentOwner = t.cpu().handle();
+            owners.push(r.agentOwner);
+        }
     } else if let Ok(h) = hip::hip() {
         // Memory HIP allocated (the HIP runtime allocates through ROCr in AMD's stack).
         let mut attr = hipPointerAttribute_t {
@@ -1155,13 +1179,33 @@ struct VmemHandle {
     hip: zlocm_hip_sys::hipMemGenericAllocationHandle_t,
     pool: &'static Pool,
     ty: hsa_amd_memory_type_t,
+    imported: bool,
+    ownership: Mutex<(usize, Option<crate::fabric::Export>)>,
 }
 
 static VMEM: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// Reserved ranges: base → size.
-static RESERVED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+#[derive(Clone, Copy)]
+struct Reservation {
+    size: usize,
+    host: bool,
+}
+static RESERVED: Mutex<BTreeMap<usize, Reservation>> = Mutex::new(BTreeMap::new());
 /// Mapped ranges: base → (size, handle).
 static MAPPED: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+fn reservation_at(address: usize) -> Option<(usize, Reservation)> {
+    let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, &range) = reserved.range(..=address).next_back()?;
+    (address - base < range.size
+        && (range.host
+            || MAPPED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(..=address)
+                .next_back()
+                .is_none_or(|(&start, &(size, _))| address - start >= size)))
+    .then_some((base, range))
+}
 
 fn vmem_of(h: hsa_amd_vmem_alloc_handle_t) -> Option<&'static VmemHandle> {
     let list = VMEM.lock().unwrap_or_else(|e| e.into_inner());
@@ -1189,20 +1233,34 @@ pub unsafe fn hsa_amd_vmem_address_reserve_align(
     alignment: u64,
     flags: u64,
 ) -> hsa_status_t {
-    let _ = flags;
     is_open!();
     bad_ptr!(va);
-    let g = granularity(0);
+    const NO_REGISTER: u64 = HSA_AMD_VMEM_ADDRESS_NO_REGISTER as u64;
+    if flags & !NO_REGISTER != 0 {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+    let host = flags & NO_REGISTER != 0;
+    let g = if host { host_page() } else { granularity(0) };
     if size == 0 || !size.is_multiple_of(g) || (alignment != 0 && !alignment.is_power_of_two()) {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
-    let mut p: *mut c_void = std::ptr::null_mut();
-    // SAFETY: a valid out-pointer.
-    if unsafe { (h.hipMemAddressReserve)(&mut p, size, alignment as usize, address as *mut c_void, 0) } != hipSuccess {
-        return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
-    }
-    RESERVED.lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, size);
+    let p = if host {
+        let Some(p) = reserve_host(address as usize, size, (alignment as usize).max(g)) else {
+            return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+        };
+        p
+    } else {
+        let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a valid out-pointer.
+        if unsafe { (h.hipMemAddressReserve)(&mut p, size, alignment as usize, address as *mut c_void, 0) }
+            != hipSuccess
+        {
+            return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+        }
+        p
+    };
+    RESERVED.lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, Reservation { size, host });
     // SAFETY: checked not null.
     unsafe { *va = p };
     HSA_STATUS_SUCCESS
@@ -1221,19 +1279,111 @@ pub unsafe fn hsa_amd_vmem_address_reserve(
 pub fn hsa_amd_vmem_address_free(va: *mut c_void, size: usize) -> hsa_status_t {
     is_open!();
     let mut r = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    if r.get(&(va as usize)) != Some(&size) {
+    let Some(&reservation) = r.get(&(va as usize)) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+    if reservation.size != size {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
     // Mapped memory must be unmapped first.
     if MAPPED.lock().unwrap_or_else(|e| e.into_inner()).range(va as usize..va as usize + size).next().is_some() {
         return HSA_STATUS_ERROR_RESOURCE_FREE;
     }
-    r.remove(&(va as usize));
-    if let Ok(h) = hip::hip() {
+    if reservation.host {
+        // SAFETY: this is the whole mapping owned by the reservation.
+        if unsafe { libc::munmap(va, size) } != 0 {
+            return HSA_STATUS_ERROR;
+        }
+    } else if let Ok(h) = hip::hip() {
         // SAFETY: a range of `hipMemAddressReserve`.
         unsafe { (h.hipMemAddressFree)(va, size) };
     }
+    r.remove(&(va as usize));
     HSA_STATUS_SUCCESS
+}
+
+fn host_page() -> usize {
+    // SAFETY: a fixed sysconf selector.
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
+}
+
+fn reserve_host(address: usize, size: usize, alignment: usize) -> Option<*mut c_void> {
+    let page = host_page();
+    let extra = alignment - page;
+    let reserve = size.checked_add(extra)?;
+    // SAFETY: the address is an mmap hint. The anonymous mapping has no backing file.
+    let mapping = unsafe {
+        libc::mmap(
+            address as _,
+            reserve,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mapping == libc::MAP_FAILED {
+        return None;
+    }
+    let start = mapping as usize;
+    let base = start.next_multiple_of(alignment);
+    let prefix = base - start;
+    // SAFETY: all discarded subranges are page aligned and inside our mapping.
+    unsafe {
+        if prefix != 0 {
+            libc::munmap(mapping, prefix);
+        }
+        if extra > prefix {
+            libc::munmap((base + size) as _, extra - prefix);
+        }
+        if size >= 2 << 20 {
+            libc::madvise(base as _, size, libc::MADV_HUGEPAGE);
+        }
+    }
+    Some(base as _)
+}
+
+pub(crate) unsafe fn svm_discard(
+    ptrs: *mut *mut c_void,
+    sizes: *mut usize,
+    count: u32,
+    num_deps: u32,
+    dependencies: *const hsa_signal_t,
+    completion: hsa_signal_t,
+) -> hsa_status_t {
+    if ptrs.is_null() || sizes.is_null() || count == 0 || (num_deps == 0) != dependencies.is_null() {
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+    // SAFETY: the caller supplies both arrays of count items. The worker owns copies.
+    let (ptrs, sizes) = unsafe {
+        (std::slice::from_raw_parts(ptrs, count as usize), std::slice::from_raw_parts(sizes, count as usize))
+    };
+    let page = host_page();
+    let mut spans = Vec::with_capacity(count as usize);
+    let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    for (&ptr, &size) in ptrs.iter().zip(sizes) {
+        let ptr = ptr as usize;
+        let base = ptr & !(page - 1);
+        let limit = ptr.checked_add(size).and_then(|end| end.checked_next_multiple_of(page));
+        let Some(limit) = limit else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
+        let Some((&start, range)) = reserved.range(..=base).next_back() else {
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        };
+        if !range.host || ptr >= start + range.size || limit > start + range.size {
+            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+        }
+        spans.push((base, limit - base, start));
+    }
+    drop(reserved);
+    // SAFETY: dependency handles are borrowed during scheduling and the batch owns its ranges.
+    unsafe {
+        async_batch([vec![spans]], num_deps, dependencies, completion, |spans| {
+            let reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+            spans.into_iter().all(|(base, size, start)| {
+                let still_reserved = reserved.get(&start).is_some_and(|r| r.host && base + size <= start + r.size);
+                // SAFETY: under the reservation lock the address is still a host mapping.
+                still_reserved && libc::madvise(base as _, size, libc::MADV_FREE) == 0
+            })
+        })
+    }
 }
 
 pub unsafe fn hsa_amd_vmem_handle_create(
@@ -1262,7 +1412,13 @@ pub unsafe fn hsa_amd_vmem_handle_create(
     if unsafe { (h.hipMemCreate)(&mut handle, size, &prop, 0) } != hipSuccess {
         return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
     }
-    let v = Box::into_raw(Box::new(VmemHandle { hip: handle, pool: p, ty }));
+    let v = Box::into_raw(Box::new(VmemHandle {
+        hip: handle,
+        pool: p,
+        ty,
+        imported: false,
+        ownership: Mutex::new((1, None)),
+    }));
     VMEM.lock().unwrap_or_else(|e| e.into_inner()).push(v as usize);
     // SAFETY: checked not null.
     unsafe { (*memory_handle).handle = v as u64 };
@@ -1272,9 +1428,18 @@ pub unsafe fn hsa_amd_vmem_handle_create(
 pub fn hsa_amd_vmem_handle_release(memory_handle: hsa_amd_vmem_alloc_handle_t) -> hsa_status_t {
     is_open!();
     let Some(v) = vmem_of(memory_handle) else { return HSA_STATUS_ERROR_INVALID_ARGUMENT };
-    if let Ok(h) = hip::hip() {
-        // SAFETY: the handle's HIP allocation; HIP keeps it while mapped.
-        unsafe { (h.hipMemRelease)(v.hip) };
+    let mut ownership = v.ownership.lock().unwrap_or_else(|e| e.into_inner());
+    if ownership.0 == 0 {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+    }
+    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
+    // SAFETY: the handle's HIP allocation; HIP keeps it while mapped.
+    if unsafe { (h.hipMemRelease)(v.hip) } != hipSuccess {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+    }
+    ownership.0 -= 1;
+    if ownership.0 == 0 {
+        ownership.1 = None;
     }
     HSA_STATUS_SUCCESS
 }
@@ -1422,7 +1587,13 @@ pub unsafe fn hsa_amd_vmem_import_shareable_handle(
     }
     let Ok(t) = topology() else { return HSA_STATUS_ERROR };
     let pool = t.gpu(0).and_then(|a| a.pools().first().copied()).unwrap_or(t.kernarg_pool());
-    let v = Box::into_raw(Box::new(VmemHandle { hip: hh, pool, ty: MEMORY_TYPE_NONE }));
+    let v = Box::into_raw(Box::new(VmemHandle {
+        hip: hh,
+        pool,
+        ty: MEMORY_TYPE_NONE,
+        imported: true,
+        ownership: Mutex::new((1, None)),
+    }));
     VMEM.lock().unwrap_or_else(|e| e.into_inner()).push(v as usize);
     // SAFETY: checked not null.
     unsafe { (*handle).handle = v as u64 };
@@ -1440,12 +1611,17 @@ pub unsafe fn hsa_amd_vmem_retain_alloc_handle(
     else {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     };
-    if let (Ok(h), Some(v)) = (hip::hip(), vmem_of(hsa_amd_vmem_alloc_handle_t { handle: handle as u64 })) {
-        let mut hh = std::ptr::null_mut();
-        // SAFETY: a mapped address; one more reference on the allocation, released by `handle_release`.
-        unsafe { (h.hipMemRetainAllocationHandle)(&mut hh, addr) };
-        let _ = v;
+    let Some(v) = vmem_of(hsa_amd_vmem_alloc_handle_t { handle: handle as u64 }) else {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
+    };
+    let Ok(h) = hip::hip() else { return HSA_STATUS_ERROR };
+    let mut ownership = v.ownership.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hh = std::ptr::null_mut();
+    // SAFETY: a mapped address; one more reference on the allocation, released by `handle_release`.
+    if unsafe { (h.hipMemRetainAllocationHandle)(&mut hh, addr) } != hipSuccess {
+        return HSA_STATUS_ERROR_INVALID_ALLOCATION;
     }
+    ownership.0 += 1;
     // SAFETY: checked not null.
     unsafe { (*memory_handle).handle = handle as u64 };
     HSA_STATUS_SUCCESS
@@ -1467,8 +1643,31 @@ pub unsafe fn hsa_amd_vmem_get_alloc_properties_from_handle(
     HSA_STATUS_SUCCESS
 }
 
-pub(crate) fn vmem_handle_status(handle: hsa_amd_vmem_alloc_handle_t) -> hsa_status_t {
-    if vmem_of(handle).is_some() { HSA_STATUS_SUCCESS } else { HSA_STATUS_ERROR_INVALID_ALLOCATION }
+pub(crate) fn export_fabric(handle: hsa_amd_vmem_alloc_handle_t) -> Result<[u8; 16], hsa_status_t> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let v = vmem_of(handle).ok_or(HSA_STATUS_ERROR_INVALID_ALLOCATION)?;
+    let mut ownership = v.ownership.lock().unwrap_or_else(|e| e.into_inner());
+    if ownership.0 == 0 {
+        return Err(HSA_STATUS_ERROR_INVALID_ALLOCATION);
+    }
+    if v.imported {
+        return Err(HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS);
+    }
+    if let Some(export) = &ownership.1 {
+        return Ok(export.token);
+    }
+    let mut fd = -1;
+    // SAFETY: valid allocation handle and writable descriptor output.
+    let status = unsafe { hsa_amd_vmem_export_shareable_handle(&mut fd, handle, 0) };
+    if status != HSA_STATUS_SUCCESS {
+        return Err(status);
+    }
+    // SAFETY: HIP exported a new descriptor and transferred ownership.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let export = crate::fabric::Export::new(fd).map_err(|_| HSA_STATUS_ERROR_OUT_OF_RESOURCES)?;
+    let token = export.token;
+    ownership.1 = Some(export);
+    Ok(token)
 }
 
 const MEMORY_TYPE_NONE: hsa_amd_memory_type_t = MEMORY_TYPE_NONE_;

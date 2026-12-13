@@ -858,7 +858,11 @@ pub unsafe fn hipLaunchKernel_spt(
 /// How CLR's `hipLaunchKernelExC` and `hipDrvLaunchKernelEx` take launch attributes: without any, a plain launch;
 /// the first cooperative one that is set makes a cooperative launch; any other list (only unset cooperative
 /// attributes, or other attributes, which CLR logs as not supported) is `hipErrorInvalidConfiguration`.
-fn attribute_launch(attrs: *const hipLaunchAttribute, n: c_uint) -> Result<bool, hipError_t> {
+fn attribute_launch(
+    attrs: *const hipLaunchAttribute,
+    n: c_uint,
+    cluster: Option<[u32; 3]>,
+) -> Result<bool, hipError_t> {
     if n == 0 {
         return Ok(false);
     }
@@ -867,6 +871,18 @@ fn attribute_launch(attrs: *const hipLaunchAttribute, n: c_uint) -> Result<bool,
     }
     // SAFETY: the caller's config holds `n` attributes.
     let attrs = unsafe { std::slice::from_raw_parts(attrs, n as usize) };
+    // ROCm 7.14's hipLaunchAttributeClusterDimension stores three unsigned dimensions in the union.
+    const CLUSTER_DIMENSION: hipLaunchAttributeID = 4;
+    for a in attrs.iter().filter(|a| a.id == CLUSTER_DIMENSION) {
+        // SAFETY: this attribute's value starts with its three initialized u32 dimensions.
+        let requested = unsafe { *(&raw const a.__bindgen_anon_1).cast::<[u32; 3]>() };
+        if cluster != Some(requested) {
+            return Err(1054); // hipErrorInvalidClusterSize
+        }
+    }
+    if attrs.iter().all(|a| a.id == CLUSTER_DIMENSION) {
+        return Ok(false);
+    }
     // SAFETY: the value of a cooperative attribute is its int.
     let set = |a: &hipLaunchAttribute| unsafe { *(&raw const a.__bindgen_anon_1).cast::<c_int>() } != 0;
     if attrs.iter().any(|a| a.id == hipLaunchAttributeCooperative && set(a)) {
@@ -887,8 +903,8 @@ pub unsafe fn hipLaunchKernelExC(
         return hipErrorInvalidDeviceFunction;
     }
     let Some(c) = config else { return hipErrorInvalidConfiguration };
-    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs));
     let l = tri!(kernel::loaded(fPtr));
+    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs, l.kernel.cluster_dims));
     let shared = c.dynamicSmemBytes as u32;
     if cooperative {
         launch_cooperative(&l, c.gridDim, c.blockDim, shared, c.stream, Args::Pointers(args), None)
@@ -909,8 +925,8 @@ pub unsafe fn hipDrvLaunchKernelEx(
     }
     let Some(c) = config else { return hipErrorInvalidValue };
     let (grid, block) = (dim(c.gridDimX, c.gridDimY, c.gridDimZ), dim(c.blockDimX, c.blockDimY, c.blockDimZ));
-    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs));
     let l = tri!(module_kernel(f));
+    let cooperative = tri!(attribute_launch(c.attrs, c.numAttrs, l.kernel.cluster_dims));
     let args = Args::Pointers(params);
     if cooperative {
         launch_cooperative(&l, grid, block, c.sharedMemBytes, c.hStream, args, None)

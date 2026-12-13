@@ -51,9 +51,10 @@ backend dependencies or pass a running process's PID to see which ROCm and NVIDI
 - Host tests cover PyTorch wheels for ROCm 7.0, 7.1 and 7.2. PyTorch 2.15.0 with ROCm 7.14.1 passed import, basic
   GPU tensor and matrix operations, and single-rank RCCL collectives after library replacement.
   [Compatibility results](docs/WORK_ITEMS.md#compatibility)
-- PyTorch GPU profiling uses a Kineto plugin built against the installed wheel. The staged rocSHMEM host
-  wrapper and device libraries support Triton symmetric-memory operations on one rank.
-  [GPU profiling](docs/DEVELOPMENT.md#profile-gpu-activity-in-pytorch) · [Triton rocSHMEM](docs/DEVELOPMENT.md#stage-rocshmem-device-libraries-for-triton)
+- Use the Kineto plugin for PyTorch profiling, the ROCProfiler bridge for `rocprofv3`, or
+  `GPU_CLR_PROFILE_OUTPUT` for a HIP trace file. [GPU profiling](docs/DEVELOPMENT.md#record-a-hip-trace)
+- The staged rocSHMEM wrapper supports Triton symmetric memory across local PyTorch ranks. The tests
+  exercise two processes on one NVIDIA GPU. [Triton rocSHMEM](docs/DEVELOPMENT.md#stage-rocshmem-device-libraries-for-triton)
 - hipFile can use cuFile for direct GPU file I/O on a supported GPUDirect Storage path. hipFile can fall back
   to POSIX I/O when compatibility mode is enabled. [GPU file I/O requirements](docs/DEVELOPMENT.md#use-direct-gpu-file-io)
 

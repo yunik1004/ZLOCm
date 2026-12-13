@@ -1,6 +1,7 @@
-"""Check PyTorch's one-PE rocSHMEM allocator and Triton device operations."""
+"""Check PyTorch's rocSHMEM allocator and Triton puts with one or two local PEs."""
 
 from datetime import timedelta
+from os import environ
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -28,11 +29,13 @@ def peer(output):
 @requires_rocshmem
 @triton.jit
 def transfer(output, source, size: tl.constexpr):
-    put(output, source, size, my_pe())
+    put(output, source, size, n_pes() - 1 - my_pe())
 
 
 def main():
-    device = torch.device("cuda:0")
+    pe = int(environ.get("RANK", "0"))
+    pes = int(environ.get("WORLD_SIZE", "1"))
+    device = torch.device("cuda", int(environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count())
     torch.cuda.set_device(device)
     arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
     bitcode = Path(RocshmemLibFinder.find_device_library())
@@ -41,8 +44,9 @@ def main():
     symm.set_backend("NVSHMEM")
 
     with TemporaryDirectory() as directory:
+        store = f"file://{directory}/group" if pes == 1 else "env://"
         dist.init_process_group(
-            "gloo", init_method=f"file://{directory}/group", rank=0, world_size=1, timeout=timedelta(seconds=30)
+            "gloo", init_method=store, rank=pe, world_size=pes, timeout=timedelta(seconds=60)
         )
         try:
             size = 243
@@ -50,18 +54,22 @@ def main():
             output = symm.empty(size, dtype=torch.int32, device=device)
             symm.rendezvous(source, dist.group.WORLD)
             symm.rendezvous(output, dist.group.WORLD)
-            expected = [i * 73 + 38 for i in range(size)]
-            source.copy_(torch.tensor(expected, dtype=torch.int32))
+            peer_pe = pes - 1 - pe
+            values = [pe * 100000 + i * 73 + 38 for i in range(size)]
+            expected = [peer_pe * 100000 + i * 73 + 38 for i in range(size)]
+            source.copy_(torch.tensor(values, dtype=torch.int32))
             output.fill_(-1)
 
             rank_and_size = torch.empty(2, device=device, dtype=torch.int32)
             peer[(1,)](rank_and_size, num_warps=4)
-            assert rank_and_size.cpu().tolist() == [0, 1]
+            assert rank_and_size.cpu().tolist() == [pe, pes]
+            dist.barrier()
 
             transfer[(1,)](output, source, size, num_warps=4)
             torch.cuda.synchronize()
+            dist.barrier()
             assert output.cpu().tolist() == expected
-            print(f"rocSHMEM Triton: rank 0 of 1 and {size} copied words verified")
+            print(f"rocSHMEM Triton: rank {pe} of {pes} verified {size} words from {peer_pe}")
         finally:
             dist.destroy_process_group()
 

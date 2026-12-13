@@ -82,6 +82,7 @@ enum_name!(
 pub unsafe extern "C" fn ncclCommRevoke(comm: ncclComm_t, flags: c_int) -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommRevoke", || {
+        rocm_call!(ncclCommRevoke(comm, flags));
         // SAFETY: the native and RCCL signatures are identical and `comm` is an NCCL communicator.
         let Some(f) =
             (unsafe { nccl_fn::<unsafe extern "C" fn(ncclComm_t, c_int) -> ncclResult_t>(&F, c"ncclCommRevoke") })
@@ -120,6 +121,7 @@ pub unsafe extern "C" fn ncclCommQueryProperties(comm: ncclComm_t, props: *mut C
     const MAGIC: u32 = 0xcafebeef;
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommQueryProperties", || {
+        rocm_call!(ncclCommQueryProperties(comm, props));
         if props.is_null() || comm.is_null() {
             return result::INVALID_ARGUMENT;
         }
@@ -220,28 +222,31 @@ pub struct MultimemHandle {
     base: *mut c_void,
 }
 
-// AMD device-communicator objects and their resource handles are incompatible with CUDA kernels.
-macro_rules! device_unavailable {
+// Device resources use the original RCCL layouts and communicator.
+macro_rules! device_apis {
     ($($name:ident($($arg:ident: $ty:ty),*);)*) => {$ (
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name($($arg: $ty),*) -> ncclResult_t {
-            zlocm_entry::unimplemented::<Rccl, _>(stringify!($name))
+            call(stringify!($name), || {
+                rocm_call!($name($($arg),*));
+                result::INVALID_USAGE
+            })
         }
     )*};
 }
 
-device_unavailable! {
-    ncclDevCommCreate(_comm: ncclComm_t, _requirements: *const c_void, _dev_comm: *mut c_void);
-    ncclDevCommDestroy(_comm: ncclComm_t, _dev_comm: *const c_void);
-    ncclGetLsaDevicePointer(_window: *mut c_void, _offset: usize, _rank: c_int, _ptr: *mut *mut c_void);
-    ncclGetLsaMultimemDevicePointer(_window: *mut c_void, _offset: usize, _ptr: *mut *mut c_void);
-    ncclGetMultimemDevicePointer(_window: *mut c_void, _offset: usize, _handle: MultimemHandle, _ptr: *mut *mut c_void);
-    ncclGetPeerDevicePointer(_window: *mut c_void, _offset: usize, _peer: c_int, _ptr: *mut *mut c_void);
-    ncclGinBarrierCreateRequirement(_comm: ncclComm_t, _team: Team, _barriers: c_int, _handle: *mut c_void, _req: *mut c_void);
-    ncclGinInboxA2ACreateRequirement(_team: Team, _blocks: c_int, _log_size: c_int, _handle: *mut c_void, _req: *mut c_void);
-    ncclGinOutboxCreateRequirement(_blocks: c_int, _log_size: c_int, _handle: *mut c_void, _req: *mut c_void);
-    ncclLsaBarrierCreateRequirement(_team: Team, _barriers: c_int, _handle: *mut c_void, _req: *mut c_void);
-    ncclLLA2ACreateRequirement(_blocks: c_int, _slots: c_int, _handle: *mut c_void, _req: *mut c_void);
+device_apis! {
+    ncclDevCommCreate(comm: ncclComm_t, requirements: *const c_void, dev_comm: *mut c_void);
+    ncclDevCommDestroy(comm: ncclComm_t, dev_comm: *const c_void);
+    ncclGetLsaDevicePointer(window: *mut c_void, offset: usize, rank: c_int, ptr: *mut *mut c_void);
+    ncclGetLsaMultimemDevicePointer(window: *mut c_void, offset: usize, ptr: *mut *mut c_void);
+    ncclGetMultimemDevicePointer(window: *mut c_void, offset: usize, handle: MultimemHandle, ptr: *mut *mut c_void);
+    ncclGetPeerDevicePointer(window: *mut c_void, offset: usize, peer: c_int, ptr: *mut *mut c_void);
+    ncclGinBarrierCreateRequirement(comm: ncclComm_t, team: Team, barriers: c_int, handle: *mut c_void, req: *mut c_void);
+    ncclGinInboxA2ACreateRequirement(team: Team, blocks: c_int, log_size: c_int, handle: *mut c_void, req: *mut c_void);
+    ncclGinOutboxCreateRequirement(blocks: c_int, log_size: c_int, handle: *mut c_void, req: *mut c_void);
+    ncclLsaBarrierCreateRequirement(team: Team, barriers: c_int, handle: *mut c_void, req: *mut c_void);
+    ncclLLA2ACreateRequirement(blocks: c_int, slots: c_int, handle: *mut c_void, req: *mut c_void);
 }
 
 // RCCL's out-of-line profiling implementations use the same call contracts as its public collectives.

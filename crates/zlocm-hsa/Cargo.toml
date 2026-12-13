@@ -14,11 +14,13 @@ name = "zlocm_hsa"
 zlocm-hsa-sys = { path = "../zlocm-hsa-sys" }
 zlocm-hip-macros = { path = "../zlocm-hip-macros" }
 zlocm-entry = { path = "../zlocm-entry" }
+zlocm-cuda = { path = "../zlocm-cuda" }
 # Types and constants of the HIP API only: HIP is called through the libamdhip64 loaded at run time.
 zlocm-hip-sys = { path = "../zlocm-hip-sys" }
 zlocm-loader.workspace = true
 zlocm-isa.workspace = true
 libloading = "0.8"
+libc = "0.2"
 
 [lints]
 workspace = true

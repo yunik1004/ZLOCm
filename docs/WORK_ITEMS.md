@@ -60,13 +60,25 @@ GPU checks covered HIP execution contexts, managed globals and batch memory, HSA
 batch normalization, hipFFTW's 18 new planners, solver calls and sparse matrix operations. The HIP chunk profiler
 reported CUDA timestamps, launch arguments and copy addresses for submitted operations and graph replays. RCCL's one-rank
 reduction passed memcheck with device and immediate scalars. rocSPARSE's descriptor-based incomplete Cholesky,
-LU and LDLT factorizations support sorted, square, in-place CSR with 32-bit indices and one batch.
+LU and LDLT factorizations passed strided CSR batch tests with independent pivots. The Cholesky path
+also passed block-size-two BSR tests in both block orders.
 
 With the Kineto plugin, PyTorch traced GPU kernels and a device-to-host copy alongside its CPU and HIP API
 events, including when its first CUDA allocation happened inside the profiling context.
-With the single-rank rocSHMEM host wrapper, PyTorch allocated and rendezvoused symmetric tensors. An
-unchanged Triton kernel linked the gfx950 device library and copied 243 integers between those tensors
-under memcheck.
+Two PyTorch ranks on one A6000 each verified the 243 words received from the peer via a Triton rocSHMEM
+kernel. A fixed gfx1250 cluster launch exchanged 256 words between logical workgroups while preserving
+separate LDS regions. Compute Sanitizer reported zero errors for both tests.
+
+HSA batch copy swapped GPU buffers, resolved device pointer slots and signaled a memory word after a
+masked wait. A second process mapped an HSA fabric allocation and wrote back to the parent's GPU memory.
+Compute Sanitizer reported zero errors. Linux marked 2 MiB of reserved host SVM pages reclaimable
+after the dependency signal cleared.
+
+The RCCL ABI exposes 45 HIP launch tokens. All resolved to registered vendor kernels. A direct launch
+through the AllGather token copied 273 bytes with aligned and unaligned offsets under memcheck.
+
+The standalone ROCProfiler bridge recorded two PyTorch kernels and a 512-byte device-to-host copy
+in the native `rocprofv3` database. Perfetto parsed the same activities from the automatic HIP trace.
 
 ## Tools and distribution
 
@@ -100,4 +112,3 @@ rose by 360,448 bytes after warm-up. [Benchmark commands](DEVELOPMENT.md#runtime
 - AMD arithmetic bits, undocumented layouts and performance need `gfx950` and `gfx1250` hardware captures.
 - The MI455X XCC count and PCI device ID need authoritative specifications or device queries.
 - Multi-rank RCCL and inter-device topology checks need multiple GPUs.
-- Cluster operations spanning `gfx1250` workgroups need a ROCm runtime and compiler that can launch them.

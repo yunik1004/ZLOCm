@@ -7,6 +7,7 @@ use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicPtr;
 use zlocm_hip_sys::{dim3, hipError_t, hipStream_t, hipSuccess};
 
 // Both ncclDevKernelArgsStorage<4096> and ncclSymkDevWorkArgs4K are passed by value.
@@ -16,7 +17,7 @@ struct Packet([MaybeUninit<u8>; 4096]);
 
 type Stub = unsafe extern "C" fn(Packet);
 
-fn original() -> Result<&'static Library, &'static str> {
+pub(super) fn original() -> Result<&'static Library, &'static str> {
     static LIBRARY: OnceLock<Result<&'static Library, String>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
@@ -85,12 +86,17 @@ fn reject_launch() {
 }
 
 macro_rules! device_stubs {
-    ($($function:ident, $export:literal, $name:literal;)*) => {$(
+    ($($function:ident, $token:ident, $export:literal, $data:literal;)*) => {$(
+        #[allow(non_upper_case_globals)]
+        #[unsafe(export_name = $data)]
+        static $token: AtomicPtr<c_void> = AtomicPtr::new($function as *mut c_void);
+
         #[unsafe(export_name = $export)]
         extern "C" fn $function(packet: Packet) {
             static STUB: OnceLock<Option<Stub>> = OnceLock::new();
             call($export, || {
-                let Some(stub) = STUB.get_or_init(|| resolve($name)) else {
+                let name = CStr::from_bytes_with_nul(concat!($export, "\0").as_bytes()).unwrap();
+                let Some(stub) = STUB.get_or_init(|| resolve(name)) else {
                     reject_launch();
                     return result::INVALID_USAGE;
                 };
@@ -99,7 +105,29 @@ macro_rules! device_stubs {
                 result::SUCCESS
             });
         }
-    )*};
+    )*
+
+    #[unsafe(no_mangle)]
+    extern "C" fn zlocmRcclResolveLaunchToken(address: *const c_void) -> *const c_void {
+        let mut resolved = null();
+        call("zlocmRcclResolveLaunchToken", || {
+            let name = match address {
+                $(pointer if pointer == (&raw const $token).cast() || pointer == $function as *const c_void =>
+                    CStr::from_bytes_with_nul(concat!($data, "\0").as_bytes()).unwrap(),)*
+                _ => return result::INVALID_ARGUMENT,
+            };
+            let Ok(library) = original() else { return result::INVALID_USAGE };
+            // SAFETY: each named symbol is a static kernel launch token in the pinned RCCL ABI.
+            if let Ok(symbol) = unsafe { library.get::<*const c_void>(name.to_bytes_with_nul()) } {
+                resolved = *symbol;
+                result::SUCCESS
+            } else {
+                result::INVALID_USAGE
+            }
+        });
+        resolved
+    }
+    };
 }
 
 include!(concat!(env!("OUT_DIR"), "/device_stubs.rs"));

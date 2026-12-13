@@ -1573,3 +1573,116 @@ fn descriptor_ldlt<T: V>() {
 fn rocm714_descriptor_ildlt0_writes_real_diagonal_and_hermitian_lower_factor() {
     each_type!(descriptor_ldlt);
 }
+
+fn run_descriptor_factorization(
+    api: &FactorizationApi,
+    h: rocsparse_handle,
+    matrix: rocsparse_spmat_descr,
+    diagonal: Option<*mut c_void>,
+) -> FactorizationDesc {
+    let mut descriptor = null_mut();
+    ok!((api.create)(h, &mut descriptor, null_mut()));
+    for (property, value) in [(0, 0), (1, FORCE), (2, rocsparse_datatype_::rocsparse_datatype_f64_r)] {
+        ok!((api.set)(h, descriptor, property, (&raw const value).cast(), size_of::<u32>(), null_mut()));
+    }
+    if let Some(diagonal) = diagonal {
+        ok!((api.set)(h, descriptor, 7, (&raw const diagonal).cast(), size_of::<*mut c_void>(), null_mut()));
+    }
+    for stage in [0, 1] {
+        let mut bytes = 0;
+        ok!((api.size)(h, descriptor, matrix, matrix, stage, &mut bytes, null_mut()));
+        let scratch = buffer(bytes);
+        ok!((api.run)(h, descriptor, matrix, matrix, stage, bytes, scratch, null_mut()));
+        free(&[scratch]);
+    }
+    descriptor
+}
+
+#[test]
+fn rocm714_descriptor_csr_batches_compute_separate_factors_and_pivots() {
+    let Some(h) = setup() else { return };
+    let input = [4.0, 2.0, 2.0, 5.0, 77.0, 78.0, 9.0, 3.0, 3.0, 5.0, 79.0, 80.0, 1.0, 0.0, 0.0, 0.0];
+    let cases = [
+        (&SPIC0, false, [2.0, 2.0, 1.0, 2.0], [3.0, 3.0, 1.0, 2.0]),
+        (&SPILU0, false, [4.0, 2.0, 0.5, 4.0], [9.0, 3.0, 1.0 / 3.0, 4.0]),
+        (&SPILDLT0, true, [0.0, 2.0, 0.5, 0.0], [0.0, 3.0, 1.0 / 3.0, 0.0]),
+    ];
+    let (row, col) = (dev(&[0i32, 2, 4]), dev(&[0i32, 1, 0, 1]));
+    for (api, ldlt, first, second) in cases {
+        let values = dev(&input);
+        let mut matrix = null_mut();
+        ok!(rocsparse_create_csr_descr(
+            &mut matrix,
+            2,
+            2,
+            4,
+            row.cast(),
+            col.cast(),
+            values.cast(),
+            2,
+            2,
+            0,
+            rocsparse_datatype_::rocsparse_datatype_f64_r
+        ));
+        ok!(rocsparse_csr_set_strided_batch(matrix, 3, 0, 6));
+        let diagonal = ldlt.then(|| dev(&[99.0f64; 6]));
+        let descriptor = run_descriptor_factorization(api, h, matrix, diagonal.map(|d| d.cast()));
+        let mut kind = [u32::MAX; 3];
+        ok!((api.get)(h, descriptor, 0, kind.as_mut_ptr().cast(), size_of::<u32>(), null_mut()));
+        assert_eq!(kind, [0, 0, 2]);
+
+        ok!(rocsparse_set_pointer_mode(h, DEVICE));
+        let positions = dev(&[99i64; 3]);
+        ok!((api.get)(h, descriptor, 1, positions.cast(), size_of::<i64>(), null_mut()));
+        assert_eq!(get(positions, 3), [-1, -1, 1]);
+        ok!(rocsparse_set_pointer_mode(h, HOST));
+        if let Some(diagonal) = diagonal {
+            assert_eq!(get(diagonal, 6)[..4], [4.0, 4.0, 9.0, 4.0]);
+        }
+        let actual = get(values, input.len());
+        close(&actual[..4], &first, "batch zero");
+        close(&actual[6..10], &second, "batch one");
+        assert_eq!((&actual[4..6], &actual[10..12]), (&input[4..6], &input[10..12]));
+        ok!((api.destroy)(h, descriptor, null_mut()));
+        ok!(rocsparse_destroy_spmat_descr(matrix));
+    }
+    free(&[row.cast(), col.cast()]);
+    ok!(rocsparse_destroy_handle(h));
+}
+
+#[test]
+fn rocm714_descriptor_bsr_ic0_matches_cpu_for_both_block_directions() {
+    let Some(h) = setup() else { return };
+    let dense = [4.0, 2.0, 2.0, 0.0, 2.0, 5.0, 1.0, 2.0, 2.0, 1.0, 5.0, 2.0, 0.0, 2.0, 2.0, 9.0];
+    let (mb, bs) = (2, 2);
+    for column in [false, true] {
+        let (ptr, ind, val) = bsr_of(&dense, mb, bs, column, |i, j| i >= j);
+        let expected = bsr_amd(&BsrRef { mb, bs, column, ptr: &ptr, ind: &ind, val: &val }, true, None).0;
+        let (row, col, values) = (dev(&ptr), dev(&ind), dev(&val));
+        let mut matrix = null_mut();
+        ok!(rocsparse_create_bsr_descr(
+            &mut matrix,
+            mb as i64,
+            mb as i64,
+            ind.len() as i64,
+            u32::from(column),
+            bs as i64,
+            row.cast(),
+            col.cast(),
+            values.cast(),
+            2,
+            2,
+            0,
+            rocsparse_datatype_::rocsparse_datatype_f64_r,
+        ));
+        let descriptor = run_descriptor_factorization(&SPIC0, h, matrix, None);
+        let mut position = 99i64;
+        ok!((SPIC0.get)(h, descriptor, 1, (&raw mut position).cast(), size_of::<i64>(), null_mut()));
+        assert_eq!(position, -1);
+        close(&get(values, val.len()), &expected, "descriptor BSR IC0");
+        free(&[row.cast(), col.cast()]);
+        ok!((SPIC0.destroy)(h, descriptor, null_mut()));
+        ok!(rocsparse_destroy_spmat_descr(matrix));
+    }
+    ok!(rocsparse_destroy_handle(h));
+}

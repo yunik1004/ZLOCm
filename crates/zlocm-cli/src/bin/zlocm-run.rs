@@ -179,6 +179,10 @@ fn run() -> Result<(), String> {
         nvidia_mount(&mut mounts, &path, "libzlocm-kineto.so");
         mounts.extend(["-e".into(), "ZLOCM_KINETO_PLUGIN=/zlocm/lib/libzlocm-kineto.so".into()]);
     }
+    if let Some(plugin) = env("ZLOCM_ROCPROFILER_PLUGIN") {
+        let path = canonical(&plugin)?;
+        nvidia_mount(&mut mounts, &path, "libzlocm-rocprofiler.so");
+    }
     if let Some(bitcode) = env("ROCSHMEM_LIB_DIR") {
         let path = canonical(&bitcode)?;
         mounts.extend(["-v".into(), format!("{}:/zlocm/rocshmem:ro", path.display())]);
@@ -186,6 +190,15 @@ fn run() -> Result<(), String> {
     }
     // A math library is replaced when every NVIDIA library it loads is found; the image's own stays otherwise.
     let keep = env("ZLOCM_KEEP").unwrap_or_default();
+    let rccl_backend = args
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rev()
+        .filter(|arg| arg[0] == "-e")
+        .find_map(|arg| arg[1].strip_prefix("ZLOCM_RCCL_BACKEND="))
+        .map(str::to_owned)
+        .or_else(|| env("ZLOCM_RCCL_BACKEND"));
     let kept = |lib: &Lib| lib.can_keep() && keep.split_whitespace().any(|name| name == lib.soname);
     let mut replaced: Vec<&Lib> = always_replaced().filter(|lib| !kept(lib)).collect();
     for lib in LIBS.iter().filter(|lib| lib.is_math() && !kept(lib)) {
@@ -286,7 +299,7 @@ fn run() -> Result<(), String> {
     }
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm", "--device", "nvidia.com/gpu=all"]);
-    if LIBS.iter().any(|lib| lib.kind == Kind::Rccl && kept(lib)) {
+    if rccl_backend.as_deref() == Some("rocm") || LIBS.iter().any(|lib| lib.kind == Kind::Rccl && kept(lib)) {
         // ROCm RCCL otherwise defaults to its own sysfs implementation of AMD SMI.
         let smi = env("RCCL_USE_AMD_SMI_LIB").unwrap_or_else(|| "1".into());
         docker.args(["-e", &format!("RCCL_USE_AMD_SMI_LIB={smi}")]);
@@ -296,7 +309,7 @@ fn run() -> Result<(), String> {
         docker.arg("--shm-size=1g");
     }
     docker.arg("-e").arg(format!("ZLOCM_LOG={}", env("ZLOCM_LOG").unwrap_or("unimplemented".into())));
-    docker.args(["-e", "ZLOCM_ARCH", "-e", "ZLOCM_TRACE", "-e", "ZLOCM_TENSILE"]);
+    docker.args(["-e", "ZLOCM_ARCH", "-e", "ZLOCM_TRACE", "-e", "ZLOCM_TENSILE", "-e", "ZLOCM_RCCL_BACKEND"]);
     docker.args(env("ZLOCM_DOCKER_ARGS").unwrap_or_default().split_whitespace());
     docker.args(&args);
     docker.arg("-v").arg(format!("{}:/zlocm/tests:ro", root().join("tests").display()));

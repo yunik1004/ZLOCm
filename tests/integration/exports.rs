@@ -1,7 +1,7 @@
 //! The built libraries (`zlocm_cli::build`: target/zlocm/SONAME) export exactly their lists' symbols, each with its
 //! soname: libamdhip64.so.7 the real library's symbols, each with the real version (zlocm-hip-sys/exports.txt),
-//! except the two __gnu_*_ieee helpers left out on purpose (zlocm-hip/src/extra.rs); libhipblas.so.3 and
-//! libhipblaslt.so.1 the real ones' functions (hipBLASLt: those of its own API), from zlocm-blas-sys; librccl.so.1
+//! including the half-conversion helpers; libhipblas.so.3 and libhipblaslt.so.1 the real ones' functions (hipBLASLt:
+//! those of its own API), from zlocm-blas-sys; librccl.so.1
 //! RCCL's functions (zlocm-rccl/exports-rccl.txt); each math library its list's functions, with their versions when
 //! the list has them (libMIOpen.so.1's unversioned ones in its first version). libnvptxcompiler.so, when the CUDA
 //! toolkit has nvPTXCompiler, exports nvPTXCompilerCreate.

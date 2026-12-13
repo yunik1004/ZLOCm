@@ -93,6 +93,40 @@ fn call(name: &str, f: impl FnOnce() -> ncclResult_t) -> ncclResult_t {
     zlocm_entry::call::<Rccl, _>(name, f)
 }
 
+fn use_rocm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZLOCM_RCCL_BACKEND").is_ok_and(|backend| backend == "rocm"))
+}
+
+fn rocm_symbol(slot: &OnceLock<Option<usize>>, name: &[u8]) -> Option<usize> {
+    *slot.get_or_init(|| {
+        let original = device_stubs::original().map_err(str::to_owned).and_then(|library| {
+            // SAFETY: call sites name functions from the ROCm RCCL ABI.
+            unsafe { library.get::<unsafe extern "C" fn()>(name) }.map(|f| *f as usize).map_err(|e| e.to_string())
+        });
+        original.inspect_err(|error| zlocm_entry::warn_once(&format!("librccl: {error}"))).ok()
+    })
+}
+
+macro_rules! rocm_call {
+    ($name:ident($($arg:expr),* $(,)?)) => {
+        rocm_call!(@symbol concat!(stringify!($name), "\0").as_bytes(), $($arg),*)
+    };
+    (@symbol $name:expr, $($arg:expr),*) => {
+        if use_rocm() {
+            static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+            let Some(pointer) = rocm_symbol(&FUNCTION, $name) else {
+                return result::INVALID_USAGE;
+            };
+            // SAFETY: the corresponding RCCL declaration gives the argument and result types.
+            let f: unsafe extern "C" fn($(rocm_call!(@type $arg)),*) -> ncclResult_t =
+                unsafe { std::mem::transmute(pointer) };
+            return unsafe { f($($arg),*) };
+        }
+    };
+    (@type $arg:expr) => { _ };
+}
+
 /// NCCL, loaded once; `Err` says why it could not be.
 fn nccl() -> Result<&'static libloading::Library, &'static str> {
     static NCCL: OnceLock<Result<libloading::Library, String>> = OnceLock::new();
@@ -213,6 +247,9 @@ fn open() -> Result<libloading::Library, String> {
 /// NCCL's function `name` (NUL-terminated), resolved once into `slot`; None when NCCL or the function is missing,
 /// which is reported once.
 fn symbol(slot: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
+    if use_rocm() {
+        return rocm_symbol(slot, name.to_bytes_with_nul());
+    }
     *slot.get_or_init(|| {
         let lib = match nccl() {
             Ok(lib) => lib,
@@ -242,6 +279,7 @@ macro_rules! forward {
         pub unsafe extern "C" fn $name($($arg: $ty),*) -> ncclResult_t {
             static F: OnceLock<Option<usize>> = OnceLock::new();
             call(stringify!($name), || {
+                rocm_call!($name($($arg),*));
                 $( bias::note_comm($c); )?
                 let Some(f) = symbol(&F, &CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes()).unwrap())
                 else {
@@ -325,10 +363,25 @@ mod host_compat;
 mod one_rank;
 mod params;
 
-/// RCCL's C++ communicator dump has no public NCCL equivalent.
+/// Emit communicator information through the selected backend's diagnostic path.
 #[unsafe(export_name = "_Z12ncclCommDumpP8ncclCommRSt13unordered_mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_St4hashIS7_ESt8equal_toIS7_ESaISt4pairIKS7_S7_EEE")]
-pub unsafe extern "C" fn comm_dump(_comm: ncclComm_t, _map: *mut c_void) -> ncclResult_t {
-    zlocm_entry::unimplemented::<Rccl, _>("ncclCommDump")
+pub unsafe extern "C" fn comm_dump(comm: ncclComm_t, map: *mut c_void) -> ncclResult_t {
+    call("ncclCommDump", || {
+        rocm_call!(@symbol b"_Z12ncclCommDumpP8ncclCommRSt13unordered_mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_St4hashIS7_ESt8equal_toIS7_ESaISt4pairIKS7_S7_EEE\0", comm, map);
+        if comm.is_null() {
+            return result::SUCCESS;
+        }
+        // SAFETY: the caller holds a live NCCL communicator.
+        if let Ok((count, rank)) = unsafe { ranks(comm) } {
+            let mut device = -1;
+            // SAFETY: a live communicator and one writable integer.
+            let status = unsafe { ncclCommCuDevice(comm, &mut device) };
+            if status == result::SUCCESS && zlocm_entry::tracing() {
+                eprintln!("zlocm: RCCL communicator rank {rank}/{count}, CUDA device {device}");
+            }
+        }
+        result::SUCCESS
+    })
 }
 
 /// The reductions NCCL refuses for fp8 below sm_90 (`fp8::emulated`), run as `fp8` describes.
@@ -441,6 +494,7 @@ pub unsafe extern "C" fn ncclAllReduce(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclAllReduce", || {
+        rocm_call!(ncclAllReduce(sendbuff, recvbuff, count, datatype, op, comm, stream));
         bias::note_comm(comm);
         // SAFETY: the caller's arguments, as the API takes them.
         unsafe {
@@ -466,6 +520,7 @@ pub unsafe extern "C" fn ncclReduce(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclReduce", || {
+        rocm_call!(ncclReduce(sendbuff, recvbuff, count, datatype, op, root, comm, stream));
         bias::note_comm(comm);
         // SAFETY: the caller's arguments, as the API takes them.
         unsafe {
@@ -490,6 +545,7 @@ pub unsafe extern "C" fn ncclReduceScatter(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclReduceScatter", || {
+        rocm_call!(ncclReduceScatter(sendbuff, recvbuff, recvcount, datatype, op, comm, stream));
         bias::note_comm(comm);
         // SAFETY: the caller's arguments, as the API takes them.
         unsafe {
@@ -515,6 +571,7 @@ pub unsafe extern "C" fn ncclRedOpCreatePreMulSum(
     comm: ncclComm_t,
 ) -> ncclResult_t {
     call("ncclRedOpCreatePreMulSum", || {
+        rocm_call!(ncclRedOpCreatePreMulSum(op, scalar, datatype, residence, comm));
         let emulated = match fp8::emulated(comm, datatype) {
             Ok(e) => e,
             Err(r) => return r,
@@ -534,6 +591,7 @@ pub unsafe extern "C" fn ncclRedOpCreatePreMulSum(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclRedOpDestroy(op: c_int, comm: ncclComm_t) -> ncclResult_t {
     call("ncclRedOpDestroy", || {
+        rocm_call!(ncclRedOpDestroy(op, comm));
         // SAFETY: the caller's arguments.
         let r = unsafe { nccl_red_op_destroy(op, comm) };
         if r == result::SUCCESS {
@@ -569,6 +627,7 @@ pub unsafe extern "C" fn ncclCommShrink(
 ) -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommShrink", || {
+        rocm_call!(ncclCommShrink(comm, exclude, count, newcomm, config, flags));
         if let Some(f) = optional(&F, c"ncclCommShrink") {
             type Shrink =
                 unsafe extern "C" fn(ncclComm_t, *mut c_int, c_int, *mut ncclComm_t, *mut c_void, c_int) -> c_int;
@@ -702,6 +761,7 @@ pub(crate) unsafe fn async_error(comm: ncclComm_t, error: *mut ncclResult_t) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclCommGetAsyncError(comm: ncclComm_t, error: *mut ncclResult_t) -> ncclResult_t {
     call("ncclCommGetAsyncError", || {
+        rocm_call!(ncclCommGetAsyncError(comm, error));
         // SAFETY: the caller's arguments.
         let r = unsafe { async_error(comm, error) };
         // SAFETY: as above; NCCL wrote the error.
@@ -737,6 +797,7 @@ pub extern "C" fn ncclGetErrorString(r: ncclResult_t) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclGetVersion(version: *mut c_int) -> ncclResult_t {
     call("ncclGetVersion", || {
+        rocm_call!(ncclGetVersion(version));
         // SAFETY: the caller's place for the version, if not null.
         match unsafe { version.as_mut() } {
             Some(v) => {
@@ -772,6 +833,7 @@ pub unsafe extern "C" fn ncclCommInitRankScalable(
     type Scalable = unsafe extern "C" fn(*mut ncclComm_t, c_int, c_int, c_int, *mut UniqueId, *mut c_void) -> c_int;
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommInitRankScalable", || {
+        rocm_call!(ncclCommInitRankScalable(comm, nranks, rank, nid, ids, config));
         // SAFETY: NCCL's function of this name has this type (nccl.h).
         if let Some(f) = unsafe { nccl_fn::<Scalable>(&F, c"ncclCommInitRankScalable") } {
             // SAFETY: the caller's arguments.
@@ -791,13 +853,14 @@ pub unsafe extern "C" fn ncclCommInitRankScalable(
 /// `src/misc/rocmwrap.cc:70-78`): the window is null and the call succeeds (`src/register/register.cc:237-290`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclCommWindowRegister(
-    _comm: ncclComm_t,
-    _buff: *mut c_void,
-    _size: usize,
+    comm: ncclComm_t,
+    buff: *mut c_void,
+    size: usize,
     win: *mut *mut c_void,
-    _flags: c_int,
+    flags: c_int,
 ) -> ncclResult_t {
     call("ncclCommWindowRegister", || {
+        rocm_call!(ncclCommWindowRegister(comm, buff, size, win, flags));
         // SAFETY: the caller's place for the window, if not null (RCCL writes it unchecked).
         if let Some(w) = unsafe { win.as_mut() } {
             *w = std::ptr::null_mut();
@@ -809,8 +872,11 @@ pub unsafe extern "C" fn ncclCommWindowRegister(
 /// RCCL's window deregistration: nothing to undo for the null windows RCCL makes on ROCm
 /// (`src/register/register.cc:296-317`).
 #[unsafe(no_mangle)]
-pub extern "C" fn ncclCommWindowDeregister(_comm: ncclComm_t, _win: *mut c_void) -> ncclResult_t {
-    call("ncclCommWindowDeregister", || result::SUCCESS)
+pub unsafe extern "C" fn ncclCommWindowDeregister(comm: ncclComm_t, win: *mut c_void) -> ncclResult_t {
+    call("ncclCommWindowDeregister", || {
+        rocm_call!(ncclCommWindowDeregister(comm, win));
+        result::SUCCESS
+    })
 }
 
 /// NCCL's `ncclCommFinalize`; the communicator's biases still waiting for a nonblocking all-reduce are added first
@@ -819,6 +885,7 @@ pub extern "C" fn ncclCommWindowDeregister(_comm: ncclComm_t, _win: *mut c_void)
 pub unsafe extern "C" fn ncclCommFinalize(comm: ncclComm_t) -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommFinalize", || {
+        rocm_call!(ncclCommFinalize(comm));
         // SAFETY: the caller's communicator.
         let r = unsafe { bias::flush(comm) };
         if r != result::SUCCESS && r != result::IN_PROGRESS {
@@ -839,6 +906,7 @@ pub unsafe extern "C" fn ncclCommFinalize(comm: ncclComm_t) -> ncclResult_t {
 pub unsafe extern "C" fn ncclCommDestroy(comm: ncclComm_t) -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommDestroy", || {
+        rocm_call!(ncclCommDestroy(comm));
         // SAFETY: the caller's communicator.
         let _ = unsafe { bias::flush(comm) };
         bias::forget(comm);
@@ -857,6 +925,7 @@ pub unsafe extern "C" fn ncclCommDestroy(comm: ncclComm_t) -> ncclResult_t {
 pub unsafe extern "C" fn ncclCommAbort(comm: ncclComm_t) -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclCommAbort", || {
+        rocm_call!(ncclCommAbort(comm));
         bias::forget(comm);
         fp8::forget(comm);
         // SAFETY: NCCL's function of this name has this type.
@@ -976,6 +1045,7 @@ pub unsafe extern "C" fn ncclAllToAll(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclAllToAll", || {
+        rocm_call!(ncclAllToAll(sendbuff, recvbuff, count, datatype, comm, stream));
         // SAFETY: the buffers hold n × count elements each, as the API requires; the rest is the caller's.
         unsafe {
             exchange(datatype, comm, stream, count == 0, |n, _| {
@@ -1008,6 +1078,7 @@ pub unsafe extern "C" fn ncclAllToAllv(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclAllToAllv", || {
+        rocm_call!(ncclAllToAllv(sendbuff, sendcounts, sdispls, recvbuff, recvcounts, rdispls, datatype, comm, stream));
         if [sendcounts, sdispls, recvcounts, rdispls].iter().any(|p| p.is_null()) {
             return result::INVALID_ARGUMENT;
         }
@@ -1073,6 +1144,7 @@ pub unsafe extern "C" fn ncclGather(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclGather", || {
+        rocm_call!(ncclGather(sendbuff, recvbuff, sendcount, datatype, root, comm, stream));
         // SAFETY: the buffers hold what the API requires of them.
         unsafe {
             exchange(datatype, comm, stream, sendcount == 0, |n, me| {
@@ -1099,6 +1171,7 @@ pub unsafe extern "C" fn ncclScatter(
     stream: Stream,
 ) -> ncclResult_t {
     call("ncclScatter", || {
+        rocm_call!(ncclScatter(sendbuff, recvbuff, recvcount, datatype, root, comm, stream));
         // SAFETY: the buffers hold what the API requires of them.
         unsafe {
             exchange(datatype, comm, stream, recvcount == 0, |n, me| {
@@ -1161,6 +1234,7 @@ fn group_call(slot: &OnceLock<Option<usize>>, name: &CStr) -> ncclResult_t {
 pub extern "C" fn ncclGroupStart() -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclGroupStart", || {
+        rocm_call!(ncclGroupStart());
         let r = group_call(&F, c"ncclGroupStart");
         if r == result::SUCCESS {
             bias::group_started();
@@ -1173,7 +1247,10 @@ pub extern "C" fn ncclGroupStart() -> ncclResult_t {
 #[unsafe(no_mangle)]
 pub extern "C" fn ncclGroupEnd() -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();
-    call("ncclGroupEnd", || bias::group_ended(group_call(&F, c"ncclGroupEnd")))
+    call("ncclGroupEnd", || {
+        rocm_call!(ncclGroupEnd());
+        bias::group_ended(group_call(&F, c"ncclGroupEnd"))
+    })
 }
 
 /// Ends a group without running it (NCCL's simulation), and with it the waiting biases of the outermost. NCCLs
@@ -1186,6 +1263,7 @@ pub unsafe extern "C" fn ncclGroupSimulateEnd(info: *mut c_void) -> ncclResult_t
     static F: OnceLock<Option<usize>> = OnceLock::new();
     static END: OnceLock<Option<usize>> = OnceLock::new();
     call("ncclGroupSimulateEnd", || {
+        rocm_call!(ncclGroupSimulateEnd(info));
         if let Some(f) = optional(&F, c"ncclGroupSimulateEnd") {
             // SAFETY: NCCL's function of this name; `info` is the caller's simulation record.
             let f = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void) -> ncclResult_t>(f) };
@@ -1252,6 +1330,7 @@ pub unsafe extern "C" fn ncclAllReduceWithBias(
     acc: *const c_void,
 ) -> ncclResult_t {
     call("ncclAllReduceWithBias", || {
+        rocm_call!(ncclAllReduceWithBias(sendbuff, recvbuff, count, datatype, op, comm, stream, acc));
         if acc.is_null() {
             return result::INVALID_ARGUMENT;
         }

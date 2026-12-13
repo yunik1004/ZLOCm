@@ -100,3 +100,43 @@ fn malformed_sections_do_not_hide_valid_ids() {
     record[fourth + 4..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(afids(&record).unwrap().collect::<Vec<_>>(), [25]);
 }
+
+#[test]
+fn cper_capture_preserves_records_and_continues_after_short_output() {
+    let severity = offset_of!(amdsmi_cper_hdr_t, error_severity);
+    let mut fatal = record(&[(CRASH_DUMP, 1, &HBM_FATAL)]);
+    fatal[severity..][..4].copy_from_slice(&1u32.to_le_bytes());
+    let mut corrected = record(&[(PROCESSOR, 1, &HBM_CORRECTED)]);
+    corrected[severity..][..4].copy_from_slice(&2u32.to_le_bytes());
+    let mut later_fatal = fatal.clone();
+    *later_fatal.last_mut().unwrap() ^= 1;
+    let snapshot = [&fatal[..], &corrected[..], &later_fatal[..]].concat();
+    let mut output = vec![MaybeUninit::uninit(); fatal.len()];
+    let mut headers = [MaybeUninit::uninit(); 1];
+    let (mut cursor, mut bytes, mut count) = (0, 0, 0);
+    assert_eq!(
+        copy_records(
+            &snapshot,
+            1 << 1,
+            &mut output[..fatal.len() - 1],
+            &mut headers,
+            &mut cursor,
+            &mut bytes,
+            &mut count
+        ),
+        Err(AMDSMI_STATUS_OUT_OF_RESOURCES)
+    );
+    assert_eq!((cursor, bytes, count), (0, 0, 0));
+    for (position, expected, status) in [(1, fatal, Err(AMDSMI_STATUS_MORE_DATA)), (2, later_fatal, Ok(()))] {
+        (bytes, count) = (0, 0);
+        assert_eq!(
+            copy_records(&snapshot, 1 << 1, &mut output, &mut headers, &mut cursor, &mut bytes, &mut count),
+            status
+        );
+        assert_eq!((cursor, bytes, count), (position, expected.len(), 1));
+        // SAFETY: a whole record and one header pointer were written.
+        let actual: &[u8] = unsafe { std::slice::from_raw_parts(output.as_ptr().cast(), bytes) };
+        assert_eq!(actual, expected);
+        assert_eq!(unsafe { headers[0].assume_init() }, output.as_mut_ptr().cast());
+    }
+}

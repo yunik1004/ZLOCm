@@ -9,8 +9,12 @@ fn main() {
     println!("cargo:rerun-if-changed={list}");
     let text = std::fs::read_to_string(list).expect("read RCCL device stub list");
     let mut stubs = String::from("device_stubs! {\n");
-    for (index, name) in text.lines().filter(|line| line.starts_with("_Z")).enumerate() {
-        writeln!(stubs, "    stub_{index}, {name:?}, c{name:?};").unwrap();
+    for (index, name) in text.lines().filter(|line| line.contains("__device_stub__")).enumerate() {
+        let tail = name.split_once("__device_stub__").unwrap().1;
+        let length = name[2..].split_once("__device_stub__").unwrap().0.parse::<usize>().unwrap();
+        let token = format!("_Z{}{tail}", length - "__device_stub__".len());
+        assert!(text.lines().any(|line| line == token));
+        writeln!(stubs, "    stub_{index}, token_{index}, {name:?}, {token:?};").unwrap();
     }
     stubs.push_str("}\n");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

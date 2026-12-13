@@ -48,7 +48,9 @@ to report missing GPU and library dependencies. [Test prerequisites](docs/DEVELO
   [Generator index](docs/DEVELOPMENT.md#regenerate)
 - Add newer ROCm symbols through the supplemental manifests in `crates/zlocm-libs/src`. Register each
   manifest by SONAME in the library registry. Check the signatures against the target SDK and verify
-  the linked symbol versions. [Library registry](crates/zlocm-libs/src/lib.rs)
+  linked symbol versions and data exports. [Library registry](crates/zlocm-libs/src/lib.rs)
+- Exercise profiling through the consumer that reads the trace. Build the standalone ROCProfiler bridge
+  against the SDK that loads it. [Profiling commands](docs/DEVELOPMENT.md#profile-gpu-activity-with-rocprofv3)
 
 ## Work with ROCm artifacts
 

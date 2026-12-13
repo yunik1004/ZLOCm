@@ -4,6 +4,7 @@
 
 use crate::imp::ctx;
 use crate::profiler_cupti::{self as cupti, Activity, Correlation, RECORD_TOKEN, Record};
+use crate::profiler_file;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
@@ -122,6 +123,7 @@ struct GpuCall {
 #[derive(Default)]
 struct State {
     refs: u64,
+    automatic: bool,
     scope_count: usize,
     total: usize,
     chunks: Vec<Option<Chunk>>,
@@ -193,12 +195,16 @@ pub(crate) struct Call {
 }
 
 pub(crate) fn enter(name: &'static str) -> Option<Call> {
-    if !active() || name.starts_with("hipProfiler") && name.ends_with("Ext") {
+    if name.starts_with("hipProfiler") && name.ends_with("Ext") {
+        return None;
+    }
+    profiler_file::activate();
+    if !active() {
         return None;
     }
     let mut state = state();
     let s = state.as_mut()?;
-    if s.refs == 0 || !active() {
+    if (s.refs == 0 && !s.automatic) || !active() {
         return None;
     }
     if s.total == CHUNK_SIZE * MAX_CHUNKS {
@@ -465,6 +471,60 @@ fn collect_completed_chunks() {
     deliver(last_complete, false);
 }
 
+type RecordVisitor = unsafe extern "C" fn(&ApiRecord, *mut c_void);
+
+/// Visits fully measured records since `first` and returns the next record index.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zlocmProfilerVisitGpuRecordsV1(
+    first: u64,
+    visit: Option<RecordVisitor>,
+    data: *mut c_void,
+    next: *mut u64,
+) -> hipError_t {
+    crate::entry::call("hipProfilerGetRecordsExt", || {
+        let Some(visit) = visit else { return hipErrorInvalidValue };
+        if IN_CALLBACK.get() || CURRENT.get().is_some() || next.is_null() {
+            return hipErrorIllegalState;
+        }
+        let _control = CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = {
+            let guard = state();
+            let Some(s) = guard.as_ref() else { return hipErrorIllegalState };
+            let mut limit = (s.next_delivery * CHUNK_SIZE).min(s.total);
+            'scan: for chunk in s.chunks.iter().flatten() {
+                for row in &chunk.rows {
+                    if limit >= s.total || row.end_ns == 0 {
+                        break 'scan;
+                    }
+                    limit += 1;
+                }
+            }
+            limit
+        };
+        if active() && (!drain_device_work() || !cupti::flush()) {
+            return hipErrorUnknown;
+        }
+        let mut guard = state();
+        let s = guard.as_mut().unwrap();
+        if s.dropped {
+            return hipErrorUnknown;
+        }
+        resolve(s, limit);
+        let lower = first as usize;
+        if lower > limit || lower < s.next_delivery * CHUNK_SIZE && lower < s.total {
+            return hipErrorInvalidValue;
+        }
+        for i in lower..limit {
+            let Some(chunk) = s.chunks[i / CHUNK_SIZE].as_ref() else { break };
+            // SAFETY: the caller supplies the visitor. The borrowed row and its data stay live until it returns.
+            unsafe { visit(&chunk.rows[i % CHUNK_SIZE], data) };
+        }
+        // SAFETY: the caller supplies writable storage for the index.
+        unsafe { next.write(limit as u64) };
+        hipSuccess
+    })
+}
+
 fn deliver(limit: usize, partial: bool) {
     {
         let mut state = state();
@@ -491,9 +551,12 @@ fn deliver(limit: usize, partial: bool) {
             let chunk = s.chunks[slab].take().expect("the next completed chunk is still owned");
             s.table.as_mut().unwrap()[slab] = 0;
             s.next_delivery += 1;
-            (chunk, count, slab, s.callbacks.clone())
+            (chunk, count, slab, s.callbacks.clone(), s.automatic)
         };
-        let (chunk, count, slab, callbacks) = work;
+        let (chunk, count, slab, callbacks, automatic) = work;
+        if automatic {
+            profiler_file::append(&chunk.rows[..count]);
+        }
         for (callback, data) in callbacks {
             IN_CALLBACK.set(true);
             // SAFETY: the chunk, including its GPU payloads, stays owned through the call.
@@ -503,7 +566,7 @@ fn deliver(limit: usize, partial: bool) {
     }
 }
 
-fn finish() -> hipError_t {
+fn finish(disable_activities: bool) -> hipError_t {
     ACTIVE.store(false, Ordering::Release);
     {
         let mut guard = state();
@@ -511,8 +574,12 @@ fn finish() -> hipError_t {
             guard = IDLE.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
-    let flushed = drain_device_work() && cupti::flush();
-    cupti::stop();
+    // A consumer may already have drained every tracked launch before CUDA tears down.
+    let pending = state().as_ref().is_some_and(|s| !s.calls.is_empty());
+    let flushed = !pending || drain_device_work() && cupti::flush();
+    if disable_activities {
+        cupti::stop();
+    }
     let mut guard = state();
     let s = guard.as_mut().unwrap();
     resolve(s, usize::MAX);
@@ -520,11 +587,14 @@ fn finish() -> hipError_t {
     if s.dropped { hipErrorUnknown } else { hipSuccess }
 }
 
-extern "C" fn at_exit() {
+extern "C" fn at_exit(_: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
         let control = CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if active() {
-            finish();
+            let status = finish(false);
+            if status != hipSuccess && state().as_ref().is_some_and(|s| s.automatic) {
+                eprintln!("[zlocm] HIP profiling could not complete its GPU activity trace ({status})");
+            }
         }
         drop(control);
         deliver(usize::MAX, true);
@@ -533,67 +603,93 @@ extern "C" fn at_exit() {
             while guard.as_ref().is_some_and(|s| s.dispatching) {
                 guard = IDLE.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            if let Some(s) = guard.as_ref().filter(|s| s.automatic && s.callbacks.is_empty() && !s.dropped) {
+                // The SDK may flush after our exit handler runs, so leave the shared chunks in place.
+                for (i, chunk) in s.chunks.iter().enumerate() {
+                    if let Some(chunk) = chunk {
+                        let count = (s.total - i * CHUNK_SIZE).min(CHUNK_SIZE);
+                        profiler_file::append(&chunk.rows[..count]);
+                    }
+                }
+            }
         }
+        profiler_file::finish();
     });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hipProfilerEnableExt(first: *mut u64, _session_state: u64) -> hipError_t {
     crate::entry::call("hipProfilerEnableExt", || {
-        if CURRENT.get().is_some() {
-            return hipErrorIllegalState;
-        }
-        let _control = CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refs = {
-            let mut guard = state();
-            let s = guard.get_or_insert_with(State::default);
-            if s.dropped {
-                return hipErrorUnknown;
+        match enable(false) {
+            Ok(start) => {
+                if !first.is_null() {
+                    // SAFETY: the caller supplied a pointer to one u64.
+                    unsafe { first.write(start) };
+                }
+                hipSuccess
             }
-            s.refs
+            Err(error) => error,
+        }
+    })
+}
+
+pub(super) fn enable(automatic: bool) -> Result<u64, hipError_t> {
+    if CURRENT.get().is_some() {
+        return Err(hipErrorIllegalState);
+    }
+    let _control = CONTROL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (start, stream_chunks) = {
+        let mut guard = state();
+        let s = guard.get_or_insert_with(State::default);
+        if s.dropped {
+            return Err(hipErrorUnknown);
+        }
+        if !automatic && s.refs == u64::MAX {
+            return Err(hipErrorOutOfMemory);
+        }
+        (!s.automatic && s.refs == 0, !s.callbacks.is_empty())
+    };
+    if start {
+        if let Ok(driver) = zlocm_cuda::driver() {
+            // SAFETY: initialize CUDA before registering our drain, so CUDA's exit handlers run afterwards.
+            unsafe { (driver.cuInit)(0) };
+        }
+        if !cupti::start() {
+            return Err(hipErrorNotSupported);
+        }
+        let Some(offset) = cupti::clock_offset() else {
+            cupti::stop();
+            return Err(hipErrorNotSupported);
         };
-        if refs == u64::MAX {
-            return hipErrorOutOfMemory;
-        }
-        if refs == 0 {
-            if !cupti::start() {
-                return hipErrorNotSupported;
-            }
-            let Some(offset) = cupti::clock_offset() else {
-                cupti::stop();
-                return hipErrorNotSupported;
-            };
-            let stream_chunks = state().as_ref().is_some_and(|s| !s.callbacks.is_empty());
-            if stream_chunks && !start_delivery_thread() {
-                cupti::stop();
-                return hipErrorOperatingSystem;
-            }
-            let mut guard = state();
-            let s = guard.as_mut().unwrap();
-            s.clock_offset = offset;
-            if s.table.is_none() {
-                unsafe extern "C" {
-                    fn atexit(callback: extern "C" fn()) -> i32;
-                }
-                // SAFETY: the CUPTI registration pins this library for process callbacks.
-                if unsafe { atexit(at_exit) } != 0 {
-                    drop(guard);
-                    cupti::stop();
-                    return hipErrorOperatingSystem;
-                }
-                s.table = Some(vec![0; MAX_CHUNKS].into_boxed_slice());
-            }
+        if stream_chunks && !start_delivery_thread() {
+            cupti::stop();
+            return Err(hipErrorOperatingSystem);
         }
         let mut guard = state();
         let s = guard.as_mut().unwrap();
-        s.refs += 1;
-        if !first.is_null() {
-            // SAFETY: the caller supplied a pointer to one u64.
-            unsafe { first.write(s.total as u64) };
+        s.clock_offset = offset;
+        if s.table.is_none() {
+            unsafe extern "C" {
+                fn __cxa_atexit(callback: extern "C" fn(*mut c_void), data: *mut c_void, owner: *mut c_void) -> i32;
+            }
+            // SAFETY: CUPTI registration pins the HIP library. A process callback runs before DSO teardown.
+            if unsafe { __cxa_atexit(at_exit, std::ptr::null_mut(), std::ptr::null_mut()) } != 0 {
+                drop(guard);
+                cupti::stop();
+                return Err(hipErrorOperatingSystem);
+            }
+            s.table = Some(vec![0; MAX_CHUNKS].into_boxed_slice());
         }
-        ACTIVE.store(true, Ordering::Release);
-        hipSuccess
-    })
+    }
+    let mut guard = state();
+    let s = guard.as_mut().unwrap();
+    if automatic {
+        s.automatic = true;
+    } else {
+        s.refs += 1;
+    }
+    ACTIVE.store(true, Ordering::Release);
+    Ok(s.total as u64)
 }
 
 #[unsafe(no_mangle)]
@@ -606,11 +702,11 @@ pub unsafe extern "C" fn hipProfilerDisableExt(end: *mut u64) -> hipError_t {
         let last = {
             let mut guard = state();
             let s = guard.get_or_insert_with(State::default);
-            let last = s.refs == 1;
+            let last = s.refs == 1 && !s.automatic;
             s.refs = s.refs.saturating_sub(1);
             last
         };
-        let result = if last { finish() } else { hipSuccess };
+        let result = if last && active() { finish(true) } else { hipSuccess };
         if !end.is_null() {
             // SAFETY: the caller supplies a writable output.
             unsafe { end.write(state().as_ref().unwrap().total as u64) };
@@ -663,7 +759,7 @@ pub unsafe extern "C" fn hipProfilerRegisterChunkCallbackExt(
         let Some(callback) = callback else { return hipErrorInvalidValue }; // CLR 7.14.1 rejects NULL.
         let mut guard = state();
         let s = guard.get_or_insert_with(State::default);
-        if s.refs != 0 || s.total != 0 {
+        if s.refs != 0 || s.automatic || s.total != 0 {
             return hipErrorIllegalState;
         }
         s.callbacks.push((callback, data as usize));

@@ -106,8 +106,7 @@ impl Lib {
         self.needs.iter().copied().find(|n| nvidia_path(n).is_none())
     }
 
-    /// Its export list's symbols with their versions (`name version` lines), without `#` comments and without
-    /// libamdhip64's `__gnu_*_ieee` helpers, left out on purpose (zlocm-hip/src/extra.rs).
+    /// Its export list's symbols with their versions (`name version` lines), skipping `#` comments.
     pub fn exports(&self) -> Vec<(String, Option<String>)> {
         let path = root().join(self.exports_path());
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -227,10 +226,10 @@ pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-/// The lines of an export list: each symbol with its version, without comments and `__gnu_*` helpers.
+/// The lines of an export list, with one optional symbol version per line.
 pub fn parse_exports(text: &str) -> Vec<(String, Option<String>)> {
     text.lines()
-        .filter(|l| !l.starts_with('#') && !l.trim().is_empty() && !l.starts_with("__gnu_"))
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| {
             let mut w = l.split_whitespace();
             (w.next().unwrap().to_string(), w.next().map(str::to_string))
@@ -437,8 +436,17 @@ pub fn filter_symbols_for(
                             .iter()
                             .any(|p| name.contains(p)))
                 }
-                Kind::Rccl => ty == "T",
-                Kind::AmdSmi => ty.contains(['T', 'W', 'i']) && name.starts_with("amdsmi_"),
+                Kind::Rccl => {
+                    ty == "T"
+                        || (ty == "D"
+                            && name.starts_with("_Z")
+                            && (name.contains("ncclDevKernel_Generic_") || name.contains("ncclSymkDevKernel_")))
+                }
+                Kind::AmdSmi => {
+                    ty.contains(['T', 'W', 'i'])
+                        && (name.starts_with("amdsmi_")
+                            || (version == "AMDSMI_1" && matches!(name, "rsmi_init" | "rsmi_is_P2P_accessible")))
+                }
                 // librocrand's API also has its host tables (`rocrand_h_*`: direction vectors, the MT19937 jump
                 // table), read-only data; libhiprand's has the type information of `hiprandStatus`, whose values
                 // hipRAND throws.

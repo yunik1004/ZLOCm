@@ -480,7 +480,9 @@ version = "0.1.0"
 name = "zlocm-hsa"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libloading",
+ "zlocm-cuda",
  "zlocm-entry",
  "zlocm-hip",
  "zlocm-hip-macros",

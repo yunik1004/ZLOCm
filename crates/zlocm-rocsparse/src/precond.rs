@@ -328,28 +328,31 @@ fn factor<T: Scalar>(
     }
 }
 
-/// Runs a descriptor-based IC0 or ILU0 through the same typed CSR kernels as the legacy interfaces.
+/// Runs a descriptor-based IC0 or ILU0 through the same typed kernels as the legacy interfaces.
 ///
 /// # Safety
-/// The sparse descriptor and `temp` must hold the validated CSR arrays and stage workspace.
-pub(crate) unsafe fn factor_csr<T: Scalar>(
+/// The descriptor holds the validated CSR or BSR indices, `values` is the batch's device array, and `temp` holds
+/// the stage workspace.
+pub(crate) unsafe fn factor_matrix<T: Scalar>(
     h: &Handle,
     info: &mut MatInfo,
     fact: Fact,
     matrix: &SpMat,
+    values: *mut T,
     analysis: Option<rocsparse_analysis_policy>,
     temp: *mut c_void,
 ) -> Result {
+    let bsr = matrix.format == rocsparse_format_::rocsparse_format_bsr;
     let a = Mat {
-        bsr: false,
-        dir: ROW,
+        bsr,
+        dir: if bsr { matrix.block_dir } else { ROW },
         mb: matrix.rows as i32,
         nnzb: matrix.nnz as i32,
         descr: matrix.descr,
-        val: matrix.val.cast::<T>(),
+        val: values,
         ptr: matrix.row.cast(),
         ind: matrix.col.cast(),
-        bs: 1,
+        bs: if bsr { matrix.block_dim as i32 } else { 1 },
     };
     if let Some(policy) = analysis {
         analyse(h, info, fact, &a, policy, temp)
@@ -366,6 +369,7 @@ pub(crate) unsafe fn ldlt_csr<T: Scalar>(
     h: &Handle,
     info: &mut MatInfo,
     matrix: &SpMat,
+    values: *mut T,
     diagonal: *mut c_void,
     tol: f64,
     temp: *mut c_void,
@@ -383,7 +387,7 @@ pub(crate) unsafe fn ldlt_csr<T: Scalar>(
             &kernels::prec,
             &format!("csrildlt0_amd_{}", T::T),
             32 * m as u64,
-            &args![m, matrix.row, matrix.col, matrix.val, diagonal, map, positions, done, piv, tol, base],
+            &args![m, matrix.row, matrix.col, values, diagonal, map, positions, done, piv, tol, base],
         )
     }
 }

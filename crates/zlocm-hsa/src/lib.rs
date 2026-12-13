@@ -7,10 +7,12 @@
 // The C functions' arguments, as HSA's headers declare them.
 #![allow(clippy::too_many_arguments)]
 
+mod batch;
 mod compat;
 mod entry;
 mod exec;
 mod ext;
+mod fabric;
 mod hip;
 mod info;
 mod isa;

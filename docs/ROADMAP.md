@@ -107,9 +107,8 @@ kernels or both.
   the K order. gfx1250 transposing reads follow gfx950's layout. GFX12's depth-16 WMMA and sparse WMMA layouts use
   AMD's RDNA 4 matrix calculator. CDNA 5 sparse WMMA follows pantheonsim's interpretation. `s_get_barrier_state`
   follows the fields in CDNA 5 ISA section 5.6.2.
-- ROCm 7.2.4 exposes workgroup-only cluster behavior on gfx1250. HIP's launch attributes stop at MemSyncDomain,
-  clang ignores `cluster_dims` and HSA exposes no cluster field. ZLOCm treats cluster barriers, loads and TDM masks
-  as workgroup operations. `HW_REG_IB_STS2` and `ttmp6` report no cluster.
+- gfx1250 kernels with fixed `.cluster_dims` metadata can exchange LDS data across logical workgroups in a
+  CUDA block. Unclustered kernels use workgroup scope. [Fixed cluster geometry](ARCHITECTURE.md)
 - ZLOCm follows AMD's documented rounding, denormal and FP16_OVFL rules for matrix and dot products. AMD's ISA
   and LLVM intrinsics leave the order and width of the K-step accumulation unspecified. ZLOCm accumulates fused
   multiply-adds in K order in f32, i32 or f64. MI355X can differ in the last bits if it rounds after adding a block

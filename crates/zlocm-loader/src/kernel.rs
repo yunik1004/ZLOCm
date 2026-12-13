@@ -126,6 +126,8 @@ pub struct Kernel {
     pub group_segment_fixed_size: u32,
     pub private_segment_fixed_size: u32,
     pub max_flat_workgroup_size: u32,
+    /// Fixed workgroup dimensions of a gfx1250 cluster (`.cluster_dims`).
+    pub cluster_dims: Option<[u32; 3]>,
     /// VGPRs a work-item uses (`.vgpr_count`).
     pub vgpr_count: u32,
     /// Whether every workgroup must be whole (`.uniform_work_group_size`): a grid size that is not a multiple
@@ -207,6 +209,19 @@ pub fn kernels(elf: &[u8]) -> Result<Vec<Kernel>> {
         let size = extent(entry)
             .ok_or_else(|| Error::Format(format!("{name}: no function symbol at its entry {entry:#x}")))?;
         let n = |key| metadata_unsigned(k, key, &name);
+        let cluster_dims = k
+            .get(".cluster_dims")
+            .map(|value| {
+                let invalid = || Error::Format(format!("{name}: invalid .cluster_dims"));
+                let [x, y, z] = value.as_array() else {
+                    return Err(invalid());
+                };
+                let dim = |value: &Value| {
+                    value.as_int().and_then(|v| u32::try_from(v).ok()).filter(|&v| v != 0).ok_or_else(invalid)
+                };
+                Ok([dim(x)?, dim(y)?, dim(z)?])
+            })
+            .transpose()?;
         let kernarg_size = n(".kernarg_segment_size")?;
         let arg_limit = kernarg_size.max(descriptor.kernarg_size);
         let args = k
@@ -234,6 +249,7 @@ pub fn kernels(elf: &[u8]) -> Result<Vec<Kernel>> {
             group_segment_fixed_size: n(".group_segment_fixed_size")?,
             private_segment_fixed_size: n(".private_segment_fixed_size")?,
             max_flat_workgroup_size: n(".max_flat_workgroup_size")?,
+            cluster_dims,
             vgpr_count: n(".vgpr_count")?,
             uniform_work_group_size: n(".uniform_work_group_size")? != 0,
             name,

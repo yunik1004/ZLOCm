@@ -586,11 +586,58 @@ fn cubin_module(
 
 /// The program and kernel name registered for `host_stub`.
 pub fn find(host_stub: *const c_void) -> Result<(Arc<Program>, String), hipError_t> {
+    registered_stub(host_stub).or_else(|status| {
+        if status != hipErrorInvalidDeviceFunction {
+            return Err(status);
+        }
+        let token = rccl_launch_token(host_stub).ok_or(status)?;
+        registered_stub(token)
+    })
+}
+
+fn registered_stub(host_stub: *const c_void) -> Result<(Arc<Program>, String), hipError_t> {
     // The registry stays locked until the program is found: its fat binary is not unregistered meanwhile.
     let r = REGISTRY.lock().unwrap();
     let (m, _, n) =
         r.functions.iter().find(|(_, h, _)| *h == host_stub as usize).ok_or(hipErrorInvalidDeviceFunction)?;
     Ok((Program::of_fat_binary(*m)?, n.clone()))
+}
+
+fn rccl_launch_token(address: *const c_void) -> Option<*const c_void> {
+    use libloading::os::unix::{Library, RTLD_NOW};
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    const RTLD_NOLOAD: i32 = 4;
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: dladdr inspects the address without dereferencing it and writes info on success.
+    if unsafe { libc::dladdr(address, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    // SAFETY: dladdr succeeded and the caller holds the library containing the referenced address.
+    let info = unsafe { info.assume_init() };
+    if !std::ptr::eq(address, info.dli_saddr) || info.dli_sname.is_null() || info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: dladdr provides NUL-terminated strings in the loaded ELF image.
+    let (name, file) = unsafe { (CStr::from_ptr(info.dli_sname), CStr::from_ptr(info.dli_fname)) };
+    let name = name.to_str().ok()?;
+    if !name.starts_with("_Z") || !(name.contains("ncclDevKernel_Generic_") || name.contains("ncclSymkDevKernel_")) {
+        return None;
+    }
+    // SAFETY: RTLD_NOLOAD does not load code, and the resolver checks that this is one of the replacement's tokens.
+    unsafe {
+        let flags = RTLD_NOW | RTLD_NOLOAD;
+        let lib = Library::open(Some(OsStr::from_bytes(file.to_bytes())), flags)
+            .or_else(|_| {
+                // A copy relocation can place a token in the executable that references it.
+                Library::open(Some("librccl.so.1"), flags)
+            })
+            .ok()?;
+        let resolve =
+            lib.get::<unsafe extern "C" fn(*const c_void) -> *const c_void>(b"zlocmRcclResolveLaunchToken\0").ok()?;
+        let token = resolve(address);
+        (!token.is_null()).then_some(token)
+    }
 }
 
 /// The kernel `f` names: a function handle (`hipFunction_t`, `hipKernel_t`), or a host stub registered by
@@ -781,10 +828,11 @@ impl Prepared {
         let block = std::array::from_fn::<_, 3, _>(|i| {
             u32::from(u16::from_ne_bytes(packet[4 + i * 2..6 + i * 2].try_into().unwrap()))
         });
+        let [cx, cy, cz] = k.cluster_dims.unwrap_or([1; 3]);
         crate::profiler_ext::Hint {
             name: CString::new(k.name.as_str()).ok(),
             args: (!args.is_empty()).then(|| args.into_boxed_slice()),
-            dims: Some([self.grid.x, self.grid.y, self.grid.z, block[0], block[1], block[2]]),
+            dims: Some([self.grid.x * cx, self.grid.y * cy, self.grid.z * cz, block[0], block[1], block[2]]),
             ..Default::default()
         }
     }
@@ -792,6 +840,9 @@ impl Prepared {
     /// Launches it on `stream`, as a cooperative launch when `cooperative`.
     pub fn launch(&mut self, stream: CUstream, cooperative: bool) -> hipError_t {
         use crate::imp::graph_resources;
+        if cooperative && self.loaded.kernel.cluster_dims.is_some() {
+            return hipErrorNotSupported;
+        }
         let d = match ctx::bind() {
             Ok(d) => d,
             Err(e) => return e,
@@ -953,8 +1004,28 @@ pub fn prepare_sized(
     if lds > ctx::profile().lds_per_workgroup {
         return Err(hipErrorInvalidValue);
     }
-    let cuda_threads = l.cuda_threads(threads as u32);
-    let (func, shared, global) = l.entry(d, lds)?;
+    let mut cuda_threads = l.cuda_threads(threads as u32);
+    let mut launch_grid = grid;
+    let mut launch_lds = lds;
+    if let Some([x, y, z]) = k.cluster_dims {
+        // HIP 7.14 reports this status for a grid or resource count that cannot hold the requested cluster.
+        const INVALID_CLUSTER_SIZE: hipError_t = 1054;
+        let blocks = [grid.x, grid.y, grid.z];
+        let local = [block.x, block.y, block.z];
+        if blocks.into_iter().zip([x, y, z]).any(|(n, dim)| n % dim != 0)
+            || items.into_iter().zip(local).any(|(n, dim)| n % u64::from(dim) != 0)
+        {
+            return Err(INVALID_CLUSTER_SIZE);
+        }
+        let count = x * y * z;
+        cuda_threads = cuda_threads.checked_mul(count).filter(|&n| n <= 1024).ok_or(INVALID_CLUSTER_SIZE)?;
+        launch_lds = lds.next_multiple_of(16).checked_mul(count).ok_or(INVALID_CLUSTER_SIZE)?;
+        if launch_lds > l.shared_limit(d)? {
+            return Err(INVALID_CLUSTER_SIZE);
+        }
+        launch_grid = dim(grid.x / x, grid.y / y, grid.z / z);
+    }
+    let (func, shared, global) = l.entry(d, launch_lds)?;
     let lds_pool = global.map_or(0, |g| g.pool);
     let packet = packet(block, items, lds);
     let code_base = l.code_base;
@@ -962,7 +1033,7 @@ pub fn prepare_sized(
         loaded: l.clone(),
         program,
         func,
-        grid,
+        grid: launch_grid,
         threads: cuda_threads,
         lds: shared,
         kernarg,

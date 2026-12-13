@@ -135,18 +135,21 @@ dda_reduction!(
 /// The symmetric kernel selector can only report an AMD scheduler's kernels.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rcclSymKGetInfo(
-    _comm: ncclComm_t,
-    _collective: c_int,
-    _count: u64,
-    _datatype: c_int,
-    _op: c_int,
-    _algorithm: *mut c_int,
-    _protocol: *mut c_int,
-    _channels: *mut c_int,
+    comm: ncclComm_t,
+    collective: c_int,
+    count: u64,
+    datatype: c_int,
+    op: c_int,
+    algorithm: *mut c_int,
+    protocol: *mut c_int,
+    channels: *mut c_int,
 ) -> ncclResult_t {
     // RCCL reports InvalidArgument and leaves the outputs unchanged when no AMD kernel is available.
     // Communicators created by this library belong to NCCL, which has a separate scheduler.
-    call("rcclSymKGetInfo", || result::INVALID_ARGUMENT)
+    call("rcclSymKGetInfo", || {
+        rocm_call!(rcclSymKGetInfo(comm, collective, count, datatype, op, algorithm, protocol, channels));
+        result::INVALID_ARGUMENT
+    })
 }
 
 /// Single-rank reductions that only copy data use the caller's stream and CUDA context.

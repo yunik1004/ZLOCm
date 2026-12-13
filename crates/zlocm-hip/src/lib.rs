@@ -17,6 +17,7 @@ mod kpack;
 mod managed;
 mod profiler_cupti;
 mod profiler_ext;
+mod profiler_file;
 mod ptxc;
 mod stack;
 mod tracer;

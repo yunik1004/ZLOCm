@@ -28,7 +28,7 @@ fn windows_register_nothing_as_on_rocm() {
     let mut win = std::ptr::dangling_mut::<c_void>();
     let r = unsafe { ncclCommWindowRegister(std::ptr::null_mut(), std::ptr::null_mut(), 4096, &mut win, 0) };
     assert_eq!((r, win), (result::SUCCESS, std::ptr::null_mut()));
-    assert_eq!(ncclCommWindowDeregister(std::ptr::null_mut(), win), result::SUCCESS);
+    assert_eq!(unsafe { ncclCommWindowDeregister(std::ptr::null_mut(), win) }, result::SUCCESS);
 }
 
 #[test]

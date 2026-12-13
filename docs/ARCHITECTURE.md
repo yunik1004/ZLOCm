@@ -432,8 +432,8 @@ size, since two lanes per thread double register use.
   lane's dwords to LDS at M0 plus the offset plus the lane's place, as do gfx950's `scratch_load_lds_*`.
   Read-modify-writes PTX has no atomic for are compare-and-swap loops (`crates/zlocm-ptx/src/memory.rs`), as are
   the LDS exchanges and conditional exchanges; `ds_permute_b32` is the ISA's push, `ds_bpermute_fi_b32` reads
-  inactive lanes too. gfx1250's monitored and cluster loads are plain loads (a cluster is the workgroup), its block
-  loads and stores move the VGPRs M0's bits pick, and its add-tid ones address by lane number.
+  inactive lanes too. Each lane issues its own load for gfx1250 monitored and cluster loads. gfx1250 block loads
+  and stores move the VGPRs M0's bits pick, and its add-tid ones address by lane number.
 - **Buffers** (MUBUF, `crates/zlocm-ptx/src/buffer.rs`). The address comes from the 128-bit resource and the range
   is checked per dword as the ISA does: by index with idxen, by soffset plus offset otherwise whatever the stride
   (aiter's paged attention reads past its query rows through stride-4 resources, which must read 0; Tensile's GEMMs
@@ -521,7 +521,13 @@ size, since two lanes per thread double register use.
   - Buffer resources hold a 57-bit base and a 45-bit record count.
   - `v_permlane16` / `v_permlanex16` are shuffles; scalar float ops are PTX float ops.
   - The asynchronous global-LDS copies are made as the instruction runs.
-  - The cluster barrier is the workgroup's (no launch makes clusters). Named barriers follow LLVM's model of them:
+  - A fixed cluster from the code object's `.cluster_dims` runs in one CUDA block. Thread ranges in the block
+    preserve the workgroups' wave numbers and receive separate LDS allocations. TTMP6 records the workgroup
+    coordinates and cluster dimensions. PTX barrier 0 synchronizes the cluster, and each logical workgroup has
+    its own barrier number. A cluster can contain at most 15 whole workgroups and must fit the CUDA block's
+    thread and shared memory limits. The translator accepts adjacent cluster signal and wait instructions.
+    It rejects clustered calls, named barriers, tensor DMA and cooperative launches.
+  - For kernels without clusters, named barriers follow LLVM's model. They maintain
     an expected count of waves per id, set by `s_barrier_init` or a signal whose M0 gives one, lowered by
     `s_barrier_leave`, kept in a small `.shared` array with the counts `s_barrier_signal_isfirst` needs. A signal
     is PTX barrier `id` over that many warps (barrier 16, past PTX's, is a count and generation in shared memory),

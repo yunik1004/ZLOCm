@@ -1633,17 +1633,32 @@ pub fn amdsmi_reset_gpu_xgmi_error(processor_handle: H) -> A {
 pub fn amdsmi_get_gpu_xgmi_link_status(processor_handle: H, link_status: Option<&mut amdsmi_xgmi_link_status_t>) -> A {
     run(|| {
         check_init()?;
-        let l = link_status.ok_or(AMDSMI_STATUS_INVAL)?;
-        let m = table(processor_handle)?;
-        l.total_links = AMDSMI_MAX_NUM_XGMI_LINKS;
-        for (k, s) in m.xgmi_link_status.iter().enumerate() {
-            l.status[k] = match *s {
-                u16::MAX => amdsmi_xgmi_link_status_type_t::AMDSMI_XGMI_LINK_DISABLE,
-                0 => amdsmi_xgmi_link_status_type_t::AMDSMI_XGMI_LINK_DOWN,
-                1 => amdsmi_xgmi_link_status_type_t::AMDSMI_XGMI_LINK_UP,
-                _ => return Err(AMDSMI_STATUS_UNEXPECTED_DATA),
-            };
+        use amdsmi_xgmi_link_status_type_t::*;
+        let output = link_status.ok_or(AMDSMI_STATUS_INVAL)?;
+        let device = gpu_dev(processor_handle)?;
+        let mut status = [AMDSMI_XGMI_LINK_DISABLE; AMDSMI_MAX_NUM_XGMI_LINKS as usize];
+        let mut links = 0;
+        for link in 0..nvml::NVLINK_MAX_LINKS {
+            let mut active = 0;
+            match nv!(nvmlDeviceGetNvLinkState(device.handle, link, &mut active)) {
+                Ok(()) => {
+                    let state = status.get_mut(link as usize).ok_or(AMDSMI_STATUS_NOT_SUPPORTED)?;
+                    *state = match active {
+                        0 => AMDSMI_XGMI_LINK_DOWN,
+                        1 => AMDSMI_XGMI_LINK_UP,
+                        _ => return Err(AMDSMI_STATUS_UNEXPECTED_DATA),
+                    };
+                    links = link + 1;
+                }
+                Err(nvml::ERROR_INVALID_ARGUMENT | nvml::ERROR_NOT_SUPPORTED) => continue,
+                Err(error) => return Err(map(rsmi::status(error))),
+            }
         }
+        if links == 0 {
+            return Err(AMDSMI_STATUS_NOT_SUPPORTED);
+        }
+        output.total_links = links;
+        output.status = status;
         Ok(())
     })
 }
@@ -1906,14 +1921,13 @@ pub fn amdsmi_gpu_validate_ras_eeprom(processor_handle: H) -> A {
     })
 }
 
-/// CPER records of the GPU's ring (`/sys/kernel/debug/dri/N/amdgpu_ring_cper`, root only): NVIDIA's driver
-/// writes none, which AMD SMI reports as the file being absent.
-pub fn amdsmi_get_gpu_cper_entries(
+/// Gets whole CPER records from the GPU's error ring; the installed NVML must expose the CPER query.
+pub unsafe fn amdsmi_get_gpu_cper_entries(
     processor_handle: H,
-    _severity_mask: u32,
-    cper_data: Option<&mut c_char>,
+    severity_mask: u32,
+    cper_data: *mut c_char,
     buf_size: Option<&mut u64>,
-    cper_hdrs: Option<&mut *mut amdsmi_cper_hdr_t>,
+    cper_hdrs: *mut *mut amdsmi_cper_hdr_t,
     entry_count: Option<&mut u64>,
     cursor: Option<&mut u64>,
 ) -> A {
@@ -1922,25 +1936,30 @@ pub fn amdsmi_get_gpu_cper_entries(
         if !dev::root() {
             return Err(AMDSMI_STATUS_NO_PERM);
         }
-        gpu(processor_handle)?;
-        let Some(buf_size) = buf_size else { return Err(AMDSMI_STATUS_OUT_OF_RESOURCES) };
-        let zero = |b: &mut u64, e: Option<&mut u64>| {
-            *b = 0;
-            if let Some(e) = e {
-                *e = 0;
-            }
+        let device = gpu_dev(processor_handle)?;
+        let mut buf_size = buf_size;
+        let mut entry_count = entry_count;
+        let byte_capacity = buf_size.as_deref_mut().map_or(0, std::mem::take);
+        let entry_capacity = entry_count.as_deref_mut().map_or(0, std::mem::take);
+        let (Some(buf_size), Some(entry_count), Some(cursor)) = (buf_size, entry_count, cursor) else {
+            return Err(AMDSMI_STATUS_OUT_OF_RESOURCES);
         };
-        if cper_data.is_none() || entry_count.is_none() || *buf_size == 0 || cper_hdrs.is_none() || cursor.is_none() {
-            zero(buf_size, entry_count);
+        if cper_data.is_null() || cper_hdrs.is_null() || byte_capacity == 0 || entry_capacity == 0 {
             return Err(AMDSMI_STATUS_OUT_OF_RESOURCES);
         }
-        let entries = entry_count.unwrap();
-        if *entries == 0 {
-            *buf_size = 0;
-            return Err(AMDSMI_STATUS_OUT_OF_RESOURCES);
+        if byte_capacity > isize::MAX as u64
+            || entry_capacity > (isize::MAX as usize / size_of::<*mut amdsmi_cper_hdr_t>()) as u64
+        {
+            return Err(AMDSMI_STATUS_UNEXPECTED_SIZE);
         }
-        zero(buf_size, Some(entries));
-        Err(AMDSMI_STATUS_NOT_SUPPORTED)
+        let snapshot = crate::cper::snapshot(&device)?;
+        // SAFETY: the API requires the caller to supply separate writable output arrays of the given sizes.
+        let data = unsafe { std::slice::from_raw_parts_mut(cper_data.cast(), byte_capacity as usize) };
+        let headers = unsafe { std::slice::from_raw_parts_mut(cper_hdrs.cast(), entry_capacity as usize) };
+        let (mut bytes, mut count) = (0, 0);
+        let result = crate::cper::copy_records(&snapshot, severity_mask, data, headers, cursor, &mut bytes, &mut count);
+        (*buf_size, *entry_count) = (bytes as u64, count as u64);
+        result
     })
 }
 

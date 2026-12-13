@@ -4,15 +4,20 @@
     _ZN8rocshmem10IPCBackend16setup_team_worldEv;
     _ZN8rocshmem10IPCBackend17setup_team_sharedEv;
     _ZN8rocshmem10IPCBackend22setup_wrk_sync_buffersEv;
+    _ZN8rocshmem10IPCBackend23cleanup_wrk_sync_bufferEv;
+    _ZN8rocshmem10SingleHeapC1Ev;
+    _ZN8rocshmem10SingleHeapC2Ev;
     _ZN8rocshmem11DeviceProxyINS_12HIPAllocatorENS_10IPCContextEEC1Em;
     _ZN8rocshmem11DeviceProxyINS_12HIPAllocatorENS_10IPCContextEEC2Em;
     _ZN8rocshmem11DeviceProxyINS_12HIPAllocatorENS_8FreeListIPNS_10IPCContextEEEEC1Em;
     _ZN8rocshmem11DeviceProxyINS_12HIPAllocatorENS_8FreeListIPNS_10IPCContextEEEEC2Em;
+    _ZN8rocshmem12library_initEPNS_12TcpBootstrapE;
     _ZN8rocshmem13FreeListProxyIPNS_10IPCContextEEC1ERKNS_15MemoryAllocatorEm;
     _ZN8rocshmem13FreeListProxyIPNS_10IPCContextEEC2ERKNS_15MemoryAllocatorEm;
     _ZN8rocshmem4TeamC1EPNS_7BackendERKNS_8TeamInfoES5_iiPv;
     _ZN8rocshmem4TeamC2EPNS_7BackendERKNS_8TeamInfoES5_iiPv;
     _ZN8rocshmem9IpcOnImpl11ipcHostInitEiRKSt6vectorIPcNS_15StdAllocatorHIPIS2_EEEPNS_12TcpBootstrapE;
+    _ZN8rocshmem9IpcOnImpl11ipcHostStopEv;
   local:
     *;
 };

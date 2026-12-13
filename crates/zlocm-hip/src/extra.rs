@@ -2,9 +2,6 @@
 //! HIP binary's constructors, launch configuration for `<<<>>>`, two C++-mangled launch functions, legacy `R0000`
 //! variants, GL interop, and helpers. Signatures follow ROCm's CLR (hipamd/src). Those HIP's dispatch tables hold are
 //! `#[dispatched]`: the export calls through the table, as the generated ones do.
-//!
-//! Not exported: `__gnu_f2h_ieee` and `__gnu_h2f_ieee`. Rust's compiler_builtins defines both hidden, which wins at
-//! link time, and no binary in the ROCm 7.2.4 image imports them from libamdhip64.
 
 use crate::entry::call;
 use crate::tracer::traced;

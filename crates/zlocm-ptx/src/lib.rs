@@ -187,6 +187,35 @@ fn translate_cut(
     // runtime raises to its stack size limit in `private_segment_fixed_size`, as ROCm's does.
     // The kernel and the functions it calls (and they call), each translated once: a function is a PTX `.func`.
     let mut units = vec![unit(image, kernel.entry as u32, Some(kernel), family)?];
+    let cluster = kernel.cluster_dims;
+    if let Some(dims) = cluster {
+        if family != Family::Gfx12
+            || global_lds
+            || dims.iter().try_fold(1u32, |n, &d| n.checked_mul(d)).is_none_or(|n| n > 15)
+        {
+            return unsupported("cluster shape or LDS backing cannot be mapped to one CUDA block");
+        }
+        let unit = &units[0];
+        if !unit.calls.is_empty()
+            || !unit.local_calls.is_empty()
+            || unit.insts.iter().any(|i| gfx12::is_named_barrier(i) || i.name.starts_with("tensor_"))
+        {
+            return unsupported("cluster kernels with calls, named barriers or tensor DMA");
+        }
+        for (index, inst) in unit.insts.iter().enumerate() {
+            if inst.name == "s_barrier_signal"
+                && inst.src[0] == Operand::Int(-3)
+                && unit.insts.get(index + 1).is_none_or(|next| {
+                    next.name != "s_barrier_wait"
+                        || next.imm as u16 != (-3i16) as u16
+                        || next.offset != inst.offset + inst.len
+                })
+            {
+                return unsupported("cluster barrier signal without an adjacent cluster wait");
+            }
+        }
+    }
+    let run_lines = if cluster.is_some() { None } else { run_lines };
     let mut index = std::collections::HashMap::from([(kernel.entry as u32, 0usize)]);
     let mut next = 0;
     while next < units.len() {
@@ -233,6 +262,7 @@ fn translate_cut(
         let mut em = Em::new(wave as usize / 32);
         em.family = family;
         em.global_lds = global_lds;
+        em.cluster = cluster;
         em.func = k > 0;
         em.jumps = u.jumps.clone();
         em.calls = u.calls.clone();
@@ -256,7 +286,7 @@ fn translate_cut(
         em.traces = traces;
         let traces_before = em.traces.len();
         if k == 0 {
-            em.max_threads = max_group.div_ceil(wave) * 32;
+            em.max_threads = (max_group.div_ceil(wave) * 32 * cluster.map_or(1, |d| d.into_iter().product())).min(1024);
             // Granules of 8 (unified VGPRs and AGPRs on gfx950; AGPRs are not indexed here), of 16 on gfx1250
             // (1024 VGPRs).
             let (granule, most) = if family == Family::Gfx12 { (16, 1024) } else { (8, 256) };
@@ -1435,6 +1465,8 @@ pub(crate) struct Em {
     pub global_lds: bool,
     /// Whether this function prints ZLOCM_TRACE points.
     uses_tracebuf: bool,
+    /// Logical workgroups resident together in one CUDA block on a clustered launch.
+    pub cluster: Option<[u32; 3]>,
     pub uses_scratch: bool,
     pub uses_trap_print: bool,
     /// Whether the byte-by-byte functions for unaligned accesses are called.
@@ -1561,6 +1593,7 @@ impl Em {
             uses_tracebuf: false,
             uses_scratch: false,
             global_lds: false,
+            cluster: None,
             uses_trap_print: false,
             uses_unaligned: false,
             traces: Vec::new(),
@@ -1731,6 +1764,9 @@ impl Em {
         // lanes inside the workgroup.
         self.lane_values();
         self.line("ld.param.u16 %bx, [packet+4]; ld.param.u16 %by, [packet+6]; ld.param.u16 %bz, [packet+8]");
+        if let Some(dims) = self.cluster {
+            self.cluster_values(dims);
+        }
         // A grid size that is not a multiple of the workgroup size leaves a partial last workgroup in that
         // dimension, as AMD's dispatch does: what remains of the grid (the hardware packs its work-items into
         // waves by its own size).
@@ -1785,7 +1821,10 @@ impl Em {
             // workgroup's place in it, zero for no clusters (as HW_REG_IB_STS2 reads); ttmp8[29:25] is the wave's
             // number in the workgroup.
             let t = self.t();
-            self.line("mov.u32 %s117, %ctaid.x; mov.u32 %s114, 0; shl.b32 %s116, %wave, 25");
+            self.line("mov.u32 %s117, %ctaid.x; shl.b32 %s116, %wave, 25");
+            if self.cluster.is_none() {
+                self.line("mov.u32 %s114, 0");
+            }
             self.line(format!("mov.u32 %s115, %ctaid.y; mov.u32 {t}, %ctaid.z; bfi.b32 %s115, {t}, %s115, 16, 16"));
         } else {
             self.workgroup_sgprs(d, s);
@@ -1812,7 +1851,40 @@ impl Em {
             self.line("mov.u32 %ldsbase, 0; ld.shared.u32 %ldsend, [lds+16]; ld.shared.u64 %ldsg, [lds]");
         } else {
             self.line("mov.u32 %ldsbase, lds");
-            self.line("mov.u32 %ldsend, %dynamic_smem_size; add.u32 %ldsend, %ldsend, %ldsbase");
+            if self.cluster.is_some() {
+                let stride = self.t();
+                self.line("ld.param.u32 %ldsend, [packet+28]");
+                self.line(format!(
+                    "add.u32 {stride}, %ldsend, 15; and.b32 {stride}, {stride}, -16; mad.lo.u32 %ldsbase, %cluster_wg, {stride}, %ldsbase"
+                ));
+            } else {
+                self.line("mov.u32 %ldsend, %dynamic_smem_size");
+            }
+            self.line("add.u32 %ldsend, %ldsend, %ldsbase");
+        }
+    }
+
+    fn cluster_values(&mut self, [x, y, z]: [u32; 3]) {
+        let (t, q, local_x, local_y) = (self.t(), self.t(), self.t(), self.t());
+        self.line("mul.lo.u32 %cluster_threads, %bx, %by; mul.lo.u32 %cluster_threads, %cluster_threads, %bz");
+        self.line("add.u32 %cluster_threads, %cluster_threads, 31; and.b32 %cluster_threads, %cluster_threads, -32");
+        self.line(format!(
+            "mov.u32 {t}, %tid.x; div.u32 %cluster_wg, {t}, %cluster_threads; rem.u32 {t}, {t}, %cluster_threads; shr.u32 %wave, {t}, 5"
+        ));
+        self.line(format!("rem.u32 {local_x}, %cluster_wg, {x}; div.u32 {q}, %cluster_wg, {x}"));
+        self.line(format!("rem.u32 {local_y}, {q}, {y}; div.u32 {q}, {q}, {y}"));
+        let shape = ((x - 1) << 12) | ((y - 1) << 16) | ((z - 1) << 20) | ((x * y * z - 1) << 24);
+        self.line(format!(
+            "shl.b32 {local_y}, {local_y}, 4; shl.b32 {q}, {q}, 8; or.b32 %s114, {local_x}, {local_y}; or.b32 %s114, %s114, {q}; or.b32 %s114, %s114, {shape}"
+        ));
+    }
+
+    pub(crate) fn workgroup_barrier(&mut self) {
+        if self.cluster.is_some() {
+            let barrier = self.t();
+            self.line(format!("add.u32 {barrier}, %cluster_wg, 1; bar.sync {barrier}, %cluster_threads"));
+        } else {
+            self.line("bar.sync 0");
         }
     }
 
@@ -1922,6 +1994,9 @@ impl Em {
         let mut o = String::new();
         let _ = writeln!(o, "{head}\n{{");
         o.push_str(&state_regs("%scc", "%bx, %by, %bz, %bsize, %ldsbase, %ldsend, %sccw"));
+        if self.cluster.is_some() {
+            o.push_str("\t.reg .b32 %cluster_wg, %cluster_threads;\n");
+        }
         // The exit a piece (`split::split`) took, where one has exits.
         if self.body.contains("%zxc") {
             let _ = writeln!(o, "\t.reg .b32 %zxc;\n\t.reg .pred %pzx;");

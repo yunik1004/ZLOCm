@@ -51,3 +51,5 @@ amdsmi_set_cpu_xgmi_pstate_range
 amdsmi_set_gpu_compute_partition_mem_alloc_mode
 amdsmi_set_gpu_uma_carveout
 amdsmi_set_ttm_pages_limit
+rsmi_init AMDSMI_1
+rsmi_is_P2P_accessible AMDSMI_1

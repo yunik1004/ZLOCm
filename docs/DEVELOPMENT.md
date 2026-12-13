@@ -73,6 +73,31 @@ Place the plugin beside `libamdhip64.so.7` or point `ZLOCM_KINETO_PLUGIN` to it.
 plugin when you set that variable on the host. `torch.profiler.profile` then records NVIDIA kernels
 and copies from CUDA 13.1 CUPTI alongside CPU and HIP API events.
 
+### Record a HIP trace
+
+Set `GPU_CLR_PROFILE_OUTPUT` before starting the workload. Use a `.pftrace` suffix for Perfetto protobuf
+or `.json` for Chrome trace JSON. HIP appends the process ID before the extension and writes the trace
+at normal exit. CUDA 13.1 CUPTI supplies kernel and copy measurements.
+
+```sh
+GPU_CLR_PROFILE_OUTPUT=/tmp/workload.pftrace python workload.py
+```
+
+### Profile GPU activity with rocprofv3
+
+Build the bridge against ROCProfiler SDK 1.3.2 and the installed ROCm HIP headers. Pass the two include
+directories separately for a split SDK.
+
+```sh
+crates/zlocm-hip/rocprofiler/build.sh "$rocm_include" "$output_dir/libzlocm-rocprofiler.so" "$sdk_include"
+rocprofv3 --preload "$output_dir/libzlocm-rocprofiler.so" \
+  --hip-trace --kernel-trace --memory-copy-trace --output-format csv rocpd -- python workload.py
+```
+
+Set `ZLOCM_ROCPROFILER_PLUGIN` to the host library path for `zlocm-run` and pass
+`--preload /zlocm/lib/libzlocm-rocprofiler.so` to `rocprofv3` inside the container. Native SDK records
+contain measured CUDA kernels and copies. Their native CPU-to-GPU correlation IDs are unset.
+
 ### Use direct GPU file I/O
 
 hipFile uses cuFile for 4 KiB-aligned requests on local ext4, XFS or raw block devices opened with
@@ -95,7 +120,7 @@ The installer stages ROCm 7.14.1's device libraries for `gfx950` and `gfx1250`. 
 directory to link rocSHMEM device calls. The runner mounts the same directory when the variable
 is set on the host.
 
-To use PyTorch's symmetric allocator with one rank, also build the rocSHMEM host wrapper. Pass a
+To use PyTorch's symmetric allocator, also build the rocSHMEM host wrapper. Pass a
 `rocm-systems` checkout containing the revision pinned by the script, the ROCm SDK root, the
 `rocshmem_config.h` from ROCm 7.14.1's rocSHMEM development package, and the original PyTorch
 `libtorch_rocshmem.so`. The build uses the SDK's Clang and requires `patchelf`.
@@ -108,6 +133,15 @@ export ZLOCM_ROCSHMEM_TORCH_DIR="$rocshmem_host_stage"
 
 The runner checks the PyTorch library's digest and mounts both host libraries next to each other.
 It enables PTX function splitting for this mode by default.
+
+For multiple ranks on one host, the wrapper exchanges CUDA host-NUMA allocation descriptors over
+Unix sockets. The test checks the rank and PE count in Triton and puts 243 words across ranks in
+each direction. The two-rank test ran with both processes on an NVIDIA RTX A6000.
+
+```sh
+cargo zlocm-run -e ROCSHMEM_HEAP_SIZE=67108864 "$image" \
+    python -m torch.distributed.run --standalone --nproc-per-node=2 /zlocm/tests/image/rocshmem_triton.py
+```
 
 ## Environment variables
 
@@ -167,8 +201,11 @@ It enables PTX function splitting for this mode by default.
 | `ZLOCM_IMAGE` | application tests, `cargo xtask bindgen`, `cargo xtask gen-isa`, `tests/data/build.sh` | the ROCm image used by the application suite and the default for generator commands without a positional image argument |
 | `ZLOCM_DOCKER_ARGS` | zlocm-run | more `docker run` arguments. When `ZLOCM_NCCL` names a host library, zlocm-run sets `--shm-size=1g` before these arguments |
 | `ZLOCM_KEEP` | zlocm-run | space-separated sonames of ROCm math libraries or RCCL to retain. With `librccl.so.1`, the runner defaults `RCCL_USE_AMD_SMI_LIB` to `1` so ROCm RCCL uses the mounted AMD SMI replacement |
-| `ZLOCM_RCCL_ORIGINAL` | librccl | optional path to the original ROCm RCCL library for its private HIP launch stubs. With a split SDK, keep its device archive in the installed package structure |
+| `ZLOCM_RCCL_BACKEND` | librccl, zlocm-run | `rocm` selects the original RCCL communicator and device APIs for the process. The default uses NCCL |
+| `ZLOCM_RCCL_ORIGINAL` | librccl | optional path to the original ROCm RCCL library for its communicator backend and HIP launch tokens. With a split SDK, keep its device archive in the installed package structure |
 | `ZLOCM_KINETO_PLUGIN` | libamdhip64, zlocm-run | optional path to the Kineto plugin built against the PyTorch installation being profiled |
+| `GPU_CLR_PROFILE_OUTPUT` | libamdhip64 | path for a PID-suffixed HIP trace file. Pass it with `-e` to `zlocm-run` and mount the output directory |
+| `ZLOCM_ROCPROFILER_PLUGIN` | zlocm-run | host path to the ROCProfiler bridge. The runner mounts it at `/zlocm/lib/libzlocm-rocprofiler.so` |
 | `CUFILE_ENV_PATH_JSON` | cuFile, zlocm-run | path to a cuFile configuration file. The runner mounts the supplied file for hipFile's GPU direct I/O |
 | `ZLOCM_ROCSHMEM_TORCH_DIR` | zlocm-run | directory containing the staged PyTorch rocSHMEM host wrapper and its preserved vendor library. The runner checks the installed PyTorch library's digest before mounting them |
 | `ZLOCM_MODEL` | application suite (`image`) | local Hugging Face model directory for the SGLang decode test (Qwen2.5-0.5B-Instruct) |
@@ -275,6 +312,10 @@ Add exports by hand to `crates/zlocm-rccl/exports-rccl.txt` and implement them i
 Use `forward!` for calls that map to the NCCL function of the same name. `bias.rs` implements all-reduce with bias.
 Test in `tests/integration/rccl.rs` and `tests/image/torch_rccl.py`.
 
+Use `ZLOCM_RCCL_BACKEND=rocm` to select the vendor communicator, device resources and symmetric kernel
+scheduler. The selected RCCL still checks its own requirements for symmetric memory and peer transport.
+Keep its HIPK archive beside the original SDK packages to resolve the exported kernel launch tokens.
+
 ### rocFFT, hipFFT and hipFFTW
 
 Each function is written with its generated signature in `crates/zlocm-fft/src/rocfft.rs`, `hipfft.rs` or
@@ -308,6 +349,11 @@ sampling, the rest); `hip.rs` holds the HIP functions it calls. Follow ROCr 7.2.
 cite it. Tests go to `tests/integration/hsa.rs`, `tests/image/hsa_dispatch.c` (the `hsa_dispatch` test) and the
 `hsa_rocminfo` test. ROCm's rocminfo needs `HSA_ENABLE_DTIF=1` to skip its KFD check (zlocm-run mounts zlocm's own
 `rocminfo` over it otherwise).
+
+HSA batch copy resolves indirect addresses after dependency waits, supports SWAP and raw memory notifications,
+and maps traffic classes to CUDA stream priorities. VMM fabric handles share a CUDA allocation between
+same-user processes on one host. Reserve with `HSA_AMD_VMEM_ADDRESS_NO_REGISTER` to discard anonymous
+host SVM pages asynchronously after the dependency signals clear.
 
 ### AMD SMI and ROCm SMI
 
@@ -515,6 +561,17 @@ tests. [Test inventory](../tests/README.md)
 | `cargo test -p zlocm-hip --test variants` | alternate ISA, separate compilation, small PTX pieces and global LDS |
 | `cargo test -p zlocm-cli --test sanitizer -- --nocapture` | Compute Sanitizer memcheck on supported GPU test binaries |
 | `ZLOCM_IMAGE=IMAGE cargo test -p zlocm-cli --test image` | application compatibility, including library consumers, PyTorch, Triton, SGLang and the HSA and SMI tools |
+
+Compile the cluster fixture with the ROCm 7.14.1 SDK's Clang. With the replacement HIP library on
+`LD_LIBRARY_PATH`, run the translation check and the GPU test with the gfx1250 profile.
+
+```sh
+"$rocm_clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -mcode-object-version=6 -nogpulib -O2 \
+  tests/data/kernels/cluster.ll -o /tmp/cluster.hsaco
+ZLOCM_ARCH=gfx1250 target/release/zlocm check /tmp/cluster.hsaco
+ZLOCM_ARCH=gfx1250 compute-sanitizer --tool memcheck --error-exitcode 1 \
+  python tests/image/hip_cluster.py /tmp/cluster.hsaco
+```
 
 Pass the case name and `-- --exact` to run a single application test. PyTorch OpInfo writes its per-case results to
 `target/opinfo.jsonl`. The first run compiles kernels that subsequent runs can load from the kernel cache.

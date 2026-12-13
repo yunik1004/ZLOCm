@@ -19,6 +19,23 @@ pub const ERROR_INSUFFICIENT_SIZE: nvmlReturn_t = 7;
 pub const ERROR_TIMEOUT: nvmlReturn_t = 10;
 pub const ERROR_FUNCTION_NOT_FOUND: nvmlReturn_t = 13;
 
+/// The GPU CPER filter and opaque continuation cursor in NVML 620's public header.
+#[repr(C)]
+pub struct CperCursor {
+    pub record_types: c_uint,
+    pub uuid: [c_char; 80],
+    pub handle: u64,
+}
+
+#[repr(C)]
+pub struct CperRequest {
+    pub cursor: CperCursor,
+    pub buffer: *mut u8,
+    pub buffer_size: c_uint,
+}
+
+pub const CPER_ACCESS_TYPE_GPU: c_uint = 1;
+
 /// `nvmlClockType_t`.
 pub const CLOCK_GRAPHICS: c_uint = 0;
 pub const CLOCK_SM: c_uint = 1;
@@ -177,6 +194,7 @@ nvml! {
     nvmlInit_v2();
     nvmlShutdown();
     nvmlSystemGetDriverVersion(*mut c_char, c_uint);
+    nvmlSystemGetCPER_v1(*mut CperRequest);
     nvmlDeviceGetCount_v2(*mut c_uint);
     nvmlDeviceGetHandleByIndex_v2(c_uint, *mut nvmlDevice_t);
     nvmlDeviceGetName(nvmlDevice_t, *mut c_char, c_uint);

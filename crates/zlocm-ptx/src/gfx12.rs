@@ -404,10 +404,9 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         "s_set_vgpr_msb" => gfx9::scalar::set_vgpr_msb(em, i.imm as u8),
         // Padding after the program's end.
         "s_code_end" => em.line("trap"),
-        // The workgroup barrier: its wait is s_barrier_wait.
-        // -1 is the workgroup's barrier; -3 the cluster's, which, as no launch here makes clusters, is the
-        // workgroup's too.
-        "s_barrier_signal" if matches!(i.src[0], Operand::Int(-1 | -3)) => em.line("bar.sync 0"),
+        // A cluster occupies the CUDA block. Distinct named PTX barriers synchronize each logical workgroup.
+        "s_barrier_signal" if i.src[0] == Operand::Int(-1) => em.workgroup_barrier(),
+        "s_barrier_signal" if i.src[0] == Operand::Int(-3) => em.line("bar.sync 0"),
         // The named barriers, and isfirst of the workgroup's (`named_barrier`).
         "s_barrier_signal"
         | "s_barrier_signal_isfirst"
@@ -416,9 +415,11 @@ fn one(em: &mut Em, i: &Inst) -> Result<()> {
         | "s_barrier_leave"
         | "s_get_barrier_state" => named_barrier(em, i)?,
         "s_getreg_b32" if !matches!(gfx9::hwreg(i.imm).0, 1 | 18) => {
-            // Registers other than MODE and EXCP_FLAG_USER (HW_REG_IB_STS2 among them: no clusters) read zero.
             let Operand::S(n) = i.dst else { return unsupported("s_getreg destination") };
-            em.line(format!("mov.b32 %s{n}, 0"));
+            let (id, offset, _, field) = gfx9::hwreg(i.imm);
+            // LLVM uses the cluster-id field in IB_STS2 as a nonzero indication of an active cluster.
+            let bits = if id == 28 && em.cluster.is_some() { 1 << 6 } else { 0 };
+            em.line(format!("mov.b32 %s{n}, {}", (bits & field) >> offset));
         }
         "tensor_load_to_lds" | "tensor_store_from_lds" => tensor(em, i)?,
         "s_setreg_imm32_b32" | "s_setreg_b32" => setreg(em, i)?,

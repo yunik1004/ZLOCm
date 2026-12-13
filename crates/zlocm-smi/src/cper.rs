@@ -2,9 +2,13 @@
 //! `amd_smi_cper.cc` in ROCm 7.2.4. The decoder receives register arrays only after the parser checks their sizes.
 
 use std::ffi::c_int;
-use std::mem::{offset_of, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use zlocm_smi_sys::amdsmi_cper_hdr_t;
 use zlocm_smi_sys::amdsmi_status_t::*;
+
+use crate::dev::Dev;
+use crate::nvml::{self, CPER_ACCESS_TYPE_GPU, CperCursor, CperRequest};
+use std::ptr::null_mut;
 
 const HEADER: usize = size_of::<amdsmi_cper_hdr_t>();
 const DESCRIPTOR: usize = 72;
@@ -27,6 +31,85 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 
 fn short(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(bytes[offset..][..2].try_into().unwrap())
+}
+
+/// Reads the GPU's CPER snapshot in the original firmware format. An AMD SMI continuation is an index within
+/// a filtered snapshot, so use a fresh NVIDIA cursor for each call.
+pub fn snapshot(device: &Dev) -> Result<Vec<u8>, Type> {
+    let map = |error| crate::amdsmi::map(crate::rsmi::status(error));
+    // Probe the function before looking up the UUID on drivers without the CPER API.
+    if nvml::nvml().ok().and_then(|lib| lib.nvmlSystemGetCPER_v1).is_none() {
+        return Err(AMDSMI_STATUS_NOT_SUPPORTED);
+    }
+    let mut uuid = [0; 80];
+    nv!(nvmlDeviceGetUUID(device.handle, uuid.as_mut_ptr(), uuid.len() as u32)).map_err(map)?;
+    let mut request = CperRequest {
+        cursor: CperCursor { record_types: CPER_ACCESS_TYPE_GPU, uuid, handle: 0 },
+        buffer: null_mut(),
+        buffer_size: 0,
+    };
+    let mut buffer: Vec<u8> = Vec::new();
+    for _ in 0..4 {
+        let capacity = request.buffer_size as usize;
+        match nv!(nvmlSystemGetCPER_v1(&mut request)) {
+            Ok(()) if request.buffer_size as usize <= capacity => {
+                // SAFETY: NVML wrote and reported the used bytes in its initialized output buffer.
+                unsafe { buffer.set_len(request.buffer_size as usize) };
+                return Ok(buffer);
+            }
+            Ok(()) => return Err(AMDSMI_STATUS_UNEXPECTED_SIZE),
+            Err(nvml::ERROR_INSUFFICIENT_SIZE) if request.buffer_size as usize > capacity => {
+                buffer.try_reserve_exact(request.buffer_size as usize).map_err(|_| AMDSMI_STATUS_OUT_OF_RESOURCES)?;
+                request.buffer = buffer.as_mut_ptr();
+            }
+            Err(error) => return Err(map(error)),
+        }
+    }
+    Err(AMDSMI_STATUS_RETRY)
+}
+
+/// Copies whole matching CPERs and populates the corresponding header pointers into the output byte buffer.
+pub fn copy_records(
+    mut snapshot: &[u8],
+    severity_mask: u32,
+    output: &mut [MaybeUninit<u8>],
+    headers: &mut [MaybeUninit<*mut amdsmi_cper_hdr_t>],
+    cursor: &mut u64,
+    bytes: &mut usize,
+    count: &mut usize,
+) -> Result<(), Type> {
+    let mut matching = 0;
+    while !snapshot.is_empty() {
+        let header = snapshot.get(..HEADER).ok_or(AMDSMI_STATUS_UNEXPECTED_SIZE)?;
+        if &header[..4] != b"CPER" {
+            return Err(AMDSMI_STATUS_UNEXPECTED_DATA);
+        }
+        let length = word(header, offset_of!(amdsmi_cper_hdr_t, record_length)) as usize;
+        if length < HEADER || length > snapshot.len() {
+            return Err(AMDSMI_STATUS_UNEXPECTED_SIZE);
+        }
+        let severity = word(header, offset_of!(amdsmi_cper_hdr_t, error_severity));
+        let (record, tail) = snapshot.split_at(length);
+        snapshot = tail;
+        if 1u32.checked_shl(severity).unwrap_or(0) & severity_mask == 0 {
+            continue;
+        }
+        matching += 1;
+        if matching <= *cursor {
+            continue;
+        }
+        if *count == headers.len() || length > output.len() - *bytes {
+            return Err(if *count == 0 { AMDSMI_STATUS_OUT_OF_RESOURCES } else { AMDSMI_STATUS_MORE_DATA });
+        }
+        let dst = &mut output[*bytes..*bytes + length];
+        // SAFETY: the distinct input record and output slice each contain length bytes.
+        unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), dst.as_mut_ptr().cast(), length) };
+        headers[*count].write(dst.as_mut_ptr().cast());
+        *bytes += length;
+        *count += 1;
+        *cursor = matching;
+    }
+    Ok(())
 }
 
 /// The AFIDs in descriptor order. A malformed section is skipped and the other sections still decode.

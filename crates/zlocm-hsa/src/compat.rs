@@ -2,7 +2,8 @@
 
 use crate::entry::call;
 use crate::runtime::{Agent, agent, is_open};
-use crate::{ext, queue, signal};
+use crate::{batch, ext, queue, signal};
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::ptr::null_mut;
 use zlocm_hsa_sys::*;
@@ -210,33 +211,34 @@ entry!(hsa_amd_vmem_export_fabric_handle(
     if output.is_null() || flags != 0 {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let status = crate::memory::vmem_handle_status(handle);
-    if status != HSA_STATUS_SUCCESS {
-        return status;
+    match crate::memory::export_fabric(handle) {
+        Ok(handle) => {
+            // SAFETY: checked output is nonnull.
+            unsafe { output.write(FabricHandle { handle }) };
+            HSA_STATUS_SUCCESS
+        }
+        Err(status) => status,
     }
-    // The ROCr fabric handle format is incompatible with CUDA's fabric handles.
-    HSA_STATUS_ERROR_NOT_SUPPORTED
 });
 
-entry!(hsa_amd_vmem_import_fabric_handle(_fabric: FabricHandle, output: *mut hsa_amd_vmem_alloc_handle_t) {
+entry!(hsa_amd_vmem_import_fabric_handle(fabric: FabricHandle, output: *mut hsa_amd_vmem_alloc_handle_t) {
     is_open!();
     if output.is_null() {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    HSA_STATUS_ERROR_NOT_SUPPORTED
+    use std::os::fd::AsRawFd;
+    let Ok(fd) = crate::fabric::import(fabric.handle) else { return HSA_STATUS_ERROR_INVALID_ALLOCATION };
+    // SAFETY: the received descriptor stays open through import and the output was checked.
+    unsafe { crate::memory::hsa_amd_vmem_import_shareable_handle(fd.as_raw_fd(), output) }
 });
 
 entry!(hsa_amd_svm_discard_batch_async(
-    ptrs: *mut *mut c_void, sizes: *mut usize, count: u32, _num_deps: u32,
-    _deps: *const hsa_signal_t, _completion: hsa_signal_t
+    ptrs: *mut *mut c_void, sizes: *mut usize, count: u32, num_deps: u32,
+    deps: *const hsa_signal_t, completion: hsa_signal_t
 ) {
     is_open!();
-    if ptrs.is_null() || sizes.is_null() || count == 0 {
-        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
-    }
-    // The HSA SVM allocation model does not expose AMD XNACK mappings on this backend.
-    const HSA_STATUS_ERROR_XNACK_DISABLED: hsa_status_t = 48;
-    HSA_STATUS_ERROR_XNACK_DISABLED
+    // SAFETY: the caller supplies the HSA pointer, size and dependency arrays.
+    unsafe { crate::memory::svm_discard(ptrs, sizes, count, num_deps, deps, completion) }
 });
 
 #[repr(C)]
@@ -329,67 +331,103 @@ pub struct CopyOperation {
     reserved: u64,
 }
 
-type CopyRange = (usize, usize, usize);
-
-fn copy_range(src: *mut c_void, dst: *mut c_void, size: usize) -> Result<CopyRange, hsa_status_t> {
-    if src.is_null() || dst.is_null() {
-        return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
-    }
-    Ok((dst as usize, src as usize, size))
-}
-
-/// Validates and owns the inputs needed for a linear or broadcast operation before scheduling any copies.
-unsafe fn copy_ranges(op: &CopyOperation) -> Result<Vec<CopyRange>, hsa_status_t> {
+/// Copies the descriptor lists. Slots holding indirect addresses stay live until execution.
+unsafe fn copy_operation(op: &CopyOperation) -> Result<batch::Operation, hsa_status_t> {
     if op.version != 1 || op.kind > 5 || op.reserved != 0 || op.wait.reserved != 0 || op.signal.reserved != 0 {
         return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
     }
-    if op.kind > 1 || op.traffic_class != 0 || !op.wait.address.is_null() || !op.signal.address.is_null() {
-        return Err(HSA_STATUS_ERROR_NOT_SUPPORTED);
+    let src_indirect = matches!(op.kind, 3 | 5);
+    let dst_indirect = matches!(op.kind, 4 | 5);
+    let swap = op.kind == 2;
+    let aligned = |p: *mut c_void| (p as usize).is_multiple_of(size_of::<u64>());
+    if op.wait.function > 6
+        || op.wait.scope > HSA_FENCE_SCOPE_SYSTEM as u16
+        || (op.wait.function == 0) != op.wait.address.is_null()
+        || (op.wait.function == 0
+            && (op.wait.value != 0 || op.wait.mask != 0 || !src_indirect && !dst_indirect && op.wait.scope != 0))
+        || !aligned(op.wait.address)
+        || op.signal.operation > 3
+        || op.signal.scope > HSA_FENCE_SCOPE_SYSTEM as u16
+        || (op.signal.operation == 0) != op.signal.address.is_null()
+        || (op.signal.operation == 0 && (op.signal.data != 0 || op.signal.scope != 0))
+        || !aligned(op.signal.address)
+    {
+        return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
     }
-    if Agent::of(op.src_agent).is_none() {
+    let src_agent = Agent::of(op.src_agent).ok_or(HSA_STATUS_ERROR_INVALID_AGENT)?;
+    if op.kind == 1 && src_agent.device().is_none() {
         return Err(HSA_STATUS_ERROR_INVALID_AGENT);
     }
-    if op.reserved_size != 0 || op.src.is_null() || op.dst.is_null() || op.entries > 1024 {
+    let mut device = src_agent.device();
+    if op.src.is_null()
+        || op.dst.is_null()
+        || (!swap || op.entries != 0) && op.reserved_size != 0
+        || ((src_indirect || dst_indirect) && op.entries > 1024)
+        || (op.kind == 1 && op.entries == 0)
+    {
         return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
     }
-    if op.entries == 0 {
-        if op.kind != 0 {
+    let mut transfers = Vec::with_capacity(usize::from(op.entries).max(1));
+    let mut push = |src: *mut c_void, dst: *mut c_void, agent, size, swap_size| {
+        let dst_agent = Agent::of(agent).ok_or(HSA_STATUS_ERROR_INVALID_AGENT)?;
+        device = device.or(dst_agent.device());
+        if src.is_null()
+            || dst.is_null()
+            || src_indirect && !aligned(src)
+            || dst_indirect && !aligned(dst)
+            || (swap || src_indirect || dst_indirect || (op.kind == 0 && op.entries != 0)) && size == 0
+            || swap_size == Some(0)
+        {
             return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
         }
-        // SAFETY: scalar linear operations use the scalar union members.
+        transfers.push(batch::Transfer { src: src as usize, dst: dst as usize, size, swap_size });
+        Ok(())
+    };
+    if op.entries == 0 {
+        // SAFETY: scalar operations use the scalar union members.
         let (dst_agent, size) = unsafe { (op.dst_agent.agent, op.size.bytes) };
-        if Agent::of(dst_agent).is_none() {
-            return Err(HSA_STATUS_ERROR_INVALID_AGENT);
+        push(op.src, op.dst, dst_agent, size, swap.then_some(op.reserved_size))?;
+    } else {
+        // SAFETY: all vector forms use an agent list.
+        let agents = unsafe { op.dst_agent.list };
+        if agents.is_null() {
+            return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
         }
-        return Ok(vec![copy_range(op.src, op.dst, size)?]);
-    }
-    // SAFETY: both non-scalar forms use lists of destination pointers and agents.
-    let agents = unsafe { op.dst_agent.list };
-    if agents.is_null() {
-        return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
-    }
-    let mut copies = Vec::with_capacity(op.entries as usize);
-    for i in 0..op.entries as usize {
-        // SAFETY: the caller supplies op.entries destination pointers and agents.
-        let (dst, agent) = unsafe { (*op.dst.cast::<*mut c_void>().add(i), *agents.add(i)) };
-        if Agent::of(agent).is_none() {
-            return Err(HSA_STATUS_ERROR_INVALID_AGENT);
+        for i in 0..usize::from(op.entries) {
+            // SAFETY: vector operations supply op.entries destination pointers and agents.
+            let (dst, agent) = unsafe { (*op.dst.cast::<*mut c_void>().add(i), *agents.add(i)) };
+            let (src, size) = if op.kind == 1 {
+                // SAFETY: broadcast has one common source and size.
+                (op.src, unsafe { op.size.bytes })
+            } else {
+                // SAFETY: non-broadcast operations supply op.entries source pointers and sizes.
+                let sizes = unsafe { op.size.list };
+                if sizes.is_null() {
+                    return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
+                }
+                unsafe { (*op.src.cast::<*mut c_void>().add(i), *sizes.add(i)) }
+            };
+            push(src, dst, agent, size, swap.then_some(size))?;
         }
-        let (src, size) = if op.kind == 1 {
-            // SAFETY: broadcast uses one source and one size.
-            (op.src, unsafe { op.size.bytes })
-        } else {
-            // SAFETY: multi-entry linear copies take their sizes from the pointer union member.
-            let sizes = unsafe { op.size.list };
-            if sizes.is_null() {
-                return Err(HSA_STATUS_ERROR_INVALID_ARGUMENT);
-            }
-            // SAFETY: multi-entry linear copies have op.entries source pointers and sizes.
-            unsafe { (*op.src.cast::<*mut c_void>().add(i), *sizes.add(i)) }
-        };
-        copies.push(copy_range(src, dst, size)?);
     }
-    Ok(copies)
+    Ok(batch::Operation {
+        device,
+        traffic_class: op.traffic_class,
+        src_indirect,
+        dst_indirect,
+        transfers,
+        wait: (!op.wait.address.is_null()).then_some(batch::Wait {
+            address: op.wait.address as usize,
+            value: op.wait.value,
+            mask: op.wait.mask,
+            function: op.wait.function,
+        }),
+        notification: (!op.signal.address.is_null()).then_some(batch::Notification {
+            address: op.signal.address as usize,
+            operation: op.signal.operation,
+            value: op.signal.data,
+        }),
+    })
 }
 
 entry!(hsa_amd_memory_async_batch_copy(
@@ -405,16 +443,16 @@ entry!(hsa_amd_memory_async_batch_copy(
     if signal::of(completion).is_none() || ops.iter().any(|op| op.completion.handle != completion.handle) {
         return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     }
-    let mut ranges = Vec::with_capacity(ops.len());
+    let mut batches: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for op in ops {
         // SAFETY: operation pointer arrays follow the form specified by the caller.
-        match unsafe { copy_ranges(op) } {
-            Ok(copies) => ranges.push(copies),
+        match unsafe { copy_operation(op) } {
+            Ok(copy) => batches.entry(copy.device).or_default().push(copy),
             Err(status) => return status,
         }
     }
     // SAFETY: dependencies are the caller's num_deps signals.
-    unsafe { crate::memory::async_linear_batch(ranges, num_deps, deps, completion) }
+    unsafe { crate::memory::async_batch(batches.into_values(), num_deps, deps, completion, batch::run) }
 });
 
 #[cfg(test)]
