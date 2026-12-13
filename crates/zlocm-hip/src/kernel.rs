@@ -187,10 +187,8 @@ impl Program {
             eprintln!("zlocm: invalid code object ({what}): {e}");
             hipErrorInvalidImage
         };
-        let co = zlocm_loader::extract_for(image, mach)
+        let co = zlocm_loader::extract_first_for(image, mach)
             .map_err(|e| invalid("container", &e))?
-            .into_iter()
-            .next()
             .ok_or(hipErrorNoBinaryForGpu)?;
         let mut h = DefaultHasher::new();
         co.data.hash(&mut h);

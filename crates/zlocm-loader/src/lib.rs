@@ -6,6 +6,7 @@ pub mod kernel;
 pub mod msgpack;
 mod offload;
 
+use object::read::elf::{ElfFile, ElfSection, FileHeader, SectionHeader};
 use object::{Object, ObjectSection};
 pub use offload::{MAGIC as OFFLOAD_MAGIC, offload_record_size};
 use zlocm_isa::Profile;
@@ -30,6 +31,8 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 const EM_AMDGPU: u16 = 224;
+// LLVM's ELF section type for offload packages, independent of the section name.
+const SHT_LLVM_OFFLOADING: u32 = 0x6fff4c0b;
 
 /// One AMD GPU code object (an amdhsa ELF).
 #[derive(Clone, Debug)]
@@ -53,40 +56,71 @@ pub fn amdgpu_mach(b: &[u8]) -> Option<u8> {
 }
 
 /// Every AMD GPU code object in `b`, which can be a standalone ELF, a Clang bundle or offload package, or a host
-/// ELF with a `.hip_fatbin` or `.llvm.offloading` section.
+/// ELF with HIP bundles or LLVM offload sections.
 pub fn extract(b: &[u8]) -> Result<Vec<CodeObject>> {
-    extract_where(b, &|mach| mach.is_some())
+    extract_where(b, &|mach| mach.is_some(), false)
 }
 
 /// The code objects in `b` (as `extract` finds them) for the architecture `EF_AMDGPU_MACH` `mach`.
 /// Copies only matching objects. Streams compressed bundles and inflates one compressed offload record at a time.
 pub fn extract_for(b: &[u8], mach: u8) -> Result<Vec<CodeObject>> {
-    extract_where(b, &|m| m == Some(mach))
+    extract_where(b, &|m| m == Some(mach), false)
 }
 
-fn extract_where(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<CodeObject>> {
+/// The first object for `mach`, preferring HIP bundles over LLVM packages in a host ELF.
+pub fn extract_first_for(b: &[u8], mach: u8) -> Result<Option<CodeObject>> {
+    Ok(extract_where(b, &|m| m == Some(mach), true)?.into_iter().next())
+}
+
+fn extract_where(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool, first_matching_section: bool) -> Result<Vec<CodeObject>> {
     if let Some(mach) = amdgpu_mach(b) {
         return Ok(if keep(Some(mach)) { vec![CodeObject { mach, data: b.to_vec() }] } else { Vec::new() });
     }
     if b.starts_with(offload::MAGIC) {
         return extract_packed(b, keep);
     }
-    let keep_entry = |head: &[u8]| keep(amdgpu_mach(head));
-    let entries = if b.starts_with(bundle::MAGIC) || b.starts_with(bundle::CCOB_MAGIC) {
-        bundle::parse(b, &keep_entry)?.0
-    } else if b.starts_with(b"\x7fELF") {
+    if b.starts_with(bundle::MAGIC) || b.starts_with(bundle::CCOB_MAGIC) {
+        let (entries, _) = bundle::parse(b, &|head| keep(amdgpu_mach(head)))?;
+        return Ok(bundle_objects(entries).collect());
+    }
+    if b.starts_with(b"\x7fELF") {
         let file = object::File::parse(b).map_err(|e| Error::Format(format!("host ELF: {e}")))?;
-        if let Some(s) = file.section_by_name(".hip_fatbin") {
-            bundle::parse_fatbin(s.data().map_err(|e| Error::Format(e.to_string()))?, &keep_entry)?
-        } else if let Some(s) = file.section_by_name(".llvm.offloading") {
-            return extract_packed(s.data().map_err(|e| Error::Format(e.to_string()))?, keep);
-        } else {
-            Vec::new()
+        return match file {
+            object::File::Elf32(file) => extract_host(&file, keep, first_matching_section),
+            object::File::Elf64(file) => extract_host(&file, keep, first_matching_section),
+            _ => Err(Error::Format("expected a host ELF file".into())),
+        };
+    }
+    Ok(Vec::new())
+}
+
+fn extract_host<E: FileHeader>(
+    file: &ElfFile<'_, E>,
+    keep: &dyn Fn(Option<u8>) -> bool,
+    first_matching_section: bool,
+) -> Result<Vec<CodeObject>> {
+    let llvm_type =
+        |section: &ElfSection<'_, '_, E>| section.elf_section_header().sh_type(file.endian()) == SHT_LLVM_OFFLOADING;
+    let mut objects = Vec::new();
+    for section in file.sections().filter(|s| !llvm_type(s) && matches!(s.name(), Ok(".hip_fatbin"))) {
+        let data = section.data().map_err(|e| Error::Format(e.to_string()))?;
+        objects.extend(bundle_objects(bundle::parse_fatbin(data, &|head| keep(amdgpu_mach(head)))?));
+        if first_matching_section && !objects.is_empty() {
+            return Ok(objects);
         }
-    } else {
-        Vec::new()
-    };
-    Ok(entries.into_iter().filter_map(|e| amdgpu_mach(&e.data).map(|mach| CodeObject { mach, data: e.data })).collect())
+    }
+    for section in file.sections().filter(|s| llvm_type(s) || matches!(s.name(), Ok(".llvm.offloading"))) {
+        let data = section.data().map_err(|e| Error::Format(e.to_string()))?;
+        objects.extend(extract_packed(data, keep)?);
+        if first_matching_section && !objects.is_empty() {
+            break;
+        }
+    }
+    Ok(objects)
+}
+
+fn bundle_objects(entries: Vec<bundle::Entry>) -> impl Iterator<Item = CodeObject> {
+    entries.into_iter().filter_map(|e| amdgpu_mach(&e.data).map(|mach| CodeObject { mach, data: e.data }))
 }
 
 fn extract_packed(b: &[u8], keep: &dyn Fn(Option<u8>) -> bool) -> Result<Vec<CodeObject>> {

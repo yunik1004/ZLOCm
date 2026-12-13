@@ -80,6 +80,72 @@ fn extracts_uncompressed_zlib_and_zstd_v3_offload_records() {
     assert!(objects.iter().all(|object| object.data == gfx950));
 }
 
+/// An ELF64 host object containing the requested sections, including duplicate names.
+fn host_elf(sections: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut host = vec![0; 64];
+    host[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    host[16..18].copy_from_slice(&object::elf::ET_REL.to_le_bytes());
+    host[18..20].copy_from_slice(&object::elf::EM_X86_64.to_le_bytes());
+    host[20..24].copy_from_slice(&1u32.to_le_bytes());
+    host[52..54].copy_from_slice(&64u16.to_le_bytes());
+    host[58..60].copy_from_slice(&64u16.to_le_bytes());
+    host[60..62].copy_from_slice(&((sections.len() + 2) as u16).to_le_bytes());
+    host[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+    let mut strings = b"\0.shstrtab\0".to_vec();
+    let mut headers = vec![[0u8; 64]];
+    let section_header = |name: u32, kind: u32, offset: usize, len: usize| {
+        let mut header = [0; 64];
+        header[..4].copy_from_slice(&name.to_le_bytes());
+        header[4..8].copy_from_slice(&kind.to_le_bytes());
+        header[24..32].copy_from_slice(&(offset as u64).to_le_bytes());
+        header[32..40].copy_from_slice(&(len as u64).to_le_bytes());
+        header[48..56].copy_from_slice(&8u64.to_le_bytes());
+        header
+    };
+    headers.push([0; 64]);
+    for &(name, kind, data) in sections {
+        headers.push(section_header(strings.len() as u32, kind, host.len(), data.len()));
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+        host.extend_from_slice(data);
+        host.resize(host.len().next_multiple_of(8), 0);
+    }
+    headers[1] = section_header(1, object::elf::SHT_STRTAB, host.len(), strings.len());
+    host.extend(strings);
+    host.resize(host.len().next_multiple_of(8), 0);
+    let shoff = host.len() as u64;
+    host[40..48].copy_from_slice(&shoff.to_le_bytes());
+    host.extend(headers.into_iter().flatten());
+    host
+}
+
+#[test]
+fn collects_all_host_offload_sections_and_prefers_the_hip_bundle() {
+    let basic950 = include_bytes!("../../data/gfx950/basic.co");
+    let features950 = include_bytes!("../../data/gfx950/features.co");
+    let basic1250 = include_bytes!("../../data/gfx1250/basic.co");
+    let features1250 = include_bytes!("../../data/gfx1250/features.co");
+    let host = host_elf(&[
+        (".llvm.offloading", SHT_LLVM_OFFLOADING, &pack(3, &[(1, basic1250)])),
+        (".hip_fatbin", object::elf::SHT_PROGBITS, &plain(&[("hipv4-amdgcn--gfx950", basic950)])),
+        (".llvm.offloading", object::elf::SHT_PROGBITS, &pack(2, &[(1, features950)])),
+        (".embedded.device", SHT_LLVM_OFFLOADING, &pack(3, &[(1, features1250)])),
+    ]);
+    let all = extract(&host).unwrap();
+    assert_eq!(all.len(), 4);
+    let gfx1250 = extract_for(&host, 0x49).unwrap();
+    assert_eq!(gfx1250.len(), 2);
+    assert_eq!(gfx1250[0].data, basic1250);
+    assert_eq!(gfx1250[1].data, features1250);
+    let gfx950 = extract_for(&host, 0x4f).unwrap();
+    assert_eq!(gfx950.len(), 2);
+    assert_eq!(gfx950[0].data, basic950);
+    assert_eq!(gfx950[1].data, features950);
+    assert_eq!(extract_first_for(&host, 0x4f).unwrap().unwrap().data, basic950);
+    assert_eq!(extract_first_for(&host, 0x49).unwrap().unwrap().data, basic1250);
+}
+
 /// The 64-byte header of an AMD GPU ELF for `mach`.
 fn amdgpu_elf(mach: u8) -> Vec<u8> {
     let mut h = vec![0u8; 64];

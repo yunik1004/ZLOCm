@@ -316,10 +316,10 @@ application launches it, queries occupancy or block size, or adds it to a graph.
 ### 1. Finding the code
 
 `__hipRegisterFatBinary` and `__hipRegisterFunction` record code and host stubs. `hipModuleLoadData` accepts a
-code object, a bundle or a fat binary. `zlocm-loader` selects the object for the reported architecture through
-`extract_for`. It streams zlib- and zstd-compressed LLVM bundles and keeps entries for that architecture. It then
-reads kernels' code, 64-byte descriptors and `NT_AMDGPU_METADATA` records, including arguments, hidden arguments
-and sizes.
+code object, a bundle or a fat binary. `zlocm-loader` selects the first object for the reported architecture
+through `extract_first_for`. It streams compressed LLVM bundles and keeps entries for that architecture. The
+loader reads each selected object's kernel code, 64-byte descriptors and `NT_AMDGPU_METADATA` records, including
+arguments, hidden arguments and sizes.
 
 File inputs to `hipModuleLoad` and `zlocm` accept linked AMD GPU ELFs in LLVM offload packages, including packages
 in host ELF `.llvm.offloading` sections. Versions 2 and 3 can hold images for several architectures in one record.
@@ -328,6 +328,11 @@ objects into the returned list.
 [Clang v1 format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html) ·
 [ROCm v2 format](https://github.com/ROCm/llvm-project/blob/f30ae3e6b680ad23dcf522e668c6d4c5c90838d0/llvm/include/llvm/Object/OffloadBinary.h#L67-L107) ·
 [LLVM v3 format](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Object/OffloadBinary.cpp#L165-L195)
+
+In host ELF files, ZLOCm recognizes LLVM offload sections by `SHT_LLVM_OFFLOADING` or the `.llvm.offloading`
+name. The `zlocm` file tools read each offload section and each `.hip_fatbin` section. HIP module loading tries
+the `.hip_fatbin` sections first, then searches the LLVM sections for a matching architecture.
+[LLVM's ELF section selection](https://github.com/llvm/llvm-project/blob/main/llvm/lib/Object/OffloadBinary.cpp#L71-L98)
 
 `hipModuleLoadData`, `hipModuleLoadDataEx` and `hipLibraryLoadData` use the size in the first record's header.
 Use the file-loading APIs for a raw package made of concatenated records.
