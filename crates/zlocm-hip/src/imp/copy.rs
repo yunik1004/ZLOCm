@@ -532,7 +532,7 @@ pub unsafe fn hipMemset_spt(dst: *mut c_void, value: c_int, sizeBytes: usize) ->
 
 pub unsafe fn hipMemsetAsync_spt(dst: *mut c_void, value: c_int, sizeBytes: usize, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(per_thread(stream), sizeBytes, || {
+    crate::tracer::fill(per_thread(stream), dst as usize, sizeBytes, || {
         ctx::hip(unsafe { (d.cuMemsetD8Async)(dptr(dst), value as u8, sizeBytes, per_thread(stream)) })
     })
 }
@@ -540,7 +540,7 @@ pub unsafe fn hipMemsetAsync_spt(dst: *mut c_void, value: c_int, sizeBytes: usiz
 pub unsafe fn hipMemsetD16(dest: hipDeviceptr_t, value: c_ushort, count: usize) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), (count) * 2, || {
+    crate::tracer::fill(std::ptr::null_mut(), dest as usize, (count) * 2, || {
         ctx::hip(unsafe { (d.cuMemsetD16_v2)(dptr(dest), value, count) })
     })
 }
@@ -552,7 +552,7 @@ pub unsafe fn hipMemsetD16Async(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), (count) * 2, || {
+    crate::tracer::fill(stream.cast(), dest as usize, (count) * 2, || {
         ctx::hip(unsafe { (d.cuMemsetD16Async)(dptr(dest), value, count, stream.cast()) })
     })
 }
@@ -566,7 +566,7 @@ pub unsafe fn hipMemsetD2D8(
 ) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), width * height, || {
+    crate::tracer::fill(std::ptr::null_mut(), dst as usize, width * height, || {
         ctx::hip(unsafe { (d.cuMemsetD2D8_v2)(dptr(dst), dstPitch, value, width, height) })
     })
 }
@@ -580,7 +580,7 @@ pub unsafe fn hipMemsetD2D8Async(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), width * height, || {
+    crate::tracer::fill(stream.cast(), dst as usize, width * height, || {
         ctx::hip(unsafe { (d.cuMemsetD2D8Async)(dptr(dst), dstPitch, value, width, height, stream.cast()) })
     })
 }
@@ -594,7 +594,7 @@ pub unsafe fn hipMemsetD2D16(
 ) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), (width * height) * 2, || {
+    crate::tracer::fill(std::ptr::null_mut(), dst as usize, (width * height) * 2, || {
         ctx::hip(unsafe { (d.cuMemsetD2D16_v2)(dptr(dst), dstPitch, value, width, height) })
     })
 }
@@ -608,7 +608,7 @@ pub unsafe fn hipMemsetD2D16Async(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), (width * height) * 2, || {
+    crate::tracer::fill(stream.cast(), dst as usize, (width * height) * 2, || {
         ctx::hip(unsafe { (d.cuMemsetD2D16Async)(dptr(dst), dstPitch, value, width, height, stream.cast()) })
     })
 }
@@ -622,7 +622,7 @@ pub unsafe fn hipMemsetD2D32(
 ) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), (width * height) * 4, || {
+    crate::tracer::fill(std::ptr::null_mut(), dst as usize, (width * height) * 4, || {
         ctx::hip(unsafe { (d.cuMemsetD2D32_v2)(dptr(dst), dstPitch, value, width, height) })
     })
 }
@@ -636,7 +636,7 @@ pub unsafe fn hipMemsetD2D32Async(
     stream: hipStream_t,
 ) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), (width * height) * 4, || {
+    crate::tracer::fill(stream.cast(), dst as usize, (width * height) * 4, || {
         ctx::hip(unsafe { (d.cuMemsetD2D32Async)(dptr(dst), dstPitch, value, width, height, stream.cast()) })
     })
 }
@@ -683,7 +683,7 @@ fn fill_3d(p: hipPitchedPtr, value: c_int, e: hipExtent, stream: Option<zlocm_cu
         let base = dptr(p.ptr) + (z * slice) as u64;
         match stream {
             Some(s) => {
-                let r = crate::tracer::fill(s, e.width * e.height, || {
+                let r = crate::tracer::fill(s, base as usize, e.width * e.height, || {
                     ctx::hip(unsafe { (d.cuMemsetD2D8Async)(base, p.pitch, value as u8, e.width, e.height, s) })
                 });
                 if r != hipSuccess {
@@ -691,7 +691,7 @@ fn fill_3d(p: hipPitchedPtr, value: c_int, e: hipExtent, stream: Option<zlocm_cu
                 }
             }
             None => {
-                let r = crate::tracer::fill(std::ptr::null_mut(), e.width * e.height, || {
+                let r = crate::tracer::fill(std::ptr::null_mut(), base as usize, e.width * e.height, || {
                     ctx::hip(unsafe { (d.cuMemsetD2D8_v2)(base, p.pitch, value as u8, e.width, e.height) })
                 });
                 if r != hipSuccess {

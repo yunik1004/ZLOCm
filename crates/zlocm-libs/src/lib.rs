@@ -96,6 +96,11 @@ impl Lib {
         !self.needs.is_empty()
     }
 
+    /// Whether the runner can leave ROCm's library in place while replacing its runtime dependencies.
+    pub fn can_keep(&self) -> bool {
+        self.is_math() || self.kind == Kind::Rccl
+    }
+
     /// The first NVIDIA library it loads that `nvidia_path` does not find.
     pub fn missing(&self) -> Option<&'static str> {
         self.needs.iter().copied().find(|n| nvidia_path(n).is_none())
@@ -124,7 +129,9 @@ impl Lib {
             "librocblas.so.5" => include_str!("exports-rocblas-rocm714.txt"),
             "libhipsolver.so.1" => include_str!("exports-hipsolver-compat.txt"),
             "librocsolver.so.0" => include_str!("exports-rocsolver-compat.txt"),
-            "librccl.so.1" => include_str!("exports-rccl-compat.txt"),
+            "librccl.so.1" => {
+                concat!(include_str!("exports-rccl-compat.txt"), include_str!("exports-rccl-device-rocm714.txt"))
+            }
             _ => "",
         };
         exports.extend(parse_exports(compat));

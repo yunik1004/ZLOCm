@@ -47,7 +47,7 @@ fn run() -> Result<(), String> {
     println!("Replacement library selection");
     for lib in LIBS {
         let missing: Vec<_> = lib.needs.iter().filter(|need| files[**need].is_none()).copied().collect();
-        let status = if lib.is_math() && keep.split_whitespace().any(|soname| soname == lib.soname) {
+        let status = if lib.can_keep() && keep.split_whitespace().any(|soname| soname == lib.soname) {
             "kept by ZLOCM_KEEP".into()
         } else if missing.is_empty() {
             "available".into()

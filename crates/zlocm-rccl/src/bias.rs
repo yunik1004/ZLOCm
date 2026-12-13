@@ -123,14 +123,14 @@ pub fn ptx(types: std::ops::RangeInclusive<c_int>, target: &str) -> String {
     s
 }
 
-/// The modules: every type but fp8 for sm_80 (half-precision maximum and bfloat16 conversion), and `fp8`'s.
-fn module_of(datatype: c_int) -> (usize, String, &'static str) {
-    if datatype >= 10 { (1, crate::fp8::ptx(), "sm_70") } else { (0, ptx(0..=9, "sm_80"), "sm_80") }
-}
-
 /// The bias kernel for `datatype` and `op` in the current context (for fp8 `fp8`'s reduction, `combine(op)`
 /// naming its operation).
 pub(crate) fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResult_t> {
+    let name = if datatype >= 10 { crate::fp8::name(datatype, combine(op)) } else { name(datatype, combine(op)) };
+    kernel_named(datatype, &name, false)
+}
+
+fn kernel_named(datatype: c_int, name: &str, one_rank: bool) -> Result<CUfunction, ncclResult_t> {
     static LOADED: Mutex<Option<HashMap<(usize, usize), usize>>> = Mutex::new(None);
     let d = driver().map_err(|_| result::SYSTEM_ERROR)?;
     let mut ctx = std::ptr::null_mut();
@@ -138,12 +138,21 @@ pub(crate) fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResul
     if unsafe { (d.cuCtxGetCurrent)(&mut ctx) } != 0 || ctx.is_null() {
         return Err(result::INVALID_USAGE);
     }
-    let (which, text, target) = module_of(datatype);
+    let fp8 = datatype >= 10;
+    let which = usize::from(fp8) + 2 * usize::from(one_rank);
+    let target = if fp8 { "sm_70" } else { "sm_80" };
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     let loaded = loaded.get_or_insert_with(HashMap::new);
     let module = match loaded.get(&(ctx as usize, which)) {
         Some(&m) => m,
         None => {
+            let text = if one_rank {
+                crate::one_rank::ptx(fp8, target)
+            } else if fp8 {
+                crate::fp8::ptx()
+            } else {
+                ptx(0..=9, target)
+            };
             let text = CString::new(text).map_err(|_| result::INTERNAL_ERROR)?;
             let mut module = std::ptr::null_mut();
             // SAFETY: PTX text, which the driver compiles into the current context.
@@ -151,14 +160,13 @@ pub(crate) fn kernel(datatype: c_int, op: c_int) -> Result<CUfunction, ncclResul
                 (d.cuModuleLoadDataEx)(&mut module, text.as_ptr().cast(), 0, std::ptr::null_mut(), std::ptr::null_mut())
             };
             if r != 0 {
-                zlocm_entry::warn_once(&format!("librccl: this GPU cannot run the bias kernels of {target} ({r})"));
+                zlocm_entry::warn_once(&format!("librccl: loading {name} for {target} failed ({r})"));
                 return Err(result::INVALID_USAGE);
             }
             loaded.insert((ctx as usize, which), module as usize);
             module as usize
         }
     };
-    let name = if datatype >= 10 { crate::fp8::name(datatype, combine(op)) } else { name(datatype, combine(op)) };
     let name = CString::new(name).map_err(|_| result::INTERNAL_ERROR)?;
     let mut f = std::ptr::null_mut();
     // SAFETY: a function of a module loaded into this context.
@@ -186,12 +194,23 @@ pub(crate) fn resolve(ctx: CUcontext, datatype: c_int, op: c_int) -> Result<CUfu
     if !(0..=11).contains(&datatype) {
         return Err(result::INVALID_ARGUMENT);
     }
+    resolve_in(ctx, || kernel(datatype, op))
+}
+
+pub(crate) fn resolve_one_rank(ctx: CUcontext, datatype: c_int, name: &str) -> Result<CUfunction, ncclResult_t> {
+    resolve_in(ctx, || kernel_named(datatype, name, true))
+}
+
+fn resolve_in(
+    ctx: CUcontext,
+    load: impl FnOnce() -> Result<CUfunction, ncclResult_t>,
+) -> Result<CUfunction, ncclResult_t> {
     let d = driver().map_err(|_| result::SYSTEM_ERROR)?;
     // SAFETY: the stream's context, made current for the load and popped after it.
     if unsafe { (d.cuCtxPushCurrent_v2)(ctx) } != 0 {
         return Err(result::INTERNAL_ERROR);
     }
-    let f = kernel(datatype, op);
+    let f = load();
     let mut popped = std::ptr::null_mut();
     // SAFETY: pops the context pushed above.
     unsafe { (d.cuCtxPopCurrent_v2)(&mut popped) };

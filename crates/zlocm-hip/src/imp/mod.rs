@@ -23,6 +23,8 @@ mod launch;
 mod link;
 pub(crate) mod memory;
 mod reset;
+#[cfg(target_os = "linux")]
+mod storage;
 mod stream;
 pub(crate) mod texture;
 mod vmm;

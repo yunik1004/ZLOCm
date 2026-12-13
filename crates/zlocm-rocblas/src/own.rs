@@ -7,6 +7,7 @@
 use crate::convert::elem_size;
 use crate::cublas::compute;
 use crate::gemm::host_value;
+use crate::generic::Op;
 use crate::handle::Handle;
 use crate::kernels::{self, code};
 use std::ffi::c_void;
@@ -396,45 +397,87 @@ unsafe extern "C" fn rocblas_herk_ex(
 ) -> rocblas_status {
     crate::entry::call("rocblas_herk_ex", Vec::new, || unsafe {
         Handle::blas(handle, |h| {
-            if !is_uplo(uplo) || !matches!(trans, rocblas_operation_none | rocblas_operation_conjugate_transpose) {
-                return rocblas_status_invalid_value;
-            }
-            let (n, k, lda, ldc) = (i64::from(n), i64::from(k), i64::from(lda), i64::from(ldc));
-            let trans = trans == rocblas_operation_conjugate_transpose;
-            if n < 0 || k < 0 || lda < if trans { k } else { n } || ldc < n {
-                return rocblas_status_invalid_size;
-            }
-            if n == 0 {
-                return rocblas_status_success;
-            }
-            let kernel = match (a_type, c_type, compute_type) {
-                (rocblas_datatype_f32_c, rocblas_datatype_f32_c, rocblas_datatype_f64_c) => "herk_ex_c",
-                (rocblas_datatype_f32_c, rocblas_datatype_f64_c, rocblas_datatype_f64_c) => "herk_ex_z",
-                _ => return rocblas_status_not_implemented,
-            };
-            if beta.is_null() || (k != 0 && alpha.is_null()) {
-                return rocblas_status_invalid_pointer;
-            }
-            if h.pointer_mode == 0 {
-                let multiply = k != 0 && *alpha.cast::<f64>() != 0.0;
-                if !multiply && *beta.cast::<f64>() == 1.0 {
-                    return rocblas_status_success;
-                }
-                if c.is_null() || (multiply && a.is_null()) {
-                    return rocblas_status_invalid_pointer;
-                }
-            } else if c.is_null() || (k != 0 && a.is_null()) {
-                return rocblas_status_invalid_pointer;
-            }
-            let ((ad, ah), (bd, bh)) = (kernels::scalar(h, alpha, 8), kernels::scalar(h, beta, 8));
-            let upper = i32::from(uplo == rocblas_fill_upper);
-            let trans = i32::from(trans);
-            kernels::launch(
+            herk_ex(
                 h,
-                kernel,
-                kernels::linear(n * n),
-                &args![upper, trans, n, k, ad, ah, a, lda, bd, bh, c, ldc],
+                uplo,
+                trans,
+                n.into(),
+                k.into(),
+                alpha,
+                Op::strided(a, 0, lda.into(), 0, a_type as i32),
+                beta,
+                Op::strided(c, 0, ldc.into(), 0, c_type as i32),
+                compute_type,
+                1,
+                h.pointer_mode != 0,
             )
         })
     })
+}
+
+/// Runs mixed-precision HERK for strided complex matrices with real double scalars.
+///
+/// # Safety
+/// `a` and `c` describe valid device operands, and `alpha` and `beta` are in the indicated address space.
+pub(crate) unsafe fn herk_ex(
+    h: &Handle,
+    uplo: rocblas_fill,
+    trans: rocblas_operation,
+    n: i64,
+    k: i64,
+    alpha: *const c_void,
+    a: Op,
+    beta: *const c_void,
+    c: Op,
+    compute_type: rocblas_datatype,
+    batch: i64,
+    device_scalars: bool,
+) -> rocblas_status {
+    if !is_uplo(uplo) || !matches!(trans, rocblas_operation_none | rocblas_operation_conjugate_transpose) {
+        return rocblas_status_invalid_value;
+    }
+    let trans = trans == rocblas_operation_conjugate_transpose;
+    if n < 0 || k < 0 || a.ld < if trans { k } else { n } || c.ld < n || batch < 0 {
+        return rocblas_status_invalid_size;
+    }
+    if n == 0 || batch == 0 {
+        return rocblas_status_success;
+    }
+    let kernel = match (a.ty as rocblas_datatype, c.ty as rocblas_datatype, compute_type) {
+        (rocblas_datatype_f32_c, rocblas_datatype_f32_c, rocblas_datatype_f64_c) => "herk_ex_c",
+        (rocblas_datatype_f32_c, rocblas_datatype_f64_c, rocblas_datatype_f64_c) => "herk_ex_z",
+        _ => return rocblas_status_not_implemented,
+    };
+    if beta.is_null() || (k != 0 && alpha.is_null()) {
+        return rocblas_status_invalid_pointer;
+    }
+    let (ad, ah, bd, bh) = if device_scalars {
+        if c.p == 0 || (k != 0 && a.p == 0) {
+            return rocblas_status_invalid_pointer;
+        }
+        (alpha as u64, kernels::Scalar::default(), beta as u64, kernels::Scalar::default())
+    } else {
+        // SAFETY: validated non-null pointers to host doubles. HERK does not use alpha when k is zero.
+        let (alpha, beta) = unsafe { (if k == 0 { 0.0 } else { *alpha.cast::<f64>() }, *beta.cast::<f64>()) };
+        if alpha == 0.0 && beta == 1.0 {
+            return rocblas_status_success;
+        }
+        if c.p == 0 || (alpha != 0.0 && a.p == 0) {
+            return rocblas_status_invalid_pointer;
+        }
+        (0, kernels::Scalar { lo: alpha.to_bits(), hi: 0 }, 0, kernels::Scalar { lo: beta.to_bits(), hi: 0 })
+    };
+    let upper = i32::from(uplo == rocblas_fill_upper);
+    let trans = i32::from(trans);
+    let mut shape = kernels::linear(n * n);
+    shape.grid.1 = batch.min(65535) as u32;
+    // SAFETY: the kernel parameters match its signature and device memory is the caller's.
+    unsafe {
+        kernels::launch(
+            h,
+            kernel,
+            shape,
+            &args![upper, trans, n, k, ad, ah, a.p, a.off, a.ld, a.stride, bd, bh, c.p, c.off, c.ld, c.stride, batch],
+        )
+    }
 }

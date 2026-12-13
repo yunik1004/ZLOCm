@@ -52,6 +52,24 @@ fn collectives_of_one_rank_copy() {
     ok!(ncclCommUserRank(comm, &mut rank));
     ok!(ncclCommCuDevice(comm, &mut device));
     assert_eq!((count, rank, device), (1, 0, 0));
+    unsafe extern "C" {
+        fn rcclSymKGetInfo(
+            comm: ncclComm_t,
+            collective: i32,
+            count: u64,
+            datatype: i32,
+            op: i32,
+            algorithm: *mut i32,
+            protocol: *mut i32,
+            channels: *mut i32,
+        ) -> ncclResult_t;
+    }
+    let (mut algorithm, mut protocol, mut channels) = (-1, -2, -3);
+    let status =
+        unsafe { rcclSymKGetInfo(comm, 4, 1 << 20, FLOAT32, SUM, &mut algorithm, &mut protocol, &mut channels) };
+    assert_eq!(status, result::INVALID_ARGUMENT);
+    assert_eq!((algorithm, protocol, channels), (-1, -2, -3));
+
     let n = 1 << 16;
     let data: Vec<i32> = (0..n as i32).collect();
     let floats: Vec<i32> = data.iter().map(|&v| (v as f32).to_bits() as i32).collect();
@@ -105,6 +123,59 @@ fn collectives_of_one_rank_copy() {
     assert_eq!(unsafe { ncclScatter(src, src, 0, 99, 0, comm, stream) }, result::SUCCESS);
     ok!(ncclCommFinalize(comm));
     ok!(ncclCommDestroy(comm));
+}
+
+#[test]
+fn one_rank_device_reductions_use_the_rccl_abi() {
+    #[repr(C)]
+    struct Reduction {
+        op: i32,
+        proxy_op: i32,
+        scalar_is_pointer: bool,
+        scalar: u64,
+    }
+    unsafe extern "C" {
+        #[link_name = "_Z17ncclLaunchOneRankPvPKvm16ncclDevRedOpFull14ncclDataType_tP12ihipStream_tS1_"]
+        fn launch(
+            dst: *mut c_void,
+            src: *const c_void,
+            count: usize,
+            reduction: Reduction,
+            datatype: i32,
+            stream: Stream,
+            acc: *const c_void,
+        ) -> ncclResult_t;
+    }
+    if !context() {
+        return;
+    }
+    let check = |op, scalar_is_pointer, scalar, datatype, src, acc, want: &[u32]| {
+        let dst = upload(&vec![u32::MAX; want.len()]);
+        ok!(launch(
+            dst as *mut c_void,
+            src as *const c_void,
+            want.len(),
+            Reduction { op, proxy_op: 0, scalar_is_pointer, scalar },
+            datatype,
+            null_mut(),
+            acc as *const c_void,
+        ));
+        assert_eq!(download::<u32>(dst, want.len()), want);
+    };
+    let src = upload(&[1.5f32, -3.0, 2.0]);
+    let acc = upload(&[0.5f32, 2.0, -6.0]);
+    let scalar = upload(&[-2.0f32]);
+    check(0, false, 0, FLOAT32, src, 0, &[1.5f32, -3.0, 2.0].map(f32::to_bits));
+    check(3, false, 2.0f32.to_bits() as u64, FLOAT32, src, acc, &[3.5f32, -4.0, -2.0].map(f32::to_bits));
+    check(3, true, scalar, FLOAT32, src, 0, &[-3.0f32, 6.0, -4.0].map(f32::to_bits));
+    free(src);
+    free(acc);
+    free(scalar);
+    let src = upload(&[1i32, -3, 2]);
+    let acc = upload(&[-2i32, -4, 6]);
+    check(2, false, 1 << 31, INT32, src, acc, &[-2i32, -4, 2].map(|x| x as u32));
+    free(src);
+    free(acc);
 }
 
 /// `recv` joined with the bias `acc` by `op`, elements of type `T` (`datatype`): what an all-reduce with bias does

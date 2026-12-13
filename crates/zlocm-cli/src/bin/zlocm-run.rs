@@ -16,11 +16,13 @@
 //! ZLOCM_CUBLASLT (the host's libcublas and libcublasLt, from /usr/local/cuda/lib64 by default), ZLOCM_NCCL (the
 //! host's libnccl.so.2, for librccl: none by default), ZLOCM_NVIDIA_LIBS (colon-separated directories searched for
 //! NVIDIA's math libraries before the CUDA toolkit's /usr/local/cuda/lib64: cuDNN's and cuSPARSELt's, which the
-//! toolkit does not have), ZLOCM_KEEP (space-separated sonames of math libraries that stay the image's own, e.g.
-//! "librocrand.so.1"), ZLOCM_DOCKER_ARGS (more docker run arguments, e.g. "-v /usr/local/cuda:/usr/local/cuda:ro"
+//! toolkit does not have), ZLOCM_KEEP (space-separated sonames of ROCm math libraries or RCCL to retain),
+//! ZLOCM_DOCKER_ARGS (more docker run arguments, e.g. "-v /usr/local/cuda:/usr/local/cuda:ro"
 //! to run compute-sanitizer from the host's CUDA toolkit)
 
 use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -44,6 +46,94 @@ fn env(var: &str) -> Option<String> {
 
 fn canonical(p: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))
+}
+
+/// Finds a split SDK's host RCCL beside its device archives and preserves that DSO for the launch stubs.
+fn rccl_original(image: &str, found: &str) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let archive_dirs: BTreeSet<_> = found
+        .lines()
+        .map(Path::new)
+        .filter(|path| name(path).starts_with("rccl_lib_") && name(path).ends_with(".kpack"))
+        .filter_map(Path::parent)
+        .collect();
+    let Some(original) = found.lines().map(Path::new).find(|p| {
+        lib_of(p).is_some_and(|lib| lib.kind == Kind::Rccl)
+            && p.parent().is_some_and(|parent| {
+                archive_dirs.contains(parent.join(".kpack").as_path())
+                    || parent.parent().is_some_and(|package| archive_dirs.contains(package.join(".kpack").as_path()))
+            })
+    }) else {
+        return Ok(None);
+    };
+
+    // Only the host ELF is copied. Its original RPATH and archive locations still apply beside the bind target.
+    const MAX_ELF_BYTES: usize = 64 << 20;
+    let out = Command::new("docker")
+        .args(["run", "--rm", "--entrypoint", "head", image, "-c", &(MAX_ELF_BYTES + 1).to_string(), "--"])
+        .arg(original)
+        .output()
+        .map_err(|error| format!("reading {}: {error}", original.display()))?;
+    if !out.status.success() || !out.stdout.starts_with(b"\x7fELF") || out.stdout.len() > MAX_ELF_BYTES {
+        return Err(format!("could not read split RCCL host ELF at {}", original.display()));
+    }
+    let dir = cache_dir().join("rccl-originals");
+    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let temp = dir.join(format!(".librccl-{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| format!("{}: {error}", temp.display()))?;
+    let saved = (|| {
+        file.write_all(&out.stdout).map_err(|error| format!("{}: {error}", temp.display()))?;
+        let host = dir.join(format!("{}.so", sha256(&temp)?));
+        fs::rename(&temp, &host).map_err(|error| format!("{}: {error}", host.display()))?;
+        Ok((host, original.with_file_name("librccl.so.1.rocm")))
+    })();
+    if saved.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    saved.map(Some)
+}
+
+fn mount_torch_rocshmem(mounts: &mut Vec<String>, image: &str, found: &str, stage: &Path) -> Result<(), String> {
+    const IMPORT: &str = "libtorch_rocshmem.so";
+    const ORIGINAL: &str = "libtorch_rocshmem.rocm.so";
+    let (wrapper, original) = (stage.join(IMPORT), stage.join(ORIGINAL));
+    let hash_path = stage.join("libtorch_rocshmem.original.sha256");
+    let hash = fs::read_to_string(&hash_path).map_err(|error| format!("{}: {error}", hash_path.display()))?;
+    let hash = hash.trim();
+    if !wrapper.is_file() || !original.is_file() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{} does not contain a complete PyTorch rocSHMEM staging build", stage.display()));
+    }
+    let paths: Vec<&str> = found.lines().filter(|path| name(Path::new(path)) == IMPORT).collect();
+    if paths.is_empty() {
+        return Err("libtorch_rocshmem.so was not found in the PyTorch installation".into());
+    }
+    let out = Command::new("docker")
+        .args(["run", "--rm", "--entrypoint", "sha256sum", image, "--"])
+        .args(&paths)
+        .output()
+        .map_err(|error| format!("checking the PyTorch rocSHMEM library: {error}"))?;
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let mut matched = false;
+    for (sum, path) in listed.lines().filter_map(|line| line.split_once("  ")) {
+        if sum == hash && paths.contains(&path) {
+            let path = Path::new(path);
+            mounts.extend(["-v".into(), format!("{}:{}:ro", wrapper.display(), path.display())]);
+            mounts.extend([
+                "-v".into(),
+                format!("{}:{}:ro", original.display(), path.with_file_name(ORIGINAL).display()),
+            ]);
+            matched = true;
+        }
+    }
+    if !matched {
+        return Err("the PyTorch rocSHMEM library does not match the staged build".into());
+    }
+    let split = env("ZLOCM_SPLIT_BYTES").unwrap_or_else(|| "0".into());
+    mounts.extend(["-e".into(), format!("ZLOCM_SPLIT_BYTES={split}")]);
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -74,10 +164,31 @@ fn run() -> Result<(), String> {
         nvidia_mount(&mut mounts, &path, &so);
         mounts.extend(["-e".into(), format!("{var}=/zlocm/lib/{so}")]);
     }
+    for optional in ["libcupti.so.13", "libcufile.so.0"] {
+        for (path, name) in zlocm_libs::nvidia_files(optional) {
+            nvidia_mount(&mut mounts, &path, &name);
+        }
+    }
+    if let Some(config) = env("CUFILE_ENV_PATH_JSON") {
+        let path = canonical(&config)?;
+        mounts.extend(["-v".into(), format!("{}:/zlocm/cufile.json:ro", path.display())]);
+        mounts.extend(["-e".into(), "CUFILE_ENV_PATH_JSON=/zlocm/cufile.json".into()]);
+    }
+    if let Some(plugin) = env("ZLOCM_KINETO_PLUGIN") {
+        let path = canonical(&plugin)?;
+        nvidia_mount(&mut mounts, &path, "libzlocm-kineto.so");
+        mounts.extend(["-e".into(), "ZLOCM_KINETO_PLUGIN=/zlocm/lib/libzlocm-kineto.so".into()]);
+    }
+    if let Some(bitcode) = env("ROCSHMEM_LIB_DIR") {
+        let path = canonical(&bitcode)?;
+        mounts.extend(["-v".into(), format!("{}:/zlocm/rocshmem:ro", path.display())]);
+        mounts.extend(["-e".into(), "ROCSHMEM_LIB_DIR=/zlocm/rocshmem".into()]);
+    }
     // A math library is replaced when every NVIDIA library it loads is found; the image's own stays otherwise.
-    let mut replaced: Vec<&Lib> = always_replaced().collect();
     let keep = env("ZLOCM_KEEP").unwrap_or_default();
-    for lib in LIBS.iter().filter(|l| l.is_math() && !keep.split_whitespace().any(|k| k == l.soname)) {
+    let kept = |lib: &Lib| lib.can_keep() && keep.split_whitespace().any(|name| name == lib.soname);
+    let mut replaced: Vec<&Lib> = always_replaced().filter(|lib| !kept(lib)).collect();
+    for lib in LIBS.iter().filter(|lib| lib.is_math() && !kept(lib)) {
         if let Some(need) = lib.missing() {
             eprintln!("zlocm: {need} not found: {} stays the image's", lib.stem());
             continue;
@@ -100,6 +211,14 @@ fn run() -> Result<(), String> {
         }
         find.extend(["-name".into(), format!("{}.so*", lib.stem())]);
     }
+    let replaces_rccl = replaced.iter().any(|lib| lib.kind == Kind::Rccl);
+    if replaces_rccl {
+        find.extend(["-o".into(), "-name".into(), "rccl_lib_*.kpack".into()]);
+    }
+    let rocshmem = env("ZLOCM_ROCSHMEM_TORCH_DIR").as_deref().map(canonical).transpose()?;
+    if rocshmem.is_some() {
+        find.extend(["-o".into(), "-name".into(), "libtorch_rocshmem.so".into()]);
+    }
     let out = Command::new("docker")
         .args(["run", "--rm", "--entrypoint"])
         .args(&find[..1])
@@ -111,6 +230,9 @@ fn run() -> Result<(), String> {
         return Err(format!("docker run {image}: {}", String::from_utf8_lossy(&out.stderr)));
     }
     let found = String::from_utf8_lossy(&out.stdout).into_owned();
+    if let Some(stage) = rocshmem {
+        mount_torch_rocshmem(&mut mounts, &image, &found, &stage)?;
+    }
     // zlocm's librocfft, librocblas and libhipblaslt run ROCm 7.2.4's own beside them (the `real.rs` of zlocm-fft,
     // zlocm-rocblas and zlocm-blas): the packages', which the build put in target/zlocm/rocm (`rocm_rocfft`,
     // `rocm_blas`).
@@ -118,7 +240,17 @@ fn run() -> Result<(), String> {
     mounts.extend(["-e".into(), "ZLOCM_ROCFFT=/zlocm/rocm/librocfft.so.0".into()]);
     mounts.extend(["-e".into(), "ZLOCM_ROCBLAS=/zlocm/rocm/librocblas.so.5".into()]);
     mounts.extend(["-e".into(), format!("ZLOCM_HIPBLASLT=/zlocm/rocm/{ROCM_HIPBLASLT}")]);
-    for real in found.lines() {
+    if replaces_rccl {
+        match rccl_original(&image, &found) {
+            Ok(Some((host, original))) => {
+                mounts.extend(["-v".into(), format!("{}:{}:ro", host.display(), original.display())]);
+                mounts.extend(["-e".into(), format!("ZLOCM_RCCL_ORIGINAL={}", original.display())]);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("zlocm: {error}"),
+        }
+    }
+    for real in found.lines().filter(|name| !name.ends_with(".rocm")) {
         let real = Path::new(real);
         let ours = match name(real) {
             "rocminfo" => built.rocminfo.clone(),
@@ -154,6 +286,11 @@ fn run() -> Result<(), String> {
     }
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm", "--device", "nvidia.com/gpu=all"]);
+    if LIBS.iter().any(|lib| lib.kind == Kind::Rccl && kept(lib)) {
+        // ROCm RCCL otherwise defaults to its own sysfs implementation of AMD SMI.
+        let smi = env("RCCL_USE_AMD_SMI_LIB").unwrap_or_else(|| "1".into());
+        docker.args(["-e", &format!("RCCL_USE_AMD_SMI_LIB={smi}")]);
+    }
     // NCCL can need more shared memory than Docker's 64 MiB even for one rank.
     if nccl.is_some() {
         docker.arg("--shm-size=1g");

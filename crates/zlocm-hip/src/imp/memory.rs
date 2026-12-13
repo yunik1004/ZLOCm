@@ -29,6 +29,7 @@ unsafe fn malloc(ptr: *mut *mut c_void, size: usize) -> hipError_t {
     cu!((d.cuMemAlloc_v2)(&mut p, size));
     super::reset::allocated(p, super::reset::Kind::Device);
     unsafe { ptr.write(hip_ptr(p)) };
+    crate::profiler_ext::memory(p as usize, 0, size as u64, std::ptr::null_mut());
     hipSuccess
 }
 
@@ -84,12 +85,14 @@ pub unsafe fn hipMallocAsync(dev_ptr: Option<&mut *mut c_void>, size: usize, str
     let d = tri!(ctx::bind());
     if let Some(r) = super::graphmem::captured_malloc(d, stream.cast(), size) {
         *dev_ptr = hip_ptr(tri!(r));
+        crate::profiler_ext::memory(*dev_ptr as usize, 0, size as u64, stream.cast());
         return hipSuccess;
     }
     let mut p = 0;
     cu!((d.cuMemAllocAsync)(&mut p, size, stream.cast()));
     super::reset::allocated(p, super::reset::Kind::Device);
     *dev_ptr = hip_ptr(p);
+    crate::profiler_ext::memory(p as usize, 0, size as u64, stream.cast());
     hipSuccess
 }
 
@@ -377,14 +380,14 @@ pub unsafe fn hipMemcpyDtoDAsync(
 pub unsafe fn hipMemset(dst: *mut c_void, value: c_int, sizeBytes: usize) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), sizeBytes, || {
+    crate::tracer::fill(std::ptr::null_mut(), dst as usize, sizeBytes, || {
         ctx::hip(unsafe { (d.cuMemsetD8_v2)(dptr(dst), value as u8, sizeBytes) })
     })
 }
 
 pub unsafe fn hipMemsetAsync(dst: *mut c_void, value: c_int, sizeBytes: usize, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), sizeBytes, || {
+    crate::tracer::fill(stream.cast(), dst as usize, sizeBytes, || {
         ctx::hip(unsafe { (d.cuMemsetD8Async)(dptr(dst), value as u8, sizeBytes, stream.cast()) })
     })
 }
@@ -392,14 +395,14 @@ pub unsafe fn hipMemsetAsync(dst: *mut c_void, value: c_int, sizeBytes: usize, s
 pub unsafe fn hipMemsetD8(dest: hipDeviceptr_t, value: c_uchar, count: usize) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), count, || {
+    crate::tracer::fill(std::ptr::null_mut(), dest as usize, count, || {
         ctx::hip(unsafe { (d.cuMemsetD8_v2)(dptr(dest), value, count) })
     })
 }
 
 pub unsafe fn hipMemsetD8Async(dest: hipDeviceptr_t, value: c_uchar, count: usize, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), count, || {
+    crate::tracer::fill(stream.cast(), dest as usize, count, || {
         ctx::hip(unsafe { (d.cuMemsetD8Async)(dptr(dest), value, count, stream.cast()) })
     })
 }
@@ -407,14 +410,14 @@ pub unsafe fn hipMemsetD8Async(dest: hipDeviceptr_t, value: c_uchar, count: usiz
 pub unsafe fn hipMemsetD32(dest: hipDeviceptr_t, value: c_int, count: usize) -> hipError_t {
     tri!(super::capture::capturing());
     let d = tri!(ctx::bind());
-    crate::tracer::fill(std::ptr::null_mut(), count * 4, || {
+    crate::tracer::fill(std::ptr::null_mut(), dest as usize, count * 4, || {
         ctx::hip(unsafe { (d.cuMemsetD32_v2)(dptr(dest), value as c_uint, count) })
     })
 }
 
 pub unsafe fn hipMemsetD32Async(dst: hipDeviceptr_t, value: c_int, count: usize, stream: hipStream_t) -> hipError_t {
     let d = tri!(ctx::bind());
-    crate::tracer::fill(stream.cast(), count * 4, || {
+    crate::tracer::fill(stream.cast(), dst as usize, count * 4, || {
         ctx::hip(unsafe { (d.cuMemsetD32Async)(dptr(dst), value as c_uint, count, stream.cast()) })
     })
 }

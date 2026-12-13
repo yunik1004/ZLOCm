@@ -448,6 +448,7 @@ version = "0.1.0"
 name = "zlocm-hip"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libloading",
  "object",
  "zlocm-cli",
@@ -568,6 +569,7 @@ version = "0.1.0"
 name = "zlocm-rccl"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libloading",
  "zlocm-cuda",
  "zlocm-entry",

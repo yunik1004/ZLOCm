@@ -103,6 +103,17 @@ HIP maps green contexts and device resource partitions to CUDA. A standalone HIP
 its managed globals from the code object's `.managed` symbols, then binds each device image to the
 same allocation. The loader can read the dynamic symbol table when the code object has been stripped.
 
+HIP's chunk profiler uses CUDA 13.1 CUPTI for GPU timestamps and correlates records with HIP calls.
+It captures kernel launches, copies, fills and event records. Graph replay carries the metadata recorded
+for its HIP nodes. Programs can collect completed chunks through callbacks while a session is active.
+
+### GPU file I/O
+
+hipFile obtains `hipAmdFileRead` and `hipAmdFileWrite` through `hipGetProcAddress`. The HIP runtime loads
+`libcufile.so.0` for eligible synchronous requests and registers the file for each transfer. If the
+direct path is unavailable, the hooks report `ENODEV`. hipFile decides whether to use its POSIX
+fallback according to its compatibility setting. [Storage bridge](../crates/zlocm-hip/src/imp/storage.rs) · [Configuration](DEVELOPMENT.md#use-direct-gpu-file-io)
+
 ### Every entry point
 
 `crates/zlocm-entry` wraps the exported calls. Each library supplies its return codes in `entry.rs`, or in
@@ -311,6 +322,9 @@ and sizes.
 File inputs to `hipModuleLoad` and `zlocm` also accept linked AMD GPU ELFs in Clang v1 offload packages and in
 host ELF `.llvm.offloading` sections. The loader skips device bitcode and relocatable objects that still need the
 offload linker. [Clang offload package format](https://releases.llvm.org/21.1.2/tools/clang/docs/ClangOffloadPackager.html)
+
+At fat-binary registration, a HIPK entry uses ROCm's kernel archive library to read the registered code
+object for the current architecture. The matching device archive must be installed alongside its host package.
 
 ### 2. Loading the code object
 
@@ -672,6 +686,12 @@ first use during capture.
 RCCL and the sibling core package used by split ROCm SDK wheels. PyTorch 2.15 also imports lowercase all-to-all
 aliases and newer communicator and signal APIs. The aliases reuse the grouped implementations, and the newer
 APIs forward to NCCL when available. The RCCL-specific C++ communicator dump returns `ncclInvalidUsage`.
+
+RCCL 7.14's private launch stubs pass their 4 KiB packets to the original RCCL library. HIP registers and
+translates that library's device code. The stubs look for the original saved by `zlocm-install` or the file
+named by `ZLOCM_RCCL_ORIGINAL`. The runner preserves the host RCCL library beside the device archives
+it finds in split SDKs. NCCL communicators have no AMD symmetric kernel metadata. Set
+`ZLOCM_KEEP=librccl.so.1` to use RCCL's own scheduler and matching communicator layout in the runner.
 
 RCCL is NCCL ported to HIP, with NCCL's API, values and structures (`ncclConfig_t` of RCCL 2.27 is NCCL 2.27's, which
 later NCCLs read by its `size` and `version`). Under zlocm a HIP stream is a CUDA stream and a HIP device the CUDA

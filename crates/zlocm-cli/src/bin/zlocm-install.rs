@@ -12,12 +12,14 @@
 //! them the install fails.
 //!
 //! usage: zlocm-install [--undo] [--replacement-dir DIR] DIR...
+//!        zlocm-install --rocshmem-bitcode DIR
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use zlocm_cli::*;
 
-const USAGE: &str = "usage: zlocm-install [--undo] [--replacement-dir DIR] DIR...";
+const USAGE: &str = "usage: zlocm-install [--undo] [--replacement-dir DIR] DIR...
+       zlocm-install --rocshmem-bitcode DIR";
 
 fn main() -> ExitCode {
     match run() {
@@ -30,13 +32,23 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--rocshmem-bitcode").is_some() {
+        let dir = PathBuf::from(args.next().ok_or(USAGE)?);
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        rocm_rocshmem_device(&dir)?;
+        println!("{}", dir.display());
+        return Ok(());
+    }
     let mut dirs = Vec::new();
     let mut undo = false;
     let mut replacement_dir = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--undo") => undo = true,
+            Some("--rocshmem-bitcode") => return Err(USAGE.into()),
             Some("--replacement-dir") => {
                 replacement_dir = Some(PathBuf::from(args.next().ok_or("--replacement-dir needs a directory")?));
             }

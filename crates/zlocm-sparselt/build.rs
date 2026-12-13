@@ -6,6 +6,7 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .flag_if_supported("-fno-gnu-unique") // Match ROCm's weak bindings for inline C++ statics and TLS.
         .file("csrc/hipsparselt_ostream.cpp")
         .warnings(true)
         .compile("zlocm_hipsparselt_ostream");

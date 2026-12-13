@@ -33,6 +33,13 @@ fn library_handle() -> Result<Option<Library>, hipError_t> {
     Err(hipErrorOperatingSystem)
 }
 
+/// Keeps callbacks in this HIP image mapped until the process exits.
+pub(crate) fn keep_library_loaded() -> Result<(), hipError_t> {
+    let library = library_handle()?;
+    std::mem::forget(library);
+    Ok(())
+}
+
 fn cleanup_sender() -> Result<&'static Sender<Cleanup>, hipError_t> {
     CLEANUP
         .get_or_init(|| {

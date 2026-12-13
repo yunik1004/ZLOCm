@@ -20,6 +20,7 @@ zlocm-isa.workspace = true
 zlocm-loader.workspace = true
 zlocm-ptx = { path = "../zlocm-ptx" }
 libloading = "0.8"
+libc = "0.2"
 object.workspace = true
 
 [lints]
@@ -121,3 +122,7 @@ path = "../../tests/integration/hip_link.rs"
 [dev-dependencies]
 zlocm-libs = { path = "../zlocm-libs" }
 zlocm-cli = { path = "../zlocm-cli" }
+
+[[test]]
+name = "profiler_ext"
+path = "../../tests/integration/hip_profiler_ext.rs"

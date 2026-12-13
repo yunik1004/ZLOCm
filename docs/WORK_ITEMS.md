@@ -52,16 +52,21 @@ Results for all 29 follow-ups on a host with one RTX A6000. [Test commands](DEVE
 | hipFFTW wisdom-only planning | The pinned hipFFTW release rejected `FFTW_WISDOM_ONLY` before and after creating a matching plan. The regression test checks that result. [Current behavior](ARCHITECTURE.md#rocfft-hipfft-and-hipfftw) |
 | Additional code object forms | The loader accepts Clang's v1 offload package and ELF files with embedded `.llvm.offloading`. Both compiler-generated forms passed translation and load checks. [Package parser](../crates/zlocm-loader/src/offload.rs) |
 
-The ROCm 7.14.1 audit matched all SONAMEs and passed for 18 of 22 library files. HIP, AMD SMI, HSA, MIOpen,
-hipFFTW, hipSOLVER and rocSOLVER passed their export comparisons. The 77 remaining differences comprise 63 RCCL
-device launch stubs and runtime internals, 3 hipBLASLt symbols, 7 hipSPARSELt symbols and 4 rocBLAS symbols
-related to private C++ logging or templates.
+The ROCm 7.14.1 audit matched SONAMEs and exports for all 22 compared library files. RCCL's symmetric
+all-gather stub forwarded a real 4 KiB packet to the vendor library. HIP loaded its gfx950 kernel from a
+HIPK archive and the kernel copied aligned and unaligned inputs under memcheck.
 
-GPU checks covered HIP execution contexts, managed globals and batch memory, HSA queues and copies, MIOpen batch
-normalization, hipFFTW's 18 new planners, solver calls and sparse matrix operations. The HIP chunk profiler
-requires per-node GPU timing and metadata that the current tracer does not collect. RCCL's AMD device-side GIN
-and peer-memory APIs report unavailable features. rocSPARSE's descriptor-based incomplete Cholesky, LU and
-LDLT factorizations support sorted, square, in-place CSR with 32-bit indices and one batch.
+GPU checks covered HIP execution contexts, managed globals and batch memory, HSA queues and copies, MIOpen
+batch normalization, hipFFTW's 18 new planners, solver calls and sparse matrix operations. The HIP chunk profiler
+reported CUDA timestamps, launch arguments and copy addresses for submitted operations and graph replays. RCCL's one-rank
+reduction passed memcheck with device and immediate scalars. rocSPARSE's descriptor-based incomplete Cholesky,
+LU and LDLT factorizations support sorted, square, in-place CSR with 32-bit indices and one batch.
+
+With the Kineto plugin, PyTorch traced GPU kernels and a device-to-host copy alongside its CPU and HIP API
+events, including when its first CUDA allocation happened inside the profiling context.
+With the single-rank rocSHMEM host wrapper, PyTorch allocated and rendezvoused symmetric tensors. An
+unchanged Triton kernel linked the gfx950 device library and copied 243 integers between those tensors
+under memcheck.
 
 ## Tools and distribution
 

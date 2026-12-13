@@ -190,6 +190,7 @@ fn main() {
         .file("csrc/hipblaslt_ostream.cpp")
         .flag("-std=c++17")
         .flag("-O0")
+        .flag_if_supported("-fno-gnu-unique") // Match ROCm's weak bindings for inline C++ statics.
         .warnings(false)
         .compile("zlocm_hipblaslt_ostream");
     // tests/integration/blas_on_rocblas.rs links zlocm's rocBLAS in, which the library finds in the global scope.

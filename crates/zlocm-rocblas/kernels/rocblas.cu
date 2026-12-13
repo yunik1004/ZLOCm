@@ -265,39 +265,46 @@ SYRK_EX(s, d, d)
 // HERK_EX accumulates f32 complex inputs in f64 complex with real f64 scalars.
 template <typename Tc>
 __device__ void herk_ex(int upper, int trans, int64_t n, int64_t k, const d* alpha_d, Scalar alpha_h, const c* A,
-                        int64_t lda, const d* beta_d, Scalar beta_h, Tc* C, int64_t ldc) {
+                        int64_t offset_a, int64_t lda, int64_t stride_a, const d* beta_d, Scalar beta_h, Tc* C,
+                        int64_t offset_c, int64_t ldc, int64_t stride_c, int64_t batches) {
     const d alpha = k != 0 ? load_scalar(alpha_d, alpha_h) : 0;
     const d beta = load_scalar(beta_d, beta_h);
     if (alpha == 0 && beta == 1) return;
-    GRID_LOOP(idx, n * n) {
-        const int64_t i = idx % n, j = idx / n;
-        if (upper ? i > j : i < j) continue;
-        z result = {0, 0};
-        if (alpha != 0) {
-            z sum = {0, 0};
-            for (int64_t p = 0; p < k; ++p) {
-                if (trans) {
-                    sum = sum + conj(cvt<z>(A[p + i * lda])) * cvt<z>(A[p + j * lda]);
-                } else {
-                    sum = sum + cvt<z>(A[i + p * lda]) * conj(cvt<z>(A[j + p * lda]));
+    for (int64_t batch = blockIdx.y; batch < batches; batch += gridDim.y) {
+        const c* a = alpha != 0 ? A + offset_a + batch * stride_a : nullptr;
+        Tc* out = C + offset_c + batch * stride_c;
+        GRID_LOOP(idx, n * n) {
+            const int64_t i = idx % n, j = idx / n;
+            if (upper ? i > j : i < j) continue;
+            z result = {0, 0};
+            if (alpha != 0) {
+                z sum = {0, 0};
+                for (int64_t p = 0; p < k; ++p) {
+                    if (trans) {
+                        sum = sum + conj(cvt<z>(a[p + i * lda])) * cvt<z>(a[p + j * lda]);
+                    } else {
+                        sum = sum + cvt<z>(a[i + p * lda]) * conj(cvt<z>(a[j + p * lda]));
+                    }
                 }
+                result = {alpha * sum.x, alpha * sum.y};
             }
-            result = {alpha * sum.x, alpha * sum.y};
+            if (beta != 0) {
+                const z prior = cvt<z>(out[i + j * ldc]);
+                result.x += beta * prior.x;
+                if (i != j) result.y += beta * prior.y;
+            }
+            if (i == j) result.y = 0;
+            out[i + j * ldc] = cvt<Tc>(result);
         }
-        if (beta != 0) {
-            const z prior = cvt<z>(C[i + j * ldc]);
-            result.x += beta * prior.x;
-            if (i != j) result.y += beta * prior.y;
-        }
-        if (i == j) result.y = 0;
-        C[i + j * ldc] = cvt<Tc>(result);
     }
 }
 
 #define HERK_EX(Tc)                                                                                                 \
-    extern "C" __global__ void herk_ex_##Tc(int upper, int trans, int64_t n, int64_t k, const d* ad, Scalar ah,        \
-                                            const c* A, int64_t lda, const d* bd, Scalar bh, Tc* C, int64_t ldc) {    \
-        herk_ex<Tc>(upper, trans, n, k, ad, ah, A, lda, bd, bh, C, ldc);                                              \
+    extern "C" __global__ void herk_ex_##Tc(                                                                         \
+        int upper, int trans, int64_t n, int64_t k, const d* ad, Scalar ah, const c* A, int64_t offset_a, int64_t lda, \
+        int64_t stride_a, const d* bd, Scalar bh, Tc* C, int64_t offset_c, int64_t ldc, int64_t stride_c,              \
+        int64_t batches) {                                                                                           \
+        herk_ex<Tc>(upper, trans, n, k, ad, ah, A, offset_a, lda, stride_a, bd, bh, C, offset_c, ldc, stride_c, batches); \
     }
 HERK_EX(c)
 HERK_EX(z)

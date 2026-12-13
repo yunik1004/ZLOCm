@@ -37,6 +37,8 @@ struct Shape {
 } // namespace
 
 extern "C" {
+rocblas_status zlocm_rbi_herk_ex(rocblas_handle, rocblas_fill, rocblas_operation, int64_t n, int64_t k,
+                                 const void* alpha, Op a, const void* beta, Op c, rocblas_datatype, int64_t batch);
 rocblas_status zlocm_rbi_axpy(rocblas_handle, int32_t ex, int64_t n, ScIn alpha, Op x, Op y, int64_t batch);
 rocblas_status zlocm_rbi_scal(rocblas_handle, int32_t ex, int64_t n, ScIn alpha, Op x, int64_t batch);
 rocblas_status zlocm_rbi_copy(rocblas_handle, int64_t n, Op x, Op y, int32_t swap, int64_t batch);
@@ -687,3 +689,26 @@ extern "C" size_t zlocm_rb_trtri_temp_elements(int32_t n, int32_t batch) {
 // ---- their instances ----
 
 #include "instances.inc"
+
+// ROCm 7.14 adds the two strided HERK_EX instances with complex-double computation.
+template <typename Tex, typename Tab_ex, typename Ta, typename T>
+ROCBLAS_INTERNAL_EXPORT rocblas_status rocblas_internal_herk_ex_template(
+    rocblas_handle handle, rocblas_fill uplo, rocblas_operation trans, rocblas_int n, rocblas_int k,
+    const Tab_ex* alpha, const Ta* a, rocblas_datatype a_type, rocblas_stride offset_a, rocblas_int lda,
+    rocblas_stride stride_a, const Tab_ex* beta, T* c, rocblas_datatype c_type, rocblas_stride offset_c,
+    rocblas_int ldc, rocblas_stride stride_c, rocblas_datatype compute_type, rocblas_int batch_count) {
+    constexpr auto output = std::is_same_v<T, rocblas_float_complex> ? rocblas_datatype_f32_c : rocblas_datatype_f64_c;
+    if (c_type != output) return rocblas_status_not_implemented;
+    return zlocm_rbi_herk_ex(handle, uplo, trans, n, k, alpha, Op{a, offset_a, lda, stride_a, 0, int32_t(a_type)},
+                             beta, Op{c, offset_c, ldc, stride_c, 0, int32_t(c_type)}, compute_type, batch_count);
+}
+
+template rocblas_status rocblas_internal_herk_ex_template<rocblas_double_complex>(
+    rocblas_handle, rocblas_fill, rocblas_operation, rocblas_int, rocblas_int, const double*,
+    const rocblas_float_complex*, rocblas_datatype, rocblas_stride, rocblas_int, rocblas_stride, const double*,
+    rocblas_float_complex*, rocblas_datatype, rocblas_stride, rocblas_int, rocblas_stride, rocblas_datatype, rocblas_int);
+
+template rocblas_status rocblas_internal_herk_ex_template<rocblas_double_complex>(
+    rocblas_handle, rocblas_fill, rocblas_operation, rocblas_int, rocblas_int, const double*,
+    const rocblas_float_complex*, rocblas_datatype, rocblas_stride, rocblas_int, rocblas_stride, const double*,
+    rocblas_double_complex*, rocblas_datatype, rocblas_stride, rocblas_int, rocblas_stride, rocblas_datatype, rocblas_int);

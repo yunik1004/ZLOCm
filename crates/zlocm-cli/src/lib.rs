@@ -96,12 +96,12 @@ pub fn build() -> Result<Built, String> {
     Ok(Built { dir, ptxcompiler, rocminfo, offload_arch, rocm })
 }
 
-/// A ROCm 7.2.4 package zlocm takes files from: downloaded once into zlocm's cache and checked against pinned
+/// A ROCm package zlocm takes files from: downloaded once into zlocm's cache and checked against pinned
 /// SHA-256s.
 pub struct Package {
     /// What it is, for messages.
     pub what: &'static str,
-    /// The package's URL on repo.radeon.com.
+    /// The package's URL in AMD's repository.
     pub deb: &'static str,
     /// The package's SHA-256.
     pub sha256: &'static str,
@@ -254,6 +254,33 @@ pub const ROCTRACER: Package = Package {
     ],
 };
 
+/// ROCm 7.14.1's rocSHMEM 3.5.0 bitcode for the architectures ZLOCm translates.
+const ROCSHMEM_DEVICE: Package = Package {
+    what: "ROCm 7.14.1's rocSHMEM device library",
+    deb: "https://repo.amd.com/rocm/packages-multi-arch/ubuntu2404/pool/main/amdrocm-rocshmem7.14_7.14.1-0_amd64.deb",
+    sha256: "7d1bdd0cf6a3658eef6a0dd6b37f018266343dda427f564dfb027387943a1078",
+    size: "36 MB",
+    env: "ZLOCM_ROCSHMEM_DEB",
+    why: "Triton links its rocSHMEM device calls with this bitcode",
+    files: &[
+        (
+            "opt/rocm/core-7.14/lib/librocshmem_device_gfx950.bc",
+            "librocshmem_device_gfx950.bc",
+            "62a08a30bf8ebc06a55d2a752f48c69ab72f18ca0de10a3fea49493b58a03617",
+        ),
+        (
+            "opt/rocm/core-7.14/lib/librocshmem_device_gfx1250.bc",
+            "librocshmem_device_gfx1250.bc",
+            "8c814124977c14ae78c824513d30fea95e816d4838135c96727e92130581deb3",
+        ),
+        (
+            "opt/rocm/core-7.14/share/doc/rocshmem/LICENSE.md",
+            "LICENSE-rocshmem.md",
+            "166c8f4d2e509031b8ddb52f7b015155799e32a6cf7fab22f01bf20fc9ee53eb",
+        ),
+    ],
+};
+
 /// The name ROCm's libhipblaslt goes by beside zlocm's (`rocm_blas`): its soname, and the library ROCm's librocblas
 /// needs, so that neither takes zlocm's libhipblaslt.so.1 for it. As long as `libhipblaslt.so.1`, which it
 /// replaces in place.
@@ -351,7 +378,7 @@ pub fn cache_dir() -> PathBuf {
 }
 
 /// The SHA-256 of a file, by `sha256sum`.
-fn sha256(p: &Path) -> Result<String, String> {
+pub fn sha256(p: &Path) -> Result<String, String> {
     let out = Command::new("sha256sum").arg(p).output().map_err(|e| format!("sha256sum: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     match text.split_whitespace().next() {
@@ -375,11 +402,29 @@ pub fn rocm_rocfft(to: &Path) -> Result<(), String> {
     rocm_package(&ROCFFT, to)
 }
 
+/// Stages the pinned rocSHMEM device libraries for PyTorch's Triton integration.
+pub fn rocm_rocshmem_device(to: &Path) -> Result<(), String> {
+    for (_, name, expected) in ROCSHMEM_DEVICE.files {
+        let dest = to.join(name);
+        match std::fs::symlink_metadata(&dest) {
+            Ok(_) if sha256(&dest).ok().as_deref() == Some(expected) => {}
+            Ok(_) => return Err(format!("{} already exists with different contents", dest.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", dest.display())),
+        }
+    }
+    rocm_package_in(&ROCSHMEM_DEVICE, to, &cache_dir().join("rocm-7.14.1"))
+}
+
 /// Puts `pkg`'s files in `to`: from zlocm's cache directory (`cache_dir()/rocm-7.2.4`), where the package (its URL,
 /// or the file its environment variable names) is downloaded and unpacked once, each file checked against its
 /// pinned SHA-256. The files are hard links to the cache's (copies across file systems), a directory a symbolic
 /// link to the cache's. Fails, saying how to fix it, when the package cannot be had.
 pub fn rocm_package(pkg: &Package, to: &Path) -> Result<(), String> {
+    rocm_package_in(pkg, to, &cache_dir().join("rocm-7.2.4"))
+}
+
+fn rocm_package_in(pkg: &Package, to: &Path, cache: &Path) -> Result<(), String> {
     let Package { what, deb: url, sha256: sum, size, env, why: need, files } = *pkg;
     let why = |e: String| {
         format!(
@@ -387,7 +432,6 @@ pub fn rocm_package(pkg: &Package, to: &Path) -> Result<(), String> {
              without network access, download it elsewhere and name it in {env}."
         )
     };
-    let cache = cache_dir().join("rocm-7.2.4");
     let name = url.rsplit('/').next().unwrap_or(url);
     let stem = name.split('_').next().unwrap_or(name);
     let done = cache.join(format!(".{stem}-unpacked"));
@@ -397,7 +441,7 @@ pub fn rocm_package(pkg: &Package, to: &Path) -> Result<(), String> {
         None => cache.join(name).exists(),
     });
     if std::fs::read_to_string(&done).ok().as_deref() != Some(sum) || !present {
-        std::fs::create_dir_all(&cache).map_err(|e| why(format!("{}: {e}", cache.display())))?;
+        std::fs::create_dir_all(cache).map_err(|e| why(format!("{}: {e}", cache.display())))?;
         let deb = match std::env::var_os(env).filter(|d| !d.is_empty()) {
             Some(d) => PathBuf::from(d),
             None => {

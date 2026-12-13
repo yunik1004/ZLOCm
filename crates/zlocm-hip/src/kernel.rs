@@ -20,7 +20,7 @@ struct FatBinaryWrapper {
     magic: u32,
     version: u32,
     binary: *const u8,
-    _dummy: *const c_void,
+    reserved: usize,
 }
 
 /// "HIPF".
@@ -440,11 +440,16 @@ impl Program {
         // SAFETY: `modules` came from __hipRegisterFatBinary, which boxed the wrapper pointer hipcc passed; the
         // wrapper and its bundle live as long as the binary, which is loaded while its kernels can be launched.
         let wrapper = unsafe { &*(*(modules as *const *const c_void) as *const FatBinaryWrapper) };
-        if wrapper.magic != WRAPPER_MAGIC {
-            return Err(hipErrorInvalidImage);
-        }
-        let image = unsafe { image_at(wrapper.binary) }?;
-        let p = Program::new(image)?;
+        let p = match wrapper.magic {
+            WRAPPER_MAGIC => Program::new(unsafe { image_at(wrapper.binary) }?)?,
+            crate::kpack::MAGIC if wrapper.version == 1 => {
+                let index = u32::try_from(wrapper.reserved).map_err(|_| hipErrorInvalidImage)?;
+                // SAFETY: the registered HIPK wrapper and its metadata are in the loaded host binary.
+                let image = unsafe { crate::kpack::load(wrapper as *const _ as _, wrapper.binary.cast(), index) }?;
+                Program::new(image.bytes())?
+            }
+            _ => return Err(hipErrorInvalidImage),
+        };
         p.fat_binary.set(modules).expect("a new program");
         let p = Arc::new(p);
         // A thread that got here first keeps its program, which addresses may already point into.
@@ -762,6 +767,28 @@ impl Prepared {
         ]
     }
 
+    pub(crate) fn profile_hint(&self) -> crate::profiler_ext::Hint {
+        let k = &self.loaded.kernel;
+        let mut args = Vec::new();
+        for a in k.args.iter().filter(|a| !a.hidden()) {
+            let offset = a.offset as usize;
+            let size = a.size as usize;
+            let Some(bytes) = self.kernarg.get(offset..offset + size) else { continue };
+            args.extend_from_slice(&a.size.to_ne_bytes());
+            args.extend_from_slice(bytes);
+        }
+        let packet = &self.packet;
+        let block = std::array::from_fn::<_, 3, _>(|i| {
+            u32::from(u16::from_ne_bytes(packet[4 + i * 2..6 + i * 2].try_into().unwrap()))
+        });
+        crate::profiler_ext::Hint {
+            name: CString::new(k.name.as_str()).ok(),
+            args: (!args.is_empty()).then(|| args.into_boxed_slice()),
+            dims: Some([self.grid.x, self.grid.y, self.grid.z, block[0], block[1], block[2]]),
+            ..Default::default()
+        }
+    }
+
     /// Launches it on `stream`, as a cooperative launch when `cooperative`.
     pub fn launch(&mut self, stream: CUstream, cooperative: bool) -> hipError_t {
         use crate::imp::graph_resources;
@@ -790,9 +817,10 @@ impl Prepared {
         let partition = if capturing == 0 { crate::imp::cumask::partition_of(d, stream, cooperative) } else { None };
         let (func, g, threads, lds) = (self.func, self.grid, self.threads, self.lds);
         let loaded = self.loaded.clone();
+        let hint = if crate::profiler_ext::active() { self.profile_hint() } else { Default::default() };
         let mut params = self.params();
         let p = params.as_mut_ptr();
-        crate::tracer::dispatch(stream, &loaded.kernel.name, || {
+        crate::tracer::dispatch(stream, &loaded.kernel.name, hint, || {
             // SAFETY: the parameters match the entry's; CUDA copies them at launch.
             let launch = |on: CUstream| unsafe {
                 if cooperative {

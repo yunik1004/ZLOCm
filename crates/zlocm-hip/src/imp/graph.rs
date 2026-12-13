@@ -282,6 +282,9 @@ pub unsafe fn hipGraphExecKernelNodeSetParams(
     let d = tri!(ctx::bind());
     let c = k.cuda();
     cu!((d.cuGraphExecKernelNodeSetParams)(hGraphExec.cast(), node.cast(), &c));
+    if crate::profiler_ext::active() {
+        crate::profiler_ext::update_kernel_node(hGraphExec, node.cast(), k.prepared.profile_hint());
+    }
     if let Some(owners) = exec_owners(hGraphExec) {
         let owner = k.prepared.owner();
         let mut list = owners.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1240,6 +1243,122 @@ pub unsafe fn hipGraphInstantiate(
     unsafe { hipGraphInstantiateWithFlags(pGraphExec, graph, 0) }
 }
 
+/// Snapshots the HIP metadata that is not carried in CUPTI's graph activity records.
+fn profile_graph(d: &zlocm_cuda::Driver, exec: hipGraphExec_t, graph: hipGraph_t) {
+    use crate::profiler_ext::{self, Hint};
+    if !profiler_ext::active() {
+        return;
+    }
+    let top = graph.cast();
+    let mut graphs = vec![top];
+    let mut hints = HashMap::new();
+    while let Some(graph) = graphs.pop() {
+        let mut n = 0;
+        // SAFETY: graphs and child graphs belong to the caller and survive this snapshot.
+        unsafe {
+            if (d.cuGraphGetNodes)(graph, std::ptr::null_mut(), &mut n) != 0 || n == 0 {
+                continue;
+            }
+            let mut nodes = vec![std::ptr::null_mut(); n];
+            if (d.cuGraphGetNodes)(graph, nodes.as_mut_ptr(), &mut n) != 0 {
+                continue;
+            }
+            for &node in &nodes[..n] {
+                let mut kind = -1;
+                if (d.cuGraphNodeGetType)(node, &mut kind) != 0 {
+                    continue;
+                }
+                let hint = match kind as hipGraphNodeType {
+                    hipGraphNodeTypeKernel => profile_kernel_node(d, node),
+                    hipGraphNodeTypeMemcpy => {
+                        let mut copy = std::mem::zeroed::<zlocm_cuda::Memcpy3D>();
+                        if (d.cuGraphMemcpyNodeGetParams)(node, &mut copy) != 0 {
+                            continue;
+                        }
+                        let address = crate::tracer::copy_address;
+                        Some(Hint {
+                            source: address(
+                                copy.src_memory_type,
+                                copy.src_host,
+                                copy.src_device,
+                                copy.src_array as usize,
+                            ),
+                            destination: address(
+                                copy.dst_memory_type,
+                                copy.dst_host,
+                                copy.dst_device,
+                                copy.dst_array as usize,
+                            ),
+                            ..Default::default()
+                        })
+                    }
+                    hipGraphNodeTypeMemset => {
+                        let mut fill = std::mem::zeroed::<zlocm_cuda::MemsetNodeParams>();
+                        if (d.cuGraphMemsetNodeGetParams)(node, &mut fill) != 0 {
+                            continue;
+                        }
+                        Some(Hint { destination: fill.dst as usize, copy_kind: Some(12), ..Default::default() })
+                    }
+                    hipGraphNodeTypeGraph => {
+                        let mut child = std::ptr::null_mut();
+                        if (d.cuGraphChildGraphNodeGetGraph)(node, &mut child) == 0 {
+                            graphs.push(child);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(hint) = hint
+                    && let Some(id) = crate::profiler_cupti::graph_node(node)
+                {
+                    if graph == top
+                        && let Some(exec_id) = crate::profiler_cupti::executable_node(exec.cast(), id)
+                    {
+                        hints.insert(exec_id, hint.clone());
+                    }
+                    hints.insert(id, hint);
+                }
+            }
+        }
+    }
+    profiler_ext::remember_graph(exec, hints);
+}
+
+unsafe fn profile_kernel_node(d: &zlocm_cuda::Driver, node: CUgraphNode) -> Option<crate::profiler_ext::Hint> {
+    use crate::profiler_ext::Hint;
+
+    // SAFETY: node belongs to the caller's graph; the queried parameters live while the graph lives.
+    let c = unsafe {
+        let mut c = std::mem::zeroed::<KernelNodeParams>();
+        if (d.cuGraphKernelNodeGetParams)(node, &mut c) != 0 {
+            return None;
+        }
+        c
+    };
+    let (_, k) = kernel::handle_of(c.func)?;
+    if c.kernel_params.is_null() {
+        return None;
+    }
+    // SAFETY: only a known translated kernel gets here. Its first two parameters are the used kernarg and packet.
+    let (args, packet) = unsafe { (*c.kernel_params as *const u8, *c.kernel_params.add(1) as *const u8) };
+    let mut packed = Vec::new();
+    for a in k.args.iter().filter(|a| !a.hidden()) {
+        packed.extend_from_slice(&a.size.to_ne_bytes());
+        // SAFETY: metadata describes the parameter bytes CUDA copied from the translated launch.
+        packed.extend_from_slice(unsafe { std::slice::from_raw_parts(args.add(a.offset as usize), a.size as usize) });
+    }
+    let block = std::array::from_fn::<_, 3, _>(|i| {
+        // SAFETY: the dispatch packet holds the three original HIP block dimensions as u16.
+        u32::from(unsafe { packet.add(4 + 2 * i).cast::<u16>().read_unaligned() })
+    });
+    Some(Hint {
+        name: std::ffi::CString::new(k.name.as_str()).ok(),
+        args: (!packed.is_empty()).then(|| packed.into_boxed_slice()),
+        dims: Some([c.grid_dim_x, c.grid_dim_y, c.grid_dim_z, block[0], block[1], block[2]]),
+        ..Default::default()
+    })
+}
+
 pub unsafe fn hipGraphInstantiateWithFlags(
     pGraphExec: Option<&mut hipGraphExec_t>,
     graph: hipGraph_t,
@@ -1257,6 +1376,7 @@ pub unsafe fn hipGraphInstantiateWithFlags(
     register_exec(*pGraphExec, &owners);
     super::graphmem::instantiated(*pGraphExec, graph, flags);
     super::cumask::exec_instantiated(d, *pGraphExec, graph, cuda_flags);
+    profile_graph(d, *pGraphExec, graph);
     hipSuccess
 }
 
@@ -1287,6 +1407,7 @@ pub unsafe fn hipGraphInstantiateWithParams(
         register_exec(unsafe { *pGraphExec }, &owners);
         super::graphmem::instantiated(unsafe { *pGraphExec }, graph, p.flags);
         super::cumask::exec_instantiated(d, unsafe { *pGraphExec }, graph, c.flags);
+        profile_graph(d, unsafe { *pGraphExec }, graph);
     }
     status
 }
@@ -1328,6 +1449,7 @@ pub unsafe fn hipGraphExecUpdate(
         register_exec(hGraphExec, &owners);
         super::graphmem::updated(hGraphExec, hGraph);
         super::cumask::exec_instantiated(d, hGraphExec, hGraph, 0);
+        profile_graph(d, hGraphExec, hGraph);
     }
     status
 }
@@ -1337,6 +1459,7 @@ pub unsafe fn hipGraphExecDestroy(graphExec: hipGraphExec_t) -> hipError_t {
     super::cumask::exec_destroyed(d, graphExec);
     super::graphmem::exec_destroyed(graphExec);
     cu!((d.cuGraphExecDestroy)(graphExec.cast()));
+    crate::profiler_ext::forget_graph(graphExec);
     if let Some(execs) = EXEC_OWNERS.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
         execs.remove(&(graphExec as usize));
     }
@@ -1356,6 +1479,7 @@ pub unsafe fn hipGraphLaunch(graphExec: hipGraphExec_t, stream: hipStream_t) -> 
         super::graphmem::exec_captured(d, graphExec, stream.cast());
     } else {
         tri!(super::graphmem::before_launch(d, graphExec));
+        let _profile = crate::profiler_ext::graph_launch(graphExec, stream.cast());
         tri!(ctx::check(super::cumask::launch(d, graphExec, stream.cast())));
     }
     hipSuccess

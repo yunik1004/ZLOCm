@@ -22,6 +22,7 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .files(["csrc/internal.cpp", "csrc/query.cpp", "csrc/rocblas_ostream.cpp"])
+        .flag_if_supported("-fno-gnu-unique") // Match ROCm's weak bindings for inline C++ statics and TLS.
         .flag_if_supported("-Wno-unused-parameter")
         .compile("zlocm_rocblas_internal");
     // The tests link zlocm's HIP runtime, on which ROCm's own librocblas (`real.rs`) runs: its functions among the

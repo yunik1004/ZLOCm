@@ -351,17 +351,8 @@ pub unsafe extern "C" fn hipOccupancyMaxPotentialClusterSize(
     })
 }
 
-macro_rules! unavailable {
-    ($name:ident($($arg:ident: $ty:ty),* $(,)?)) => {
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name($($arg: $ty),*) -> hipError_t {
-            crate::entry::unimplemented(stringify!($name))
-        }
-    };
-}
-
 // The module loader tracks managed allocations registered by hipcc. Loading a standalone library does not
-// register its managed variables. The record-based profiler requires its own ROCm 7.14 record and chunk ABI.
+// register its managed variables.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hipLibraryGetManaged(
     pointer: *mut *mut c_void,
@@ -391,15 +382,3 @@ pub unsafe extern "C" fn hipLibraryGetManaged(
         hipSuccess
     })
 }
-unavailable!(hipProfilerEnableExt(_first: *mut u64, _state: u64));
-unavailable!(hipProfilerDisableExt(_end: *mut u64));
-unavailable!(
-    hipProfilerGetRecordsExt(
-        _chunks: *mut *const *const c_void,
-        _count: *mut usize,
-        _capacity: *mut usize,
-        _total: *mut usize,
-    )
-);
-type ChunkCallback = unsafe extern "C" fn(*const c_void, u32, u32, *mut c_void);
-unavailable!(hipProfilerRegisterChunkCallbackExt(_callback: Option<ChunkCallback>, _data: *mut c_void));

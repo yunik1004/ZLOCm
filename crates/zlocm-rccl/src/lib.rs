@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 pub mod arch;
 pub mod bias;
+mod device_stubs;
 pub mod fp8;
 
 pub type ncclResult_t = c_int;
@@ -320,6 +321,9 @@ forward! {
 }
 
 mod compat;
+mod host_compat;
+mod one_rank;
+mod params;
 
 /// RCCL's C++ communicator dump has no public NCCL equivalent.
 #[unsafe(export_name = "_Z12ncclCommDumpP8ncclCommRSt13unordered_mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_St4hashIS7_ESt8equal_toIS7_ESaISt4pairIKS7_S7_EEE")]

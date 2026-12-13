@@ -98,7 +98,7 @@ kernels or both.
   captured on another host, pass its bytes to `amdsmi_get_afids_from_cper`.
 - HIP reports 256 WGPs for the MI455X profile. It uses fallback values of 1 for the XCC count and 0 for the PCI
   device ID.
-- Some RCCL device-side APIs require the AMD runtime. The HIP chunk profiler returns `hipErrorNotSupported`.
+- Some RCCL device-side APIs require the AMD runtime. The HIP chunk profiler requires CUDA 13.1 CUPTI.
   [Version results](WORK_ITEMS.md#compatibility)
 - Hardware comparisons are pending for gfx1250 WMMA, transposing reads (4, 6, 8 and 16 bits in LDS and global
   memory), and MI355X FP8 conversions and sparse-MFMA index bits. The gfx1250 dense WMMA layout assigns blocks of

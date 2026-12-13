@@ -90,8 +90,12 @@ fn notify_debugger(error: hipError_t) {
 }
 
 /// Runs an implemented entry point.
-pub fn call<R: Ret>(name: &str, f: impl FnOnce() -> R) -> R {
-    let r = zlocm_entry::call::<Hip, R>(name, f);
+pub fn call<R: Ret>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    let r = zlocm_entry::call::<Hip, R>(name, || {
+        crate::kineto::register_for(name);
+        let _profile = crate::profiler_ext::enter(name);
+        f()
+    });
     record(name, &r);
     r
 }

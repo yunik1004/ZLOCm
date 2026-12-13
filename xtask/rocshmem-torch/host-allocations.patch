@@ -1,0 +1,52 @@
+diff --git a/projects/rocshmem/src/containers/free_list.hpp b/projects/rocshmem/src/containers/free_list.hpp
+index 047ca7f..5aa7282 100644
+--- a/projects/rocshmem/src/containers/free_list.hpp
++++ b/projects/rocshmem/src/containers/free_list.hpp
+@@ -32,6 +32,8 @@
+
+ namespace rocshmem {
+
++class IPCContext;
++
+ // Forward declaration of the proxy.
+ template <typename TYPE>
+ class FreeListProxy;
+@@ -268,7 +270,11 @@ class FreeListProxy {
+   explicit FreeListProxy(const MemoryAllocator& alloc = HIPAllocator(),
+                          size_t num_elems = 1)
+       : allocator_{alloc}, proxy_{num_elems} {
+-    new (proxy_.get()) FreeListT(allocator_);
++    if constexpr (std::is_same_v<TYPE, IPCContext*>) {
++      new (proxy_.get()) FreeListT(HIPAllocatorFinegrained());
++    } else {
++      new (proxy_.get()) FreeListT(allocator_);
++    }
+   }
+
+   FreeListProxy(const FreeListProxy& other) = delete;
+diff --git a/projects/rocshmem/src/device_proxy.hpp b/projects/rocshmem/src/device_proxy.hpp
+index 333328a..cc9d34b 100644
+--- a/projects/rocshmem/src/device_proxy.hpp
++++ b/projects/rocshmem/src/device_proxy.hpp
+@@ -30,15 +30,21 @@
+ #include <utility>
+ #include <cstring>
+ #include <cassert>
++#include <type_traits>
+
+ namespace rocshmem {
+
++class HIPAllocator;
++
+ template <typename ALLOCATOR, typename T>
+ class DeviceProxy {
+  public:
+   DeviceProxy() = default;
+
+   DeviceProxy(size_t num_elems) : num_elems_ {num_elems} {
++    if constexpr (std::is_same_v<ALLOCATOR, HIPAllocator>) {
++      allocator_ = ALLOCATOR(hipExtMallocWithFlags, hipFree, hipDeviceMallocFinegrained);
++    }
+     /**
+      * @brief The allocation size of the internal memory
+      *

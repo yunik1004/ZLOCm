@@ -59,6 +59,56 @@ CUDA dependencies, the kernel cache and `tests/` at `/zlocm/tests`. [Library reg
 Pass extra mounts with `-v` and variables with `-e`. The runner forwards selected variables such as `ZLOCM_LOG`
 and `ZLOCM_ARCH`. [Environment variables](#environment-variables)
 
+### Profile GPU activity in PyTorch
+
+Build the Kineto plugin with the headers from the PyTorch installation you will profile. The build uses
+the matching split SDK's HIP headers by default. Pass their include directory as the third argument
+when they are installed elsewhere.
+
+```sh
+crates/zlocm-hip/kineto/build.sh "$torch_package_dir" "$output_dir/libzlocm-kineto.so"
+```
+
+Place the plugin beside `libamdhip64.so.7` or point `ZLOCM_KINETO_PLUGIN` to it. The runner mounts the
+plugin when you set that variable on the host. `torch.profiler.profile` then records NVIDIA kernels
+and copies from CUDA 13.1 CUPTI alongside CPU and HIP API events.
+
+### Use direct GPU file I/O
+
+hipFile uses cuFile for 4 KiB-aligned requests on local ext4, XFS or raw block devices opened with
+`O_DIRECT`. Direct transfers require a storage path supported by NVIDIA GPUDirect Storage. For NVMe
+over `nvidia-fs`, use a compatible NVMe driver. Systems that support native PCI P2PDMA can use that
+path for NVMe. [NVIDIA GDS storage requirements](https://docs.nvidia.com/gpudirect-storage/release-notes/mlnx-ofed-doca-and-file-system-requirements.html)
+
+Set `allow_compat_mode` and `force_compat_mode` to `false` in the cuFile configuration. Set
+`HIPFILE_ALLOW_COMPAT_MODE=false` to require direct I/O. With hipFile's default fallback enabled,
+it can use POSIX I/O and GPU copies when a direct request is unavailable.
+
+### Stage rocSHMEM device libraries for Triton
+
+```sh
+cargo zlocm-install --rocshmem-bitcode "$rocshmem_dir"
+export ROCSHMEM_LIB_DIR="$rocshmem_dir"
+```
+
+The installer stages ROCm 7.14.1's device libraries for `gfx950` and `gfx1250`. Triton uses the
+directory to link rocSHMEM device calls. The runner mounts the same directory when the variable
+is set on the host.
+
+To use PyTorch's symmetric allocator with one rank, also build the rocSHMEM host wrapper. Pass a
+`rocm-systems` checkout containing the revision pinned by the script, the ROCm SDK root, the
+`rocshmem_config.h` from ROCm 7.14.1's rocSHMEM development package, and the original PyTorch
+`libtorch_rocshmem.so`. The build uses the SDK's Clang and requires `patchelf`.
+
+```sh
+bash xtask/rocshmem-torch/build.sh "$rocm_systems" "$rocm_sdk_root" "$rocshmem_config_h" \
+    "$torch_package_dir/lib/libtorch_rocshmem.so" "$rocshmem_host_stage"
+export ZLOCM_ROCSHMEM_TORCH_DIR="$rocshmem_host_stage"
+```
+
+The runner checks the PyTorch library's digest and mounts both host libraries next to each other.
+It enables PTX function splitting for this mode by default.
+
 ## Environment variables
 
 | variable | read by | values |
@@ -116,7 +166,11 @@ and `ZLOCM_ARCH`. [Environment variables](#environment-variables)
 | `ROCSPARSE_DEBUG`, `ROCSPARSE_DEBUG_ARGUMENTS_VERBOSE`, `ROCSPARSE_DEBUG_KERNEL_LAUNCH`, `ROCSPARSE_DEBUG_FORCE_HOST_ASSERT`, `ROCSPARSE_DEBUG_WARNINGS`, `ROCSPARSE_ROCTX` | librocsparse | `1`: the switch's start value, as rocSPARSE's (`rocsparse_state_debug*`, `rocsparse_state_roctx`), with rocSPARSE's effects (argument messages on stderr, error traces on stdout, launch errors returned, NVTX ranges) |
 | `ZLOCM_IMAGE` | application tests, `cargo xtask bindgen`, `cargo xtask gen-isa`, `tests/data/build.sh` | the ROCm image used by the application suite and the default for generator commands without a positional image argument |
 | `ZLOCM_DOCKER_ARGS` | zlocm-run | more `docker run` arguments. When `ZLOCM_NCCL` names a host library, zlocm-run sets `--shm-size=1g` before these arguments |
-| `ZLOCM_KEEP` | zlocm-run | space-separated sonames of math libraries (`LIBS` of `crates/zlocm-libs`) that stay the image's own, which then run translated (the `rocrand_bits` test sets `librocrand.so.1`) |
+| `ZLOCM_KEEP` | zlocm-run | space-separated sonames of ROCm math libraries or RCCL to retain. With `librccl.so.1`, the runner defaults `RCCL_USE_AMD_SMI_LIB` to `1` so ROCm RCCL uses the mounted AMD SMI replacement |
+| `ZLOCM_RCCL_ORIGINAL` | librccl | optional path to the original ROCm RCCL library for its private HIP launch stubs. With a split SDK, keep its device archive in the installed package structure |
+| `ZLOCM_KINETO_PLUGIN` | libamdhip64, zlocm-run | optional path to the Kineto plugin built against the PyTorch installation being profiled |
+| `CUFILE_ENV_PATH_JSON` | cuFile, zlocm-run | path to a cuFile configuration file. The runner mounts the supplied file for hipFile's GPU direct I/O |
+| `ZLOCM_ROCSHMEM_TORCH_DIR` | zlocm-run | directory containing the staged PyTorch rocSHMEM host wrapper and its preserved vendor library. The runner checks the installed PyTorch library's digest before mounting them |
 | `ZLOCM_MODEL` | application suite (`image`) | local Hugging Face model directory for the SGLang decode test (Qwen2.5-0.5B-Instruct) |
 | `ZLOCM_FAULT_TESTS` | zlocm-hip tests | `1` enables the intentional GPU trap test, including when selected by the architecture test runner |
 | `HIPRTC_COMPILE_OPTIONS_APPEND`, `HIPRTC_LINK_OPTIONS_APPEND`, `HIPRTC_USE_RUNTIME_UNBUNDLER`, `GPU_ENABLE_WGP_MODE` | libhiprtc, libamdhip64 (`hipLink*`) | as AMD's: options appended to every hipRTC compile; (read, unused, as AMD's); `1` or `true`: bundled bitcode in links unbundled by the runtime; `0`: hipRTC compiles with `-mcumode` |

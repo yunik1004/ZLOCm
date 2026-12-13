@@ -152,6 +152,29 @@ fn pre(bf8: bool, b: &str, label: &str) -> String {
     )
 }
 
+/// Applies the same fp8 arithmetic to one source and an optional bias as a regular reduction.
+pub(crate) fn one_rank_body(bf8: bool, op: crate::one_rank::Op) -> String {
+    use crate::one_rank::Op;
+    let mut body = String::from("  ld.global.u8 %r11, [%rd11];\n");
+    if op == Op::PreMulSum {
+        body += "  cvt.u32.u64 %r12, %rd5;\n  and.b32 %r12, %r12, 255;\n  setp.eq.u64 %p3, %rd5, %rd5;\n";
+        body += &from(bf8, "%r12", "%r10");
+        body += &pre(bf8, "%r11", "pre_done");
+    }
+    body += "  @!%p2 bra store;\n  ld.global.u8 %r13, [%rd12];\n";
+    match op {
+        Op::Sum | Op::PreMulSum => body += &combine(bf8, "sum", "%r11", "%r13"),
+        Op::Product => body += &combine(bf8, "prod", "%r11", "%r13"),
+        Op::MinMax => {
+            body += "  and.b64 %rd17, %rd5, 1;\n  setp.eq.u64 %p4, %rd17, 0;\n  @%p4 bra minimum;\n";
+            body += &combine(bf8, "max", "%r11", "%r13");
+            body += "  bra store;\nminimum:\n";
+            body += &combine(bf8, "min", "%r11", "%r13");
+        }
+    }
+    body + "store:\n  st.global.u8 [%rd13], %r11;\n"
+}
+
 /// The PTX module of the reduction kernels: `fp8_<e4m3|e5m2>_<sum|prod|max|min>(dst, src, stride, slices, n,
 /// into, pre, scalar)`, each `dst[i] = op(…op(op(first, s₁[i]), s₂[i])…)` for i < n over the slices
 /// `src + k × stride` (k < slices), `first` being `dst[i]` when `into` (the bias, a slice of `src` added to it) and

@@ -10,6 +10,7 @@
 //! timestamps): zlocm times it with a host function enqueued before and one after it on its stream. Operations
 //! enqueued while their stream captures a graph run as graph nodes, not commands, and report nothing.
 
+use crate::profiler_ext::{self, Hint};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::MaybeUninit;
@@ -242,6 +243,21 @@ pub fn op(
     detail: Detail,
     enqueue: impl FnOnce() -> zlocm_hip_sys::hipError_t,
 ) -> zlocm_hip_sys::hipError_t {
+    op_with_hint(stream, op, kind, detail, Hint::default(), enqueue)
+}
+
+fn op_with_hint(
+    stream: CUstream,
+    op: OpId,
+    kind: impl FnOnce() -> u32,
+    detail: Detail,
+    hint: Hint,
+    enqueue: impl FnOnce() -> zlocm_hip_sys::hipError_t,
+) -> zlocm_hip_sys::hipError_t {
+    let enqueue = || {
+        let _gpu = profiler_ext::gpu(stream, hint, None);
+        enqueue()
+    };
     let Some(report) = report() else { return enqueue() };
     // SAFETY: a query, null data.
     if unsafe { report(HIP_OPS, op as u32, std::ptr::null_mut()) } != 0 {
@@ -330,7 +346,8 @@ pub fn copy(
     rect: bool,
     enqueue: impl FnOnce() -> zlocm_hip_sys::hipError_t,
 ) -> zlocm_hip_sys::hipError_t {
-    op(stream, OpId::Copy, || copy_kind(dst, src, rect), Detail::Bytes(bytes), enqueue)
+    let hint = copy_hint(stream, dst as usize, src as usize, bytes, None);
+    op_with_hint(stream, OpId::Copy, || copy_kind(dst, src, rect), Detail::Bytes(bytes), hint, enqueue)
 }
 
 /// Whether an end of a CUDA copy descriptor (its memory type and pointers) is in device memory.
@@ -362,6 +379,38 @@ fn rect_kind(src: (u32, *const c_void, u64), dst: (u32, *const c_void, u64)) -> 
     }
 }
 
+fn copy_hint(stream: CUstream, dst: usize, src: usize, bytes: usize, kind: Option<u8>) -> Hint {
+    profiler_ext::memory(dst, src, bytes as u64, stream);
+    Hint { source: src, destination: dst, copy_kind: kind, ..Default::default() }
+}
+
+pub(crate) fn copy_address(memory_type: u32, host: *const c_void, device: u64, array: usize) -> usize {
+    match memory_type {
+        1 => host as usize,
+        2 | 4 => device as usize,
+        3 => array,
+        _ => 0,
+    }
+}
+
+pub(crate) fn copy_kind_ext(kind: u32) -> Option<u8> {
+    match kind {
+        kind::WRITE => Some(1),
+        kind::WRITE_RECT => Some(2),
+        kind::WRITE_IMAGE => Some(3),
+        kind::READ => Some(4),
+        kind::READ_RECT => Some(5),
+        kind::READ_IMAGE => Some(6),
+        kind::COPY => Some(7),
+        kind::COPY_RECT => Some(8),
+        kind::COPY_IMAGE => Some(9),
+        kind::COPY_BUFFER_TO_IMAGE => Some(10),
+        kind::COPY_IMAGE_TO_BUFFER => Some(11),
+        kind::FILL => Some(12),
+        _ => None,
+    }
+}
+
 /// `op` for a 2D copy, of `width_in_bytes * height` bytes.
 pub fn copy_2d(
     stream: CUstream,
@@ -370,7 +419,15 @@ pub fn copy_2d(
 ) -> zlocm_hip_sys::hipError_t {
     let kind =
         || rect_kind((c.src_memory_type, c.src_host, c.src_device), (c.dst_memory_type, c.dst_host, c.dst_device));
-    op(stream, OpId::Copy, kind, Detail::Bytes(c.width_in_bytes * c.height), enqueue)
+    let bytes = c.width_in_bytes * c.height;
+    let hint = if profiler_ext::active() {
+        let dst = copy_address(c.dst_memory_type, c.dst_host, c.dst_device, c.dst_array as usize);
+        let src = copy_address(c.src_memory_type, c.src_host, c.src_device, c.src_array as usize);
+        copy_hint(stream, dst, src, bytes, copy_kind_ext(kind()))
+    } else {
+        Hint::default()
+    };
+    op_with_hint(stream, OpId::Copy, kind, Detail::Bytes(bytes), hint, enqueue)
 }
 
 /// `op` for a 3D copy, of `width_in_bytes * height * depth` bytes.
@@ -381,7 +438,15 @@ pub fn copy_3d(
 ) -> zlocm_hip_sys::hipError_t {
     let kind =
         || rect_kind((c.src_memory_type, c.src_host, c.src_device), (c.dst_memory_type, c.dst_host, c.dst_device));
-    op(stream, OpId::Copy, kind, Detail::Bytes(c.width_in_bytes * c.height * c.depth), enqueue)
+    let bytes = c.width_in_bytes * c.height * c.depth;
+    let hint = if profiler_ext::active() {
+        let dst = copy_address(c.dst_memory_type, c.dst_host, c.dst_device, c.dst_array as usize);
+        let src = copy_address(c.src_memory_type, c.src_host, c.src_device, c.src_array as usize);
+        copy_hint(stream, dst, src, bytes, copy_kind_ext(kind()))
+    } else {
+        Hint::default()
+    };
+    op_with_hint(stream, OpId::Copy, kind, Detail::Bytes(bytes), hint, enqueue)
 }
 
 /// `copy_3d` between devices.
@@ -392,25 +457,36 @@ pub fn copy_3d_peer(
 ) -> zlocm_hip_sys::hipError_t {
     let kind =
         || rect_kind((c.src_memory_type, c.src_host, c.src_device), (c.dst_memory_type, c.dst_host, c.dst_device));
-    op(stream, OpId::Copy, kind, Detail::Bytes(c.width_in_bytes * c.height * c.depth), enqueue)
+    let bytes = c.width_in_bytes * c.height * c.depth;
+    let hint = if profiler_ext::active() {
+        let dst = copy_address(c.dst_memory_type, c.dst_host, c.dst_device, c.dst_array as usize);
+        let src = copy_address(c.src_memory_type, c.src_host, c.src_device, c.src_array as usize);
+        copy_hint(stream, dst, src, bytes, copy_kind_ext(kind()))
+    } else {
+        Hint::default()
+    };
+    op_with_hint(stream, OpId::Copy, kind, Detail::Bytes(bytes), hint, enqueue)
 }
 
-/// `op` for a fill of `bytes`.
+/// `op` for a fill of `bytes` at `destination`.
 pub fn fill(
     stream: CUstream,
+    destination: usize,
     bytes: usize,
     enqueue: impl FnOnce() -> zlocm_hip_sys::hipError_t,
 ) -> zlocm_hip_sys::hipError_t {
-    op(stream, OpId::Copy, || kind::FILL, Detail::Bytes(bytes), enqueue)
+    let hint = copy_hint(stream, destination, 0, bytes, Some(12));
+    op_with_hint(stream, OpId::Copy, || kind::FILL, Detail::Bytes(bytes), hint, enqueue)
 }
 
 /// `op` for a dispatch of the kernel `name`.
 pub fn dispatch(
     stream: CUstream,
     name: &str,
+    hint: Hint,
     enqueue: impl FnOnce() -> zlocm_hip_sys::hipError_t,
 ) -> zlocm_hip_sys::hipError_t {
-    op(stream, OpId::Dispatch, || kind::KERNEL, Detail::Name(name), enqueue)
+    op_with_hint(stream, OpId::Dispatch, || kind::KERNEL, Detail::Name(name), hint, enqueue)
 }
 
 /// `op` for a marker (an event recorded).

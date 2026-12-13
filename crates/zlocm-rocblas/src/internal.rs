@@ -9,7 +9,7 @@ use crate::generic::{self, Op, Reduce, Sc, Shape};
 use crate::handle::{Handle, cu_ok, driver};
 use std::ffi::c_void;
 use zlocm_rocblas_sys::rocblas_status_::*;
-use zlocm_rocblas_sys::{rocblas_handle, rocblas_status};
+use zlocm_rocblas_sys::{rocblas_datatype, rocblas_fill, rocblas_handle, rocblas_operation, rocblas_status};
 
 /// A scalar as a template takes it: a pointer (host or device, as the handle's pointer mode says; always the
 /// host's: `host`), its batch stride, its type.
@@ -53,6 +53,12 @@ macro_rules! entry {
 }
 
 entry! {
+    fn zlocm_rbi_herk_ex(uplo: rocblas_fill, trans: rocblas_operation, n: i64, k: i64,
+                        alpha: *const c_void, a: Op, beta: *const c_void, c: Op,
+                        compute_type: rocblas_datatype, batch: i64) |h| {
+        // rocBLAS's HERK template takes host scalars after its public dispatch has staged them.
+        crate::own::herk_ex(h, uplo, trans, n, k, alpha, a, beta, c, compute_type, batch, false)
+    };
     fn zlocm_rbi_axpy(ex: i32, n: i64, alpha: ScIn, x: Op, y: Op, batch: i64) |h| {
         let alpha = sc(h, alpha);
         generic::axpy(h, ex, n, alpha, x, y, batch)

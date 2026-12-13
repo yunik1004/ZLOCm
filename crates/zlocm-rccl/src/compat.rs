@@ -78,34 +78,6 @@ enum_name!(
     [c"Sum", c"Prod", c"MinMax", c"PreMulSum", c"SumPostDiv"]
 );
 
-forward! {
-    ncclParamBind(out: *mut *mut c_void, key: *const c_char);
-    ncclParamGet(handle: *mut c_void, out: *mut c_void, max_len: c_int, len: *mut c_int);
-    ncclParamGetAllParameterKeys(table: *mut *mut *const c_char, len: *mut c_int);
-    ncclParamGetI8(handle: *mut c_void, out: *mut i8);
-    ncclParamGetI16(handle: *mut c_void, out: *mut i16);
-    ncclParamGetI32(handle: *mut c_void, out: *mut i32);
-    ncclParamGetI64(handle: *mut c_void, out: *mut i64);
-    ncclParamGetParameter(key: *const c_char, value: *mut *const c_char, len: *mut c_int);
-    ncclParamGetStr(handle: *mut c_void, out: *mut *const c_char);
-    ncclParamGetU8(handle: *mut c_void, out: *mut u8);
-    ncclParamGetU16(handle: *mut c_void, out: *mut u16);
-    ncclParamGetU32(handle: *mut c_void, out: *mut u32);
-    ncclParamGetU64(handle: *mut c_void, out: *mut u64);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn ncclParamDumpAll() {
-    static F: OnceLock<Option<usize>> = OnceLock::new();
-    let _ = call("ncclParamDumpAll", || {
-        // SAFETY: the NCCL function has no arguments or return value.
-        if let Some(f) = unsafe { nccl_fn::<unsafe extern "C" fn()>(&F, c"ncclParamDumpAll") } {
-            unsafe { f() };
-        }
-        result::SUCCESS
-    });
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncclCommRevoke(comm: ncclComm_t, flags: c_int) -> ncclResult_t {
     static F: OnceLock<Option<usize>> = OnceLock::new();

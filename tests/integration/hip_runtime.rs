@@ -1,6 +1,6 @@
 //! The HIP runtime beyond plain allocation and launches, on this machine's CUDA driver: strided and array copies,
 //! managed and virtual memory, pools, stream operations, capture and graphs, cooperative launches, function
-//! queries. Each test fails when no CUDA device is present.
+//! queries. Tests that exercise the GPU require a CUDA device.
 
 #![allow(clippy::macro_metavars_in_unsafe)]
 
@@ -492,6 +492,36 @@ fn function_queries() {
     ok!(hipGetProcAddress(c"hipMalloc".as_ptr(), &mut p, 0, 0, &mut status));
     assert!(!p.is_null());
     assert_eq!(status, HIP_GET_PROC_ADDRESS_SUCCESS);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hipfile_private_hooks_resolve_and_reject_invalid_arguments() {
+    #[repr(C)]
+    union FileHandle {
+        fd: c_int,
+        pad: [u8; 8],
+        opaque: *mut c_void,
+    }
+
+    type FileIo = unsafe extern "C" fn(FileHandle, *mut c_void, u64, i64, *mut u64, *mut c_int) -> hipError_t;
+    for name in [c"hipAmdFileRead", c"hipAmdFileWrite"] {
+        let mut address = null_mut();
+        let mut lookup_status = HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+        ok!(hipGetProcAddress(name.as_ptr(), &mut address, 70_253_211, 0, &mut lookup_status));
+        assert_eq!(lookup_status, HIP_GET_PROC_ADDRESS_SUCCESS);
+        assert!(!address.is_null());
+        let file_io: FileIo = unsafe { std::mem::transmute(address) };
+        let (mut n, mut status) = (99, 99);
+        let invalid_address = unsafe { file_io(FileHandle { pad: [0; 8] }, null_mut(), 4096, 0, &mut n, &mut status) };
+        assert_eq!((invalid_address, n, status), (hipErrorInvalidValue, 0, 0));
+
+        let mut invalid_fd = FileHandle { pad: [0; 8] };
+        invalid_fd.fd = -1;
+        let unused_address = std::ptr::without_provenance_mut(4096);
+        ok!(file_io(invalid_fd, unused_address, 4096, 0, &mut n, &mut status));
+        assert_eq!((n, status), (0, -libc::EBADF));
+    }
 }
 
 /// Cache and bank configurations as AMD's runtime has them: checked, changing nothing; the `hipCtx` setters and cache

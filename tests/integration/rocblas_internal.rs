@@ -24,6 +24,50 @@ struct C64 {
 }
 
 unsafe extern "C" {
+    #[link_name = "_Z33rocblas_internal_herk_ex_templateI19rocblas_complex_numIdEdS0_IfES1_E15rocblas_status_P15_rocblas_handle13rocblas_fill_18rocblas_operation_iiPKT0_PKT1_17rocblas_datatype_lilSA_PT2_SE_lilSE_i"]
+    fn herk_ex_z(
+        h: H,
+        uplo: u32,
+        trans: u32,
+        n: i32,
+        k: i32,
+        alpha: *const f64,
+        a: u64,
+        a_type: u32,
+        a_offset: S,
+        lda: i32,
+        a_stride: S,
+        beta: *const f64,
+        c: u64,
+        c_type: u32,
+        c_offset: S,
+        ldc: i32,
+        c_stride: S,
+        compute_type: u32,
+        batch: i32,
+    ) -> u32;
+    #[link_name = "_Z33rocblas_internal_herk_ex_templateI19rocblas_complex_numIdEdS0_IfES2_E15rocblas_status_P15_rocblas_handle13rocblas_fill_18rocblas_operation_iiPKT0_PKT1_17rocblas_datatype_lilSA_PT2_SE_lilSE_i"]
+    fn herk_ex_c(
+        h: H,
+        uplo: u32,
+        trans: u32,
+        n: i32,
+        k: i32,
+        alpha: *const f64,
+        a: u64,
+        a_type: u32,
+        a_offset: S,
+        lda: i32,
+        a_stride: S,
+        beta: *const f64,
+        c: u64,
+        c_type: u32,
+        c_offset: S,
+        ldc: i32,
+        c_stride: S,
+        compute_type: u32,
+        batch: i32,
+    ) -> u32;
     #[link_name = "_Z30rocblas_internal_gemm_templateIdE15rocblas_status_P15_rocblas_handle18rocblas_operation_S3_iiiPKT_S6_lilS6_lilS6_PS4_lili"]
     fn gemm(
         h: H,
@@ -650,6 +694,89 @@ fn trsm_and_trmm() {
             }
         }
     }
+    destroy(h);
+}
+
+#[test]
+fn rocm714_herk_ex_internal_writes_strided_triangles() {
+    use rocblas_datatype_::{rocblas_datatype_f32_c, rocblas_datatype_f64_c};
+    use rocblas_operation_::rocblas_operation_conjugate_transpose;
+
+    type HerkEx = unsafe extern "C" fn(
+        H,
+        u32,
+        u32,
+        i32,
+        i32,
+        *const f64,
+        u64,
+        u32,
+        S,
+        i32,
+        S,
+        *const f64,
+        u64,
+        u32,
+        S,
+        i32,
+        S,
+        u32,
+        i32,
+    ) -> u32;
+
+    if !context() {
+        return;
+    }
+    // The native template takes host alpha and beta after the public dispatch stages them.
+    let h = handle(true);
+    let mut input = [[f32::NAN; 2]; 13];
+    input[1] = [1.0, 2.0];
+    input[3] = [3.0, 4.0];
+    input[7] = [2.0, -1.0];
+    input[9] = [-1.0, 2.0];
+    let a = upload(&input);
+    let initial = [[10.0f64, 20.0]; 16];
+    let mut expected = initial;
+    expected[2] = [15.0, 0.0];
+    expected[3] = [-3.0, 4.0];
+    expected[6] = [15.0, 0.0];
+    expected[9] = [15.0, 0.0];
+    expected[10] = [27.0, 14.0];
+    expected[13] = [55.0, 0.0];
+    let (alpha, beta) = (2.0, 0.5);
+    let run = |op: HerkEx, c, c_type| {
+        let status = unsafe {
+            op(
+                h,
+                LO,
+                rocblas_operation_conjugate_transpose,
+                2,
+                1,
+                &alpha,
+                a,
+                rocblas_datatype_f32_c,
+                1,
+                2,
+                6,
+                &beta,
+                c,
+                c_type,
+                9,
+                3,
+                -7,
+                rocblas_datatype_f64_c,
+                2,
+            )
+        };
+        assert_eq!(status, 0);
+    };
+    let c = upload(&initial);
+    run(herk_ex_z, c, rocblas_datatype_f64_c);
+    assert_eq!(download::<[f64; 2]>(c, initial.len()), expected);
+    let c = upload(&initial.map(|pair| pair.map(|x| x as f32)));
+    run(herk_ex_c, c, rocblas_datatype_f32_c);
+    assert_eq!(download::<[f32; 2]>(c, initial.len()), expected.map(|pair| pair.map(|x| x as f32)));
+    free(a);
     destroy(h);
 }
 

@@ -1078,6 +1078,10 @@ fn proc_address(symbol: *const c_char, old: bool, flags: u64) -> Option<*mut c_v
     if name == crate::callback::CALLING {
         return Some(crate::callback::calling as *mut c_void);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(address) = super::storage::proc_address(&name) {
+        return Some(address);
+    }
     let versioned = format!("{name}{}", if old { "R0000" } else { "R0600" });
     let per_thread = flags & hipEnablePerThreadDefaultStream as u64 != 0;
     [versioned, name]
