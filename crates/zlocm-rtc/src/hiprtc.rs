@@ -5,7 +5,7 @@
 //! `HIPRTC_INIT_API` does.
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -136,20 +136,26 @@ pub fn find_isa(log: &mut Vec<u8>) -> Option<String> {
     Some(format!("amdgcn-amd-amdhsa--{arch}"))
 }
 
+#[derive(Default)]
+enum CompileOutput {
+    #[default]
+    Empty,
+    Executable(Vec<u8>),
+    Bitcode(Vec<u8>),
+}
+
 /// A program (`RTCCompileProgram`).
 struct Program {
     c: &'static Comgr,
-    isa: String,
     build_log: Vec<u8>,
-    executable: Vec<u8>,
+    output: CompileOutput,
     compile_input: DataSet,
     source_code: String,
     source_name: String,
     mangled_names: BTreeMap<String, CString>,
+    // Previously returned name pointers remain valid until the program is destroyed.
+    previous_names: Vec<CString>,
     compile_options: Vec<String>,
-    link_options: Vec<String>,
-    fgpu_rdc: bool,
-    bitcode: Vec<u8>,
 }
 
 impl Program {
@@ -178,23 +184,20 @@ impl Program {
         zlocm_comgr::append_options("HIPRTC_COMPILE_OPTIONS_APPEND", &mut compile_options);
         Some(Program {
             c,
-            isa: String::new(),
             build_log: Vec::new(),
-            executable: Vec::new(),
+            output: CompileOutput::default(),
             compile_input,
             source_code: String::new(),
             source_name: String::new(),
             mangled_names: BTreeMap::new(),
+            previous_names: Vec::new(),
             compile_options,
-            link_options: Vec::new(),
-            fgpu_rdc: false,
-            bitcode: Vec::new(),
         })
     }
 
     /// `transformOptions`: `-hip-pch` dropped, `--gpu-architecture=` made `--offload-arch=`, and the ISA from the
     /// first option naming an architecture or else the current device's.
-    fn transform_options(&mut self, options: &mut Vec<String>) -> bool {
+    fn compile_isa(&mut self, options: &mut Vec<String>) -> Option<String> {
         let value = |o: &str| o.split_once('=').map_or(String::new(), |(_, v)| v.to_string());
         for o in options.iter_mut() {
             if o == "-hip-pch" {
@@ -205,63 +208,75 @@ impl Program {
         }
         options.retain(|o| !o.is_empty());
         if let Some(o) = options.iter().find(|o| o.contains("--offload-arch=")) {
-            self.isa = format!("amdgcn-amd-amdhsa--{}", value(o));
-            return true;
+            return Some(format!("amdgcn-amd-amdhsa--{}", value(o)));
         }
-        match find_isa(&mut self.build_log) {
-            Some(isa) => {
-                self.isa = isa;
-                true
-            }
-            None => false,
-        }
+        find_isa(&mut self.build_log)
     }
 
     /// `compile`.
     fn compile(&mut self, options: &[String], fgpu_rdc: bool) -> bool {
-        let source = self.source_code.clone().into_bytes();
-        if !zlocm_comgr::add_code_obj_data(&self.compile_input, &source, &self.source_name, kind::SOURCE) {
-            return false;
-        }
-        self.fgpu_rdc = fgpu_rdc;
+        self.build_log.clear();
         let mut opts = self.compile_options.clone();
         opts.extend_from_slice(options);
-        if !self.transform_options(&mut opts) {
+        let Some(isa) = self.compile_isa(&mut opts) else { return false };
+        if !self.compile_input.remove(kind::SOURCE)
+            || !zlocm_comgr::add_code_obj_data(
+                &self.compile_input,
+                self.source_code.as_bytes(),
+                &self.source_name,
+                kind::SOURCE,
+            )
+        {
             return false;
         }
         let output = if fgpu_rdc {
-            zlocm_comgr::compile_to_bitcode(&self.compile_input, &self.isa, &opts, &mut self.build_log)
-                .map(|b| self.bitcode = b)
+            zlocm_comgr::compile_to_bitcode(&self.compile_input, &isa, &opts, &mut self.build_log)
         } else {
-            zlocm_comgr::compile_to_executable(
-                &self.compile_input,
-                &self.isa,
-                &opts,
-                &self.link_options,
-                &mut self.build_log,
-            )
-            .map(|e| self.executable = e)
+            zlocm_comgr::compile_to_executable(&self.compile_input, &isa, &opts, &[], &mut self.build_log)
         };
-        if output.is_none() {
-            return false;
-        }
+        let Some(bytes) = output else { return false };
         if !self.mangled_names.is_empty() {
-            let data = if fgpu_rdc { &self.bitcode } else { &self.executable };
-            if !zlocm_comgr::fill_mangled_names(self.c, data, &mut self.mangled_names, fgpu_rdc) {
+            let mut names = self.mangled_names.clone();
+            if !zlocm_comgr::fill_mangled_names(self.c, &bytes, &mut names, fgpu_rdc) {
                 return false;
             }
+            for (expression, lowered) in names {
+                let symbol = self.mangled_names.get_mut(&expression).unwrap();
+                if *symbol != lowered {
+                    let previous = std::mem::replace(symbol, lowered);
+                    if !previous.as_bytes().is_empty() {
+                        self.previous_names.push(previous);
+                    }
+                }
+            }
         }
+        self.output = if fgpu_rdc { CompileOutput::Bitcode(bytes) } else { CompileOutput::Executable(bytes) };
         true
+    }
+
+    fn executable(&self) -> &[u8] {
+        match &self.output {
+            CompileOutput::Executable(code) => code,
+            _ => &[],
+        }
+    }
+
+    fn bitcode(&self) -> Option<&[u8]> {
+        match &self.output {
+            CompileOutput::Bitcode(code) if !code.is_empty() => Some(code),
+            _ => None,
+        }
     }
 
     /// `trackMangledName`: the expression recorded and a reference to it appended to the source, which comgr maps
     /// to its symbol after compiling.
     fn track_mangled_name(&mut self, name: &str) -> bool {
-        if name.is_empty() {
+        let stripped = strip_named_expression(name);
+        if stripped.is_empty() {
             return false;
         }
-        let stripped = strip_named_expression(name);
-        self.mangled_names.entry(stripped.clone()).or_default();
+        let Entry::Vacant(entry) = self.mangled_names.entry(stripped.clone()) else { return true };
+        entry.insert(CString::default());
         let n = self.mangled_names.len();
         self.source_code += &format!(
             "\n static __device__ const void* __amdgcn_name_expr_{n}[]= {{\"{stripped}\", (void*)&{stripped}}};\n static auto __amdgcn_name_expr_stub_{n} = __amdgcn_name_expr_{n};\n"
@@ -486,7 +501,7 @@ pub unsafe fn hiprtcGetCodeSize(prog: hiprtcProgram, size: *mut usize) -> hiprtc
     // SAFETY: the caller's handle.
     let Some(p) = (unsafe { program(prog) }) else { return HIPRTC_ERROR_INVALID_PROGRAM };
     // SAFETY: `size` is writable.
-    unsafe { *size = p.executable.len() };
+    unsafe { *size = p.executable().len() };
     HIPRTC_SUCCESS
 }
 
@@ -497,7 +512,7 @@ pub unsafe fn hiprtcGetCode(prog: hiprtcProgram, code: *mut c_char) -> hiprtcRes
     // SAFETY: the caller's handle.
     let Some(p) = (unsafe { program(prog) }) else { return HIPRTC_ERROR_INVALID_PROGRAM };
     // SAFETY: the caller sized `code` by hiprtcGetCodeSize.
-    unsafe { copy_out(&p.executable, code) };
+    unsafe { copy_out(p.executable(), code) };
     HIPRTC_SUCCESS
 }
 
@@ -529,11 +544,9 @@ pub unsafe fn hiprtcGetBitcode(prog: hiprtcProgram, bitcode: *mut c_char) -> hip
     }
     // SAFETY: the caller's handle.
     let Some(p) = (unsafe { program(prog) }) else { return HIPRTC_ERROR_INVALID_PROGRAM };
-    if !p.fgpu_rdc || p.bitcode.is_empty() {
-        return HIPRTC_ERROR_INVALID_PROGRAM;
-    }
+    let Some(bytes) = p.bitcode() else { return HIPRTC_ERROR_INVALID_PROGRAM };
     // SAFETY: the caller sized `bitcode` by hiprtcGetBitcodeSize.
-    unsafe { copy_out(&p.bitcode, bitcode) };
+    unsafe { copy_out(bytes, bitcode) };
     HIPRTC_SUCCESS
 }
 
@@ -543,11 +556,9 @@ pub unsafe fn hiprtcGetBitcodeSize(prog: hiprtcProgram, size: *mut usize) -> hip
     }
     // SAFETY: the caller's handle.
     let Some(p) = (unsafe { program(prog) }) else { return HIPRTC_ERROR_INVALID_PROGRAM };
-    if !p.fgpu_rdc || p.bitcode.is_empty() {
-        return HIPRTC_ERROR_INVALID_PROGRAM;
-    }
+    let Some(bytes) = p.bitcode() else { return HIPRTC_ERROR_INVALID_PROGRAM };
     // SAFETY: `size` is writable.
-    unsafe { *size = p.bitcode.len() };
+    unsafe { *size = bytes.len() };
     HIPRTC_SUCCESS
 }
 

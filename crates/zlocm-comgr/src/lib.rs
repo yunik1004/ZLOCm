@@ -64,6 +64,7 @@ pub struct Comgr {
     create_data_set: unsafe extern "C" fn(*mut Handle) -> Status,
     destroy_data_set: unsafe extern "C" fn(Handle) -> Status,
     data_set_add: unsafe extern "C" fn(Handle, Handle) -> Status,
+    data_set_remove: unsafe extern "C" fn(Handle, c_uint) -> Status,
     action_data_count: unsafe extern "C" fn(Handle, c_uint, *mut usize) -> Status,
     action_data_get_data: unsafe extern "C" fn(Handle, c_uint, usize, *mut Handle) -> Status,
     create_action_info: unsafe extern "C" fn(*mut Handle) -> Status,
@@ -107,6 +108,7 @@ pub fn comgr() -> Result<&'static Comgr, String> {
             create_data_set: sym!("amd_comgr_create_data_set"),
             destroy_data_set: sym!("amd_comgr_destroy_data_set"),
             data_set_add: sym!("amd_comgr_data_set_add"),
+            data_set_remove: sym!("amd_comgr_data_set_remove"),
             action_data_count: sym!("amd_comgr_action_data_count"),
             action_data_get_data: sym!("amd_comgr_action_data_get_data"),
             create_action_info: sym!("amd_comgr_create_action_info"),
@@ -139,6 +141,12 @@ impl DataSet {
         let mut handle = Handle::default();
         // SAFETY: writes the handle.
         (unsafe { (c.create_data_set)(&mut handle) } == STATUS_SUCCESS).then_some(DataSet { c, handle })
+    }
+
+    /// Removes the data objects of `kind` from the set.
+    pub fn remove(&mut self, kind: c_uint) -> bool {
+        // SAFETY: the set is live and exclusively borrowed.
+        unsafe { (self.c.data_set_remove)(self.handle, kind) == STATUS_SUCCESS }
     }
 }
 

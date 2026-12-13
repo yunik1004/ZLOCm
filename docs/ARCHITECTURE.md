@@ -2213,8 +2213,11 @@ same comgr actions, options and logs). So programs get the code objects AMD's hi
 - the architecture is the first `--offload-arch=` (or nvcc's `--gpu-architecture=`) option's, else the current
   device's `gcnArchName`, asked of the libamdhip64 the process uses (the one beside the library, the one loaded, or
   `libamdhip64.so`);
-- name expressions are appended to the source as AMD's are and mapped to their symbols by comgr;
-  `hiprtcVersion` is 9.0, the error strings and every refusal are AMD's.
+- COMGR maps name expressions to their symbols. `hiprtcVersion` reports 9.0.
+
+Recompiling a program replaces the COMGR source input and starts a fresh diagnostic log. A repeated name
+expression adds one declaration. The last successful compilation supplies either executable code or bitcode.
+A failed attempt keeps that output and its lowered names available.
 
 `hiprtcLink*` and `hipLink*` share the COMGR linker. HIP accepts SPIR-V and rejects CUDA input types, LLVM bitcode,
 and CUDA JIT options. hipRTC accepts LLVM bitcode and rejects SPIR-V. COMGR unbundles SPIR-V. Set
